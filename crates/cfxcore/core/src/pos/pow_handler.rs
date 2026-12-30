@@ -498,38 +498,44 @@ mod tests {
             VmFactory::new(1024 * 32),
         )
         .0;
-        let (era_hash, era_block) = make_block(
-            data_man.true_genesis.hash(),
-            vec![],
-            era_epoch,
-            1.into(),
-            10.into(),
-            1,
-            false,
-        );
-        data_man.insert_block_header(
-            era_hash,
-            Arc::new(era_block.block_header.clone()),
-            true,
-        );
-        data_man.insert_local_block_info(
-            &era_hash,
-            LocalBlockInfo::new(
-                BlockStatus::Valid,
-                era_epoch,
-                data_man.get_instance_id(),
-            ),
-        );
+        let mut parent_hash = data_man.true_genesis.hash();
+        let mut era_hash = parent_hash;
+        for height in 1..=era_epoch {
+            let (hash, block) = make_block(
+                parent_hash,
+                vec![],
+                height,
+                height.into(),
+                10.into(),
+                1,
+                false,
+            );
+            data_man.insert_block_header(
+                hash,
+                Arc::new(block.block_header.clone()),
+                true,
+            );
+            data_man.insert_local_block_info(
+                &hash,
+                LocalBlockInfo::new(
+                    BlockStatus::Valid,
+                    height,
+                    data_man.get_instance_id(),
+                ),
+            );
+            data_man.insert_executed_epoch_set_hashes_to_db(
+                height,
+                &vec![hash],
+            );
+            parent_hash = hash;
+            era_hash = hash;
+        }
         data_man.insert_epoch_execution_context(
             era_hash,
             EpochExecutionContext {
                 start_block_number: era_epoch,
             },
             true,
-        );
-        data_man.insert_executed_epoch_set_hashes_to_db(
-            era_epoch,
-            &vec![era_hash],
         );
         data_man.set_cur_consensus_era_genesis_hash(&era_hash, &era_hash);
 

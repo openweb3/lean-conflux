@@ -348,7 +348,7 @@ pub fn initialize_common_modules(
             .with_nonce64_transition(conf.raw_conf.nonce64_transition_height),
     );
 
-    let data_man = Arc::new(BlockDataManager::new(
+    let data_man = Arc::new(BlockDataManager::try_new(
         cache_config,
         Arc::new(genesis_block),
         ledger_db.clone(),
@@ -356,7 +356,7 @@ pub fn initialize_common_modules(
         worker_thread_pool,
         conf.data_mananger_config(),
         pow.clone(),
-    ));
+    )?);
 
     let tokio_runtime =
         Arc::new(TokioRuntime::new().map_err(|e| e.to_string())?);

@@ -730,13 +730,24 @@ impl ConsensusGraphInner {
             .update(inner.cur_era_genesis_block_arena_index, &BitSet::new());
 
         if cur_era_genesis_height > 0 {
-            inner.current_difficulty = if inner
+            if cur_era_genesis_block_hash == cur_era_stable_block_hash {
+                assert!(
+                    inner.can_compute_expected_difficulty(
+                        cur_era_genesis_block_hash
+                    ),
+                    "Cannot initialize ConsensusGraphInner at era genesis {:?} (height {}): \
+                     missing difficulty adjustment history window in DB",
+                    cur_era_genesis_block_hash,
+                    cur_era_genesis_height
+                );
+                inner.current_difficulty =
+                    inner.expected_difficulty(cur_era_genesis_block_hash);
+            } else if inner
                 .can_compute_expected_difficulty(cur_era_genesis_block_hash)
             {
-                inner.expected_difficulty(cur_era_genesis_block_hash)
-            } else {
-                *genesis_block_header.difficulty()
-            };
+                inner.current_difficulty =
+                    inner.expected_difficulty(cur_era_genesis_block_hash);
+            }
         }
 
         inner

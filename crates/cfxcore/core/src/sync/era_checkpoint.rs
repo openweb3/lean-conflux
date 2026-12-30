@@ -1425,8 +1425,20 @@ impl EraCheckpointBundle {
         }
         if diff_period_start == 0 {
             if let Some(h1) = parent_pivot_chain.get(&1) {
-                if decoded_boundary[h1].0.parent_hash() != &expected_true_genesis
-                {
+                let h1_header = if *h1 == self.era_pivot_hash {
+                    &era_genesis_header
+                } else {
+                    match decoded_boundary.get(h1) {
+                        Some((hdr, _)) => hdr,
+                        None => {
+                            return Err(format!(
+                                "missing pivot header {:?} at height 1 in boundary headers",
+                                h1
+                            ));
+                        }
+                    }
+                };
+                if h1_header.parent_hash() != &expected_true_genesis {
                     return Err(format!(
                         "pivot header {:?} at height 1 must have true_genesis {:?} as parent",
                         h1, expected_true_genesis
@@ -3528,6 +3540,289 @@ mod tests {
         assert_eq!(
             term_dm.get_cur_consensus_era_genesis_hash(),
             term_dm.true_genesis.hash()
+        );
+    }
+
+    #[test]
+    fn test_era_epoch_one_validation() {
+        let pow = make_pow();
+        let pow_cfg = make_pow_config();
+        let vc = make_verification_config();
+        let era_epoch_count = 1u64;
+
+        let src_dir = TempDir::new();
+        let src_dm = make_data_man(src_dir.path());
+        let true_genesis = src_dm.true_genesis.hash();
+
+        // Valid era_epoch == 1 bundle (parent is true_genesis, no boundary headers).
+        let (era_hash, era_block) = mine_simple_block(
+            &pow,
+            &vc,
+            true_genesis,
+            vec![],
+            1,
+            1000,
+            U256::from(10),
+        );
+        let era_local_info = CheckpointLocalBlockInfo::from(LocalBlockInfo::new(
+            BlockStatus::Valid,
+            1,
+            0,
+        ));
+        let era_header_rlp = rlp::encode(&era_block.block_header).to_vec();
+        let executed_epoch_sets = vec![(1u64, vec![era_hash])];
+        let epoch_sets_map: BTreeMap<u64, Vec<H256>> =
+            executed_epoch_sets.iter().cloned().collect();
+        let valid_commitment = compute_checkpoint_commitment(
+            CHECKPOINT_BUNDLE_VERSION,
+            true_genesis,
+            era_epoch_count,
+            1,
+            era_hash,
+            1,
+            &epoch_sets_map,
+        );
+        let valid_bundle = EraCheckpointBundle {
+            version: CHECKPOINT_BUNDLE_VERSION,
+            true_genesis_hash: true_genesis,
+            era_epoch_count,
+            era_epoch: 1,
+            era_pivot_hash: era_hash,
+            checkpoint_commitment: valid_commitment,
+            stable_epoch: 1,
+            stable_hash: era_hash,
+            trusted_blame_block: None,
+            era_genesis_header_rlp: era_header_rlp.clone(),
+            era_genesis_local_info: era_local_info.clone(),
+            era_genesis_start_block_number: 1,
+            stable_header_rlp: era_header_rlp,
+            stable_local_info: era_local_info.clone(),
+            stable_state_root: None,
+            executed_epoch_sets,
+            boundary_headers: vec![],
+        };
+        assert!(valid_bundle
+            .validate_and_verify(
+                true_genesis,
+                era_epoch_count,
+                valid_commitment,
+                &vc,
+                &pow_cfg,
+                &pow,
+                false,
+            )
+            .is_ok());
+
+        // Invalid era_epoch == 1 bundle (parent != true_genesis) must return
+        // Err instead of panicking on `decoded_boundary[h1]`.
+        let fake_parent = H256::repeat_byte(0x99);
+        let (bad_era_hash, bad_era_block) = mine_simple_block(
+            &pow,
+            &vc,
+            fake_parent,
+            vec![],
+            1,
+            2000,
+            U256::from(10),
+        );
+        let bad_header_rlp = rlp::encode(&bad_era_block.block_header).to_vec();
+        let bad_exec_sets = vec![(1u64, vec![bad_era_hash])];
+        let bad_epoch_sets_map: BTreeMap<u64, Vec<H256>> =
+            bad_exec_sets.iter().cloned().collect();
+        let bad_commitment = compute_checkpoint_commitment(
+            CHECKPOINT_BUNDLE_VERSION,
+            true_genesis,
+            era_epoch_count,
+            1,
+            bad_era_hash,
+            1,
+            &bad_epoch_sets_map,
+        );
+        let bad_bundle = EraCheckpointBundle {
+            version: CHECKPOINT_BUNDLE_VERSION,
+            true_genesis_hash: true_genesis,
+            era_epoch_count,
+            era_epoch: 1,
+            era_pivot_hash: bad_era_hash,
+            checkpoint_commitment: bad_commitment,
+            stable_epoch: 1,
+            stable_hash: bad_era_hash,
+            trusted_blame_block: None,
+            era_genesis_header_rlp: bad_header_rlp.clone(),
+            era_genesis_local_info: era_local_info.clone(),
+            era_genesis_start_block_number: 1,
+            stable_header_rlp: bad_header_rlp,
+            stable_local_info: era_local_info,
+            stable_state_root: None,
+            executed_epoch_sets: bad_exec_sets,
+            boundary_headers: vec![],
+        };
+        let err = match bad_bundle.validate_and_verify(
+            true_genesis,
+            era_epoch_count,
+            bad_commitment,
+            &vc,
+            &pow_cfg,
+            &pow,
+            false,
+        ) {
+            Ok(_) => panic!("bad era_epoch=1 parent must be rejected"),
+            Err(e) => e,
+        };
+        assert!(
+            err.contains("must have true_genesis"),
+            "unexpected error: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_corrupt_journal_aborts_db_try_new() {
+        use crate::block_data_manager::DataManagerConfiguration;
+        use crate::cache_config::CacheConfig;
+        use crate::genesis_block::{genesis_block, GenesisPosState};
+        use cfx_storage::{StorageConfiguration, StorageManager};
+        use cfx_types::AddressSpaceUtil;
+        use parking_lot::Mutex;
+        use std::collections::HashMap;
+        use std::str::FromStr;
+        use std::time::Duration;
+        use threadpool::ThreadPool;
+
+        let dir = TempDir::new();
+        {
+            let dm = make_data_man(dir.path());
+            dm.db_manager
+                .insert_checkpoint_sync_in_progress_to_db(
+                    b"{not-valid-json".to_vec(),
+                )
+                .expect("write corrupt journal");
+        }
+
+        // Reopen the exact same RocksDB directory via BlockDataManager::try_new.
+        let db_dir = dir.path().to_str().unwrap();
+        let ledger_db = db::open_database(
+            db_dir,
+            &db::db_config(
+                dir.path(),
+                Some(128),
+                db::DatabaseCompactionProfile::default(),
+                crate::db::NUM_COLUMNS,
+                false,
+            ),
+        )
+        .expect("reopen ledger db");
+        let storage_manager = Arc::new(
+            StorageManager::new(StorageConfiguration::new_default(
+                db_dir,
+                cfx_parameters::consensus::SNAPSHOT_EPOCHS_CAPACITY,
+                cfx_parameters::consensus::ERA_DEFAULT_EPOCH_COUNT,
+            ))
+            .expect("storage manager"),
+        );
+        let mut genesis_accounts = HashMap::new();
+        let addr =
+            cfx_types::Address::from_str("1000000000000000000000000000000000000008")
+                .unwrap();
+        genesis_accounts.insert(addr.with_native_space(), U256::from(0));
+        let machine = Arc::new(cfx_executor::machine::Machine::new_with_builtin(
+            Default::default(),
+            VmFactory::new(1024 * 32),
+        ));
+        let genesis = Arc::new(genesis_block(
+            &storage_manager,
+            genesis_accounts,
+            addr,
+            U256::from(10),
+            machine,
+            false,
+            None,
+            &Some(GenesisPosState {
+                initial_nodes: vec![],
+                initial_committee: vec![],
+                initial_seed: Default::default(),
+            }),
+        ));
+        let err = match BlockDataManager::try_new(
+            CacheConfig::default(),
+            genesis,
+            ledger_db.clone(),
+            storage_manager,
+            Arc::new(Mutex::new(ThreadPool::with_name("Tx Recover".into(), 1))),
+            DataManagerConfiguration::new(
+                false,
+                false,
+                Duration::from_millis(300_000),
+                DbType::Rocksdb,
+            ),
+            make_pow(),
+        ) {
+            Ok(_) => panic!("try_new must fail on corrupt journal"),
+            Err(e) => e,
+        };
+        assert!(
+            err.contains("failed to decode checkpoint bootstrap journal"),
+            "unexpected error: {}",
+            err
+        );
+
+        // Journal marker must still be intact in DB.
+        let marker = ledger_db
+            .key_value()
+            .get(crate::db::COL_MISC, b"checkpoint_sync_in_progress")
+            .expect("read marker");
+        assert_eq!(marker.as_deref(), Some(&b"{not-valid-json"[..]));
+    }
+
+    #[test]
+    #[should_panic(expected = "missing difficulty adjustment history window")]
+    fn test_with_era_genesis_panics_when_difficulty_history_missing() {
+        let pow = make_pow();
+        let vc = make_verification_config();
+        let era_epoch = 20u64;
+        let dir = TempDir::new();
+        let dm = make_data_man(dir.path());
+        let (era_hash, era_block) = mine_simple_block(
+            &pow,
+            &vc,
+            dm.true_genesis.hash(),
+            vec![],
+            era_epoch,
+            1000,
+            U256::from(10),
+        );
+        dm.insert_block_header(
+            era_hash,
+            Arc::new(era_block.block_header.clone()),
+            true,
+        );
+        dm.insert_local_block_info(
+            &era_hash,
+            LocalBlockInfo::new(
+                BlockStatus::Valid,
+                era_epoch,
+                dm.get_instance_id(),
+            ),
+        );
+        dm.insert_epoch_execution_context(
+            era_hash,
+            EpochExecutionContext {
+                start_block_number: era_epoch,
+            },
+            true,
+        );
+        dm.insert_executed_epoch_set_hashes_to_db(era_epoch, &vec![era_hash]);
+        dm.set_cur_consensus_era_genesis_hash(&era_hash, &era_hash);
+
+        let _ = initialize_synchronization_graph_with_data_manager(
+            dm,
+            50,
+            20000,
+            500,
+            50,
+            era_epoch,
+            pow,
+            VmFactory::new(1024 * 32),
         );
     }
 }

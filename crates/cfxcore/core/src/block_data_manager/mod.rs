@@ -193,6 +193,26 @@ impl BlockDataManager {
         worker_pool: Arc<Mutex<ThreadPool>>, config: DataManagerConfiguration,
         pow: Arc<PowComputer>,
     ) -> Self {
+        Self::try_new(
+            cache_conf,
+            true_genesis,
+            db,
+            storage_manager,
+            worker_pool,
+            config,
+            pow,
+        )
+        .unwrap_or_else(|err| {
+            panic!("Failed to initialize BlockDataManager: {}", err)
+        })
+    }
+
+    pub fn try_new(
+        cache_conf: CacheConfig, true_genesis: Arc<Block>, db: Arc<SystemDB>,
+        storage_manager: Arc<StorageManager>,
+        worker_pool: Arc<Mutex<ThreadPool>>, config: DataManagerConfiguration,
+        pow: Arc<PowComputer>,
+    ) -> Result<Self, String> {
         let mb = 1024 * 1024;
         let max_cache_size = cache_conf.ledger_mb() * mb;
         let pref_cache_size = max_cache_size * 3 / 4;
@@ -278,12 +298,9 @@ impl BlockDataManager {
         // Recover any interrupted SQLite checkpoint bootstrap before normal
         // startup or sync can write into overlapping keys/epochs, regardless
         // of whether `checkpoint_sync_url` is configured on this restart.
-        if let Err(err) = data_man.recover_incomplete_checkpoint_bootstrap() {
-            error!(
-                "Failed to recover incomplete checkpoint bootstrap during DB initialization: {}",
-                err
-            );
-        }
+        // Abort initialization if recovery fails so partial state cannot be
+        // consumed or extended.
+        data_man.recover_incomplete_checkpoint_bootstrap()?;
 
         data_man.initialize_instance_id();
 
@@ -374,7 +391,7 @@ impl BlockDataManager {
             // `construct_pivot_state` with other epochs
         }
 
-        data_man
+        Ok(data_man)
     }
 
     pub fn get_instance_id(&self) -> u64 { *self.instance_id.lock() }

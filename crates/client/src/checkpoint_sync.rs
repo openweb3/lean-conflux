@@ -146,7 +146,35 @@ impl Drop for CheckpointSyncServerHandle {
                     }
                 }
             } else {
-                handle.abort();
+                self.runtime_handle.spawn(async move {
+                    match tokio::time::timeout(
+                        SERVER_SHUTDOWN_TIMEOUT,
+                        &mut handle,
+                    )
+                    .await
+                    {
+                        Ok(Ok(Ok(()))) => {}
+                        Ok(Ok(Err(err))) => {
+                            warn!(
+                                "Checkpoint sync HTTP server stopped with error: {}",
+                                err
+                            );
+                        }
+                        Ok(Err(join_err)) => {
+                            warn!(
+                                "Checkpoint sync HTTP server task join failed: {}",
+                                join_err
+                            );
+                        }
+                        Err(_) => {
+                            warn!(
+                                "Checkpoint sync HTTP server shutdown timed out after {:?}; aborting",
+                                SERVER_SHUTDOWN_TIMEOUT
+                            );
+                            handle.abort();
+                        }
+                    }
+                });
             }
         }
     }
@@ -277,8 +305,19 @@ fn checkpoint_redirect_policy() -> redirect::Policy {
         if target.host_str().is_none() {
             return attempt.error("redirect URL missing host");
         }
+        let Some(initial_origin) =
+            attempt.previous().first().map(|u| u.origin())
+        else {
+            return attempt.error("redirect missing initial origin");
+        };
         match target.scheme() {
-            "https" => attempt.follow(),
+            "https" => {
+                if target.origin() != initial_origin {
+                    return attempt
+                        .error("refusing redirect to a different HTTPS origin");
+                }
+                attempt.follow()
+            }
             "http" => {
                 if attempt.previous().iter().any(|u| u.scheme() == "https") {
                     return attempt
@@ -287,6 +326,10 @@ fn checkpoint_redirect_policy() -> redirect::Policy {
                 if !is_loopback_parsed(target) {
                     return attempt
                         .error("refusing redirect to non-loopback HTTP URL");
+                }
+                if target.origin() != initial_origin {
+                    return attempt
+                        .error("refusing redirect to a different HTTP origin");
                 }
                 attempt.follow()
             }
@@ -774,9 +817,11 @@ pub async fn start_checkpoint_sync_server(
         era_epoch_count,
         pow_config,
     );
-    let listener = tokio::net::TcpListener::bind(addr).await.map_err(|e| {
-        format!("failed to bind checkpoint sync server {}: {}", addr, e)
-    })?;
+    let listener = tokio::net::TcpListener::bind(resolved.as_slice())
+        .await
+        .map_err(|e| {
+            format!("failed to bind checkpoint sync server {}: {}", addr, e)
+        })?;
     let local_addr = listener.local_addr().map_err(|e| {
         format!("failed to query checkpoint sync server addr: {}", e)
     })?;
@@ -1607,5 +1652,226 @@ mod tests {
         assert_eq!(b2.era_pivot_hash, b1.era_pivot_hash);
         assert_eq!(b2.stable_hash, b1.stable_hash);
         server_handle.abort();
+    }
+
+    #[test]
+    fn test_fetch_checkpoint_bundle_redirect_origin_policy() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let runtime = TokioRuntime::new().expect("tokio runtime");
+
+        // 1. Cross-origin HTTPS redirect is rejected.
+        let https_router = Router::new().route(
+            CHECKPOINT_LATEST_PATH,
+            get(|| async {
+                (
+                    StatusCode::FOUND,
+                    [(
+                        header::LOCATION,
+                        "https://other.example.com/v1/checkpoint/latest",
+                    )],
+                    "",
+                )
+            }),
+        );
+        let (https_addr, https_handle) = runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let handle = tokio::spawn(async move {
+                let _ = axum::serve(listener, https_router).await;
+            });
+            (addr, handle)
+        });
+        let err = runtime
+            .block_on(fetch_checkpoint_bundle(
+                &format!("http://{}", https_addr),
+                Duration::from_secs(5),
+            ))
+            .unwrap_err();
+        assert!(
+            err.contains("redirect"),
+            "expected cross-origin HTTPS redirect rejection, got: {}",
+            err
+        );
+        https_handle.abort();
+
+        // 2. Cross-origin loopback HTTP redirect (different port) is rejected.
+        let other_port_router = Router::new().route(
+            CHECKPOINT_LATEST_PATH,
+            get(|| async { (StatusCode::OK, "should-not-hit") }),
+        );
+        let (other_addr, other_handle) = runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let handle = tokio::spawn(async move {
+                let _ = axum::serve(listener, other_port_router).await;
+            });
+            (addr, handle)
+        });
+        let target_url =
+            format!("http://{}{}", other_addr, CHECKPOINT_LATEST_PATH);
+        let cross_http_router = Router::new().route(
+            CHECKPOINT_LATEST_PATH,
+            get(move || {
+                let target_url = target_url.clone();
+                async move {
+                    (StatusCode::FOUND, [(header::LOCATION, target_url)], "")
+                }
+            }),
+        );
+        let (cross_addr, cross_handle) = runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let handle = tokio::spawn(async move {
+                let _ = axum::serve(listener, cross_http_router).await;
+            });
+            (addr, handle)
+        });
+        let err = runtime
+            .block_on(fetch_checkpoint_bundle(
+                &format!("http://{}", cross_addr),
+                Duration::from_secs(5),
+            ))
+            .unwrap_err();
+        assert!(
+            err.contains("redirect"),
+            "expected cross-origin HTTP redirect rejection, got: {}",
+            err
+        );
+        cross_handle.abort();
+        other_handle.abort();
+
+        // 3. Same-origin redirect is followed.
+        let hit = Arc::new(AtomicBool::new(false));
+        let hit_clone = hit.clone();
+        let same_origin_router = Router::new()
+            .route(
+                CHECKPOINT_LATEST_PATH,
+                get(|| async {
+                    (StatusCode::FOUND, [(header::LOCATION, "/redirected")], "")
+                }),
+            )
+            .route(
+                "/redirected",
+                get(move || {
+                    let hit_clone = hit_clone.clone();
+                    async move {
+                        hit_clone.store(true, Ordering::SeqCst);
+                        (StatusCode::SERVICE_UNAVAILABLE, "followed")
+                    }
+                }),
+            );
+        let (same_addr, same_handle) = runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let handle = tokio::spawn(async move {
+                let _ = axum::serve(listener, same_origin_router).await;
+            });
+            (addr, handle)
+        });
+        let err = runtime
+            .block_on(fetch_checkpoint_bundle(
+                &format!("http://{}", same_addr),
+                Duration::from_secs(5),
+            ))
+            .unwrap_err();
+        assert!(hit.load(Ordering::SeqCst), "same-origin redirect must be followed");
+        assert!(
+            !err.contains("redirect"),
+            "same-origin redirect must not be rejected by policy, got: {}",
+            err
+        );
+        same_handle.abort();
+    }
+
+    #[test]
+    fn test_drop_server_handle_in_runtime_drains_inflight_request() {
+        let runtime = TokioRuntime::new().expect("tokio runtime");
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let resource = Arc::new(());
+        let resource_weak = Arc::downgrade(&resource);
+
+        let entered_req = entered.clone();
+        let release_req = release.clone();
+        let router = Router::new().route(
+            "/slow",
+            get(move || {
+                let entered_req = entered_req.clone();
+                let release_req = release_req.clone();
+                let _keep_alive = resource.clone();
+                async move {
+                    entered_req.notify_one();
+                    release_req.notified().await;
+                    (StatusCode::OK, "drained")
+                }
+            }),
+        );
+
+        runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let local_addr = listener.local_addr().expect("addr");
+            let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+            let runtime_handle = tokio::runtime::Handle::current();
+            let join_handle = tokio::spawn(async move {
+                axum::serve(listener, router)
+                    .with_graceful_shutdown(async move {
+                        let _ = shutdown_rx.await;
+                    })
+                    .await
+                    .map_err(|e| e.to_string())
+            });
+            let handle = CheckpointSyncServerHandle {
+                local_addr,
+                runtime_handle,
+                shutdown_tx: Some(shutdown_tx),
+                join_handle: Some(join_handle),
+            };
+
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .expect("client");
+            let url = format!("http://{}/slow", local_addr);
+            let req_task = tokio::spawn(async move {
+                let resp = client.get(url).send().await.expect("send slow req");
+                let status = resp.status();
+                let body = resp.text().await.expect("read body");
+                (status, body)
+            });
+
+            // Wait until the server handler has actually entered.
+            entered.notified().await;
+            // Drop handle while inside the Tokio runtime: must gracefully drain,
+            // NOT abort the in-flight request.
+            drop(handle);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            release.notify_one();
+
+            let (status, body) = req_task.await.expect("req task join");
+            assert_eq!(status, reqwest::StatusCode::OK);
+            assert_eq!(body, "drained");
+
+            // Wait for the server task to finish and release captured resources.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while resource_weak.upgrade().is_some()
+                && Instant::now() < deadline
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(
+                resource_weak.upgrade().is_none(),
+                "server task should exit and release captured Arc after drain"
+            );
+        });
     }
 }
