@@ -544,8 +544,11 @@ mod tests {
             VmFactory::new(1024 * 32),
         );
         let true_genesis_hash = pow.data_man.true_genesis.hash();
-        // Enable PoS at `era_epoch` so the height-0 genesis-decision branch is
-        // exercised.
+        let configured_pos_genesis = H256::repeat_byte(0x42);
+        assert_ne!(configured_pos_genesis, true_genesis_hash);
+        // Enable PoS at `era_epoch` with a distinct `pos_genesis_pivot_decision`
+        // absent from the fixture DB so removing the height-0 bypass causes
+        // this test to fail.
         {
             use diem_config::keys::ConfigKey;
             use diem_crypto::Uniform;
@@ -554,6 +557,9 @@ mod tests {
             };
             use rand_08::{prelude::StdRng, SeedableRng};
             let mut rng = StdRng::from_seed([0u8; 32]);
+            let mut protocol_conf =
+                crate::sync::ProtocolConfiguration::default();
+            protocol_conf.pos_genesis_pivot_decision = configured_pos_genesis;
             pow.inner.write().pos_verifier = Arc::new(
                 crate::consensus::pos_handler::PosVerifier::new(
                     None,
@@ -565,7 +571,7 @@ mod tests {
                             ConsensusVRFPrivateKey::generate(&mut rng),
                         ),
                         diem_conf_path: Default::default(),
-                        protocol_conf: Default::default(),
+                        protocol_conf,
                         pos_initial_nodes_path: String::new(),
                         vrf_proposal_threshold: Default::default(),
                         pos_state_config: Default::default(),
@@ -574,6 +580,12 @@ mod tests {
                 ),
             );
         }
+        assert!(
+            !pow.inner
+                .read()
+                .pivot_block_processed(&configured_pos_genesis),
+            "configured pos_genesis_pivot_decision must not already be in DB"
+        );
         let db = Arc::new(ConsensusDB::new(dir.path()));
         let handler = PowHandler::new(Handle::current(), db);
         handler.initialize(pow);
@@ -586,10 +598,11 @@ mod tests {
         .await
         .expect("pre-checkpoint wait must return immediately");
 
-        // Known height-0 genesis decision skips wait when PoS is enabled.
+        // Configured height-0 genesis decision skips wait when PoS is enabled
+        // even though it is absent from DB.
         tokio::time::timeout(
             Duration::from_secs(2),
-            handler.wait_for_initialization(0, true_genesis_hash),
+            handler.wait_for_initialization(0, configured_pos_genesis),
         )
         .await
         .expect("height-0 genesis decision wait must return immediately");

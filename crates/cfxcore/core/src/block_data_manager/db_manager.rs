@@ -19,7 +19,12 @@ use cfx_internal_common::{
     DatabaseDecodable, DatabaseEncodable, EpochExecutionCommitment,
 };
 use cfx_storage::{
-    storage_db::KeyValueDbTrait, KvdbRocksdb, KvdbSqlite, KvdbSqliteStatements,
+    storage_db::{
+        KeyValueDbAsAnyTrait, KeyValueDbTrait, KeyValueDbTraitRead,
+        KeyValueDbTraitSingleWriter, KeyValueDbTraitTransactional,
+        KeyValueDbTransactionTrait,
+    },
+    KvdbRocksdb, KvdbSqlite, KvdbSqliteStatements,
 };
 use cfx_types::H256;
 use db::SystemDB;
@@ -105,8 +110,107 @@ impl EpochDbBatch {
     }
 }
 
+enum TableDb {
+    Rocksdb(KvdbRocksdb),
+    Sqlite(KvdbSqlite<Box<[u8]>>),
+}
+
+impl TableDb {
+    fn get(&self, key: &[u8]) -> cfx_storage::Result<Option<Box<[u8]>>> {
+        match self {
+            TableDb::Rocksdb(db) => KeyValueDbTraitRead::get(db, key),
+            TableDb::Sqlite(db) => KeyValueDbTraitRead::get(db, key),
+        }
+    }
+
+    fn put(
+        &self, key: &[u8], value: &[u8],
+    ) -> cfx_storage::Result<Option<Option<Box<[u8]>>>> {
+        match self {
+            TableDb::Rocksdb(db) => KeyValueDbTrait::put(db, key, value),
+            TableDb::Sqlite(db) => KeyValueDbTrait::put(db, key, value),
+        }
+    }
+
+    fn delete(
+        &self, key: &[u8],
+    ) -> cfx_storage::Result<Option<Option<Box<[u8]>>>> {
+        match self {
+            TableDb::Rocksdb(db) => KeyValueDbTrait::delete(db, key),
+            TableDb::Sqlite(db) => KeyValueDbTrait::delete(db, key),
+        }
+    }
+
+    fn try_put_batch_tx(
+        &self, ops: &[(Vec<u8>, Vec<u8>)],
+    ) -> Result<(), String> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        match self {
+            TableDb::Rocksdb(db) => {
+                for (key, value) in ops {
+                    KeyValueDbTrait::put(db, key, value)
+                        .map_err(|e| format!("db batch insertion failure: {}", e))?;
+                }
+                Ok(())
+            }
+            TableDb::Sqlite(db) => {
+                let mut txn = db.start_transaction(true).map_err(|e| {
+                    format!("failed to start sqlite transaction: {}", e)
+                })?;
+                for (key, value) in ops {
+                    txn.put(key, value).map_err(|e| {
+                        format!("sqlite batch insertion failure: {}", e)
+                    })?;
+                }
+                txn.commit(db.as_any()).map_err(|e| {
+                    format!("sqlite batch commit failure: {}", e)
+                })
+            }
+        }
+    }
+
+    fn try_delete_batch_tx(&self, keys: &[Vec<u8>]) -> Result<(), String> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        match self {
+            TableDb::Rocksdb(db) => {
+                for key in keys {
+                    KeyValueDbTrait::delete(db, key)
+                        .map_err(|e| format!("db removal failure: {}", e))?;
+                }
+                Ok(())
+            }
+            TableDb::Sqlite(db) => {
+                let mut txn = db.start_transaction(true).map_err(|e| {
+                    format!("failed to start sqlite transaction: {}", e)
+                })?;
+                for key in keys {
+                    txn.delete(key).map_err(|e| {
+                        format!("sqlite batch removal failure: {}", e)
+                    })?;
+                }
+                txn.commit(db.as_any()).map_err(|e| {
+                    format!("sqlite batch removal commit failure: {}", e)
+                })
+            }
+        }
+    }
+}
+
+impl MallocSizeOf for TableDb {
+    fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
+        match self {
+            TableDb::Rocksdb(db) => db.size_of(ops),
+            TableDb::Sqlite(db) => db.size_of(ops),
+        }
+    }
+}
+
 pub struct DBManager {
-    table_db: HashMap<DBTable, Box<dyn KeyValueDbTrait<ValueType = Box<[u8]>>>>,
+    table_db: HashMap<DBTable, TableDb>,
     system_db: Option<Arc<SystemDB>>,
     static_files: Option<Arc<StaticFileStore>>,
     pow: Arc<PowComputer>,
@@ -119,11 +223,10 @@ impl DBManager {
         for table in DBTable::iter() {
             table_db.insert(
                 table,
-                Box::new(KvdbRocksdb {
+                TableDb::Rocksdb(KvdbRocksdb {
                     kvdb: db.key_value().clone(),
                     col: rocks_db_col(table),
-                })
-                    as Box<dyn KeyValueDbTrait<ValueType = Box<[u8]>>>,
+                }),
             );
         }
         Self {
@@ -182,11 +285,7 @@ impl DBManager {
                 false, /* unsafe_mode */
             )
             .expect("Open sqlite failure");
-            table_db.insert(
-                table,
-                Box::new(sqlite_db)
-                    as Box<dyn KeyValueDbTrait<ValueType = Box<[u8]>>>,
-            );
+            table_db.insert(table, TableDb::Sqlite(sqlite_db));
         }
         Self {
             table_db,
@@ -732,8 +831,36 @@ impl DBManager {
 
     pub fn has_atomic_batch(&self) -> bool { self.system_db.is_some() }
 
-    pub fn checkpoint_sync_in_progress_from_db(&self) -> Option<Box<[u8]>> {
-        self.load_from_db(DBTable::Misc, CHECKPOINT_SYNC_IN_PROGRESS_KEY)
+    pub fn try_checkpoint_sync_in_progress_from_db(
+        &self,
+    ) -> Result<Option<Box<[u8]>>, String> {
+        self.table_db
+            .get(&DBTable::Misc)
+            .unwrap()
+            .get(CHECKPOINT_SYNC_IN_PROGRESS_KEY)
+            .map_err(|e| {
+                format!(
+                    "failed to read checkpoint sync in-progress marker: {}",
+                    e
+                )
+            })
+    }
+
+    pub fn try_checkpoint_hashes_from_db(
+        &self,
+    ) -> Result<Option<(H256, H256)>, String> {
+        let Some(encoded) = self
+            .table_db
+            .get(&DBTable::Misc)
+            .unwrap()
+            .get(b"checkpoint")
+            .map_err(|e| format!("failed to read checkpoint hashes: {}", e))?
+        else {
+            return Ok(None);
+        };
+        let hashes = CheckpointHashes::db_decode(&encoded)
+            .map_err(|e| format!("failed to decode checkpoint hashes: {}", e))?;
+        Ok(Some((hashes.prev_hash, hashes.cur_hash)))
     }
 
     pub fn insert_checkpoint_sync_in_progress_to_db(
@@ -752,8 +879,55 @@ impl DBManager {
             })
     }
 
-    pub fn remove_checkpoint_sync_in_progress_from_db(&self) {
-        self.remove_from_db(DBTable::Misc, CHECKPOINT_SYNC_IN_PROGRESS_KEY);
+    pub fn try_remove_checkpoint_sync_in_progress_from_db(
+        &self,
+    ) -> Result<(), String> {
+        self.table_db
+            .get(&DBTable::Misc)
+            .unwrap()
+            .delete(CHECKPOINT_SYNC_IN_PROGRESS_KEY)
+            .map(|_| ())
+            .map_err(|e| {
+                format!(
+                    "failed to remove checkpoint sync in-progress marker: {}",
+                    e
+                )
+            })
+    }
+
+    /// Delete only keys owned by a checkpoint bootstrap (`header`,
+    /// `local_block_info`, `epoch_execution_context`, and
+    /// `executed_epoch_set_hashes` — never `skipped_epoch_set_hashes`).
+    pub fn try_rollback_checkpoint_bootstrap_keys(
+        &self, boundary_hashes: &[H256], era_pivot_hash: Option<H256>,
+        epochs: &[u64],
+    ) -> Result<(), String> {
+        let mut block_keys = Vec::with_capacity(
+            boundary_hashes.len() * 2 + if era_pivot_hash.is_some() { 3 } else { 0 },
+        );
+        for hash in boundary_hashes {
+            block_keys.push(hash.as_bytes().to_vec());
+            block_keys.push(local_block_info_key(hash));
+        }
+        if let Some(era_hash) = era_pivot_hash {
+            block_keys.push(era_hash.as_bytes().to_vec());
+            block_keys.push(local_block_info_key(&era_hash));
+            block_keys.push(epoch_execution_context_key(&era_hash));
+        }
+        self.table_db
+            .get(&DBTable::Blocks)
+            .unwrap()
+            .try_delete_batch_tx(&block_keys)?;
+
+        let epoch_keys: Vec<Vec<u8>> = epochs
+            .iter()
+            .map(|epoch| executed_epoch_set_key(*epoch)[0..9].to_vec())
+            .collect();
+        self.table_db
+            .get(&DBTable::EpochNumbers)
+            .unwrap()
+            .try_delete_batch_tx(&epoch_keys)?;
+        Ok(())
     }
 
     pub fn batch_insert_block_header(
@@ -826,12 +1000,33 @@ impl DBManager {
                 format!("failed to commit atomic DB batch: {}", e)
             })
         } else {
+            // Group writes into one SQLite transaction per DBTable, flushing
+            // `Misc` (which carries the `checkpoint` marker) strictly last.
+            let mut by_table: HashMap<DBTable, Vec<(Vec<u8>, Vec<u8>)>> =
+                HashMap::new();
             for (table, key, value) in batch.ops {
+                by_table.entry(table).or_default().push((key, value));
+            }
+            for table in [DBTable::Blocks, DBTable::EpochNumbers] {
+                if let Some(ops) = by_table.remove(&table) {
+                    self.table_db
+                        .get(&table)
+                        .unwrap()
+                        .try_put_batch_tx(&ops)?;
+                }
+            }
+            let misc_ops = by_table.remove(&DBTable::Misc);
+            for (table, ops) in by_table {
                 self.table_db
                     .get(&table)
                     .unwrap()
-                    .put(&key, &value)
-                    .map_err(|e| format!("db batch insertion failure: {}", e))?;
+                    .try_put_batch_tx(&ops)?;
+            }
+            if let Some(ops) = misc_ops {
+                self.table_db
+                    .get(&DBTable::Misc)
+                    .unwrap()
+                    .try_put_batch_tx(&ops)?;
             }
             Ok(())
         }

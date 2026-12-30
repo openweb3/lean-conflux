@@ -729,6 +729,16 @@ impl ConsensusGraphInner {
             .anticone_cache
             .update(inner.cur_era_genesis_block_arena_index, &BitSet::new());
 
+        if cur_era_genesis_height > 0 {
+            inner.current_difficulty = if inner
+                .can_compute_expected_difficulty(cur_era_genesis_block_hash)
+            {
+                inner.expected_difficulty(cur_era_genesis_block_hash)
+            } else {
+                *genesis_block_header.difficulty()
+            };
+        }
+
         inner
     }
 
@@ -2010,6 +2020,57 @@ impl ConsensusGraphInner {
     /// 2. The parent height is not at the period boundary. In this case,
     /// the new block and its parent belong to the same period, and hence,
     /// its difficulty should be same as its parent's.
+    pub fn can_compute_expected_difficulty(&self, parent_hash: &H256) -> bool {
+        let Some(&parent_arena_index) =
+            self.hash_to_arena_indices.get(parent_hash)
+        else {
+            return false;
+        };
+        let parent_epoch = self.arena[parent_arena_index].height;
+        let period = self
+            .pow_config
+            .difficulty_adjustment_epoch_period(parent_epoch);
+        if parent_epoch < period {
+            return true;
+        }
+        let last_period_upper = (parent_epoch / period) * period;
+        if last_period_upper != parent_epoch {
+            return true;
+        }
+        if self
+            .data_man
+            .target_difficulty_manager
+            .get(parent_hash)
+            .is_some()
+        {
+            return true;
+        }
+
+        let mut cur = *parent_hash;
+        for _ in 0..period {
+            let Some(cur_header) = self.data_man.block_header_by_hash(&cur)
+            else {
+                return false;
+            };
+            let in_arena_with_parent = self
+                .hash_to_arena_indices
+                .get(&cur)
+                .map(|&idx| self.arena[idx].parent != NULL)
+                .unwrap_or(false);
+            if !in_arena_with_parent {
+                match self
+                    .data_man
+                    .executed_epoch_set_hashes_from_db(cur_header.height())
+                {
+                    Some(executed) if executed.last() == Some(&cur) => {}
+                    _ => return false,
+                }
+            }
+            cur = *cur_header.parent_hash();
+        }
+        self.data_man.block_header_by_hash(&cur).is_some()
+    }
+
     pub fn expected_difficulty(&self, parent_hash: &H256) -> U256 {
         let parent_arena_index =
             *self.hash_to_arena_indices.get(parent_hash).unwrap();
@@ -4148,10 +4209,32 @@ impl ConsensusGraphInner {
 
 impl pow::ConsensusProvider for &ConsensusGraphInner {
     fn num_blocks_in_epoch(&self, h: &H256) -> u64 {
-        let index = self.hash_to_arena_indices.get(h).unwrap(); // TODO handle None
-        let parent = self.arena[*index].parent;
-        (self.arena[*index].past_num_blocks
-            - self.arena[parent].past_num_blocks) as u64
+        if let Some(&index) = self.hash_to_arena_indices.get(h) {
+            let parent = self.arena[index].parent;
+            if parent != NULL {
+                return (self.arena[index].past_num_blocks
+                    - self.arena[parent].past_num_blocks)
+                    as u64;
+            }
+        }
+        let header = self
+            .data_man
+            .block_header_by_hash(h)
+            .expect("header for difficulty adjustment must exist in DB");
+        let executed = self
+            .data_man
+            .executed_epoch_set_hashes_from_db(header.height())
+            .expect(
+                "executed epoch set for difficulty adjustment must exist in DB",
+            );
+        assert_eq!(
+            executed.last(),
+            Some(h),
+            "executed epoch set for height {} does not end with {:?}",
+            header.height(),
+            h
+        );
+        executed.len() as u64
     }
 
     fn block_header_by_hash(&self, hash: &H256) -> Option<Arc<BlockHeader>> {

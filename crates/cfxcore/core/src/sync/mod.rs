@@ -21,7 +21,7 @@ pub use self::{
     era_checkpoint::{
         is_fresh_for_checkpoint_sync, CheckpointBoundaryHeader,
         CheckpointLocalBlockInfo, CheckpointStatus, EraCheckpointBundle,
-        EraCheckpointConfig,
+        EraCheckpointConfig, ExtractCheckpointError,
     },
     error::Error,
     state::StateSyncConfiguration,

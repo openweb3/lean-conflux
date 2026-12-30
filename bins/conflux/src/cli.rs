@@ -241,8 +241,10 @@ pub struct Cli {
     )]
     pub checkpoint_sync_url: Option<String>,
 
-    /// Expected era pivot block hash (64 hex chars, optional 0x prefix)
-    /// verified against the fetched checkpoint bundle. Required when
+    /// Expected checkpoint commitment hash (`checkpoint_commitment` from
+    /// `/v1/checkpoint/status`, 64 hex chars with optional `0x` prefix)
+    /// committing to `era_pivot_hash`, `era_genesis_start_block_number`, and
+    /// the exact ordered `executed_epoch_sets`. Required when
     /// `--checkpoint-sync-url` is configured.
     #[arg(
         id = "checkpoint-sync-trusted-hash",

@@ -275,6 +275,16 @@ impl BlockDataManager {
             freeze_in_progress: AtomicBool::new(false),
         };
 
+        // Recover any interrupted SQLite checkpoint bootstrap before normal
+        // startup or sync can write into overlapping keys/epochs, regardless
+        // of whether `checkpoint_sync_url` is configured on this restart.
+        if let Err(err) = data_man.recover_incomplete_checkpoint_bootstrap() {
+            error!(
+                "Failed to recover incomplete checkpoint bootstrap during DB initialization: {}",
+                err
+            );
+        }
+
         data_man.initialize_instance_id();
 
         let cur_era_genesis_hash =
@@ -1767,7 +1777,10 @@ impl BlockDataManager {
     }
 
     pub fn has_incomplete_checkpoint_bootstrap(&self) -> bool {
-        self.db_manager.checkpoint_sync_in_progress_from_db().is_some()
+        self.db_manager
+            .try_checkpoint_sync_in_progress_from_db()
+            .map(|v| v.is_some())
+            .unwrap_or(true)
     }
 
     /// Recover a database left with a durable checkpoint-bootstrap in-progress
@@ -1775,13 +1788,18 @@ impl BlockDataManager {
     ///
     /// Returns `Ok(true)` if partial keys were cleaned up, or `Ok(false)` if
     /// no recovery was needed (or only a stale marker remained after commit).
-    pub fn recover_incomplete_checkpoint_bootstrap(&self) -> Result<bool, String> {
-        let Some(raw) = self.db_manager.checkpoint_sync_in_progress_from_db()
+    pub fn recover_incomplete_checkpoint_bootstrap(
+        &self,
+    ) -> Result<bool, String> {
+        let Some(raw) = self
+            .db_manager
+            .try_checkpoint_sync_in_progress_from_db()?
         else {
             return Ok(false);
         };
-        if self.db_manager.checkpoint_hashes_from_db().is_some() {
-            self.db_manager.remove_checkpoint_sync_in_progress_from_db();
+        if self.db_manager.try_checkpoint_hashes_from_db()?.is_some() {
+            self.db_manager
+                .try_remove_checkpoint_sync_in_progress_from_db()?;
             return Ok(false);
         }
         let journal: CheckpointBootstrapJournal = serde_json::from_slice(&raw)
@@ -1789,26 +1807,40 @@ impl BlockDataManager {
                 format!("failed to decode checkpoint bootstrap journal: {}", e)
             })?;
         let true_genesis_hash = self.true_genesis.hash();
-        for hash in journal.boundary_hashes {
-            if hash == true_genesis_hash {
-                continue;
+        let filtered_boundary: Vec<H256> = journal
+            .boundary_hashes
+            .into_iter()
+            .filter(|h| *h != true_genesis_hash)
+            .collect();
+        let era_opt = (journal.era_pivot_hash != true_genesis_hash)
+            .then_some(journal.era_pivot_hash);
+
+        // Fallibly delete only keys owned by the bootstrap (headers, local
+        // block info, era execution context, and executed epoch sets — never
+        // skipped epoch sets). Leave the journal marker intact if rollback
+        // fails so recovery retries cleanly on the next startup.
+        self.db_manager.try_rollback_checkpoint_bootstrap_keys(
+            &filtered_boundary,
+            era_opt,
+            &journal.epochs,
+        )?;
+
+        {
+            let mut headers = self.block_headers.write();
+            let mut local_infos = self.local_block_info.write();
+            for hash in &filtered_boundary {
+                headers.remove(hash);
+                local_infos.remove(hash);
             }
-            self.remove_block_header(&hash, true);
-            self.remove_local_block_info(&hash, true);
+            if let Some(era_hash) = era_opt {
+                headers.remove(&era_hash);
+                local_infos.remove(&era_hash);
+                self.epoch_execution_contexts.write().remove(&era_hash);
+            }
         }
-        if journal.era_pivot_hash != true_genesis_hash {
-            self.remove_block_header(&journal.era_pivot_hash, true);
-            self.remove_local_block_info(&journal.era_pivot_hash, true);
-            self.epoch_execution_contexts
-                .write()
-                .remove(&journal.era_pivot_hash);
-            self.db_manager
-                .remove_epoch_execution_context_from_db(&journal.era_pivot_hash);
-        }
-        for epoch in journal.epochs {
-            self.db_manager.remove_all_epoch_set_hashes_from_db(epoch);
-        }
-        self.db_manager.remove_checkpoint_sync_in_progress_from_db();
+
+        self.db_manager
+            .try_remove_checkpoint_sync_in_progress_from_db()?;
         Ok(true)
     }
 
@@ -1875,13 +1907,28 @@ impl BlockDataManager {
 
         if let Err(err) = self.db_manager.try_flush_epoch_batch(batch) {
             if !has_atomic {
-                let _ = self.recover_incomplete_checkpoint_bootstrap();
+                if let Err(cleanup_err) =
+                    self.recover_incomplete_checkpoint_bootstrap()
+                {
+                    return Err(format!(
+                        "{}; rollback of incomplete checkpoint bootstrap also failed: {}",
+                        err, cleanup_err
+                    ));
+                }
             }
             return Err(err);
         }
 
         if !has_atomic {
-            self.db_manager.remove_checkpoint_sync_in_progress_from_db();
+            if let Err(e) = self
+                .db_manager
+                .try_remove_checkpoint_sync_in_progress_from_db()
+            {
+                warn!(
+                    "Checkpoint bootstrap committed but failed to clear in-progress marker: {}",
+                    e
+                );
+            }
         }
 
         // Only populate in-memory caches after the durable DB commit succeeds.

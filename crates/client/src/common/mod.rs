@@ -362,6 +362,7 @@ pub fn initialize_common_modules(
         Arc::new(TokioRuntime::new().map_err(|e| e.to_string())?);
 
     let verification_config = conf.verification_config(machine.clone());
+    data_man.recover_incomplete_checkpoint_bootstrap()?;
     crate::checkpoint_sync::bootstrap_from_checkpoint_sync_url(
         &tokio_runtime,
         &data_man,
@@ -720,6 +721,7 @@ pub fn initialize_not_light_node_modules(
                     data_man.clone(),
                     Some(pos_verifier.clone()),
                     conf.raw_conf.era_epoch_count,
+                    pow_config.clone(),
                 ),
             )?)
         } else {
