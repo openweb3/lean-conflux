@@ -8,6 +8,7 @@ use crate::{
     wire::discovery::{
         chunk_neighbors, decode_discovery_packet, encode_discovery_packet,
         DiscoveryPacket, DISCOVER_PROTOCOL_VERSION, MAX_DATAGRAM_SIZE,
+        MAX_NEIGHBORS_CHUNKS,
     },
     DiscoveryConfiguration, Error, IpFilter, NetworkConfiguration,
     ThrottlingReason, NODE_TAG_ARCHIVE, NODE_TAG_NODE_TYPE,
@@ -17,7 +18,7 @@ use cfxkey::{KeyPair, Secret};
 use log::{debug, trace, warn};
 use parking_lot::RwLock;
 use std::{
-    collections::{hash_map::Entry, HashMap, HashSet},
+    collections::{hash_map::Entry, HashMap, HashSet, VecDeque},
     net::{IpAddr, SocketAddr},
     sync::Arc,
     time::{Instant, SystemTime, UNIX_EPOCH},
@@ -30,7 +31,39 @@ use tokio::{
 };
 
 const DISCOVERY_MAX_STEPS: u16 = 4;
-const MAX_NEIGHBORS_CHUNKS: usize = 32;
+const MAX_PENDING_PINGS: usize = 1024;
+
+#[derive(Default)]
+struct PendingPingQueue {
+    queue: VecDeque<NodeEntry>,
+    ids: HashSet<NodeId>,
+}
+
+impl PendingPingQueue {
+    fn contains(&self, id: &NodeId) -> bool { self.ids.contains(id) }
+
+    fn push(&mut self, node: NodeEntry) -> bool {
+        if self.queue.len() >= MAX_PENDING_PINGS || !self.ids.insert(node.id) {
+            return false;
+        }
+        self.queue.push_back(node);
+        true
+    }
+
+    fn pop(&mut self) -> Option<NodeEntry> {
+        let node = self.queue.pop_front()?;
+        self.ids.remove(&node.id);
+        Some(node)
+    }
+}
+
+fn advance_discovery_round(round: u16, tried_count: usize) -> Option<u16> {
+    if tried_count == 0 || round + 1 >= DISCOVERY_MAX_STEPS {
+        None
+    } else {
+        Some(round + 1)
+    }
+}
 
 fn merge_refresh_flags(
     round_active: bool, cur_general: &mut bool, cur_archive: &mut bool,
@@ -113,7 +146,7 @@ pub struct DiscoveryService {
     discovery_nodes: HashSet<NodeId>,
     in_flight_pings: HashMap<NodeId, PingRequest>,
     in_flight_find_nodes: HashMap<NodeId, FindNodeRequest>,
-    adding_nodes: Vec<NodeEntry>,
+    adding_nodes: PendingPingQueue,
     ip_filter: IpFilter,
     disc_general: bool,
     disc_archive: bool,
@@ -140,7 +173,7 @@ impl DiscoveryService {
             discovery_nodes: HashSet::new(),
             in_flight_pings: HashMap::new(),
             in_flight_find_nodes: HashMap::new(),
-            adding_nodes: Vec::new(),
+            adding_nodes: PendingPingQueue::default(),
             ip_filter: net_config.ip_filter.clone(),
             disc_general: true,
             disc_archive: false,
@@ -405,7 +438,7 @@ impl DiscoveryService {
         if !self.is_allowed(&node)
             || self.in_flight_pings.contains_key(&node.id)
             || self.in_flight_find_nodes.contains_key(&node.id)
-            || self.adding_nodes.iter().any(|n| n.id == node.id)
+            || self.adding_nodes.contains(&node.id)
         {
             return;
         }
@@ -513,7 +546,10 @@ impl DiscoveryService {
                     &self.ip_filter,
                 )
                 .into_iter()
-                .filter(|n| !self.discovery_nodes.contains(&n.id))
+                .filter(|n| {
+                    !self.discovery_nodes.contains(&n.id)
+                        && !self.in_flight_find_nodes.contains_key(&n.id)
+                })
                 .collect();
             tried_count += self.send_find_nodes(sampled, None, None).await;
         }
@@ -535,7 +571,10 @@ impl DiscoveryService {
                 let ids: HashSet<NodeId> = tagged
                     .into_iter()
                     .chain(random)
-                    .filter(|id| !self.discovery_nodes.contains(id))
+                    .filter(|id| {
+                        !self.discovery_nodes.contains(id)
+                            && !self.in_flight_find_nodes.contains_key(id)
+                    })
                     .collect();
                 db.get_nodes(ids, true)
             };
@@ -544,10 +583,9 @@ impl DiscoveryService {
                 .await;
         }
 
-        if tried_count == 0 {
-            self.stop_round();
-        } else {
-            self.discovery_round = Some(round + 1);
+        match advance_discovery_round(round, tried_count) {
+            Some(next) => self.discovery_round = Some(next),
+            None => self.stop_round(),
         }
     }
 
@@ -557,6 +595,9 @@ impl DiscoveryService {
     ) -> usize {
         let mut sent = 0;
         for node in nodes {
+            if self.in_flight_find_nodes.contains_key(&node.id) {
+                continue;
+            }
             let msg = DiscoveryPacket::FindNode {
                 tag_key: tag_key.clone(),
                 tag_value: tag_value.clone(),
@@ -644,5 +685,47 @@ mod tests {
         ));
         assert!(req.record_chunk(expected, 1, 2, 1).unwrap());
         assert!(req.is_completed());
+    }
+
+    #[test]
+    fn pending_ping_queue_deduplicates_and_caps() {
+        let ep = NodeEndpoint {
+            address: "127.0.0.1:32323".parse().unwrap(),
+            udp_port: 32323,
+        };
+        let mut q = PendingPingQueue::default();
+        for i in 0..MAX_PENDING_PINGS {
+            let entry = NodeEntry {
+                id: NodeId::from_low_u64_be(i as u64 + 1),
+                endpoint: ep.clone(),
+            };
+            assert!(q.push(entry));
+        }
+        // Duplicate ID is rejected in O(1).
+        let dup = NodeEntry {
+            id: NodeId::from_low_u64_be(1),
+            endpoint: ep.clone(),
+        };
+        assert!(q.contains(&dup.id));
+        assert!(!q.push(dup.clone()));
+        // Exceeding MAX_PENDING_PINGS is rejected.
+        let overflow = NodeEntry {
+            id: NodeId::from_low_u64_be(MAX_PENDING_PINGS as u64 + 99),
+            endpoint: ep,
+        };
+        assert!(!q.push(overflow));
+        // Pop removes from set so the ID can be queued again.
+        let first = q.pop().unwrap();
+        assert_eq!(first.id, dup.id);
+        assert!(!q.contains(&dup.id));
+        assert!(q.push(dup));
+    }
+
+    #[test]
+    fn discovery_round_ends_immediately_on_last_step() {
+        assert_eq!(advance_discovery_round(0, 1), Some(1));
+        assert_eq!(advance_discovery_round(DISCOVERY_MAX_STEPS - 2, 1), Some(DISCOVERY_MAX_STEPS - 1));
+        assert_eq!(advance_discovery_round(DISCOVERY_MAX_STEPS - 1, 1), None);
+        assert_eq!(advance_discovery_round(0, 0), None);
     }
 }

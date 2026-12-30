@@ -8,8 +8,7 @@ use crate::{
         session_router::{
             ActiveSessionHandle, OutboundFrame,
             HIGH_PACKET_SEND_TO_WRITE_ELAPSED_TIME,
-            LOW_PACKET_SEND_TO_WRITE_ELAPSED_TIME, NETWORK_SEND_QUEUE_SIZE,
-            READ_METER, WRITE_METER,
+            LOW_PACKET_SEND_TO_WRITE_ELAPSED_TIME, READ_METER, WRITE_METER,
         },
         swarm::SwarmEvent,
         TokioSharedState,
@@ -254,31 +253,27 @@ pub async fn run_active_session(
             )
             .await;
 
-            let (frame, counter, label) = match action {
+            let (frame, label) = match action {
                 WriteAction::Disconnect(reason) => {
                     disconnect_reason = Some(reason);
                     break;
                 }
                 WriteAction::Stop => break,
-                WriteAction::High(f) => {
-                    (f, &writer_handle.stats.high_queue_len, "high")
-                }
-                WriteAction::Normal(f) => {
-                    (f, &writer_handle.stats.normal_queue_len, "normal")
-                }
-                WriteAction::Low(f) => {
-                    (f, &writer_handle.stats.low_queue_len, "low")
-                }
+                WriteAction::High(f) => (f, "high"),
+                WriteAction::Normal(f) => (f, "normal"),
+                WriteAction::Low(f) => (f, "low"),
             };
 
-            counter.fetch_sub(1, Ordering::Relaxed);
-            NETWORK_SEND_QUEUE_SIZE.update(writer_handle.total_queue_len());
             let OutboundFrame {
                 bytes,
                 created_at,
                 is_high_priority,
                 _guard,
+                _queue_guard,
             } = frame;
+            // Dropping `_queue_guard` immediately decrements the queue counter
+            // and updates `NETWORK_SEND_QUEUE_SIZE`.
+            drop(_queue_guard);
             let len = bytes.len();
             writer_handle.record_write(len);
             let res = tokio::time::timeout(
@@ -327,11 +322,10 @@ pub async fn run_active_session(
         }
         let _ = writer.shutdown().await;
         // Dropping `high_rx`, `normal_rx`, and `low_rx` releases all remaining
-        // ThrottleGuards immediately; zero queue counters to match.
+        // ThrottleGuards and QueueLenGuards immediately.
         drop(high_rx);
         drop(normal_rx);
         drop(low_rx);
-        writer_handle.clear_queue_lens();
     });
 
     // 3. Reader loop.
@@ -755,6 +749,7 @@ mod tests {
             created_at: Instant::now(),
             is_high_priority: tag == 0,
             _guard: ThrottleGuard::try_acquire(1, tag == 0).unwrap(),
+            _queue_guard: None,
         };
 
         for _ in 0..200 {

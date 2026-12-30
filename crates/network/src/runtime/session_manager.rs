@@ -6,7 +6,7 @@ use crate::{
     ip::{new_session_ip_limit, SessionIpLimit, SessionIpLimitConfig},
     node_table::NodeId,
     runtime::session_router::ActiveSessionHandle,
-    UpdateNodeOperation,
+    SessionId, UpdateNodeOperation,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -197,6 +197,24 @@ impl RuntimeSessionManager {
     ) {
         if let Some(&peer_id) = self.active_node_to_peer.get(node_id) {
             self.tag_index.add(peer_id, key, value);
+        }
+    }
+
+    pub fn add_tag_if_session_matches(
+        &mut self, node_id: &NodeId, session_id: &SessionId, key: String,
+        value: String,
+    ) -> bool {
+        let Some(&peer_id) = self.active_node_to_peer.get(node_id) else {
+            return false;
+        };
+        let Some(rec) = self.active_by_peer.get(&peer_id) else {
+            return false;
+        };
+        if rec.handle.session_id == *session_id && !rec.handle.is_expired() {
+            self.tag_index.add(peer_id, key, value);
+            true
+        } else {
+            false
         }
     }
 
@@ -635,6 +653,52 @@ mod tests {
 
         // Detaching clears tag index immediately.
         mgr.detach_replaced_active(1);
+        assert_eq!(mgr.count_with_tag(&key, &val), 1);
+    }
+
+    #[test]
+    fn add_tag_if_session_matches_rejects_stale_session() {
+        let own = NodeId::from_low_u64_be(100);
+        let remote = NodeId::from_low_u64_be(200);
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 32323);
+        let mut mgr = RuntimeSessionManager::new(
+            own,
+            4,
+            4,
+            &SessionIpLimitConfig::default(),
+        );
+
+        let stale_sid = SessionId::default();
+        let active_sid = SessionId::default();
+        assert_ne!(stale_sid, active_sid);
+
+        let (handle, ..) = ActiveSessionHandle::new(
+            1,
+            active_sid.clone(),
+            remote,
+            addr,
+            false,
+            vec![],
+            0,
+        );
+        mgr.insert_active(handle);
+
+        let key = "node_type".to_string();
+        let val = "archive".to_string();
+        assert!(!mgr.add_tag_if_session_matches(
+            &remote,
+            &stale_sid,
+            key.clone(),
+            val.clone()
+        ));
+        assert_eq!(mgr.count_with_tag(&key, &val), 0);
+
+        assert!(mgr.add_tag_if_session_matches(
+            &remote,
+            &active_sid,
+            key.clone(),
+            val.clone()
+        ));
         assert_eq!(mgr.count_with_tag(&key, &val), 1);
     }
 }

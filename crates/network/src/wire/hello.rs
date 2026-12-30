@@ -114,7 +114,11 @@ impl HelloMessage {
         let pos_public_key = match rlp.iter().take(5).count() {
             3 => None,
             4 => {
-                let pos_public_key_bytes = rlp.at(3)?.data()?;
+                let key_item = rlp.at(3)?;
+                if !key_item.is_data() {
+                    return Err(rlp::DecoderError::RlpExpectedToBeData.into());
+                }
+                let pos_public_key_bytes = key_item.data()?;
                 if pos_public_key_bytes.len() < BLS_PUBLIC_KEY_LENGTH
                     || pos_public_key_bytes.len() > BLS_PUBLIC_KEY_LENGTH + 256
                 {
@@ -393,6 +397,23 @@ mod tests {
         sample_endpoint(32323).to_rlp_list(&mut s);
         s.append(&vec![0u8; BLS_PUBLIC_KEY_LENGTH]);
         s.append(&42u64);
+
+        let raw = s.out();
+        let err = HelloMessage::decode(&raw, 1029).unwrap_err();
+        assert!(matches!(
+            err,
+            HelloValidationError::Protocol(Error::Decoder(_))
+        ));
+    }
+
+    #[test]
+    fn reject_hello_with_list_pos_public_key() {
+        let mut s = RlpStream::new_list(4);
+        s.append(&1029u64);
+        s.begin_list(0);
+        sample_endpoint(32323).to_rlp_list(&mut s);
+        s.begin_list(1);
+        s.append(&vec![0u8; BLS_PUBLIC_KEY_LENGTH]);
 
         let raw = s.out();
         let err = HelloMessage::decode(&raw, 1029).unwrap_err();

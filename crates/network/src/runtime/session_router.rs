@@ -65,11 +65,26 @@ lazy_static! {
         );
 }
 
+pub(crate) struct QueueLenGuard {
+    handle: Arc<ActiveSessionHandle>,
+    priority: SendQueuePriority,
+}
+
+impl Drop for QueueLenGuard {
+    fn drop(&mut self) {
+        self.handle
+            .queue_counter(self.priority)
+            .fetch_sub(1, Ordering::Relaxed);
+        NETWORK_SEND_QUEUE_SIZE.update(self.handle.total_queue_len());
+    }
+}
+
 pub struct OutboundFrame {
     pub bytes: Vec<u8>,
     pub created_at: Instant,
     pub is_high_priority: bool,
     pub(crate) _guard: ThrottleGuard,
+    pub(crate) _queue_guard: Option<QueueLenGuard>,
 }
 
 pub struct SessionStats {
@@ -106,7 +121,7 @@ impl ReservedOutboundSlot {
     #[inline]
     pub fn is_expired(&self) -> bool { self.handle.is_expired() }
 
-    pub fn send(self, frame: OutboundFrame) -> Result<(), Error> {
+    pub fn send(self, mut frame: OutboundFrame) -> Result<(), Error> {
         if self.handle.is_expired()
             || self.handle.queue_sender(self.priority).is_closed()
         {
@@ -118,6 +133,10 @@ impl ReservedOutboundSlot {
         let len = frame.bytes.len();
         let counter = self.handle.queue_counter(self.priority);
         counter.fetch_add(1, Ordering::Relaxed);
+        frame._queue_guard = Some(QueueLenGuard {
+            handle: self.handle.clone(),
+            priority: self.priority,
+        });
         self.permit.send(frame);
         self.handle.record_enqueued(len, self.priority);
         Ok(())
@@ -262,13 +281,6 @@ impl ActiveSessionHandle {
             + self.stats.low_queue_len.load(Ordering::Relaxed)
     }
 
-    pub fn clear_queue_lens(&self) {
-        self.stats.high_queue_len.store(0, Ordering::Relaxed);
-        self.stats.normal_queue_len.store(0, Ordering::Relaxed);
-        self.stats.low_queue_len.store(0, Ordering::Relaxed);
-        NETWORK_SEND_QUEUE_SIZE.update(0);
-    }
-
     fn record_enqueued(&self, len: usize, priority: SendQueuePriority) {
         SEND_METER.mark(len);
         match priority {
@@ -309,7 +321,7 @@ impl ActiveSessionHandle {
     }
 
     pub fn try_send_frame(
-        &self, frame: OutboundFrame, priority: SendQueuePriority,
+        self: &Arc<Self>, mut frame: OutboundFrame, priority: SendQueuePriority,
     ) -> Result<(), Error> {
         if self.is_expired() {
             return Err(Error::Expired);
@@ -323,24 +335,27 @@ impl ActiveSessionHandle {
 
         let len = frame.bytes.len();
         counter.fetch_add(1, Ordering::Relaxed);
+        frame._queue_guard = Some(QueueLenGuard {
+            handle: self.clone(),
+            priority,
+        });
         match tx.try_send(frame) {
             Ok(()) => {
                 self.record_enqueued(len, priority);
                 Ok(())
             }
             Err(mpsc::error::TrySendError::Full(_frame)) => {
-                counter.fetch_sub(1, Ordering::Relaxed);
+                // Dropping `_frame` drops its `QueueLenGuard` and decrements counter.
                 Err(Error::Throttling(ThrottlingReason::QueueFull))
             }
             Err(mpsc::error::TrySendError::Closed(_frame)) => {
-                counter.fetch_sub(1, Ordering::Relaxed);
                 Err(Error::Expired)
             }
         }
     }
 
     pub fn try_send(
-        &self, packet_bytes: Vec<u8>, priority: SendQueuePriority,
+        self: &Arc<Self>, packet_bytes: Vec<u8>, priority: SendQueuePriority,
     ) -> Result<(), Error> {
         if ConfluxFrameCodec::default().is_oversized(packet_bytes.len()) {
             return Err(Error::OversizedPacket);
@@ -352,6 +367,7 @@ impl ActiveSessionHandle {
             created_at: Instant::now(),
             is_high_priority: is_high,
             _guard: guard,
+            _queue_guard: None,
         };
         self.try_send_frame(frame, priority)
     }
@@ -592,8 +608,36 @@ mod tests {
             created_at: Instant::now(),
             is_high_priority: false,
             _guard: guard,
+            _queue_guard: None,
         };
         assert!(matches!(slot.send(frame), Err(Error::Expired)));
+        assert_eq!(handle.total_queue_len(), 0);
+    }
+
+    #[test]
+    fn queue_len_guard_tracks_dropped_receiver_without_underflow() {
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 32323);
+        let (handle, _high_rx, normal_rx, _low_rx, _disc_rx) =
+            ActiveSessionHandle::new(
+                4,
+                SessionId::default(),
+                NodeId::default(),
+                addr,
+                true,
+                vec![],
+                0,
+            );
+
+        handle
+            .try_send(vec![1u8; 8], SendQueuePriority::Normal)
+            .unwrap();
+        assert_eq!(handle.total_queue_len(), 1);
+        drop(normal_rx);
+        assert_eq!(handle.total_queue_len(), 0);
+        assert!(matches!(
+            handle.try_send(vec![2u8; 8], SendQueuePriority::Normal),
+            Err(Error::Expired)
+        ));
         assert_eq!(handle.total_queue_len(), 0);
     }
 }

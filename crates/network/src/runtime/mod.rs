@@ -268,6 +268,10 @@ impl TokioNetworkService {
         let dispatch = Arc::new(DispatchPool::start(shared.clone()));
         let _ = shared.dispatch.set(dispatch.clone());
 
+        // Runtime-owned NodeDatabase disables synchronous drop saves so
+        // dropping `Arc<TokioSharedState>` never blocks async threads or spawns
+        // untracked detached threads; Swarm flushes via its blocking save task.
+        shared.node_db.write().set_save_on_drop(false);
         let swarm = Swarm::new(
             shared.clone(),
             tcp_listener,
@@ -313,8 +317,15 @@ impl TokioNetworkService {
             self.shared.node_db.write().remove(&node.id);
             return Err(Error::Expired);
         }
-        let _ = ack_rx.recv_timeout(Duration::from_secs(2));
-        Ok(())
+        match ack_rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(()) => Ok(()),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                Err(Error::Expired)
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                Err(Error::Msg("drop_peer timed out waiting for swarm".into()))
+            }
+        }
     }
 
     pub fn local_addr(&self) -> SocketAddr { self.shared.local_address }
@@ -508,7 +519,7 @@ impl Drop for TokioNetworkService {
                     .name("p2p-rt-shutdown".into())
                     .spawn(move || {
                         if let Some(rx) = swarm_done_rx {
-                            let _ = rx.recv_timeout(Duration::from_millis(1500));
+                            let _ = rx.recv_timeout(Duration::from_millis(3500));
                         }
                         rt.shutdown_timeout(Duration::from_secs(2));
                         dispatch.shutdown();
@@ -516,11 +527,11 @@ impl Drop for TokioNetworkService {
                 return;
             }
             if let Some(rx) = swarm_done_rx {
-                let _ = rx.recv_timeout(Duration::from_millis(1500));
+                let _ = rx.recv_timeout(Duration::from_millis(3500));
             }
             rt.shutdown_timeout(Duration::from_secs(2));
         } else if let Some(rx) = swarm_done_rx {
-            let _ = rx.recv_timeout(Duration::from_millis(1500));
+            let _ = rx.recv_timeout(Duration::from_millis(3500));
         }
         self.dispatch.shutdown();
     }
@@ -645,6 +656,7 @@ impl<'a> NetworkContextTrait for TokioNetworkContext<'a> {
                         created_at: std::time::Instant::now(),
                         is_high_priority: is_high,
                         _guard: guard,
+                        _queue_guard: None,
                     };
                     self.shared
                         .delay
@@ -770,12 +782,27 @@ impl<'a> NetworkContextTrait for TokioNetworkContext<'a> {
     }
 
     fn insert_peer_node_tag(&self, peer: NodeId, key: &str, value: &str) {
-        self.shared.node_db.write().set_tag(peer, key, value);
-        let _ = self.shared.swarm_tx.send(SwarmCommand::AddTag {
-            node_id: peer,
-            key: key.to_string(),
-            value: value.to_string(),
-        });
+        match (self.callback_node_id, self.session_id) {
+            (Some(cb_node), Some(cb_sid)) if cb_node == peer => {
+                // Defer database + live index tag update to Swarm so a queued
+                // callback from an old session cannot tag its replacement.
+                let _ = self.shared.swarm_tx.send(SwarmCommand::AddTag {
+                    node_id: peer,
+                    session_id: Some(cb_sid.clone()),
+                    key: key.to_string(),
+                    value: value.to_string(),
+                });
+            }
+            _ => {
+                self.shared.node_db.write().set_tag(peer, key, value);
+                let _ = self.shared.swarm_tx.send(SwarmCommand::AddTag {
+                    node_id: peer,
+                    session_id: None,
+                    key: key.to_string(),
+                    value: value.to_string(),
+                });
+            }
+        }
     }
 
     fn is_peer_self(&self, node_id: &NodeId) -> bool {

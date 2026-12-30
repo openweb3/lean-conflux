@@ -376,6 +376,7 @@ pub struct NodeTable {
     node_index: HashMap<NodeId, NodeReputationIndex>,
     useless_nodes: HashSet<NodeId>,
     path: Option<PathBuf>,
+    save_on_drop: bool,
 }
 
 impl NodeTable {
@@ -391,10 +392,15 @@ impl NodeTable {
             node_index: HashMap::new(),
             path,
             useless_nodes: HashSet::new(),
+            save_on_drop: true,
         };
 
         node_table.load_from_file();
         node_table
+    }
+
+    pub fn set_save_on_drop(&mut self, enabled: bool) {
+        self.save_on_drop = enabled;
     }
 
     fn node_reputation(contact: &Option<NodeContact>) -> NodeReputation {
@@ -915,16 +921,8 @@ impl NodeTableSaveSnapshot {
 
 impl Drop for NodeTable {
     fn drop(&mut self) {
-        let Some(snapshot) = self.snapshot_for_save() else {
-            return;
-        };
-        if tokio::runtime::Handle::try_current().is_ok() {
-            // Avoid blocking Tokio async worker threads with sync_all/rename.
-            let _ = std::thread::Builder::new()
-                .name("node-table-drop-save".into())
-                .spawn(move || snapshot.write());
-        } else {
-            snapshot.write();
+        if self.save_on_drop {
+            self.save();
         }
     }
 }

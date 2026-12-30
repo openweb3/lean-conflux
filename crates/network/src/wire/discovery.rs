@@ -17,6 +17,7 @@ pub const DISCOVER_PROTOCOL_VERSION: u32 = 1;
 pub const UDP_PROTOCOL_DISCOVERY: u8 = 1;
 pub const MAX_DATAGRAM_SIZE: usize = 1280;
 pub const NEIGHBORS_CHUNK_SIZE: usize = (MAX_DATAGRAM_SIZE - (1 + 109)) / 91;
+pub const MAX_NEIGHBORS_CHUNKS: usize = 32;
 
 pub const PACKET_PING: u8 = 1;
 pub const PACKET_PONG: u8 = 2;
@@ -69,7 +70,11 @@ struct WireNeighboursChunk {
     chunk_index: usize,
 }
 
-pub fn chunk_neighbors(neighbors: Vec<NodeEntry>) -> Vec<DiscoveryPacket> {
+pub fn chunk_neighbors(mut neighbors: Vec<NodeEntry>) -> Vec<DiscoveryPacket> {
+    let max_entries = NEIGHBORS_CHUNK_SIZE * MAX_NEIGHBORS_CHUNKS;
+    if neighbors.len() > max_entries {
+        neighbors.truncate(max_entries);
+    }
     let chunks = neighbors.chunks(NEIGHBORS_CHUNK_SIZE);
     let num_chunks = chunks.len();
     chunks
@@ -398,6 +403,32 @@ mod tests {
         );
         let decoded = decode_discovery_packet(&raw).unwrap().unwrap();
         assert_eq!(decoded.packet, pkt);
+    }
+
+    #[test]
+    fn chunk_neighbors_caps_to_max_chunks() {
+        let count = NEIGHBORS_CHUNK_SIZE * MAX_NEIGHBORS_CHUNKS + 5;
+        let nodes: Vec<NodeEntry> = (0..count)
+            .map(|i| NodeEntry {
+                id: NodeId::from_low_u64_be(i as u64 + 1),
+                endpoint: ep(30000 + (i % 1000) as u16),
+            })
+            .collect();
+        let chunks = chunk_neighbors(nodes);
+        assert_eq!(chunks.len(), MAX_NEIGHBORS_CHUNKS);
+        for (idx, chunk) in chunks.iter().enumerate() {
+            match chunk {
+                DiscoveryPacket::Neighbours {
+                    num_chunks,
+                    chunk_index,
+                    ..
+                } => {
+                    assert_eq!(*num_chunks, MAX_NEIGHBORS_CHUNKS);
+                    assert_eq!(*chunk_index, idx);
+                }
+                _ => panic!("expected Neighbours"),
+            }
+        }
     }
 
     #[test]

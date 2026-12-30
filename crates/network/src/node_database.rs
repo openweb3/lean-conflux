@@ -366,6 +366,15 @@ impl NodeDatabase {
             .collect()
     }
 
+    /// Control whether dropping the underlying node tables writes synchronously
+    /// to disk. Runtime-owned databases disable this and flush via the tracked
+    /// blocking save worker during shutdown.
+    pub fn set_save_on_drop(&mut self, enabled: bool) {
+        self.trusted_nodes.set_save_on_drop(enabled);
+        self.untrusted_nodes.set_save_on_drop(enabled);
+        self.blacklisted_nodes.set_save_on_drop(enabled);
+    }
+
     /// Persist trust and untrusted node tables and clear all useless nodes.
     pub fn save(&mut self) {
         for snapshot in self.prepare_save() {
