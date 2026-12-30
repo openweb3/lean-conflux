@@ -511,9 +511,14 @@ pub struct ConsensusGraphInner {
     /// timer chain stamp that will become valid
     invalid_block_queue: BinaryHeap<(i128, usize)>,
     /// Blocks whose preactivation was deferred because difficulty adjustment
-    /// history was not yet available in the database. Retried as new blocks
-    /// arrive so they and their descendants do not stall permanently.
-    deferred_preactivation_blocks: VecDeque<usize>,
+    /// history was not yet available in the database, grouped by parent arena
+    /// index so sibling blocks do not trigger repeated failed lookups.
+    deferred_preactivation_by_parent: HashMap<usize, Vec<usize>>,
+    /// `cur_era_stable_height` when deferred preactivations were last retried.
+    deferred_retry_last_stable_height: u64,
+    /// Number of block activations observed since deferred preactivations were
+    /// last retried.
+    deferred_retry_activations_since_probe: u64,
     /// It maintains the expected difficulty of the next local mined block.
     pub current_difficulty: U256,
     /// The cache to store Anticone information of each node. This could be
@@ -552,7 +557,7 @@ impl MallocSizeOf for ConsensusGraphInner {
             + self.weight_tree.size_of(ops)
             + self.adaptive_tree.size_of(ops)
             + self.invalid_block_queue.size_of(ops)
-            + self.deferred_preactivation_blocks.size_of(ops)
+            + self.deferred_preactivation_by_parent.size_of(ops)
             + self.pow_config.size_of(ops)
             + self.data_man.size_of(ops)
             + self.anticone_cache.size_of(ops)
@@ -651,7 +656,9 @@ impl ConsensusGraphInner {
             weight_tree: SizeMinLinkCutTree::new(),
             adaptive_tree: CaterpillarMinLinkCutTree::new(),
             invalid_block_queue: BinaryHeap::new(),
-            deferred_preactivation_blocks: VecDeque::new(),
+            deferred_preactivation_by_parent: HashMap::new(),
+            deferred_retry_last_stable_height: cur_era_genesis_height,
+            deferred_retry_activations_since_probe: 0,
             pow_config,
             pow,
             current_difficulty: initial_difficulty.into(),
@@ -789,6 +796,17 @@ impl ConsensusGraphInner {
         self.cur_era_genesis_height
     }
 
+    pub(crate) fn enqueue_deferred_preactivation(&mut self, idx: usize) {
+        let parent = self.arena[idx].parent;
+        let siblings = self
+            .deferred_preactivation_by_parent
+            .entry(parent)
+            .or_default();
+        if !siblings.contains(&idx) {
+            siblings.push(idx);
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn test_enqueue_deferred_preactivation(
         &mut self, block_header: &BlockHeader,
@@ -796,13 +814,23 @@ impl ConsensusGraphInner {
     ) -> usize {
         let (idx, _) = self.insert(block_header);
         init_lct(self, idx);
-        self.deferred_preactivation_blocks.push_back(idx);
+        self.enqueue_deferred_preactivation(idx);
         idx
     }
 
     #[cfg(test)]
     pub(crate) fn test_deferred_preactivation_len(&self) -> usize {
-        self.deferred_preactivation_blocks.len()
+        self.deferred_preactivation_by_parent
+            .values()
+            .map(Vec::len)
+            .sum()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_advance_stable_height_for_deferred_retry(
+        &mut self, new_stable_height: u64,
+    ) {
+        self.cur_era_stable_height = new_stable_height;
     }
 
     #[cfg(test)]

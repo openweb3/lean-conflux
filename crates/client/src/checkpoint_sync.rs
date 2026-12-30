@@ -85,6 +85,32 @@ struct CheckpointServerState {
     snapshot_build_lock: Arc<tokio::sync::Mutex<()>>,
     in_flight_requests: Arc<tokio::sync::Semaphore>,
     blocking_permits: Arc<tokio::sync::Semaphore>,
+    active_builds: Arc<parking_lot::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+}
+
+/// Read a bearer auth token from `path`, stripping trailing `\r`/`\n` line
+/// endings. Never includes file contents in error messages.
+pub fn load_auth_token_from_file(path: &str) -> Result<String, String> {
+    let raw = std::fs::read_to_string(path).map_err(|e| {
+        format!(
+            "failed to read checkpoint sync auth token file {}: {}",
+            path, e
+        )
+    })?;
+    let trimmed = raw.trim_end_matches(&['\r', '\n'][..]);
+    if trimmed.is_empty() {
+        return Err(format!(
+            "checkpoint sync auth token file {} is empty",
+            path
+        ));
+    }
+    if !trimmed.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(
+            "checkpoint_sync_auth_token must contain only printable non-whitespace ASCII characters"
+                .into(),
+        );
+    }
+    Ok(trimmed.to_string())
 }
 
 fn validate_auth_token(token: &str) -> Result<Vec<u8>, String> {
@@ -94,12 +120,9 @@ fn validate_auth_token(token: &str) -> Result<Vec<u8>, String> {
             MIN_AUTH_TOKEN_LEN
         ));
     }
-    if token
-        .bytes()
-        .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
-    {
+    if !token.bytes().all(|b| b.is_ascii_graphic()) {
         return Err(
-            "checkpoint_sync_auth_token must not contain whitespace or control characters"
+            "checkpoint_sync_auth_token must contain only printable non-whitespace ASCII characters"
                 .into(),
         );
     }
@@ -196,7 +219,10 @@ impl CheckpointSyncServerHandle {
                     if let Some(handle) = self.join_handle.take() {
                         handle.abort();
                     }
-                    Ok(())
+                    Err(format!(
+                        "checkpoint sync HTTP server shutdown timed out after {:?}",
+                        deadline
+                    ))
                 }
             }
         } else {
@@ -455,12 +481,9 @@ async fn fetch_checkpoint_bundle_with_limit(
 
     let mut request = client.get(&normalized_url);
     if let Some(token) = auth_token {
-        if token
-            .bytes()
-            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
-        {
+        if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
             return Err(
-                "checkpoint_sync_auth_token must not contain whitespace or control characters"
+                "checkpoint_sync_auth_token must contain only printable non-whitespace ASCII characters"
                     .into(),
             );
         }
@@ -565,13 +588,19 @@ pub fn bootstrap_from_checkpoint_sync_url(
     })?;
     let safe_origin = redact_url_for_log(raw_url);
 
-    if !is_fresh_for_checkpoint_sync(data_man) {
+    if !is_fresh_for_checkpoint_sync(data_man)? {
         info!(
             "Skipping checkpoint sync from {}: database is already anchored or contains terminals",
             safe_origin
         );
         return Ok(false);
     }
+
+    let auth_token = match conf.raw_conf.checkpoint_sync_auth_token_file.as_deref()
+    {
+        Some(path) => Some(load_auth_token_from_file(path)?),
+        None => None,
+    };
 
     let normalized_url = normalize_checkpoint_bundle_url(raw_url)?;
     info!(
@@ -581,7 +610,7 @@ pub fn bootstrap_from_checkpoint_sync_url(
     let bundle = tokio_runtime.block_on(fetch_checkpoint_bundle_with_auth(
         &normalized_url,
         DEFAULT_FETCH_TIMEOUT,
-        conf.raw_conf.checkpoint_sync_auth_token.as_deref(),
+        auth_token.as_deref(),
     ))?;
 
     let applied = bundle.apply_to_fresh_db(
@@ -626,13 +655,13 @@ pub fn build_checkpoint_sync_router(
     )
 }
 
-fn build_checkpoint_sync_router_with_options(
+fn build_checkpoint_sync_state(
     data_man: Arc<BlockDataManager>,
     pos_verifier: Option<Arc<PosVerifier>>, era_epoch_count: u64,
     pow_config: ProofOfWorkConfig, max_bundle_bytes: usize,
     auth_token: Option<Arc<Vec<u8>>>,
-) -> Router {
-    let state = CheckpointServerState {
+) -> CheckpointServerState {
+    CheckpointServerState {
         data_man,
         pos_verifier,
         era_epoch_count,
@@ -647,11 +676,33 @@ fn build_checkpoint_sync_router_with_options(
         blocking_permits: Arc::new(tokio::sync::Semaphore::new(
             MAX_CONCURRENT_BLOCKING_TASKS,
         )),
-    };
+        active_builds: Arc::new(parking_lot::Mutex::new(Vec::new())),
+    }
+}
+
+fn build_checkpoint_sync_router_from_state(
+    state: CheckpointServerState,
+) -> Router {
     Router::new()
         .route(CHECKPOINT_LATEST_PATH, get(handle_latest))
         .route(CHECKPOINT_STATUS_PATH, get(handle_status))
         .with_state(state)
+}
+
+fn build_checkpoint_sync_router_with_options(
+    data_man: Arc<BlockDataManager>,
+    pos_verifier: Option<Arc<PosVerifier>>, era_epoch_count: u64,
+    pow_config: ProofOfWorkConfig, max_bundle_bytes: usize,
+    auth_token: Option<Arc<Vec<u8>>>,
+) -> Router {
+    build_checkpoint_sync_router_from_state(build_checkpoint_sync_state(
+        data_man,
+        pos_verifier,
+        era_epoch_count,
+        pow_config,
+        max_bundle_bytes,
+        auth_token,
+    ))
 }
 
 fn lookup_pos_min_pivot_epoch(
@@ -725,9 +776,26 @@ fn extract_and_serialize_latest_bundle(
     let true_genesis_hash = data_man.true_genesis.hash();
     for _ in 0..MAX_ERA_CHANGE_RETRIES {
         let era_pivot_hash = data_man.get_cur_consensus_era_genesis_hash();
+        let stable_hash = data_man.get_cur_consensus_era_stable_hash();
         if era_pivot_hash == true_genesis_hash {
             return Err(BundleBuildError::Transient(
                 "No non-zero era checkpoint is available yet".into(),
+            ));
+        }
+        // Check stable checkpoint commitment before performing expensive PoS
+        // lookup or DAG boundary extraction.
+        if data_man
+            .get_epoch_execution_commitment_with_db(&stable_hash)
+            .is_none()
+        {
+            if data_man.get_cur_consensus_era_genesis_hash() != era_pivot_hash
+                || data_man.get_cur_consensus_era_stable_hash() != stable_hash
+            {
+                continue;
+            }
+            return Err(BundleBuildError::Transient(
+                "stable checkpoint execution commitment is not yet available"
+                    .into(),
             ));
         }
         let min_pivot_epoch = match lookup_pos_min_pivot_epoch(
@@ -960,10 +1028,11 @@ async fn get_or_build_snapshot(
     let pow_config = state.pow_config.clone();
     let max_bundle_bytes = state.max_bundle_bytes;
     let snapshot_cache = state.snapshot_cache.clone();
-    let build_res = tokio::task::spawn_blocking(move || {
+    let (res_tx, res_rx) = tokio::sync::oneshot::channel();
+    let handle = tokio::task::spawn_blocking(move || {
         let _single_flight = single_flight;
         let _blocking_permit = blocking_permit;
-        match extract_and_serialize_latest_bundle(
+        let result = match extract_and_serialize_latest_bundle(
             &data_man,
             pos_verifier.as_deref(),
             era_epoch_count,
@@ -998,18 +1067,23 @@ async fn get_or_build_snapshot(
                 CheckpointStatus::unavailable(&data_man, era_epoch_count),
                 err,
             )),
-        }
-    })
-    .await;
+        };
+        let _ = res_tx.send(result);
+    });
+    {
+        let mut active = state.active_builds.lock();
+        active.retain(|h| !h.is_finished());
+        active.push(handle);
+    }
 
-    match build_res {
+    match res_rx.await {
         Ok(Ok(snapshot)) => Ok(snapshot),
         Ok(Err((status, err))) => {
             Err(SnapshotFetchError::Unavailable(status, err))
         }
-        Err(join_err) => Err(SnapshotFetchError::JoinError(format!(
+        Err(recv_err) => Err(SnapshotFetchError::JoinError(format!(
             "checkpoint extraction task failed: {}",
-            join_err
+            recv_err
         ))),
     }
 }
@@ -1081,13 +1155,12 @@ async fn handle_status(
 }
 
 pub async fn start_checkpoint_sync_server(
-    addr: &str, allow_public_listen: bool, auth_token: Option<String>,
+    addr: &str, auth_token: Option<String>,
     data_man: Arc<BlockDataManager>, pos_verifier: Option<Arc<PosVerifier>>,
     era_epoch_count: u64, pow_config: ProofOfWorkConfig,
 ) -> Result<CheckpointSyncServerHandle, String> {
     start_checkpoint_sync_server_with_options(
         addr,
-        allow_public_listen,
         auth_token,
         data_man,
         pos_verifier,
@@ -1103,7 +1176,7 @@ pub async fn start_checkpoint_sync_server(
 
 #[allow(clippy::too_many_arguments)]
 async fn start_checkpoint_sync_server_with_options(
-    addr: &str, allow_public_listen: bool, auth_token: Option<String>,
+    addr: &str, auth_token: Option<String>,
     data_man: Arc<BlockDataManager>, pos_verifier: Option<Arc<PosVerifier>>,
     era_epoch_count: u64, pow_config: ProofOfWorkConfig,
     shutdown_timeout: Duration, header_read_timeout: Duration,
@@ -1125,23 +1198,15 @@ async fn start_checkpoint_sync_server_with_options(
             addr
         ));
     }
-    let has_non_loopback = resolved.iter().any(|sock| !sock.ip().is_loopback());
-    if has_non_loopback && !allow_public_listen {
+    if resolved.iter().any(|sock| !sock.ip().is_loopback()) {
         return Err(format!(
             "refusing to bind checkpoint sync HTTP server to non-loopback address {}; \
-             bind to a loopback address (e.g. 127.0.0.1:12540) or explicitly set checkpoint_sync_allow_public_listen=true with checkpoint_sync_auth_token",
+             bind to a loopback address (e.g. 127.0.0.1:12540) and terminate TLS behind an HTTPS reverse proxy",
             addr
         ));
     }
-    if has_non_loopback && validated_auth_token.is_none() {
-        return Err(format!(
-            "refusing to expose unauthenticated checkpoint sync HTTP server on non-loopback address {}; \
-             configure checkpoint_sync_auth_token (at least {} bytes)",
-            addr, MIN_AUTH_TOKEN_LEN
-        ));
-    }
 
-    let router = build_checkpoint_sync_router_with_options(
+    let state = build_checkpoint_sync_state(
         data_man,
         pos_verifier,
         era_epoch_count,
@@ -1149,6 +1214,9 @@ async fn start_checkpoint_sync_server_with_options(
         MAX_CHECKPOINT_BUNDLE_BYTES,
         validated_auth_token.clone(),
     );
+    let blocking_permits = state.blocking_permits.clone();
+    let active_builds = state.active_builds.clone();
+    let router = build_checkpoint_sync_router_from_state(state);
     let listener = tokio::net::TcpListener::bind(resolved.as_slice())
         .await
         .map_err(|e| {
@@ -1158,28 +1226,16 @@ async fn start_checkpoint_sync_server_with_options(
         format!("failed to query checkpoint sync server addr: {}", e)
     })?;
     if !local_addr.ip().is_loopback() {
-        if !allow_public_listen {
-            return Err(format!(
-                "refusing to expose checkpoint sync HTTP server on non-loopback address {}",
-                local_addr
-            ));
-        }
-        if validated_auth_token.is_none() {
-            return Err(format!(
-                "refusing to expose unauthenticated checkpoint sync HTTP server on non-loopback address {}",
-                local_addr
-            ));
-        }
-        info!(
-            "Checkpoint sync HTTP server listening on non-loopback address http://{} (bearer auth enabled)",
+        return Err(format!(
+            "refusing to expose checkpoint sync HTTP server on non-loopback address {}; \
+             bind to a loopback address (e.g. 127.0.0.1:12540) and terminate TLS behind an HTTPS reverse proxy",
             local_addr
-        );
-    } else {
-        info!(
-            "Checkpoint sync HTTP server listening on http://{}",
-            local_addr
-        );
+        ));
     }
+    info!(
+        "Checkpoint sync HTTP server listening on http://{}",
+        local_addr
+    );
 
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel();
     let (conn_shutdown_tx, _) = tokio::sync::watch::channel(false);
@@ -1233,13 +1289,30 @@ async fn start_checkpoint_sync_server_with_options(
                 }
             }
         }
+        blocking_permits.close();
         drop(listener);
         let _ = conn_shutdown_tx.send(true);
-        let _ = tokio::time::timeout(shutdown_timeout, async {
+        let deadline = tokio::time::Instant::now() + shutdown_timeout;
+        let _ = tokio::time::timeout_at(deadline, async {
             while conn_tasks.join_next().await.is_some() {}
         })
         .await;
         conn_tasks.abort_all();
+
+        let pending_builds: Vec<_> = active_builds.lock().drain(..).collect();
+        for build_handle in pending_builds {
+            if !build_handle.is_finished() {
+                match tokio::time::timeout_at(deadline, build_handle).await {
+                    Ok(_) => {}
+                    Err(_) => {
+                        return Err(
+                            "checkpoint sync HTTP server shutdown timed out waiting for active extraction task"
+                                .into(),
+                        );
+                    }
+                }
+            }
+        }
         Ok(())
     });
 
@@ -1437,7 +1510,7 @@ mod tests {
         data_man.insert_epoch_execution_context(
             era_hash,
             EpochExecutionContext {
-                start_block_number: 42,
+                start_block_number: era_epoch_count,
             },
             true,
         );
@@ -1611,25 +1684,11 @@ mod tests {
         let (era_hash, stable_hash) =
             anchor_sample_source(&src_dm, era_epoch_count, &vc, &pow);
 
-        // Non-loopback bind must be rejected unless explicitly allowed.
+        // Non-loopback binds must always be rejected (TLS must be terminated
+        // behind a reverse proxy).
         assert!(runtime
             .block_on(start_checkpoint_sync_server(
                 "0.0.0.0:0",
-                false,
-                None,
-                src_dm.clone(),
-                None,
-                era_epoch_count,
-                pow_cfg.clone(),
-            ))
-            .is_err());
-
-        // Non-loopback bind with allow_public_listen=true but without auth token
-        // must also be rejected.
-        assert!(runtime
-            .block_on(start_checkpoint_sync_server(
-                "0.0.0.0:0",
-                true,
                 None,
                 src_dm.clone(),
                 None,
@@ -1641,7 +1700,6 @@ mod tests {
         let server_handle = runtime
             .block_on(start_checkpoint_sync_server(
                 "127.0.0.1:0",
-                false,
                 None,
                 src_dm.clone(),
                 None,
@@ -1710,7 +1768,7 @@ mod tests {
             &pow,
         )
         .is_err());
-        assert!(is_fresh_for_checkpoint_sync(&untrusted_dm));
+        assert!(is_fresh_for_checkpoint_sync(&untrusted_dm).unwrap());
 
         // Mismatched trusted hash fails and leaves DB untouched.
         let bad_dir = TempDir::new();
@@ -1728,7 +1786,7 @@ mod tests {
             &pow,
         )
         .is_err());
-        assert!(is_fresh_for_checkpoint_sync(&bad_dm));
+        assert!(is_fresh_for_checkpoint_sync(&bad_dm).unwrap());
 
         // Fresh Full node bootstraps cleanly from base URL.
         let dst_dir = TempDir::new();
@@ -1757,7 +1815,7 @@ mod tests {
                 .get_epoch_execution_context(&era_hash)
                 .unwrap()
                 .start_block_number,
-            42
+            era_epoch_count
         );
         assert!(dst_dm
             .executed_epoch_set_hashes_from_db(era_epoch_count)
@@ -1811,6 +1869,7 @@ mod tests {
             snapshot_build_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_requests: exhausted_sem,
             blocking_permits: Arc::new(tokio::sync::Semaphore::new(1)),
+            active_builds: Arc::new(parking_lot::Mutex::new(Vec::new())),
         };
         let router = Router::new()
             .route(CHECKPOINT_STATUS_PATH, get(handle_status))
@@ -1862,6 +1921,7 @@ mod tests {
             snapshot_build_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_requests: Arc::new(tokio::sync::Semaphore::new(4)),
             blocking_permits: Arc::new(tokio::sync::Semaphore::new(1)),
+            active_builds: Arc::new(parking_lot::Mutex::new(Vec::new())),
         };
         let cached_router = Router::new()
             .route(CHECKPOINT_STATUS_PATH, get(handle_status))
@@ -1918,7 +1978,6 @@ mod tests {
         let server_handle = runtime
             .block_on(start_checkpoint_sync_server(
                 "127.0.0.1:0",
-                false,
                 None,
                 genesis_dm,
                 None,
@@ -2033,6 +2092,7 @@ mod tests {
             snapshot_build_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_requests: Arc::new(tokio::sync::Semaphore::new(4)),
             blocking_permits: Arc::new(tokio::sync::Semaphore::new(1)),
+            active_builds: Arc::new(parking_lot::Mutex::new(Vec::new())),
         };
         let router = Router::new()
             .route(CHECKPOINT_STATUS_PATH, get(handle_status))
@@ -2407,7 +2467,7 @@ mod tests {
         dm.insert_epoch_execution_context(
             era_hash,
             EpochExecutionContext {
-                start_block_number: 42,
+                start_block_number: era_epoch_count,
             },
             true,
         );
@@ -2487,6 +2547,7 @@ mod tests {
             snapshot_build_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_requests: Arc::new(tokio::sync::Semaphore::new(4)),
             blocking_permits: Arc::new(tokio::sync::Semaphore::new(0)),
+            active_builds: Arc::new(parking_lot::Mutex::new(Vec::new())),
         };
 
         let router = Router::new()
@@ -2686,6 +2747,7 @@ mod tests {
             snapshot_build_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_requests: Arc::new(tokio::sync::Semaphore::new(1)),
             blocking_permits: Arc::new(tokio::sync::Semaphore::new(0)),
+            active_builds: Arc::new(parking_lot::Mutex::new(Vec::new())),
         };
         let router = Router::new()
             .route(CHECKPOINT_LATEST_PATH, get(handle_latest))
@@ -2838,6 +2900,7 @@ mod tests {
             snapshot_build_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_requests: Arc::new(tokio::sync::Semaphore::new(4)),
             blocking_permits: Arc::new(tokio::sync::Semaphore::new(1)),
+            active_builds: Arc::new(parking_lot::Mutex::new(Vec::new())),
         };
 
         runtime.block_on(async {
@@ -2889,7 +2952,6 @@ mod tests {
             let server_handle =
                 start_checkpoint_sync_server_with_options(
                     "127.0.0.1:0",
-                    false,
                     None,
                     src_dm,
                     None,
@@ -2945,7 +3007,6 @@ mod tests {
         let short_err = runtime
             .block_on(start_checkpoint_sync_server(
                 "127.0.0.1:0",
-                false,
                 Some("short-secret".into()),
                 src_dm.clone(),
                 None,
@@ -2956,10 +3017,22 @@ mod tests {
             .expect("short token must fail");
         assert!(!short_err.contains("short-secret"));
 
+        // Non-ASCII auth token is rejected on both server and client.
+        let non_ascii = "valid-prefix-non-ascii-\u{00e9}-012345";
+        assert!(validate_auth_token(non_ascii).is_err());
+        let client_non_ascii_err = runtime
+            .block_on(fetch_checkpoint_bundle_with_auth(
+                "http://127.0.0.1:1/v1/checkpoint/latest",
+                Duration::from_secs(1),
+                Some(non_ascii),
+            ))
+            .err()
+            .expect("client must reject non-ASCII token");
+        assert!(!client_non_ascii_err.contains(non_ascii));
+
         let server_handle = runtime
             .block_on(start_checkpoint_sync_server(
                 "127.0.0.1:0",
-                false,
                 Some(token.into()),
                 src_dm,
                 None,
@@ -3023,22 +3096,23 @@ mod tests {
         let pow_cfg = make_test_pow_config();
 
         runtime.block_on(async {
-            let server_handle = start_checkpoint_sync_server_with_options(
-                "127.0.0.1:0",
-                false,
-                None,
-                src_dm,
-                None,
-                era_epoch_count,
-                pow_cfg,
-                Duration::from_millis(300),
-                Duration::from_millis(150),
-                Duration::from_secs(5),
-                2,
-            )
-            .await
-            .expect("start server");
-            let addr = server_handle.local_addr();
+            // Sub-test 1: slowloris partial header times out quickly.
+            let header_timeout_server =
+                start_checkpoint_sync_server_with_options(
+                    "127.0.0.1:0",
+                    None,
+                    src_dm.clone(),
+                    None,
+                    era_epoch_count,
+                    pow_cfg.clone(),
+                    Duration::from_millis(300),
+                    Duration::from_millis(150),
+                    Duration::from_secs(5),
+                    2,
+                )
+                .await
+                .expect("start header-timeout server");
+            let addr = header_timeout_server.local_addr();
 
             let mut slow = tokio::net::TcpStream::connect(addr)
                 .await
@@ -3057,20 +3131,54 @@ mod tests {
                 "expected EOF or reset, got {:?}",
                 read_res
             );
+            header_timeout_server.shutdown().await.expect("shutdown");
 
-            // Fill connection cap (2) and verify a 3rd idle socket is dropped.
-            let c1 = tokio::net::TcpStream::connect(addr).await.expect("c1");
-            let c2 = tokio::net::TcpStream::connect(addr).await.expect("c2");
+            // Sub-test 2: with a long header timeout, filling the connection
+            // cap (2) drops a 3rd complete HTTP request with EOF/reset and 0
+            // response bytes.
+            let cap_server = start_checkpoint_sync_server_with_options(
+                "127.0.0.1:0",
+                None,
+                src_dm,
+                None,
+                era_epoch_count,
+                pow_cfg,
+                Duration::from_millis(300),
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+                2,
+            )
+            .await
+            .expect("start cap server");
+            let cap_addr = cap_server.local_addr();
+
+            let c1 = tokio::net::TcpStream::connect(cap_addr)
+                .await
+                .expect("c1");
+            let c2 = tokio::net::TcpStream::connect(cap_addr)
+                .await
+                .expect("c2");
             tokio::time::sleep(Duration::from_millis(30)).await;
-            let mut c3 = tokio::net::TcpStream::connect(addr).await.expect("c3");
+            let mut c3 = tokio::net::TcpStream::connect(cap_addr)
+                .await
+                .expect("c3");
+            let _ = c3
+                .write_all(
+                    b"GET /v1/checkpoint/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                )
+                .await;
             let c3_res =
                 tokio::time::timeout(Duration::from_millis(500), c3.read(&mut buf))
                     .await
                     .expect("excess connection must be closed immediately");
-            assert!(matches!(c3_res, Ok(0) | Err(_)));
+            assert!(
+                matches!(c3_res, Ok(0) | Err(_)),
+                "expected EOF or reset on excess connection, got {:?}",
+                c3_res
+            );
             drop((c1, c2, c3));
 
-            server_handle.shutdown().await.expect("shutdown");
+            cap_server.shutdown().await.expect("shutdown");
         });
     }
 
@@ -3088,7 +3196,6 @@ mod tests {
         let server_handle = runtime
             .block_on(start_checkpoint_sync_server(
                 "127.0.0.1:0",
-                false,
                 None,
                 src_dm,
                 None,
@@ -3105,5 +3212,79 @@ mod tests {
         done_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("dropping server handle outside CurrentThread runtime must not hang");
+    }
+
+    #[test]
+    fn test_load_auth_token_from_file_validation() {
+        let dir = TempDir::new();
+        let valid_path = dir.path().join("valid.token");
+        fs::write(&valid_path, "super-secret-bearer-token-1234\r\n").unwrap();
+        assert_eq!(
+            load_auth_token_from_file(valid_path.to_str().unwrap()).unwrap(),
+            "super-secret-bearer-token-1234"
+        );
+
+        let empty_path = dir.path().join("empty.token");
+        fs::write(&empty_path, "\n").unwrap();
+        assert!(load_auth_token_from_file(empty_path.to_str().unwrap()).is_err());
+
+        let non_ascii_path = dir.path().join("non_ascii.token");
+        fs::write(&non_ascii_path, "secret-token-\u{00e9}-0123456\n").unwrap();
+        let err = load_auth_token_from_file(non_ascii_path.to_str().unwrap())
+            .unwrap_err();
+        assert!(!err.contains("secret-token"));
+
+        let missing_path = dir.path().join("missing.token");
+        assert!(
+            load_auth_token_from_file(missing_path.to_str().unwrap()).is_err()
+        );
+    }
+
+    #[test]
+    fn test_pre_extraction_missing_stable_commitment_returns_unavailable() {
+        let era_epoch_count = 20;
+        let dir = TempDir::new();
+        let dm = make_data_man(dir.path());
+        let pow = make_test_pow();
+        let pow_cfg = make_test_pow_config();
+        let conf = make_test_conf(era_epoch_count);
+        let vc = make_test_verification_config(&conf);
+
+        let (era_hash, era_block) = mine_sample_block(
+            &pow,
+            &vc,
+            dm.true_genesis.hash(),
+            era_epoch_count,
+            era_epoch_count * 1000,
+        );
+        // Set era genesis and stable hash WITHOUT inserting an execution
+        // commitment for `era_hash`, and WITHOUT even populating pre-era
+        // epoch sets; pre-extraction check should fail fast with Transient.
+        dm.insert_block_header(
+            era_hash,
+            Arc::new(era_block.block_header.clone()),
+            true,
+        );
+        dm.set_cur_consensus_era_genesis_hash(&era_hash, &era_hash);
+
+        match extract_and_serialize_latest_bundle(
+            &dm,
+            None,
+            era_epoch_count,
+            &pow_cfg,
+            MAX_CHECKPOINT_BUNDLE_BYTES,
+        ) {
+            Err(BundleBuildError::Transient(msg)) => {
+                assert!(
+                    msg.contains("execution commitment"),
+                    "unexpected error: {}",
+                    msg
+                );
+            }
+            Ok(_) => panic!("expected Transient error"),
+            Err(BundleBuildError::Oversized(msg)) => {
+                panic!("expected Transient error, got Oversized: {}", msg)
+            }
+        }
     }
 }

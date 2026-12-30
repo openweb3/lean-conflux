@@ -2196,7 +2196,13 @@ impl SynchronizationGraph {
                 // Some headers should not enter consensus, so we just
                 // reconstruct the consensus graph with the
                 // current sync graph.
-                self.consensus.reset();
+                if let Err(err) = self.consensus.reset() {
+                    error!(
+                        "Failed to reset consensus graph during sync recovery: {}; aborting recovery before header replay",
+                        err
+                    );
+                    return false;
+                }
 
                 let all_block_indices: HashSet<_> = inner
                     .hash_to_arena_indices

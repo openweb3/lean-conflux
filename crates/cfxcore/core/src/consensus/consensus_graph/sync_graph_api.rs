@@ -20,7 +20,7 @@ lazy_static! {
 impl ConsensusGraph {
     /// Reset the information in consensus graph with only checkpoint
     /// information kept.
-    pub fn reset(&self) {
+    pub fn reset(&self) -> Result<(), String> {
         let old_consensus_inner = &mut *self.inner.write();
 
         let cur_era_genesis_hash =
@@ -42,13 +42,14 @@ impl ConsensusGraph {
                     "Failed to reset ConsensusGraph to era genesis {:?}: {}; retaining previous consensus graph state",
                     cur_era_genesis_hash, err
                 );
-                return;
+                return Err(err);
             }
         };
         *old_consensus_inner = new_consensus_inner;
         debug!("Build new consensus graph for sync-recovery with identified genesis {} stable block {}", cur_era_genesis_hash, cur_era_stable_hash);
 
         self.confirmation_meter.clear();
+        Ok(())
     }
 
     /// Return the blocks without bodies in the subtree of stable genesis and
@@ -244,9 +245,24 @@ impl ConsensusGraph {
     /// Retry activating any blocks whose preactivation was previously deferred
     /// due to missing difficulty adjustment history.
     pub fn retry_deferred_preactivations(&self) {
-        let mut inner = self.inner.write();
-        self.new_block_handler
-            .retry_deferred_preactivations(&mut *inner, &self.confirmation_meter);
+        let activated_any = {
+            let mut inner = self.inner.write();
+            self.new_block_handler.retry_deferred_preactivations(
+                &mut *inner,
+                &self.confirmation_meter,
+            )
+        };
+        if activated_any {
+            let ready_for_mining =
+                self.ready_for_mining.load(Ordering::SeqCst);
+            self.update_best_info(ready_for_mining);
+            if ready_for_mining {
+                self.txpool
+                    .notify_new_best_info(self.best_info.read().clone())
+                    // FIXME: propogate error.
+                    .expect(&concat!(file!(), ":", line!(), ":", column!()));
+            }
+        }
     }
 
     #[cfg(test)]

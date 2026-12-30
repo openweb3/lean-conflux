@@ -714,11 +714,20 @@ pub fn initialize_not_light_node_modules(
 
     let checkpoint_sync_server_handle =
         if let Some(addr) = conf.raw_conf.checkpoint_sync_listen_addr.as_ref() {
+            let auth_token = match conf
+                .raw_conf
+                .checkpoint_sync_auth_token_file
+                .as_deref()
+            {
+                Some(path) => Some(
+                    crate::checkpoint_sync::load_auth_token_from_file(path)?,
+                ),
+                None => None,
+            };
             Some(tokio_runtime.block_on(
                 crate::checkpoint_sync::start_checkpoint_sync_server(
                     addr,
-                    conf.raw_conf.checkpoint_sync_allow_public_listen,
-                    conf.raw_conf.checkpoint_sync_auth_token.clone(),
+                    auth_token,
                     data_man.clone(),
                     Some(pos_verifier.clone()),
                     conf.raw_conf.era_epoch_count,

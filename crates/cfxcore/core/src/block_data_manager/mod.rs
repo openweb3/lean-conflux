@@ -1820,39 +1820,29 @@ impl BlockDataManager {
     pub fn recover_incomplete_checkpoint_bootstrap(
         &self,
     ) -> Result<bool, String> {
-        let Some(raw) = self
+        let true_genesis_hash = self.true_genesis.hash();
+        let Some((filtered_boundary, era_opt)) = self
             .db_manager
-            .try_checkpoint_sync_in_progress_from_db()?
+            .recover_incomplete_checkpoint_bootstrap_exclusive(
+                true_genesis_hash,
+                |raw| {
+                    let journal: CheckpointBootstrapJournal =
+                        serde_json::from_slice(raw).map_err(|e| {
+                            format!(
+                                "failed to decode checkpoint bootstrap journal: {}",
+                                e
+                            )
+                        })?;
+                    Ok((
+                        journal.era_pivot_hash,
+                        journal.boundary_hashes,
+                        journal.epochs,
+                    ))
+                },
+            )?
         else {
             return Ok(false);
         };
-        if self.db_manager.try_checkpoint_hashes_from_db()?.is_some() {
-            self.db_manager
-                .try_remove_checkpoint_sync_in_progress_from_db()?;
-            return Ok(false);
-        }
-        let journal: CheckpointBootstrapJournal = serde_json::from_slice(&raw)
-            .map_err(|e| {
-                format!("failed to decode checkpoint bootstrap journal: {}", e)
-            })?;
-        let true_genesis_hash = self.true_genesis.hash();
-        let filtered_boundary: Vec<H256> = journal
-            .boundary_hashes
-            .into_iter()
-            .filter(|h| *h != true_genesis_hash)
-            .collect();
-        let era_opt = (journal.era_pivot_hash != true_genesis_hash)
-            .then_some(journal.era_pivot_hash);
-
-        // Fallibly delete only keys owned by the bootstrap (headers, local
-        // block info, era execution context, and executed epoch sets — never
-        // skipped epoch sets). Leave the journal marker intact if rollback
-        // fails so recovery retries cleanly on the next startup.
-        self.db_manager.try_rollback_checkpoint_bootstrap_keys(
-            &filtered_boundary,
-            era_opt,
-            &journal.epochs,
-        )?;
 
         {
             let mut headers = self.block_headers.write();
@@ -1867,9 +1857,6 @@ impl BlockDataManager {
                 self.epoch_execution_contexts.write().remove(&era_hash);
             }
         }
-
-        self.db_manager
-            .try_remove_checkpoint_sync_in_progress_from_db()?;
         Ok(true)
     }
 
@@ -1933,59 +1920,81 @@ impl BlockDataManager {
             era_epoch,
         );
 
-        if self.has_any_non_genesis_bootstrap_state()? {
-            return Err(
-                "cannot commit checkpoint bootstrap: database already contains non-genesis state"
-                    .into(),
+        let has_atomic = self.db_manager.has_atomic_batch();
+        if has_atomic {
+            // Re-include true genesis records and local instance ID inside the
+            // same WAL-enabled durable RocksDB batch so a crash after commit
+            // cannot lose initial WAL-disabled genesis writes.
+            let instance_id = self.get_instance_id();
+            self.db_manager
+                .batch_insert_block_header(&mut batch, &self.true_genesis.block_header);
+            self.db_manager
+                .batch_insert_block_body(&mut batch, &self.true_genesis);
+            for (index, tx) in self.true_genesis.transactions.iter().enumerate() {
+                self.db_manager.batch_insert_transaction_index(
+                    &mut batch,
+                    &tx.hash,
+                    &TransactionIndex {
+                        block_hash: true_genesis_hash,
+                        real_index: index,
+                        is_phantom: false,
+                        rpc_index: Some(index),
+                    },
+                );
+            }
+            self.db_manager.batch_insert_execution_context(
+                &mut batch,
+                &true_genesis_hash,
+                &EpochExecutionContext {
+                    start_block_number: 0,
+                },
             );
+            self.db_manager.batch_insert_local_block_info(
+                &mut batch,
+                &true_genesis_hash,
+                &LocalBlockInfo::new(BlockStatus::Valid, 0, instance_id),
+            );
+            self.db_manager.batch_insert_epoch_execution_commitment(
+                &mut batch,
+                &true_genesis_hash,
+                &EpochExecutionCommitment {
+                    state_root_with_aux_info: self.true_genesis_state_root(),
+                    receipts_root: *self
+                        .true_genesis
+                        .block_header
+                        .deferred_receipts_root(),
+                    logs_bloom_hash: *self
+                        .true_genesis
+                        .block_header
+                        .deferred_logs_bloom_hash(),
+                },
+            );
+            self.db_manager
+                .batch_insert_instance_id(&mut batch, instance_id);
         }
 
         let epochs: Vec<u64> = executed_epoch_sets.keys().copied().collect();
-        self.db_manager.try_ensure_no_existing_checkpoint_bootstrap_keys(
+        let journal_bytes = if !has_atomic {
+            let journal = CheckpointBootstrapJournal {
+                era_pivot_hash,
+                boundary_hashes: boundary_hashes.clone(),
+                epochs: epochs.clone(),
+            };
+            Some(serde_json::to_vec(&journal).map_err(|e| {
+                format!("failed to encode checkpoint bootstrap journal: {}", e)
+            })?)
+        } else {
+            None
+        };
+
+        self.db_manager.commit_checkpoint_bootstrap_exclusive(
+            &self.true_genesis,
             &boundary_hashes,
             era_pivot_hash,
             &epochs,
+            batch,
+            journal_bytes,
         )?;
-
-        let has_atomic = self.db_manager.has_atomic_batch();
-        if !has_atomic {
-            let journal = CheckpointBootstrapJournal {
-                era_pivot_hash,
-                boundary_hashes,
-                epochs,
-            };
-            let encoded = serde_json::to_vec(&journal).map_err(|e| {
-                format!("failed to encode checkpoint bootstrap journal: {}", e)
-            })?;
-            self.db_manager
-                .insert_checkpoint_sync_in_progress_to_db(encoded)?;
-        }
-
-        if let Err(err) = self.db_manager.try_flush_epoch_batch_durable(batch) {
-            if !has_atomic {
-                if let Err(cleanup_err) =
-                    self.recover_incomplete_checkpoint_bootstrap()
-                {
-                    return Err(format!(
-                        "{}; rollback of incomplete checkpoint bootstrap also failed: {}",
-                        err, cleanup_err
-                    ));
-                }
-            }
-            return Err(err);
-        }
-
-        if !has_atomic {
-            if let Err(e) = self
-                .db_manager
-                .try_remove_checkpoint_sync_in_progress_from_db()
-            {
-                warn!(
-                    "Checkpoint bootstrap committed but failed to clear in-progress marker: {}",
-                    e
-                );
-            }
-        }
 
         // Only populate in-memory caches after the durable DB commit succeeds.
         for (hash, header, local_info) in boundary_headers {
@@ -2259,7 +2268,7 @@ impl BlockDataManager {
         let mut tx_hashes = Vec::new();
 
         for ep in start_epoch..end_epoch {
-            let Some(hashes) = self.all_epoch_set_hashes_from_db(ep) else {
+            let Some(hashes) = self.epoch_set_hashes_for_gc(ep) else {
                 continue;
             };
             for hash in hashes {
@@ -3250,21 +3259,23 @@ mod tests {
                 Arc::new(PowComputer::new(true)),
             );
 
-            let mut batch = db_manager::EpochDbBatch::new();
-            dm.db_manager.batch_insert_block_header(&mut batch, &hdr);
-            dm.db_manager.batch_insert_execution_context(
-                &mut batch,
-                &cp_hash,
-                &EpochExecutionContext {
+            let mut executed_epoch_sets = BTreeMap::new();
+            executed_epoch_sets.insert(10, vec![cp_hash]);
+            dm.commit_checkpoint_bootstrap(
+                &[],
+                cp_hash,
+                hdr.clone(),
+                LocalBlockInfo::new(BlockStatus::Valid, 1, dm.get_instance_id()),
+                EpochExecutionContext {
                     start_block_number: 10,
                 },
-            );
-            dm.db_manager
-                .batch_insert_checkpoint_hashes(&mut batch, &cp_hash, &cp_hash);
-            dm.db_manager.try_flush_epoch_batch_durable(batch).unwrap();
+                &executed_epoch_sets,
+            )
+            .unwrap();
         }
 
-        // Reopen with WAL enabled and verify both column families persisted.
+        // Reopen with WAL enabled and verify both checkpoint records and true
+        // genesis records were durably persisted.
         let ledger_db = db::open_database(
             db_dir.to_str().unwrap(),
             &db::db_config(
@@ -3307,6 +3318,7 @@ mod tests {
                 initial_seed: Default::default(),
             }),
         ));
+        let genesis_hash = genesis.hash();
         let config = DataManagerConfiguration::new(
             false,
             false,
@@ -3329,6 +3341,13 @@ mod tests {
         let hashes = dm.db_manager.checkpoint_hashes_from_db().unwrap();
         assert_eq!(hashes.0, cp_hash);
         assert_eq!(hashes.1, cp_hash);
+        assert!(dm.block_by_hash(&genesis_hash, false).is_some());
+        assert!(dm.db_manager.block_header_from_db(&genesis_hash).is_some());
+        assert!(dm.get_epoch_execution_context(&genesis_hash).is_some());
+        assert!(dm
+            .get_epoch_execution_commitment_with_db(&genesis_hash)
+            .is_some());
+        assert!(dm.db_manager.local_block_info_from_db(&genesis_hash).is_some());
     }
 
     #[test]
@@ -3405,20 +3424,17 @@ mod tests {
         let store = dm.db_manager.static_files().expect("static files enabled");
         assert_eq!(store.next_era_to_freeze(), 0);
 
-        // Simulate checkpoint bootstrap importing [105, 120].
+        // Simulate checkpoint bootstrap importing [105, 120] (no skipped
+        // epoch sets are persisted by checkpoint bootstrap).
         *dm.checkpoint_bootstrap_range.write() = Some((105, 120));
         let hdr_106 = BlockHeaderBuilder::new().with_height(106).build();
         let hash_106 = hdr_106.hash();
         dm.insert_block_header(hash_106, Arc::new(hdr_106), true);
         dm.insert_executed_epoch_set_hashes_to_db(106, &vec![hash_106]);
-        dm.db_manager
-            .insert_skipped_epoch_set_hashes_to_db(106, &vec![]);
         let hdr_100 = BlockHeaderBuilder::new().with_height(100).build();
         let hash_100 = hdr_100.hash();
         dm.insert_block_header(hash_100, Arc::new(hdr_100), true);
         dm.insert_executed_epoch_set_hashes_to_db(100, &vec![hash_100]);
-        dm.db_manager
-            .insert_skipped_epoch_set_hashes_to_db(100, &vec![]);
 
         // target_era = 130/10 - 2 = 11 => should freeze eras 10 and 11 only.
         dm.new_checkpoint(130, 140);

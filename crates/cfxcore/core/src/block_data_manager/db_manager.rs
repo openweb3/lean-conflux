@@ -228,6 +228,10 @@ pub struct DBManager {
     system_db: Option<Arc<SystemDB>>,
     static_files: Option<Arc<StaticFileStore>>,
     pow: Arc<PowComputer>,
+    /// Shared lock held by normal DB writes/deletes; exclusive lock held by
+    /// checkpoint bootstrap commit and recovery so preflight freshness scans
+    /// cannot race with concurrent writes or a second bootstrap.
+    bootstrap_write_lock: parking_lot::RwLock<()>,
 }
 
 impl DBManager {
@@ -248,6 +252,7 @@ impl DBManager {
             system_db: Some(db),
             static_files: None,
             pow,
+            bootstrap_write_lock: parking_lot::RwLock::new(()),
         }
     }
 
@@ -306,6 +311,7 @@ impl DBManager {
             system_db: None,
             static_files: None,
             pow,
+            bootstrap_write_lock: parking_lot::RwLock::new(()),
         }
     }
 }
@@ -881,6 +887,12 @@ impl DBManager {
     pub fn try_checkpoint_sync_in_progress_from_db(
         &self,
     ) -> Result<Option<Box<[u8]>>, String> {
+        self.try_checkpoint_sync_in_progress_locked()
+    }
+
+    fn try_checkpoint_sync_in_progress_locked(
+        &self,
+    ) -> Result<Option<Box<[u8]>>, String> {
         self.table_db
             .get(&DBTable::Misc)
             .unwrap()
@@ -894,6 +906,12 @@ impl DBManager {
     }
 
     pub fn try_checkpoint_hashes_from_db(
+        &self,
+    ) -> Result<Option<(H256, H256)>, String> {
+        self.try_checkpoint_hashes_locked()
+    }
+
+    fn try_checkpoint_hashes_locked(
         &self,
     ) -> Result<Option<(H256, H256)>, String> {
         let Some(encoded) = self
@@ -913,6 +931,13 @@ impl DBManager {
     pub fn insert_checkpoint_sync_in_progress_to_db(
         &self, data: Vec<u8>,
     ) -> Result<(), String> {
+        let _guard = self.bootstrap_write_lock.read();
+        self.insert_checkpoint_sync_in_progress_locked(data)
+    }
+
+    fn insert_checkpoint_sync_in_progress_locked(
+        &self, data: Vec<u8>,
+    ) -> Result<(), String> {
         self.table_db
             .get(&DBTable::Misc)
             .unwrap()
@@ -927,6 +952,13 @@ impl DBManager {
     }
 
     pub fn try_remove_checkpoint_sync_in_progress_from_db(
+        &self,
+    ) -> Result<(), String> {
+        let _guard = self.bootstrap_write_lock.read();
+        self.try_remove_checkpoint_sync_in_progress_locked()
+    }
+
+    fn try_remove_checkpoint_sync_in_progress_locked(
         &self,
     ) -> Result<(), String> {
         self.table_db
@@ -946,6 +978,13 @@ impl DBManager {
     /// written for `true_genesis` and the local `instance` identifier by
     /// `BlockDataManager::new`.
     pub fn has_any_non_genesis_bootstrap_state(
+        &self, true_genesis: &Block,
+    ) -> Result<bool, String> {
+        let _guard = self.bootstrap_write_lock.read();
+        self.has_any_non_genesis_bootstrap_state_locked(true_genesis)
+    }
+
+    fn has_any_non_genesis_bootstrap_state_locked(
         &self, true_genesis: &Block,
     ) -> Result<bool, String> {
         let genesis_hash = true_genesis.hash();
@@ -987,158 +1026,134 @@ impl DBManager {
         Ok(false)
     }
 
-    /// Ensure none of the keys a checkpoint bootstrap will write already exist
-    /// in the destination database, so pre-existing synced headers/records are
-    /// never journaled, overwritten, or deleted on rollback.
-    pub fn try_ensure_no_existing_checkpoint_bootstrap_keys(
-        &self, boundary_hashes: &[H256], era_pivot_hash: H256, epochs: &[u64],
+    /// Exclusively verify the destination database has no non-genesis state
+    /// (and no genesis overlap), optionally persist the SQLite rollback
+    /// journal, and flush the checkpoint bootstrap batch durably.
+    pub fn commit_checkpoint_bootstrap_exclusive(
+        &self, true_genesis: &Block, boundary_hashes: &[H256],
+        era_pivot_hash: H256, epochs: &[u64], batch: EpochDbBatch,
+        journal_bytes: Option<Vec<u8>>,
     ) -> Result<(), String> {
-        let misc_db = self.table_db.get(&DBTable::Misc).unwrap();
-        if misc_db
-            .get(b"checkpoint")
-            .map_err(|e| format!("failed to check checkpoint key: {}", e))?
-            .is_some()
-        {
+        let _guard = self.bootstrap_write_lock.write();
+        if self.has_any_non_genesis_bootstrap_state_locked(true_genesis)? {
             return Err(
-                "refusing checkpoint bootstrap: destination DB already contains pre-existing checkpoint marker"
+                "cannot commit checkpoint bootstrap: database already contains non-genesis state"
                     .into(),
             );
         }
-        if misc_db
-            .get(CHECKPOINT_SYNC_IN_PROGRESS_KEY)
-            .map_err(|e| {
-                format!(
-                    "failed to check checkpoint sync in-progress marker: {}",
-                    e
-                )
-            })?
-            .is_some()
-        {
+        // The full table scan above already proved no non-genesis keys exist
+        // in any table; only O(1) genesis-overlap checks are needed here.
+        let true_genesis_hash = true_genesis.hash();
+        if era_pivot_hash == true_genesis_hash {
             return Err(
-                "refusing checkpoint bootstrap: destination DB already contains pre-existing checkpoint_sync_in_progress journal"
+                "refusing checkpoint bootstrap: era_pivot_hash equals true genesis hash"
                     .into(),
             );
         }
-        if misc_db
-            .get(CHECKPOINT_BOOTSTRAP_RANGE_KEY)
-            .map_err(|e| {
-                format!(
-                    "failed to check checkpoint bootstrap range marker: {}",
-                    e
-                )
-            })?
-            .is_some()
-        {
+        if boundary_hashes.contains(&true_genesis_hash) {
             return Err(
-                "refusing checkpoint bootstrap: destination DB already contains pre-existing checkpoint_bootstrap_range marker"
+                "refusing checkpoint bootstrap: boundary_hashes contains true genesis hash"
+                    .into(),
+            );
+        }
+        if epochs.contains(&0) {
+            return Err(
+                "refusing checkpoint bootstrap: executed_epoch_sets contains epoch 0"
                     .into(),
             );
         }
 
-        let blocks_db = self.table_db.get(&DBTable::Blocks).unwrap();
-        for hash in boundary_hashes {
-            if blocks_db
-                .get(hash.as_bytes())
-                .map_err(|e| {
-                    format!(
-                        "failed to check existing block header {:?}: {}",
-                        hash, e
-                    )
-                })?
-                .is_some()
-            {
-                return Err(format!(
-                    "refusing checkpoint bootstrap: destination DB already contains pre-existing block header {:?}",
-                    hash
-                ));
-            }
-            if blocks_db
-                .get(&local_block_info_key(hash))
-                .map_err(|e| {
-                    format!(
-                        "failed to check existing local_block_info {:?}: {}",
-                        hash, e
-                    )
-                })?
-                .is_some()
-            {
-                return Err(format!(
-                    "refusing checkpoint bootstrap: destination DB already contains pre-existing local_block_info {:?}",
-                    hash
-                ));
-            }
-        }
-        if blocks_db
-            .get(era_pivot_hash.as_bytes())
-            .map_err(|e| {
-                format!(
-                    "failed to check existing era genesis header {:?}: {}",
-                    era_pivot_hash, e
-                )
-            })?
-            .is_some()
-        {
-            return Err(format!(
-                "refusing checkpoint bootstrap: destination DB already contains pre-existing era genesis header {:?}",
-                era_pivot_hash
-            ));
-        }
-        if blocks_db
-            .get(&local_block_info_key(&era_pivot_hash))
-            .map_err(|e| {
-                format!(
-                    "failed to check existing era genesis local_block_info {:?}: {}",
-                    era_pivot_hash, e
-                )
-            })?
-            .is_some()
-        {
-            return Err(format!(
-                "refusing checkpoint bootstrap: destination DB already contains pre-existing era genesis local_block_info {:?}",
-                era_pivot_hash
-            ));
-        }
-        if blocks_db
-            .get(&epoch_execution_context_key(&era_pivot_hash))
-            .map_err(|e| {
-                format!(
-                    "failed to check existing era genesis execution context {:?}: {}",
-                    era_pivot_hash, e
-                )
-            })?
-            .is_some()
-        {
-            return Err(format!(
-                "refusing checkpoint bootstrap: destination DB already contains pre-existing era genesis execution context {:?}",
-                era_pivot_hash
-            ));
+        let has_atomic = self.has_atomic_batch();
+        if !has_atomic {
+            let encoded = journal_bytes.ok_or_else(|| {
+                "missing checkpoint bootstrap journal for non-atomic DB".to_string()
+            })?;
+            self.insert_checkpoint_sync_in_progress_locked(encoded)?;
         }
 
-        let epoch_db = self.table_db.get(&DBTable::EpochNumbers).unwrap();
-        for epoch in epochs {
-            if epoch_db
-                .get(&executed_epoch_set_key(*epoch)[0..9])
-                .map_err(|e| {
-                    format!(
-                        "failed to check existing executed epoch set {}: {}",
-                        epoch, e
+        if let Err(err) = self.try_flush_epoch_batch_locked(batch, true) {
+            if !has_atomic {
+                if let Err(cleanup_err) = self
+                    .try_rollback_checkpoint_bootstrap_keys_locked(
+                        boundary_hashes,
+                        Some(era_pivot_hash),
+                        epochs,
                     )
-                })?
-                .is_some()
+                    .and_then(|_| {
+                        self.try_remove_checkpoint_sync_in_progress_locked()
+                    })
+                {
+                    return Err(format!(
+                        "{}; rollback of incomplete checkpoint bootstrap also failed: {}",
+                        err, cleanup_err
+                    ));
+                }
+            }
+            return Err(err);
+        }
+
+        if !has_atomic {
+            if let Err(e) = self.try_remove_checkpoint_sync_in_progress_locked()
             {
-                return Err(format!(
-                    "refusing checkpoint bootstrap: destination DB already contains pre-existing executed epoch set {}",
-                    epoch
-                ));
+                warn!(
+                    "Checkpoint bootstrap committed but failed to clear in-progress marker: {}",
+                    e
+                );
             }
         }
         Ok(())
+    }
+
+    /// Exclusively inspect and roll back an incomplete checkpoint bootstrap
+    /// journal, returning `(filtered_boundary_hashes, era_pivot_opt)` if keys
+    /// were deleted so the caller can evict matching in-memory caches.
+    pub fn recover_incomplete_checkpoint_bootstrap_exclusive<F>(
+        &self, true_genesis_hash: H256, decode_journal: F,
+    ) -> Result<Option<(Vec<H256>, Option<H256>)>, String>
+    where
+        F: FnOnce(&[u8]) -> Result<(H256, Vec<H256>, Vec<u64>), String>,
+    {
+        let _guard = self.bootstrap_write_lock.write();
+        let Some(raw) = self.try_checkpoint_sync_in_progress_locked()? else {
+            return Ok(None);
+        };
+        if self.try_checkpoint_hashes_locked()?.is_some() {
+            self.try_remove_checkpoint_sync_in_progress_locked()?;
+            return Ok(None);
+        }
+        let (era_pivot_hash, boundary_hashes, epochs) = decode_journal(&raw)?;
+        let filtered_boundary: Vec<H256> = boundary_hashes
+            .into_iter()
+            .filter(|h| *h != true_genesis_hash)
+            .collect();
+        let era_opt = (era_pivot_hash != true_genesis_hash)
+            .then_some(era_pivot_hash);
+
+        self.try_rollback_checkpoint_bootstrap_keys_locked(
+            &filtered_boundary,
+            era_opt,
+            &epochs,
+        )?;
+        self.try_remove_checkpoint_sync_in_progress_locked()?;
+        Ok(Some((filtered_boundary, era_opt)))
     }
 
     /// Delete only keys owned by a checkpoint bootstrap (`header`,
     /// `local_block_info`, `epoch_execution_context`, and
     /// `executed_epoch_set_hashes` — never `skipped_epoch_set_hashes`).
     pub fn try_rollback_checkpoint_bootstrap_keys(
+        &self, boundary_hashes: &[H256], era_pivot_hash: Option<H256>,
+        epochs: &[u64],
+    ) -> Result<(), String> {
+        let _guard = self.bootstrap_write_lock.read();
+        self.try_rollback_checkpoint_bootstrap_keys_locked(
+            boundary_hashes,
+            era_pivot_hash,
+            epochs,
+        )
+    }
+
+    fn try_rollback_checkpoint_bootstrap_keys_locked(
         &self, boundary_hashes: &[H256], era_pivot_hash: Option<H256>,
         epochs: &[u64],
     ) -> Result<(), String> {
@@ -1178,6 +1193,22 @@ impl DBManager {
             header.hash().as_bytes().to_vec(),
             header,
         );
+    }
+
+    pub fn batch_insert_block_body(
+        &self, batch: &mut EpochDbBatch, block: &Block,
+    ) {
+        batch.push_raw(
+            DBTable::Blocks,
+            block_body_key(&block.hash()),
+            block.encode_body_with_tx_public(),
+        );
+    }
+
+    pub fn batch_insert_instance_id(
+        &self, batch: &mut EpochDbBatch, instance_id: u64,
+    ) {
+        batch.push_encodable(DBTable::Misc, b"instance".to_vec(), &instance_id);
     }
 
     pub fn batch_insert_local_block_info(
@@ -1227,7 +1258,8 @@ impl DBManager {
     pub fn try_flush_epoch_batch(
         &self, batch: EpochDbBatch,
     ) -> Result<(), String> {
-        self.try_flush_epoch_batch_impl(batch, false)
+        let _guard = self.bootstrap_write_lock.read();
+        self.try_flush_epoch_batch_locked(batch, false)
     }
 
     /// Flush an epoch DB batch using a WAL-enabled, fsynced atomic RocksDB
@@ -1235,10 +1267,11 @@ impl DBManager {
     pub fn try_flush_epoch_batch_durable(
         &self, batch: EpochDbBatch,
     ) -> Result<(), String> {
-        self.try_flush_epoch_batch_impl(batch, true)
+        let _guard = self.bootstrap_write_lock.read();
+        self.try_flush_epoch_batch_locked(batch, true)
     }
 
-    fn try_flush_epoch_batch_impl(
+    fn try_flush_epoch_batch_locked(
         &self, batch: EpochDbBatch, durable: bool,
     ) -> Result<(), String> {
         if batch.ops.is_empty() {
@@ -1295,6 +1328,7 @@ impl DBManager {
         if batch.ops.is_empty() {
             return;
         }
+        let _guard = self.bootstrap_write_lock.read();
         if let Some(ref db) = self.system_db {
             let col_ops = batch
                 .ops
@@ -1304,7 +1338,11 @@ impl DBManager {
             db.write_puts(col_ops).expect("db batch insertion failure");
         } else {
             for (table, key, value) in batch.ops {
-                self.insert_to_db(table, &key, value);
+                self.table_db
+                    .get(&table)
+                    .unwrap()
+                    .put(&key, &value)
+                    .expect("db insertion failure");
             }
         }
     }
@@ -1312,6 +1350,7 @@ impl DBManager {
     /// The functions below are private utils used by the DBManager to access
     /// database
     fn insert_to_db(&self, table: DBTable, db_key: &[u8], value: Vec<u8>) {
+        let _guard = self.bootstrap_write_lock.read();
         self.table_db
             .get(&table)
             .unwrap()
@@ -1320,6 +1359,7 @@ impl DBManager {
     }
 
     fn remove_from_db(&self, table: DBTable, db_key: &[u8]) {
+        let _guard = self.bootstrap_write_lock.read();
         self.table_db
             .get(&table)
             .unwrap()

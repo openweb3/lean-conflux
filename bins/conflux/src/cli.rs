@@ -263,22 +263,15 @@ pub struct Cli {
     )]
     pub checkpoint_sync_listen_addr: Option<String>,
 
-    /// Allow `--checkpoint-sync-listen-addr` to bind to a non-loopback address.
+    /// Path to a file containing the bearer token for authenticating
+    /// checkpoint sync HTTP requests. Passing secrets via file avoids
+    /// exposing tokens on the process command line (`/proc/<pid>/cmdline`).
     #[arg(
-        id = "checkpoint-sync-allow-public-listen",
-        long = "checkpoint-sync-allow-public-listen",
-        value_name = "BOOL"
+        id = "checkpoint-sync-auth-token-file",
+        long = "checkpoint-sync-auth-token-file",
+        value_name = "PATH"
     )]
-    pub checkpoint_sync_allow_public_listen: Option<String>,
-
-    /// Bearer token for authenticating checkpoint sync HTTP requests.
-    /// Required when binding to a non-loopback address.
-    #[arg(
-        id = "checkpoint-sync-auth-token",
-        long = "checkpoint-sync-auth-token",
-        value_name = "TOKEN"
-    )]
-    pub checkpoint_sync_auth_token: Option<String>,
+    pub checkpoint_sync_auth_token_file: Option<String>,
 
     #[arg(long)]
     pub light: bool,
@@ -1527,9 +1520,8 @@ mod tests {
                 hash,
                 "--checkpoint-sync-listen-addr",
                 "127.0.0.1:12540",
-                "--checkpoint-sync-allow-public-listen=true",
-                "--checkpoint-sync-auth-token",
-                "super-secret-token-1234",
+                "--checkpoint-sync-auth-token-file",
+                "/run/secrets/checkpoint-sync.token",
             ])
             .expect("checkpoint sync flags should parse");
         let raw = RawConfiguration::parse(&matches).expect("config parses");
@@ -1542,10 +1534,9 @@ mod tests {
             raw.checkpoint_sync_listen_addr,
             Some("127.0.0.1:12540".to_string())
         );
-        assert!(raw.checkpoint_sync_allow_public_listen);
         assert_eq!(
-            raw.checkpoint_sync_auth_token,
-            Some("super-secret-token-1234".to_string())
+            raw.checkpoint_sync_auth_token_file,
+            Some("/run/secrets/checkpoint-sync.token".to_string())
         );
     }
 

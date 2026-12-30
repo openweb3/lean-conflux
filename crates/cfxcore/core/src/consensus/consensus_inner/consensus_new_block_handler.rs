@@ -306,8 +306,11 @@ impl ConsensusNewBlockHandler {
             assert!(new_era_block_arena_index_set.contains(x))
         }
         inner
-            .deferred_preactivation_blocks
-            .retain(|x| new_era_block_arena_index_set.contains(x));
+            .deferred_preactivation_by_parent
+            .retain(|_, children| {
+                children.retain(|x| new_era_block_arena_index_set.contains(x));
+                !children.is_empty()
+            });
 
         inner.data_man.set_cur_consensus_era_genesis_hash(
             &cur_era_hash,
@@ -973,8 +976,9 @@ impl ConsensusNewBlockHandler {
         }
     }
 
-    fn preactivate_block(
+    fn preactivate_block_with_failed_parents(
         &self, inner: &mut ConsensusGraphInner, me: usize,
+        failed_difficulty_parents: &mut HashSet<usize>,
     ) -> Option<BlockStatus> {
         debug!(
             "Start to preactivate block {} index = {}",
@@ -1017,7 +1021,13 @@ impl ConsensusNewBlockHandler {
 
         // Ensure difficulty adjustment history exists BEFORE mutating
         // `initial_stable_future`, anticone state, or persisting block status.
+        // Only check difficulty history for non-pending blocks so side-branch
+        // blocks whose `last_pivot_in_past` fell behind `cur_era_stable_height`
+        // can still activate as `Pending`.
         let expected_difficulty = if !pending {
+            if failed_difficulty_parents.contains(&parent) {
+                return None;
+            }
             let Some(diff) =
                 inner.try_expected_difficulty(&inner.arena[parent].hash)
             else {
@@ -1025,6 +1035,7 @@ impl ConsensusNewBlockHandler {
                     "Deferring preactivation of block {:?} (index {}): missing difficulty adjustment history for parent {:?}; leaving block unactivated without marking PartialInvalid",
                     inner.arena[me].hash, me, inner.arena[parent].hash
                 );
+                failed_difficulty_parents.insert(parent);
                 return None;
             };
             Some(diff)
@@ -1843,10 +1854,17 @@ impl ConsensusNewBlockHandler {
             me
         };
 
-        if inner.arena[me].data.inactive_dependency_cnt == 0 {
+        let mut just_failed_parents = HashSet::new();
+        let activated_any = if inner.arena[me].data.inactive_dependency_cnt == 0
+        {
             let mut queue: VecDeque<usize> = VecDeque::new();
             queue.push_back(me);
-            self.process_activation_queue(inner, meter, &mut queue);
+            self.process_activation_queue(
+                inner,
+                meter,
+                &mut queue,
+                &mut just_failed_parents,
+            )
         } else {
             debug!(
                 "Block {} (hash = {}) is non-active with active counter {}",
@@ -1854,67 +1872,115 @@ impl ConsensusNewBlockHandler {
                 inner.arena[me].hash,
                 inner.arena[me].data.inactive_dependency_cnt
             );
-        }
-        if !inner.deferred_preactivation_blocks.is_empty() {
-            self.retry_deferred_preactivations(inner, meter);
+            false
+        };
+        if activated_any && !inner.deferred_preactivation_by_parent.is_empty() {
+            const DEFERRED_RETRY_ACTIVATION_STRIDE: u64 = 16;
+            inner.deferred_retry_activations_since_probe =
+                inner.deferred_retry_activations_since_probe.saturating_add(1);
+            if inner.cur_era_stable_height
+                > inner.deferred_retry_last_stable_height
+                || inner.deferred_retry_activations_since_probe
+                    >= DEFERRED_RETRY_ACTIVATION_STRIDE
+            {
+                self.retry_deferred_preactivations_skipping(
+                    inner,
+                    meter,
+                    &just_failed_parents,
+                );
+            }
         }
     }
 
     pub(crate) fn retry_deferred_preactivations(
         &self, inner: &mut ConsensusGraphInner, meter: &ConfirmationMeter,
-    ) {
-        let count = inner.deferred_preactivation_blocks.len();
+    ) -> bool {
+        self.retry_deferred_preactivations_skipping(
+            inner,
+            meter,
+            &HashSet::new(),
+        )
+    }
+
+    fn retry_deferred_preactivations_skipping(
+        &self, inner: &mut ConsensusGraphInner, meter: &ConfirmationMeter,
+        skip_parents: &HashSet<usize>,
+    ) -> bool {
+        inner.deferred_retry_last_stable_height = inner.cur_era_stable_height;
+        inner.deferred_retry_activations_since_probe = 0;
+
+        let deferred =
+            std::mem::take(&mut inner.deferred_preactivation_by_parent);
+        let mut failed_difficulty_parents = skip_parents.clone();
         let mut ready_queue = VecDeque::new();
-        for _ in 0..count {
-            let Some(idx) = inner.deferred_preactivation_blocks.pop_front()
-            else {
-                break;
-            };
-            if inner.arena[idx].data.activated
-                || inner.arena[idx].data.partial_invalid
-                || inner.arena[idx].data.inactive_dependency_cnt != 0
-            {
+        for (parent, children) in deferred {
+            if skip_parents.contains(&parent) {
+                let entry = inner
+                    .deferred_preactivation_by_parent
+                    .entry(parent)
+                    .or_default();
+                for idx in children {
+                    if !inner.arena[idx].data.activated
+                        && !inner.arena[idx].data.partial_invalid
+                        && inner.arena[idx].data.inactive_dependency_cnt == 0
+                        && !entry.contains(&idx)
+                    {
+                        entry.push(idx);
+                    }
+                }
+                if entry.is_empty() {
+                    inner.deferred_preactivation_by_parent.remove(&parent);
+                }
                 continue;
             }
-            if inner.arena[idx].era_block != NULL {
-                let parent = inner.arena[idx].parent;
-                if parent != NULL
-                    && inner
-                        .try_expected_difficulty(&inner.arena[parent].hash)
-                        .is_none()
+            for idx in children {
+                if inner.arena[idx].data.activated
+                    || inner.arena[idx].data.partial_invalid
+                    || inner.arena[idx].data.inactive_dependency_cnt != 0
                 {
-                    inner.deferred_preactivation_blocks.push_back(idx);
                     continue;
                 }
+                ready_queue.push_back(idx);
             }
-            ready_queue.push_back(idx);
         }
         if !ready_queue.is_empty() {
-            self.process_activation_queue(inner, meter, &mut ready_queue);
+            self.process_activation_queue(
+                inner,
+                meter,
+                &mut ready_queue,
+                &mut failed_difficulty_parents,
+            )
+        } else {
+            false
         }
     }
 
     fn process_activation_queue(
         &self, inner: &mut ConsensusGraphInner, meter: &ConfirmationMeter,
         queue: &mut VecDeque<usize>,
-    ) {
+        failed_difficulty_parents: &mut HashSet<usize>,
+    ) -> bool {
+        let mut activated_any = false;
         while let Some(me) = queue.pop_front() {
             // For out-of-era blocks, we just fetch the results from the
             // already filled field. We do not run
             // preactivate_block() on them.
             let Some(block_status) = (if inner.arena[me].era_block != NULL {
-                self.preactivate_block(inner, me)
+                self.preactivate_block_with_failed_parents(
+                    inner,
+                    me,
+                    failed_difficulty_parents,
+                )
             } else if inner.arena[me].data.partial_invalid {
                 Some(BlockStatus::PartialInvalid)
             } else {
                 Some(BlockStatus::Pending)
             }) else {
-                if !inner.deferred_preactivation_blocks.contains(&me) {
-                    inner.deferred_preactivation_blocks.push_back(me);
-                }
+                inner.enqueue_deferred_preactivation(me);
                 continue;
             };
 
+            activated_any = true;
             if block_status == BlockStatus::PartialInvalid {
                 inner.arena[me].data.partial_invalid = true;
                 let timer =
@@ -1969,6 +2035,7 @@ impl ConsensusNewBlockHandler {
                 self.activate_block(inner, x, meter, queue);
             }
         }
+        activated_any
     }
 
     fn persist_block_info(
