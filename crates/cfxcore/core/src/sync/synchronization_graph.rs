@@ -2215,11 +2215,21 @@ impl SynchronizationGraph {
                     return Err(err);
                 }
                 inner.needs_consensus_reset = false;
+                let genesis_hash =
+                    self.data_man.get_cur_consensus_era_genesis_hash();
+                if let Some(info) =
+                    self.data_man.local_block_info_by_hash(&genesis_hash)
+                {
+                    self.consensus
+                        .set_initial_sequence_number(info.get_seq_num());
+                }
 
                 let all_block_indices: HashSet<_> = inner
                     .hash_to_arena_indices
                     .iter()
-                    .map(|(_, i)| *i)
+                    .filter_map(|(hash, i)| {
+                        (*hash != genesis_hash).then_some(*i)
+                    })
                     .collect();
                 // Send blocks in topological order.
                 let sorted_blocks = inner.topological_sort(all_block_indices);

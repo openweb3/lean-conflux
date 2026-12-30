@@ -40,7 +40,7 @@ use network::{
     throttling::THROTTLING_SERVICE, Error as NetworkError, HandlerWorkType,
     NetworkContext, NetworkProtocolHandler, UpdateNodeOperation,
 };
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Condvar, Mutex, RwLock};
 use primitives::{Block, BlockHeader, EpochId, SignedTransaction};
 use rand::{prelude::SliceRandom, Rng};
 use rlp::Rlp;
@@ -453,6 +453,7 @@ impl SynchronizationProtocolHandler {
         initial_sync_phase: SyncPhaseType,
         sync_graph: SharedSynchronizationGraph,
         light_provider: Arc<LightProvider>, consensus: Arc<ConsensusGraph>,
+        exit: Option<Arc<(Mutex<bool>, Condvar)>>,
     ) -> Self {
         let sync_state = Arc::new(SynchronizationState::new(
             protocol_config.is_consortium,
@@ -509,6 +510,7 @@ impl SynchronizationProtocolHandler {
                 sync_graph.clone(),
                 state_sync.clone(),
                 consensus,
+                exit,
             ),
             phase_manager_lock: Mutex::new(0),
             phase_update_started_at: Mutex::new(None),

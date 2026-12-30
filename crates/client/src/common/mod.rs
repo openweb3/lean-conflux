@@ -149,6 +149,9 @@ pub fn initialize_common_modules(
     String,
 > {
     info!("Working directory: {:?}", std::env::current_dir());
+    crate::checkpoint_sync::validate_checkpoint_sync_node_config(
+        conf, node_type,
+    )?;
 
     // TODO(lpl): Keep it properly and allow not running pos.
     let (self_pos_private_key, self_vrf_private_key) = {
@@ -544,6 +547,7 @@ pub fn initialize_not_light_node_modules(
         SyncPhaseType::CatchUpRecoverBlockHeaderFromDB,
         light_provider,
         consensus.clone(),
+        Some(exit.clone()),
     ));
     sync.register().unwrap();
 

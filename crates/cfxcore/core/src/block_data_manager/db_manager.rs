@@ -31,7 +31,15 @@ use db::SystemDB;
 use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
 use primitives::{Block, BlockHeader, SignedTransaction, TransactionIndex};
 use rlp::Rlp;
-use std::{collections::HashMap, fs, path::Path, sync::Arc};
+use std::{
+    collections::HashMap,
+    fs,
+    path::Path,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+};
 use strum::IntoEnumIterator;
 use strum_macros::EnumIter;
 
@@ -232,9 +240,34 @@ pub struct DBManager {
     /// checkpoint bootstrap commit and recovery so preflight freshness scans
     /// cannot race with concurrent writes or a second bootstrap.
     bootstrap_write_lock: parking_lot::RwLock<()>,
+    /// Monotonic generation bumped at the start and end of every DB mutation so
+    /// cached freshness checks are invalidated without holding the exclusive
+    /// lock during full scans.
+    db_write_generation: AtomicU64,
+    /// Last `db_write_generation` proven to contain no non-genesis ledger keys.
+    verified_fresh_db_generation: AtomicU64,
+}
+
+struct DbMutationGuard<'a>(&'a DBManager);
+
+impl<'a> DbMutationGuard<'a> {
+    fn new(db: &'a DBManager) -> Self {
+        db.note_db_mutation();
+        Self(db)
+    }
+}
+
+impl Drop for DbMutationGuard<'_> {
+    fn drop(&mut self) { self.0.note_db_mutation(); }
 }
 
 impl DBManager {
+    fn note_db_mutation(&self) {
+        self.db_write_generation.fetch_add(1, Ordering::AcqRel);
+        self.verified_fresh_db_generation
+            .store(0, Ordering::Release);
+    }
+
     pub fn new_from_rocksdb(db: Arc<SystemDB>, pow: Arc<PowComputer>) -> Self {
         let mut table_db = HashMap::new();
 
@@ -253,11 +286,14 @@ impl DBManager {
             static_files: None,
             pow,
             bootstrap_write_lock: parking_lot::RwLock::new(()),
+            db_write_generation: AtomicU64::new(1),
+            verified_fresh_db_generation: AtomicU64::new(0),
         }
     }
 
     pub fn set_static_files(&mut self, store: Arc<StaticFileStore>) {
         self.static_files = Some(store);
+        self.note_db_mutation();
     }
 
     pub fn static_files(&self) -> Option<&Arc<StaticFileStore>> {
@@ -282,37 +318,57 @@ impl DBManager {
 }
 
 impl DBManager {
-    pub fn new_from_sqlite(db_path: &Path, pow: Arc<PowComputer>) -> Self {
-        if let Err(e) = fs::create_dir_all(db_path) {
-            panic!("Error creating database directory: {:?}", e);
-        }
+    pub fn try_new_from_sqlite(
+        db_path: &Path, pow: Arc<PowComputer>,
+    ) -> Result<Self, String> {
+        fs::create_dir_all(db_path).map_err(|e| {
+            format!(
+                "Error creating sqlite database directory {:?}: {}",
+                db_path, e
+            )
+        })?;
         let mut table_db = HashMap::new();
         for table in DBTable::iter() {
             let table_str = sqlite_db_table(table);
+            let table_path = db_path.join(table_str.as_str());
+            let statements = KvdbSqliteStatements::make_statements(
+                &[&"value"],
+                &[&"BLOB"],
+                table_str.as_str(),
+                false,
+            )
+            .map_err(|e| {
+                format!(
+                    "Failed to build sqlite statements for table {:?} at {:?}: {:?}",
+                    table_str, table_path, e
+                )
+            })?;
             let (_, sqlite_db) = KvdbSqlite::open_or_create(
-                &db_path.join(table_str.as_str()), /* Use separate database
-                                                    * for different table */
-                Arc::new(
-                    KvdbSqliteStatements::make_statements(
-                        &[&"value"],
-                        &[&"BLOB"],
-                        table_str.as_str(),
-                        false,
-                    )
-                    .unwrap(),
-                ),
+                &table_path, /* Use separate database for different table */
+                Arc::new(statements),
                 false, /* unsafe_mode */
             )
-            .expect("Open sqlite failure");
+            .map_err(|e| {
+                format!(
+                    "Failed to open sqlite database {:?}: {:?}",
+                    table_path, e
+                )
+            })?;
             table_db.insert(table, TableDb::Sqlite(sqlite_db));
         }
-        Self {
+        Ok(Self {
             table_db,
             system_db: None,
             static_files: None,
             pow,
             bootstrap_write_lock: parking_lot::RwLock::new(()),
-        }
+            db_write_generation: AtomicU64::new(1),
+            verified_fresh_db_generation: AtomicU64::new(0),
+        })
+    }
+
+    pub fn new_from_sqlite(db_path: &Path, pow: Arc<PowComputer>) -> Self {
+        Self::try_new_from_sqlite(db_path, pow).expect("Open sqlite failure")
     }
 }
 
@@ -937,6 +993,7 @@ impl DBManager {
     pub fn try_checkpoint_sync_in_progress_from_db(
         &self,
     ) -> Result<Option<Box<[u8]>>, String> {
+        let _guard = self.bootstrap_write_lock.read();
         self.try_checkpoint_sync_in_progress_locked()
     }
 
@@ -958,6 +1015,7 @@ impl DBManager {
     pub fn try_checkpoint_hashes_from_db(
         &self,
     ) -> Result<Option<(H256, H256)>, String> {
+        let _guard = self.bootstrap_write_lock.read();
         self.try_checkpoint_hashes_locked()
     }
 
@@ -988,6 +1046,7 @@ impl DBManager {
     fn insert_checkpoint_sync_in_progress_locked(
         &self, data: Vec<u8>,
     ) -> Result<(), String> {
+        let _mutation = DbMutationGuard::new(self);
         self.table_db
             .get(&DBTable::Misc)
             .unwrap()
@@ -1011,6 +1070,7 @@ impl DBManager {
     fn try_remove_checkpoint_sync_in_progress_locked(
         &self,
     ) -> Result<(), String> {
+        let _mutation = DbMutationGuard::new(self);
         self.table_db
             .get(&DBTable::Misc)
             .unwrap()
@@ -1037,6 +1097,16 @@ impl DBManager {
     fn has_any_non_genesis_bootstrap_state_locked(
         &self, true_genesis: &Block,
     ) -> Result<bool, String> {
+        if let Some(store) = &self.static_files {
+            if store.has_any_state()? {
+                return Ok(true);
+            }
+        }
+        let gen = self.db_write_generation.load(Ordering::Acquire);
+        if self.verified_fresh_db_generation.load(Ordering::Acquire) == gen {
+            return Ok(false);
+        }
+
         let genesis_hash = true_genesis.hash();
         let allowed_block_keys = [
             genesis_hash.as_bytes().to_vec(),
@@ -1053,10 +1123,22 @@ impl DBManager {
             .map(|tx| tx.hash().as_bytes().to_vec())
             .collect();
 
-        for table in DBTable::iter() {
+        // Check smaller metadata/index tables before Blocks/Transactions so
+        // non-fresh DBs fail fast.
+        for table in [
+            DBTable::Misc,
+            DBTable::EpochNumbers,
+            DBTable::BlamedHeaderVerifiedRoots,
+            DBTable::BlockTraces,
+            DBTable::HashByBlockNumber,
+            DBTable::RewardByPosEpoch,
+            DBTable::Blocks,
+            DBTable::Transactions,
+        ] {
             let db = self.table_db.get(&table).unwrap();
             let has_extra = match table {
-                DBTable::Misc => db.try_any_key(|k| k != b"instance")?,
+                DBTable::Misc => db
+                    .try_any_key(|k| k != b"instance" && k != GC_PROGRESS_KEY)?,
                 DBTable::Blocks => db.try_any_key(|k| {
                     !allowed_block_keys.iter().any(|allowed| allowed == k)
                 })?,
@@ -1073,10 +1155,9 @@ impl DBManager {
                 return Ok(true);
             }
         }
-        if let Some(store) = &self.static_files {
-            if store.has_any_state()? {
-                return Ok(true);
-            }
+        if self.db_write_generation.load(Ordering::Acquire) == gen {
+            self.verified_fresh_db_generation
+                .store(gen, Ordering::Release);
         }
         Ok(false)
     }
@@ -1089,6 +1170,15 @@ impl DBManager {
         era_pivot_hash: H256, epochs: &[u64], batch: EpochDbBatch,
         journal_bytes: Option<Vec<u8>>,
     ) -> Result<(), String> {
+        // Pre-check freshness under the shared lock so any full scan happens
+        // without blocking normal DB writers; the write-locked re-check below
+        // hits the generation cache in O(1) unless a concurrent write raced.
+        if self.has_any_non_genesis_bootstrap_state(true_genesis)? {
+            return Err(
+                "cannot commit checkpoint bootstrap: database already contains non-genesis state"
+                    .into(),
+            );
+        }
         let _guard = self.bootstrap_write_lock.write();
         if self.has_any_non_genesis_bootstrap_state_locked(true_genesis)? {
             return Err(
@@ -1212,6 +1302,7 @@ impl DBManager {
         &self, boundary_hashes: &[H256], era_pivot_hash: Option<H256>,
         epochs: &[u64],
     ) -> Result<(), String> {
+        let _mutation = DbMutationGuard::new(self);
         let mut block_keys = Vec::with_capacity(
             boundary_hashes.len() * 2 + if era_pivot_hash.is_some() { 3 } else { 0 },
         );
@@ -1332,6 +1423,7 @@ impl DBManager {
         if batch.ops.is_empty() {
             return Ok(());
         }
+        let _mutation = DbMutationGuard::new(self);
         if let Some(ref db) = self.system_db {
             let col_ops = batch
                 .ops
@@ -1384,6 +1476,7 @@ impl DBManager {
             return;
         }
         let _guard = self.bootstrap_write_lock.read();
+        let _mutation = DbMutationGuard::new(self);
         if let Some(ref db) = self.system_db {
             let col_ops = batch
                 .ops
@@ -1406,6 +1499,7 @@ impl DBManager {
     /// database
     fn insert_to_db(&self, table: DBTable, db_key: &[u8], value: Vec<u8>) {
         let _guard = self.bootstrap_write_lock.read();
+        let _mutation = DbMutationGuard::new(self);
         self.table_db
             .get(&table)
             .unwrap()
@@ -1415,6 +1509,7 @@ impl DBManager {
 
     fn remove_from_db(&self, table: DBTable, db_key: &[u8]) {
         let _guard = self.bootstrap_write_lock.read();
+        let _mutation = DbMutationGuard::new(self);
         self.table_db
             .get(&table)
             .unwrap()

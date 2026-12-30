@@ -86,12 +86,14 @@ fn prepare_state_db(
     println("Preparing state...");
     let saved_checkpoint_listen_addr =
         conf.raw_conf.checkpoint_sync_listen_addr.take();
+    let saved_checkpoint_sync_url = conf.raw_conf.checkpoint_sync_url.take();
     let init_res = initialize_not_light_node_modules(
         conf,
         exit_cond_var,
         NodeType::Archive,
     );
     conf.raw_conf.checkpoint_sync_listen_addr = saved_checkpoint_listen_addr;
+    conf.raw_conf.checkpoint_sync_url = saved_checkpoint_sync_url;
     let (
         data_man,
         _,

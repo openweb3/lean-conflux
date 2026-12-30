@@ -15,7 +15,7 @@ use crate::{
 use cfx_internal_common::StateAvailabilityBoundary;
 use cfx_parameters::sync::CATCH_UP_EPOCH_LAG_THRESHOLD;
 use network::NetworkContext;
-use parking_lot::RwLock;
+use parking_lot::{Condvar, Mutex, RwLock};
 use std::{
     collections::HashMap,
     sync::{
@@ -109,6 +109,7 @@ impl SynchronizationPhaseManager {
         sync_state: Arc<SynchronizationState>,
         sync_graph: SharedSynchronizationGraph,
         state_sync: Arc<SnapshotChunkSync>, consensus: Arc<ConsensusGraph>,
+        exit: Option<Arc<(Mutex<bool>, Condvar)>>,
     ) -> Self {
         let sync_manager = SynchronizationPhaseManager {
             inner: RwLock::new(SynchronizationPhaseManagerInner::new(
@@ -129,6 +130,7 @@ impl SynchronizationPhaseManager {
             .register_phase(Arc::new(CatchUpCheckpointPhase::new(state_sync)));
         sync_manager.register_phase(Arc::new(CatchUpFillBlockBodyPhase::new(
             sync_graph.clone(),
+            exit,
         )));
         sync_manager.register_phase(Arc::new(CatchUpSyncBlockPhase::new(
             sync_state.clone(),
@@ -394,11 +396,20 @@ impl SynchronizationPhaseTrait for CatchUpCheckpointPhase {
 
 pub struct CatchUpFillBlockBodyPhase {
     pub graph: SharedSynchronizationGraph,
+    exit: Option<Arc<(Mutex<bool>, Condvar)>>,
+    reset_failed: AtomicBool,
 }
 
 impl CatchUpFillBlockBodyPhase {
-    pub fn new(graph: SharedSynchronizationGraph) -> Self {
-        CatchUpFillBlockBodyPhase { graph }
+    pub fn new(
+        graph: SharedSynchronizationGraph,
+        exit: Option<Arc<(Mutex<bool>, Condvar)>>,
+    ) -> Self {
+        CatchUpFillBlockBodyPhase {
+            graph,
+            exit,
+            reset_failed: AtomicBool::new(false),
+        }
     }
 }
 
@@ -413,6 +424,9 @@ impl SynchronizationPhaseTrait for CatchUpFillBlockBodyPhase {
         &self, io: &dyn NetworkContext,
         sync_handler: &SynchronizationProtocolHandler,
     ) -> SyncPhaseType {
+        if self.reset_failed.load(AtomicOrdering::Acquire) {
+            return self.phase_type();
+        }
         if self.graph.is_fill_block_completed() {
             match self.graph.complete_filling_block_bodies() {
                 Ok(true) => {
@@ -424,15 +438,18 @@ impl SynchronizationPhaseTrait for CatchUpFillBlockBodyPhase {
                     sync_handler.request_block_bodies(io)
                 }
                 Err(err) => {
+                    self.reset_failed.store(true, AtomicOrdering::Release);
                     error!(
                         "CatchUpFillBlockBodyPhase: fatal error resetting consensus graph ({}). \
-                         Required persisted reset data is missing or corrupt; restore missing data or resync from a complete checkpoint.",
+                         Required persisted reset data is missing or corrupt; requesting graceful node shutdown. \
+                         Restore missing data or resync from a complete checkpoint.",
                         err
                     );
-                    panic!(
-                        "Fatal sync error in CatchUpFillBlockBodyPhase: {}",
-                        err
-                    );
+                    if let Some(exit) = &self.exit {
+                        *exit.0.lock() = true;
+                        exit.1.notify_all();
+                    }
+                    return self.phase_type();
                 }
             }
         }
@@ -443,6 +460,7 @@ impl SynchronizationPhaseTrait for CatchUpFillBlockBodyPhase {
         &self, io: &dyn NetworkContext,
         sync_handler: &SynchronizationProtocolHandler,
     ) {
+        self.reset_failed.store(false, AtomicOrdering::Release);
         info!("start phase {:?}", self.name());
         {
             let full_state_start_height = self

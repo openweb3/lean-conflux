@@ -233,7 +233,7 @@ impl BlockDataManager {
                     .sqlite_db_path
                     .as_deref()
                     .unwrap_or_else(|| Path::new("./sqlite_db"));
-                DBManager::new_from_sqlite(sqlite_path, pow.clone())
+                DBManager::try_new_from_sqlite(sqlite_path, pow.clone())?
             }
         };
         if config.enable_static_files {
@@ -1805,11 +1805,10 @@ impl BlockDataManager {
             .has_any_non_genesis_bootstrap_state(&self.true_genesis)
     }
 
-    pub fn has_incomplete_checkpoint_bootstrap(&self) -> bool {
+    pub fn has_incomplete_checkpoint_bootstrap(&self) -> Result<bool, String> {
         self.db_manager
             .try_checkpoint_sync_in_progress_from_db()
             .map(|v| v.is_some())
-            .unwrap_or(true)
     }
 
     /// Recover a database left with a durable checkpoint-bootstrap in-progress
@@ -2213,13 +2212,16 @@ impl BlockDataManager {
             .unwrap_or(0)
     }
 
+    fn gc_boundary_for_retention(&self) -> u64 {
+        let gc = self.gc_progress.lock();
+        gc.gc_end.max(gc.next_to_process)
+    }
+
     pub fn earliest_epoch_with_block_body(&self) -> u64 {
         let floor = self.checkpoint_bootstrap_data_floor();
         match self.config.additional_maintained_block_body_epoch_count {
             Some(defer) => self
-                .gc_progress
-                .lock()
-                .gc_end
+                .gc_boundary_for_retention()
                 .saturating_sub(defer as u64)
                 .max(floor),
             None => floor,
@@ -2233,9 +2235,7 @@ impl BlockDataManager {
             .additional_maintained_execution_result_epoch_count
         {
             Some(defer) => self
-                .gc_progress
-                .lock()
-                .gc_end
+                .gc_boundary_for_retention()
                 .saturating_sub(defer as u64)
                 .max(floor),
             None => floor,
@@ -2246,9 +2246,7 @@ impl BlockDataManager {
         let floor = self.checkpoint_bootstrap_data_floor();
         match self.config.additional_maintained_trace_epoch_count {
             Some(defer) => self
-                .gc_progress
-                .lock()
-                .gc_end
+                .gc_boundary_for_retention()
                 .saturating_sub(defer as u64)
                 .max(floor),
             None => floor,
@@ -3210,6 +3208,11 @@ mod tests {
 
             assert!(!dm.has_any_non_genesis_bootstrap_state().unwrap());
 
+            // Legitimate lifecycle metadata (`gc_progress`) keeps a
+            // genesis-only DB fresh while invalidating the cached generation.
+            dm.db_manager.insert_gc_progress_to_db(0);
+            assert!(!dm.has_any_non_genesis_bootstrap_state().unwrap());
+
             let extra_hdr = BlockHeaderBuilder::new().with_height(1).build();
             let extra_hash = extra_hdr.hash();
             dm.insert_block_header(extra_hash, Arc::new(extra_hdr), true);
@@ -4017,10 +4020,10 @@ mod tests {
         );
         let reopened_archive = BlockDataManager::try_new(
             CacheConfig::default(),
-            genesis,
-            ledger_db,
-            storage_manager,
-            worker_pool,
+            genesis.clone(),
+            ledger_db.clone(),
+            storage_manager.clone(),
+            worker_pool.clone(),
             archive_cfg,
             Arc::new(PowComputer::new(true)),
         )
@@ -4034,5 +4037,103 @@ mod tests {
             era_epoch + 1
         );
         assert_eq!(reopened_archive.earliest_epoch_with_trace(), era_epoch + 1);
+
+        // Once GC cursor advances past the bootstrap floor (even before the
+        // next checkpoint updates `gc_end`), retention getters use max(gc_end,
+        // next_to_process) - defer.
+        reopened_archive.db_manager.insert_gc_progress_to_db(100);
+        drop(reopened_archive);
+        let reopened_gc = BlockDataManager::try_new(
+            CacheConfig::default(),
+            genesis,
+            ledger_db,
+            storage_manager,
+            worker_pool,
+            make_cfg(),
+            Arc::new(PowComputer::new(true)),
+        )
+        .unwrap();
+        assert_eq!(reopened_gc.earliest_epoch_with_block_body(), 95);
+        assert_eq!(reopened_gc.earliest_epoch_with_execution_result(), 95);
+        assert_eq!(reopened_gc.earliest_epoch_with_trace(), 95);
+    }
+
+    #[test]
+    fn test_try_new_fails_when_sqlite_path_is_file() {
+        let dir = TempDir::new("cfx_sqlite_open_fail");
+        let db_dir = dir.0.join("block_db");
+        let storage_dir = dir.0.join("storage");
+        let bad_sqlite_path = dir.0.join("not_a_dir");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        std::fs::create_dir_all(&storage_dir).unwrap();
+        std::fs::write(&bad_sqlite_path, b"regular file").unwrap();
+
+        let ledger_db = db::open_database(
+            db_dir.to_str().unwrap(),
+            &db::db_config(
+                &db_dir,
+                Some(32),
+                db::DatabaseCompactionProfile::default(),
+                crate::db::NUM_COLUMNS,
+                false,
+            ),
+        )
+        .unwrap();
+        let storage_manager = Arc::new(
+            StorageManager::new(StorageConfiguration::new_default(
+                storage_dir.to_str().unwrap(),
+                10,
+                4,
+            ))
+            .unwrap(),
+        );
+        let worker_pool = Arc::new(Mutex::new(ThreadPool::with_name(
+            "test_sqlite_fail".into(),
+            1,
+        )));
+        let machine =
+            Arc::new(cfx_executor::machine::Machine::new_with_builtin(
+                Default::default(),
+                cfx_executor::machine::VmFactory::default(),
+            ));
+        let genesis = Arc::new(crate::genesis_block::genesis_block(
+            &storage_manager,
+            Default::default(),
+            cfx_types::Address::zero(),
+            cfx_types::U256::from(10),
+            machine,
+            false,
+            None,
+            &Some(crate::genesis_block::GenesisPosState {
+                initial_nodes: vec![],
+                initial_committee: vec![],
+                initial_seed: Default::default(),
+            }),
+        ));
+        let mut config = DataManagerConfiguration::new(
+            false,
+            false,
+            Duration::from_secs(60),
+            DbType::Sqlite,
+        );
+        config.sqlite_db_path = Some(bad_sqlite_path);
+
+        let err = match BlockDataManager::try_new(
+            CacheConfig::default(),
+            genesis,
+            ledger_db,
+            storage_manager,
+            worker_pool,
+            config,
+            Arc::new(PowComputer::new(true)),
+        ) {
+            Ok(_) => panic!("expected try_new to fail when sqlite path is a file"),
+            Err(e) => e,
+        };
+        assert!(
+            err.contains("sqlite"),
+            "unexpected error: {}",
+            err
+        );
     }
 }

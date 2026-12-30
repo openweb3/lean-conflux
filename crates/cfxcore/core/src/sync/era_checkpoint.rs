@@ -342,11 +342,11 @@ impl EraCheckpointConfig {
 pub fn is_fresh_for_checkpoint_sync(
     data_man: &BlockDataManager,
 ) -> Result<bool, String> {
-    if data_man.db_manager.checkpoint_hashes_from_db().is_some()
+    if data_man.db_manager.try_checkpoint_hashes_from_db()?.is_some()
         || data_man.get_cur_consensus_era_genesis_hash()
             != data_man.true_genesis.hash()
         || data_man.terminals_from_db().is_some()
-        || data_man.has_incomplete_checkpoint_bootstrap()
+        || data_man.has_incomplete_checkpoint_bootstrap()?
     {
         return Ok(false);
     }
@@ -2590,20 +2590,33 @@ mod tests {
         pow: &PowComputer, vc: &VerificationConfig, parent_hash: H256,
         ref_hashes: Vec<H256>, height: u64, start_nonce: u64, diff: U256,
     ) -> (H256, primitives::Block) {
+        let custom = vc.machine().params().custom_prefix(height).unwrap_or_default();
+        if !custom.is_empty() {
+            primitives::block_header::CIP112_TRANSITION_HEIGHT
+                .get_or_init(|| vc.machine().params().transition_heights.cip112);
+        }
+        let mut author = cfx_types::Address::zero();
+        author.set_user_account_type_bits();
         let mut nonce = start_nonce;
         loop {
-            let (hash, mut block) = create_simple_block_impl(
-                parent_hash,
-                ref_hashes.clone(),
-                height,
-                U256::from(nonce),
-                diff,
-                1,
-                false,
-            );
-            block.block_header.pow_hash = None;
-            if vc.verify_pow(pow, &mut block.block_header).is_ok() {
-                return (hash, block);
+            let mut header = primitives::BlockHeaderBuilder::new()
+                .with_parent_hash(parent_hash)
+                .with_height(height)
+                .with_referee_hashes(ref_hashes.clone())
+                .with_gas_limit(
+                    cfx_parameters::consensus::GENESIS_GAS_LIMIT.into(),
+                )
+                .with_nonce(U256::from(nonce))
+                .with_difficulty(diff)
+                .with_adaptive(false)
+                .with_author(author)
+                .with_custom(custom.clone())
+                .build();
+            header.compute_hash();
+            header.pow_hash = None;
+            if vc.verify_pow(pow, &mut header).is_ok() {
+                let block = primitives::Block::new(header, vec![]);
+                return (block.hash(), block);
             }
             nonce += 1;
         }
@@ -4000,7 +4013,7 @@ mod tests {
                     false,
                 )
                 .expect("sqlite bootstrap apply"));
-            assert!(!ok_dm.has_incomplete_checkpoint_bootstrap());
+            assert!(!ok_dm.has_incomplete_checkpoint_bootstrap().unwrap());
             assert_eq!(
                 ok_dm.get_cur_consensus_era_genesis_hash(),
                 bundle.era_pivot_hash
@@ -4061,7 +4074,7 @@ mod tests {
             VmFactory::new(1024 * 32),
         )
         .0;
-        assert!(!reopened_dm.has_incomplete_checkpoint_bootstrap());
+        assert!(!reopened_dm.has_incomplete_checkpoint_bootstrap().unwrap());
         assert!(reopened_dm.block_header_by_hash(&partial_hash).is_none());
         assert!(reopened_dm.local_block_info_by_hash(&partial_hash).is_none());
         assert!(reopened_dm
@@ -4113,7 +4126,7 @@ mod tests {
             )
             .unwrap();
 
-        assert!(dst_dm.has_incomplete_checkpoint_bootstrap());
+        assert!(dst_dm.has_incomplete_checkpoint_bootstrap().unwrap());
         assert!(!is_fresh_for_checkpoint_sync(&dst_dm).unwrap());
 
         // Applying recovers the partial state first and then commits atomically.
@@ -4128,7 +4141,7 @@ mod tests {
                 false,
             )
             .expect("recover and apply"));
-        assert!(!dst_dm.has_incomplete_checkpoint_bootstrap());
+        assert!(!dst_dm.has_incomplete_checkpoint_bootstrap().unwrap());
         assert_eq!(
             dst_dm.get_cur_consensus_era_genesis_hash(),
             bundle.era_pivot_hash
@@ -4974,7 +4987,7 @@ mod tests {
             "unexpected error: {}",
             err
         );
-        assert!(!dst_dm.has_incomplete_checkpoint_bootstrap());
+        assert!(!dst_dm.has_incomplete_checkpoint_bootstrap().unwrap());
         assert!(dst_dm.block_header_by_hash(&overlap.hash).is_some());
     }
 
@@ -5514,6 +5527,116 @@ mod tests {
         .expect("extract multi-block bundle");
 
         let dst_dir = TempDir::new();
+        let (child_hashes, prev, expected_era_set) = {
+            let dst_dm = make_data_man(dst_dir.path());
+            assert!(bundle
+                .apply_to_fresh_db(
+                    &dst_dm,
+                    era_epoch_count,
+                    bundle.checkpoint_commitment,
+                    &vc,
+                    &pow_cfg,
+                    &pow,
+                    false,
+                )
+                .expect("apply bundle"));
+
+            let (_sync, consensus) =
+                initialize_synchronization_graph_with_data_manager(
+                    dst_dm.clone(),
+                    50,
+                    20000,
+                    500,
+                    50,
+                    era_epoch_count,
+                    make_pow(),
+                    VmFactory::new(1024 * 32),
+                );
+            _sync.recover_graph_from_db();
+            let mut prev = era_hash;
+            let mut child_hashes = Vec::new();
+            for step in 1..=6u64 {
+                let expected_diff = consensus.expected_difficulty(&prev);
+                let (child_hash, mut child_block) = mine_simple_block(
+                    &pow,
+                    &_sync.verification_config,
+                    prev,
+                    vec![],
+                    era_epoch_count + step,
+                    70_000 + step * 1000,
+                    expected_diff,
+                );
+                let (res, _) = _sync.insert_block_header(
+                    &mut child_block.block_header,
+                    true,
+                    true,
+                    true,
+                    true,
+                );
+                assert!(matches!(
+                    res,
+                    crate::sync::synchronization_graph::BlockHeaderInsertionResult::NewValid
+                ));
+                consensus.on_new_block(&child_hash);
+                child_hashes.push(child_hash);
+                prev = child_hash;
+            }
+            assert_eq!(
+                dst_dm.executed_epoch_set_hashes_from_db(era_epoch_count),
+                Some(expected_era_set.clone()),
+                "delayed persistence must not overwrite multi-block checkpoint epoch set"
+            );
+            dst_dm.insert_terminals_to_db(vec![prev]);
+            (child_hashes, prev, expected_era_set)
+        };
+
+        // Fully reopen the persisted DB directory and run graph recovery.
+        let dst_dm2 = make_data_man(dst_dir.path());
+        let (sync2, consensus2) =
+            initialize_synchronization_graph_with_data_manager(
+                dst_dm2.clone(),
+                50,
+                20000,
+                500,
+                50,
+                era_epoch_count,
+                make_pow(),
+                VmFactory::new(1024 * 32),
+            );
+        sync2.recover_graph_from_db();
+        for (i, h) in child_hashes.iter().enumerate() {
+            assert!(
+                sync2.contains_block_header(h),
+                "recovered sync graph missing child[{}] header {:?}",
+                i,
+                h
+            );
+            consensus2.on_new_block(h);
+        }
+        assert_eq!(consensus2.best_block_hash(), prev);
+        assert!(consensus2
+            .inner
+            .read()
+            .try_expected_difficulty(&era_hash)
+            .is_some());
+        assert_eq!(
+            dst_dm2.executed_epoch_set_hashes_from_db(era_epoch_count),
+            Some(expected_era_set)
+        );
+    }
+
+    #[test]
+    fn test_complete_filling_block_bodies_reset_preserves_genesis_seq_cutoff() {
+        let pow = make_pow();
+        let pow_cfg = make_pow_config();
+        let vc = make_verification_config();
+        let era_epoch_count = 20u64;
+        let src_dir = TempDir::new();
+        let (_, bundle) =
+            build_sample_checkpoint_source(src_dir.path(), era_epoch_count);
+        let era_hash = bundle.era_pivot_hash;
+
+        let dst_dir = TempDir::new();
         let dst_dm = make_data_man(dst_dir.path());
         assert!(bundle
             .apply_to_fresh_db(
@@ -5526,8 +5649,20 @@ mod tests {
                 false,
             )
             .expect("apply bundle"));
+        let original_era_seq_num = dst_dm
+            .local_block_info_by_hash(&era_hash)
+            .expect("era local info")
+            .get_seq_num();
+        assert!(original_era_seq_num > 1);
+        let imported_boundary_hashes: Vec<H256> = bundle
+            .boundary_headers
+            .iter()
+            .map(|h| h.hash)
+            .filter(|h| *h != dst_dm.true_genesis.hash() && *h != era_hash)
+            .collect();
+        assert!(!imported_boundary_hashes.is_empty());
 
-        let (_sync, consensus) =
+        let (sync, consensus) =
             initialize_synchronization_graph_with_data_manager(
                 dst_dm.clone(),
                 50,
@@ -5538,59 +5673,58 @@ mod tests {
                 make_pow(),
                 VmFactory::new(1024 * 32),
             );
-        let mut prev = era_hash;
-        for step in 1..=6u64 {
-            let expected_diff = consensus.expected_difficulty(&prev);
-            let (child_hash, mut child_block) = mine_simple_block(
-                &pow,
-                &vc,
-                prev,
-                vec![],
-                era_epoch_count + step,
-                70_000 + step * 1000,
-                expected_diff,
+        let expected_diff = consensus.expected_difficulty(&era_hash);
+        let (child_hash, mut child_block) = mine_simple_block(
+            &pow,
+            &vc,
+            era_hash,
+            vec![],
+            era_epoch_count + 1,
+            90_000,
+            expected_diff,
+        );
+        dst_dm.insert_block(Arc::new(child_block.clone()), true);
+        let (res, _) = sync.insert_block_header(
+            &mut child_block.block_header,
+            false,
+            true,
+            true,
+            true,
+        );
+        assert!(matches!(
+            res,
+            crate::sync::synchronization_graph::BlockHeaderInsertionResult::NewValid
+        ));
+        sync.inner.write().needs_consensus_reset = true;
+        // Returns Ok(false) because checkpoint bootstrap intentionally omits
+        // historical block bodies in the pre-checkpoint reward window.
+        let completed = sync
+            .complete_filling_block_bodies()
+            .expect("complete_filling_block_bodies after reset");
+        assert!(!completed);
+
+        assert_eq!(
+            dst_dm
+                .local_block_info_by_hash(&era_hash)
+                .unwrap()
+                .get_seq_num(),
+            original_era_seq_num,
+            "reset replay must not overwrite persisted era genesis sequence cutoff"
+        );
+        for h in imported_boundary_hashes {
+            let seq = dst_dm
+                .local_block_info_by_hash(&h)
+                .expect("boundary local info")
+                .get_seq_num();
+            assert!(
+                seq < original_era_seq_num,
+                "boundary header {:?} seq {} must stay < genesis seq {}",
+                h,
+                seq,
+                original_era_seq_num
             );
-            let (res, _) = _sync.insert_block_header(
-                &mut child_block.block_header,
-                false,
-                true,
-                true,
-                true,
-            );
-            assert!(matches!(
-                res,
-                crate::sync::synchronization_graph::BlockHeaderInsertionResult::NewValid
-            ));
-            consensus.on_new_block(&child_hash);
-            prev = child_hash;
         }
-        assert_eq!(
-            dst_dm.executed_epoch_set_hashes_from_db(era_epoch_count),
-            Some(expected_era_set.clone()),
-            "delayed persistence must not overwrite multi-block checkpoint epoch set"
-        );
-
-        // Simulate restart on the same DB.
-        let (_sync2, consensus2) =
-            initialize_synchronization_graph_with_data_manager(
-                dst_dm.clone(),
-                50,
-                20000,
-                500,
-                50,
-                era_epoch_count,
-                make_pow(),
-                VmFactory::new(1024 * 32),
-            );
-        assert!(consensus2
-            .inner
-            .read()
-            .try_expected_difficulty(&era_hash)
-            .is_some());
-        assert_eq!(
-            dst_dm.executed_epoch_set_hashes_from_db(era_epoch_count),
-            Some(expected_era_set)
-        );
+        assert_eq!(consensus.best_block_hash(), child_hash);
     }
 
     #[test]

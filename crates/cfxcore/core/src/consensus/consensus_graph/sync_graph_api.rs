@@ -27,24 +27,36 @@ impl ConsensusGraph {
             self.data_man.get_cur_consensus_era_genesis_hash();
         let cur_era_stable_hash =
             self.data_man.get_cur_consensus_era_stable_hash();
-        let new_consensus_inner = match ConsensusGraphInner::try_with_era_genesis(
-            old_consensus_inner.pow_config.clone(),
-            old_consensus_inner.pow.clone(),
-            old_consensus_inner.pos_verifier.clone(),
-            self.data_man.clone(),
-            old_consensus_inner.inner_conf.clone(),
-            &cur_era_genesis_hash,
-            &cur_era_stable_hash,
-        ) {
-            Ok(inner) => inner,
-            Err(err) => {
-                error!(
-                    "Failed to reset ConsensusGraph to era genesis {:?}: {}; retaining previous consensus graph state",
-                    cur_era_genesis_hash, err
-                );
-                return Err(err);
-            }
-        };
+        let genesis_seq_num = self
+            .data_man
+            .local_block_info_by_hash(&cur_era_genesis_hash)
+            .map(|info| info.get_seq_num())
+            .ok_or_else(|| {
+                format!(
+                    "Cannot reset ConsensusGraph to era genesis {:?}: missing local block info in DB",
+                    cur_era_genesis_hash
+                )
+            })?;
+        let mut new_consensus_inner =
+            match ConsensusGraphInner::try_with_era_genesis(
+                old_consensus_inner.pow_config.clone(),
+                old_consensus_inner.pow.clone(),
+                old_consensus_inner.pos_verifier.clone(),
+                self.data_man.clone(),
+                old_consensus_inner.inner_conf.clone(),
+                &cur_era_genesis_hash,
+                &cur_era_stable_hash,
+            ) {
+                Ok(inner) => inner,
+                Err(err) => {
+                    error!(
+                        "Failed to reset ConsensusGraph to era genesis {:?}: {}; retaining previous consensus graph state",
+                        cur_era_genesis_hash, err
+                    );
+                    return Err(err);
+                }
+            };
+        new_consensus_inner.set_initial_sequence_number(genesis_seq_num);
         *old_consensus_inner = new_consensus_inner;
         debug!("Build new consensus graph for sync-recovery with identified genesis {} stable block {}", cur_era_genesis_hash, cur_era_stable_hash);
 

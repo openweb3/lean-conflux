@@ -558,6 +558,22 @@ pub async fn fetch_checkpoint_bundle_with_auth(
     .await
 }
 
+/// Validate checkpoint sync settings against the node type before opening
+/// databases or starting bootstrap.
+pub fn validate_checkpoint_sync_node_config(
+    conf: &Configuration, node_type: NodeType,
+) -> Result<(), String> {
+    if matches!(node_type, NodeType::Light)
+        && conf.raw_conf.checkpoint_sync_listen_addr.is_some()
+    {
+        return Err(
+            "checkpoint_sync_listen_addr is not supported for Light nodes"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 /// Bootstrap a fresh database from `conf.raw_conf.checkpoint_sync_url` before
 /// `ConsensusGraph` and `SynchronizationGraph` are initialized.
 ///
@@ -2118,7 +2134,7 @@ mod tests {
                 serde_json::to_vec(&journal_json).unwrap(),
             )
             .unwrap();
-        assert!(dm.has_incomplete_checkpoint_bootstrap());
+        assert!(dm.has_incomplete_checkpoint_bootstrap().unwrap());
 
         assert!(!bootstrap_from_checkpoint_sync_url(
             &runtime,
@@ -2129,7 +2145,7 @@ mod tests {
             &pow,
         )
         .expect("recover without url"));
-        assert!(!dm.has_incomplete_checkpoint_bootstrap());
+        assert!(!dm.has_incomplete_checkpoint_bootstrap().unwrap());
         assert!(dm.local_block_info_by_hash(&fake_boundary).is_none());
     }
 
@@ -3540,5 +3556,17 @@ mod tests {
                 );
             });
         }
+    }
+
+    #[test]
+    fn test_validate_checkpoint_sync_node_config_rejects_light_listener() {
+        let mut conf = Configuration::default();
+        assert!(validate_checkpoint_sync_node_config(&conf, NodeType::Light).is_ok());
+        conf.raw_conf.checkpoint_sync_listen_addr = Some("127.0.0.1:0".into());
+        let err = validate_checkpoint_sync_node_config(&conf, NodeType::Light)
+            .expect_err("light node with listener must be rejected");
+        assert!(err.contains("Light"), "unexpected error: {}", err);
+        assert!(validate_checkpoint_sync_node_config(&conf, NodeType::Full).is_ok());
+        assert!(validate_checkpoint_sync_node_config(&conf, NodeType::Archive).is_ok());
     }
 }
