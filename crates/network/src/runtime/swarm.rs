@@ -39,6 +39,8 @@ use tokio::{
     time::MissedTickBehavior,
 };
 
+const PROVISIONAL_ARCHIVE_CONFIRM_TIMEOUT: Duration = Duration::from_secs(15);
+
 struct SaveQueueState {
     latest_snapshots: Option<Vec<NodeTableSaveSnapshot>>,
     pending_acks: Vec<std::sync::mpsc::SyncSender<()>>,
@@ -233,6 +235,15 @@ impl Swarm {
         }
     }
 
+    fn drain_commands_before_shutdown(&mut self) {
+        while let Ok(cmd) = self.cmd_rx.try_recv() {
+            match cmd {
+                SwarmCommand::Shutdown => break,
+                other => self.handle_command(other),
+            }
+        }
+    }
+
     fn finish_save_queue(&self) {
         let final_snapshots = self.shared.node_db.write().prepare_save();
         if !final_snapshots.is_empty() {
@@ -249,6 +260,7 @@ impl Swarm {
                 biased;
                 res = self.shutdown_rx.changed() => {
                     if res.is_err() || *self.shutdown_rx.borrow() {
+                        self.drain_commands_before_shutdown();
                         self.finish_save_queue();
                         return;
                     }
@@ -394,6 +406,10 @@ impl Swarm {
             }
         }
 
+        // Drain FIFO commands accepted prior to shutdown before expiring
+        // sessions and taking the final node-table snapshot.
+        self.drain_commands_before_shutdown();
+
         // Gracefully tear down pending and active sessions so protocol
         // handlers that received `on_peer_connected` also receive
         // `on_peer_disconnected` before runtime shutdown cancels tasks.
@@ -467,6 +483,7 @@ impl Swarm {
         let archive = self
             .sessions
             .count_egress_with_tag(&archive_key, &archive_val)
+            + self.sessions.provisional_archive_egress_count()
             + self.sessions.pending_archive_outbound_count();
 
         let enough_general = egress >= self.shared.config.max_outgoing_peers;
@@ -585,6 +602,17 @@ impl Swarm {
                         value.clone(),
                     ) {
                         self.shared.node_db.write().set_tag(node_id, &key, &value);
+                        if key == NODE_TAG_NODE_TYPE {
+                            if let Some((pid, handle)) =
+                                self.sessions.take_provisional_archive_by_node(&node_id)
+                            {
+                                self.resolve_provisional_archive(
+                                    pid,
+                                    handle,
+                                    value == NODE_TAG_ARCHIVE,
+                                );
+                            }
+                        }
                     }
                 } else {
                     self.sessions.add_tag_by_node(&node_id, key, value);
@@ -628,6 +656,24 @@ impl Swarm {
 
         let now = tokio::time::Instant::now();
         self.reserved_backoff.retain(|_, until| *until > now);
+        if let Some(cutoff) = now.checked_sub(PROVISIONAL_ARCHIVE_CONFIRM_TIMEOUT)
+        {
+            for (pid, handle) in
+                self.sessions.expired_provisional_archive_egress(cutoff)
+            {
+                if self.sessions.egress_count()
+                    > self.shared.config.max_outgoing_peers
+                {
+                    let node_id = handle.node_id;
+                    handle.mark_expired();
+                    self.shared.router.remove_if_peer_id(&node_id, pid);
+                    let _ = self.sessions.mark_reputation_applied(pid, None);
+                    handle.trigger_disconnect(DisconnectReason::Custom(
+                        "provisional archive status timeout".into(),
+                    ));
+                }
+            }
+        }
 
         let self_id = *self.shared.keys.public();
         let sampled_archive_nodes = self.sample_archive_nodes(&self_id);
@@ -760,6 +806,7 @@ impl Swarm {
         let value: String = NODE_TAG_ARCHIVE.into();
         let archive_sessions =
             self.sessions.count_egress_with_tag(&key, &value)
+                + self.sessions.provisional_archive_egress_count()
                 + self.sessions.pending_archive_outbound_count();
         if archive_sessions >= self.shared.config.max_outgoing_peers_archive {
             return HashSet::new();
@@ -998,14 +1045,19 @@ impl Swarm {
             return;
         };
 
+        let mut admit_provisional_archive = false;
         if rec.originated
             && !self.shared.reserved_nodes.read().contains(&remote_id)
         {
-            let admitted = if rec.is_archive_dial {
-                self.admit_archive_outgoing_slot()
+            let admitted = if self.sessions.egress_count()
+                < self.shared.config.max_outgoing_peers
+            {
+                true
+            } else if rec.is_archive_dial && self.can_admit_provisional_archive() {
+                admit_provisional_archive = true;
+                true
             } else {
-                self.sessions.egress_count()
-                    < self.shared.config.max_outgoing_peers
+                false
             };
             if !admitted {
                 self.sessions.release_rejected_pending(&rec);
@@ -1038,12 +1090,9 @@ impl Swarm {
             );
 
         self.sessions.insert_active(handle.clone());
-        if rec.originated && rec.is_archive_dial {
-            self.sessions.add_tag_by_node(
-                &remote_id,
-                NODE_TAG_NODE_TYPE.into(),
-                NODE_TAG_ARCHIVE.into(),
-            );
+        if admit_provisional_archive {
+            self.sessions
+                .mark_provisional_archive(peer_id, tokio::time::Instant::now());
         }
 
         {
@@ -1084,14 +1133,71 @@ impl Swarm {
         ));
     }
 
-    fn admit_archive_outgoing_slot(&mut self) -> bool {
+    fn can_admit_provisional_archive(&self) -> bool {
+        let archive_key: String = NODE_TAG_NODE_TYPE.into();
+        let archive_val: String = NODE_TAG_ARCHIVE.into();
+        let archive_count =
+            self.sessions.count_egress_with_tag(&archive_key, &archive_val)
+                + self.sessions.provisional_archive_egress_count();
+        if archive_count >= self.shared.config.max_outgoing_peers_archive {
+            return false;
+        }
         let reserved_set = self.shared.reserved_nodes.read().clone();
-        evict_ordinary_for_archive(
-            &mut self.sessions,
-            &self.shared.router,
-            &reserved_set,
-            self.shared.config.max_outgoing_peers,
-        )
+        self.sessions
+            .find_evictable_ordinary_egress(
+                &reserved_set,
+                &archive_key,
+                &archive_val,
+            )
+            .is_some()
+    }
+
+    fn resolve_provisional_archive(
+        &mut self, pid: usize, handle: Arc<ActiveSessionHandle>,
+        confirmed_archive: bool,
+    ) {
+        let max_out = self.shared.config.max_outgoing_peers;
+        if self.sessions.egress_count() <= max_out {
+            return;
+        }
+        if !confirmed_archive {
+            self.drop_session_without_penalty(
+                pid,
+                &handle,
+                "provisional archive peer is not archive",
+            );
+            return;
+        }
+        let archive_key: String = NODE_TAG_NODE_TYPE.into();
+        let archive_val: String = NODE_TAG_ARCHIVE.into();
+        let confirmed_count =
+            self.sessions.count_egress_with_tag(&archive_key, &archive_val);
+        let reserved_set = self.shared.reserved_nodes.read().clone();
+        if confirmed_count <= self.shared.config.max_outgoing_peers_archive
+            && evict_ordinary_for_archive(
+                &mut self.sessions,
+                &self.shared.router,
+                &reserved_set,
+                max_out,
+            )
+        {
+            return;
+        }
+        self.drop_session_without_penalty(
+            pid,
+            &handle,
+            "archive quota satisfied",
+        );
+    }
+
+    fn drop_session_without_penalty(
+        &mut self, pid: usize, handle: &Arc<ActiveSessionHandle>, reason: &str,
+    ) {
+        let node_id = handle.node_id;
+        handle.mark_expired();
+        self.shared.router.remove_if_peer_id(&node_id, pid);
+        let _ = self.sessions.mark_reputation_applied(pid, None);
+        handle.trigger_disconnect(DisconnectReason::Custom(reason.into()));
     }
 
     fn apply_reputation(&self, node_id: &NodeId, op: UpdateNodeOperation) {
@@ -1119,7 +1225,7 @@ fn evict_ordinary_for_archive(
     router: &crate::runtime::session_router::SessionRouter,
     reserved_set: &HashSet<NodeId>, max_outgoing_peers: usize,
 ) -> bool {
-    if sessions.egress_count() < max_outgoing_peers {
+    if sessions.egress_count() <= max_outgoing_peers {
         return true;
     }
     let archive_key: String = NODE_TAG_NODE_TYPE.into();
@@ -1181,16 +1287,17 @@ mod tests {
         sessions.insert_active(ord_handle.clone());
         router.insert_if_live(ord_handle.clone());
 
-        // Below capacity: does not evict ordinary peer.
-        assert!(evict_ordinary_for_archive(&mut sessions, &router, &reserved, 2));
+        // At capacity (egress == max_outgoing_peers): does not evict ordinary peer.
+        assert!(evict_ordinary_for_archive(&mut sessions, &router, &reserved, 1));
         assert!(!ord_handle.is_expired());
 
-        // At capacity with evictable ordinary peer: evicts ordinary peer.
-        assert!(evict_ordinary_for_archive(&mut sessions, &router, &reserved, 1));
+        // Over capacity (confirmed archive already inserted) with evictable
+        // ordinary peer: evicts ordinary peer.
+        assert!(evict_ordinary_for_archive(&mut sessions, &router, &reserved, 0));
         assert!(ord_handle.is_expired());
         assert!(router.get_by_id(&ordinary_id).is_none());
 
-        // At capacity with only reserved peer: rejects without evicting it.
+        // Over capacity with only reserved peer: rejects without evicting it.
         let (res_handle, ..) = ActiveSessionHandle::new(
             11,
             SessionId::default(),
@@ -1202,9 +1309,206 @@ mod tests {
         );
         sessions.insert_active(res_handle.clone());
         router.insert_if_live(res_handle.clone());
-        assert!(!evict_ordinary_for_archive(&mut sessions, &router, &reserved, 1));
+        assert!(!evict_ordinary_for_archive(&mut sessions, &router, &reserved, 0));
         assert!(!res_handle.is_expired());
         assert!(router.get_by_id(&reserved_id).is_some());
+    }
+
+    async fn make_test_swarm(
+        max_outgoing_peers: usize, max_outgoing_peers_archive: usize,
+    ) -> (
+        Swarm,
+        mpsc::UnboundedSender<SwarmCommand>,
+        watch::Sender<bool>,
+        Arc<TokioSharedState>,
+    ) {
+        use crate::{
+            DiscoveryConfiguration,
+            keylib::{Generator, Random},
+            node_table::NodeEndpoint,
+            runtime::TokioSharedState,
+            NetworkConfiguration,
+        };
+        use parking_lot::RwLock;
+
+        let keys = Random.generate().unwrap();
+        let mut cfg =
+            NetworkConfiguration::new(1, DiscoveryConfiguration::default());
+        cfg.discovery_enabled = false;
+        cfg.max_outgoing_peers = max_outgoing_peers;
+        cfg.max_outgoing_peers_archive = max_outgoing_peers_archive;
+        let tcp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let udp_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = tcp_listener.local_addr().unwrap();
+        let (swarm_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (_nat_tx, nat_ready) = watch::channel(true);
+        let shared = Arc::new(TokioSharedState {
+            network_id: cfg.id,
+            config: cfg.clone(),
+            keys: keys.clone(),
+            public_endpoint: Arc::new(RwLock::new(NodeEndpoint {
+                address: local_addr,
+                udp_port: udp_socket.local_addr().unwrap().port(),
+            })),
+            local_address: local_addr,
+            pos_public_key: None,
+            protocols: RwLock::new(Vec::new()),
+            minimum_peer_protocol_version: RwLock::new(Vec::new()),
+            handlers: RwLock::new(HashMap::new()),
+            handler_regs: RwLock::new(HashMap::new()),
+            next_handler_reg_id: std::sync::atomic::AtomicU64::new(1),
+            router: crate::runtime::session_router::SessionRouter::new(),
+            node_db: Arc::new(RwLock::new(NodeDatabase::new(None, 2))),
+            reserved_nodes: RwLock::new(HashSet::new()),
+            delay: None,
+            dispatch: std::sync::OnceLock::new(),
+            swarm_tx: swarm_tx.clone(),
+            rt_handle: tokio::runtime::Handle::current(),
+            shutdown_rx: shutdown_rx.clone(),
+            nat_ready,
+        });
+        let swarm = Swarm::new(
+            shared.clone(),
+            tcp_listener,
+            udp_socket,
+            cmd_rx,
+            shutdown_rx,
+            SaveQueue::new_unstarted(),
+        );
+        (swarm, swarm_tx, shutdown_tx, shared)
+    }
+
+    #[tokio::test]
+    async fn provisional_archive_full_does_not_evict_ordinary_peer() {
+        use std::net::{IpAddr, Ipv4Addr};
+        let (mut swarm, _, _, shared) = make_test_swarm(1, 1).await;
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 32323);
+        let ord_id = NodeId::from_low_u64_be(10);
+        let cand_id = NodeId::from_low_u64_be(11);
+        let cand_sid = SessionId::default();
+
+        let (ord_h, ..) = ActiveSessionHandle::new(
+            1,
+            SessionId::default(),
+            ord_id,
+            addr,
+            true,
+            vec![],
+            0,
+        );
+        let (cand_h, ..) = ActiveSessionHandle::new(
+            2,
+            cand_sid.clone(),
+            cand_id,
+            addr,
+            true,
+            vec![],
+            0,
+        );
+        swarm.sessions.insert_active(ord_h.clone());
+        shared.router.insert_if_live(ord_h.clone());
+        swarm.sessions.insert_active(cand_h.clone());
+        shared.router.insert_if_live(cand_h.clone());
+        swarm
+            .sessions
+            .mark_provisional_archive(2, tokio::time::Instant::now());
+
+        swarm.handle_command(SwarmCommand::AddTag {
+            node_id: cand_id,
+            session_id: Some(cand_sid),
+            key: NODE_TAG_NODE_TYPE.into(),
+            value: "full".into(),
+        });
+
+        assert!(!ord_h.is_expired(), "ordinary peer must stay alive");
+        assert!(cand_h.is_expired(), "non-archive candidate must be dropped");
+    }
+
+    #[tokio::test]
+    async fn provisional_archive_confirmed_evicts_ordinary_peer() {
+        use std::net::{IpAddr, Ipv4Addr};
+        let (mut swarm, _, _, shared) = make_test_swarm(1, 1).await;
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 32323);
+        let ord_id = NodeId::from_low_u64_be(20);
+        let cand_id = NodeId::from_low_u64_be(21);
+        let cand_sid = SessionId::default();
+
+        let (ord_h, ..) = ActiveSessionHandle::new(
+            1,
+            SessionId::default(),
+            ord_id,
+            addr,
+            true,
+            vec![],
+            0,
+        );
+        let (cand_h, ..) = ActiveSessionHandle::new(
+            2,
+            cand_sid.clone(),
+            cand_id,
+            addr,
+            true,
+            vec![],
+            0,
+        );
+        swarm.sessions.insert_active(ord_h.clone());
+        shared.router.insert_if_live(ord_h.clone());
+        swarm.sessions.insert_active(cand_h.clone());
+        shared.router.insert_if_live(cand_h.clone());
+        swarm
+            .sessions
+            .mark_provisional_archive(2, tokio::time::Instant::now());
+
+        swarm.handle_command(SwarmCommand::AddTag {
+            node_id: cand_id,
+            session_id: Some(cand_sid),
+            key: NODE_TAG_NODE_TYPE.into(),
+            value: NODE_TAG_ARCHIVE.into(),
+        });
+
+        assert!(ord_h.is_expired(), "ordinary peer must be evicted");
+        assert!(!cand_h.is_expired(), "confirmed archive peer must stay alive");
+    }
+
+    #[tokio::test]
+    async fn shutdown_drains_queued_commands_in_fifo_order() {
+        use crate::node_table::{NodeEndpoint, NodeEntry};
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let (swarm, swarm_tx, shutdown_tx, shared) = make_test_swarm(1, 1).await;
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 32323);
+        let target_id = NodeId::from_low_u64_be(30);
+        shared.node_db.write().insert_with_token(
+            NodeEntry {
+                id: target_id,
+                endpoint: NodeEndpoint {
+                    address: addr,
+                    udp_port: addr.port(),
+                },
+            },
+            1,
+        );
+
+        // Queue a Disconnect(Remove) BEFORE Shutdown + watch signal.
+        swarm_tx
+            .send(SwarmCommand::Disconnect {
+                peer_id: Some(1),
+                node_id: target_id,
+                op: Some(UpdateNodeOperation::Remove),
+                reason: "ban".into(),
+                ack: None,
+            })
+            .unwrap();
+        swarm_tx.send(SwarmCommand::Shutdown).unwrap();
+        shutdown_tx.send(true).unwrap();
+
+        swarm.run().await;
+
+        assert!(
+            shared.node_db.read().get(&target_id, true).is_none(),
+            "queued Remove must be applied before Swarm exits on shutdown"
+        );
     }
 
     #[test]

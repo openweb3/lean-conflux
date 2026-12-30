@@ -443,7 +443,8 @@ fn raw_wire_client_dials_node() {
     write_raw_frame(
         &mut stream,
         &codec,
-        SessionPacket::assemble(PACKET_HELLO, PACKET_HEADER_VERSION, None, hello.encode()),
+        SessionPacket::assemble(PACKET_HELLO, PACKET_HEADER_VERSION, None, hello.encode())
+            .unwrap(),
     );
 
     let hello_frame = read_raw_frame(&mut stream, &mut read_buf, &codec);
@@ -479,7 +480,8 @@ fn raw_wire_client_dials_node() {
             PACKET_HEADER_VERSION,
             Some(PROTO_CFX),
             msg_c2n.clone(),
-        ),
+        )
+        .unwrap(),
     );
     svc_node
         .with_context(cfx_node.clone(), PROTO_CFX, |ctx| {
@@ -581,7 +583,8 @@ fn node_dials_raw_wire_listener() {
         write_raw_frame(
             &mut stream,
             &codec,
-            SessionPacket::assemble(PACKET_HELLO, PACKET_HEADER_VERSION, None, hello.encode()),
+            SessionPacket::assemble(PACKET_HELLO, PACKET_HEADER_VERSION, None, hello.encode())
+                .unwrap(),
         );
 
         let rx_frame = read_raw_frame(&mut stream, &mut read_buf, &codec);
@@ -600,7 +603,8 @@ fn node_dials_raw_wire_listener() {
                 PACKET_HEADER_VERSION,
                 Some(PROTO_CFX),
                 msg_s2n,
-            ),
+            )
+            .unwrap(),
         );
 
         let disc_frame = read_raw_frame(&mut stream, &mut read_buf, &codec);
@@ -1191,7 +1195,8 @@ fn connect_raw_inbound(
             PACKET_HEADER_VERSION,
             None,
             hello.encode(),
-        ),
+        )
+        .unwrap(),
     );
 
     let hello_frame = read_raw_frame(&mut stream, &mut read_buf, &codec);
@@ -1269,7 +1274,8 @@ fn tokio_session_replacement_preserves_disconnect_before_connect_order() {
             PACKET_HEADER_VERSION,
             Some(PROTO_CFX),
             payload.clone(),
-        ),
+        )
+        .unwrap(),
     );
     wait_until(Duration::from_secs(5), "final message received", || {
         handler.messages().len() == 1
@@ -1330,7 +1336,8 @@ fn ephemeral_udp_port_zero_and_graceful_disconnect_on_drop() {
             PACKET_HEADER_VERSION,
             None,
             hello.encode(),
-        ),
+        )
+        .unwrap(),
     );
     let hello_frame = read_raw_frame(&mut stream, &mut read_buf, &codec);
     let hello_pkt = SessionPacket::parse(hello_frame.freeze()).unwrap();

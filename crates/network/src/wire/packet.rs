@@ -40,7 +40,11 @@ impl SessionPacket {
     pub fn assemble(
         id: u8, header_version: u8, protocol: Option<ProtocolId>,
         mut data: Vec<u8>,
-    ) -> Vec<u8> {
+    ) -> Result<Vec<u8>, Error> {
+        if header_version > HEADER_VERSION_WITH_EXTENSION {
+            debug!("unsupported header_version {}", header_version);
+            return Err(Error::BadProtocol);
+        }
         let mut protocol_flag = 0;
         if let Some(protocol) = protocol {
             data.extend_from_slice(&protocol);
@@ -51,7 +55,7 @@ impl SessionPacket {
         data.push(header_byte);
         data.push(id);
 
-        data
+        Ok(data)
     }
 
     pub fn parse(mut data: Bytes) -> Result<Self, Error> {
@@ -166,7 +170,9 @@ impl SessionPacket {
             _ => std::borrow::Cow::Borrowed(reason),
         };
         let payload = rlp::encode(&*bounded).to_vec();
-        Self::assemble(PACKET_DISCONNECT, header_version, None, payload)
+        let version = header_version.min(HEADER_VERSION_WITH_EXTENSION);
+        Self::assemble(PACKET_DISCONNECT, version, None, payload)
+            .expect("validated header version")
     }
 
     pub fn decode_disconnect(data: &[u8]) -> Result<DisconnectReason, Error> {
@@ -197,7 +203,8 @@ mod tests {
     #[test]
     fn assemble_and_parse_roundtrip() {
         let hello =
-            SessionPacket::assemble(PACKET_HELLO, PACKET_HEADER_VERSION, None, vec![1, 3]);
+            SessionPacket::assemble(PACKET_HELLO, PACKET_HEADER_VERSION, None, vec![1, 3])
+                .unwrap();
         assert_eq!(hello, vec![1, 3, 0, PACKET_HELLO]);
         let parsed = SessionPacket::parse(Bytes::from(hello)).unwrap();
         assert_eq!(parsed.id, PACKET_HELLO);
@@ -210,7 +217,8 @@ mod tests {
             PACKET_HEADER_VERSION,
             Some(*b"cfx"),
             vec![2, 4, 6],
-        );
+        )
+        .unwrap();
         assert_eq!(user, vec![2, 4, 6, b'c', b'f', b'x', 1, PACKET_USER]);
         let parsed = SessionPacket::parse(Bytes::from(user)).unwrap();
         assert_eq!(parsed.id, PACKET_USER);
@@ -355,5 +363,38 @@ mod tests {
             }
             other => panic!("unexpected disconnect reason: {:?}", other),
         }
+
+        // Exact ASCII boundary: 1-byte code + 1023-byte message = 1024 bytes
+        // because DisconnectReason::rlp_append uses append_raw (no prefix).
+        let ascii_long = "a".repeat(1200);
+        let disc = SessionPacket::encode_disconnect(
+            &DisconnectReason::Custom(ascii_long),
+            PACKET_HEADER_VERSION,
+        );
+        let parsed = SessionPacket::parse(Bytes::from(disc)).unwrap();
+        assert_eq!(parsed.data.len(), MAX_DISCONNECT_PAYLOAD_LEN);
+        match SessionPacket::decode_disconnect(&parsed.data).unwrap() {
+            DisconnectReason::Custom(msg) => {
+                assert_eq!(msg.len(), MAX_DISCONNECT_CUSTOM_MSG_LEN);
+            }
+            other => panic!("unexpected disconnect reason: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn assemble_rejects_unsupported_header_version() {
+        for version in [1u8, 127, 128, 200, u8::MAX] {
+            assert!(matches!(
+                SessionPacket::assemble(PACKET_HELLO, version, None, vec![]),
+                Err(Error::BadProtocol)
+            ));
+        }
+        // encode_disconnect clamps unsupported header versions rather than panicking.
+        let disc = SessionPacket::encode_disconnect(
+            &DisconnectReason::DisconnectRequested,
+            200,
+        );
+        let parsed = SessionPacket::parse(Bytes::from(disc)).unwrap();
+        assert_eq!(parsed.header_version, HEADER_VERSION_WITH_EXTENSION);
     }
 }

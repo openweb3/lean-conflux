@@ -97,6 +97,7 @@ pub struct ActiveRecord {
     pub originated: bool,
     pub handle: Arc<ActiveSessionHandle>,
     pub reputation_state: ReputationState,
+    pub provisional_archive_since: Option<tokio::time::Instant>,
 }
 
 pub enum IngressAdmission {
@@ -206,6 +207,53 @@ impl RuntimeSessionManager {
             .values()
             .filter(|r| r.originated && r.is_archive_dial)
             .count()
+    }
+
+    pub fn provisional_archive_egress_count(&self) -> usize {
+        self.active_node_to_peer
+            .values()
+            .filter_map(|pid| self.active_by_peer.get(pid))
+            .filter(|r| {
+                r.originated
+                    && !r.handle.is_expired()
+                    && r.provisional_archive_since.is_some()
+            })
+            .count()
+    }
+
+    pub fn mark_provisional_archive(
+        &mut self, peer_id: usize, now: tokio::time::Instant,
+    ) {
+        if let Some(rec) = self.active_by_peer.get_mut(&peer_id) {
+            rec.provisional_archive_since = Some(now);
+        }
+    }
+
+    pub fn take_provisional_archive_by_node(
+        &mut self, node_id: &NodeId,
+    ) -> Option<(usize, Arc<ActiveSessionHandle>)> {
+        let &peer_id = self.active_node_to_peer.get(node_id)?;
+        let rec = self.active_by_peer.get_mut(&peer_id)?;
+        rec.provisional_archive_since.take()?;
+        Some((peer_id, rec.handle.clone()))
+    }
+
+    pub fn expired_provisional_archive_egress(
+        &mut self, cutoff: tokio::time::Instant,
+    ) -> Vec<(usize, Arc<ActiveSessionHandle>)> {
+        let mut expired = Vec::new();
+        for (&peer_id, rec) in self.active_by_peer.iter_mut() {
+            if rec.originated
+                && !rec.handle.is_expired()
+                && rec
+                    .provisional_archive_since
+                    .is_some_and(|since| since <= cutoff)
+            {
+                rec.provisional_archive_since = None;
+                expired.push((peer_id, rec.handle.clone()));
+            }
+        }
+        expired
     }
 
     pub fn active_count(&self) -> usize { self.active_by_peer.len() }
@@ -318,6 +366,7 @@ impl RuntimeSessionManager {
                 r.originated
                     && !r.handle.is_expired()
                     && !reserved.contains(&r.node_id)
+                    && r.provisional_archive_since.is_none()
                     && archive_sessions.is_none_or(|s| !s.contains(pid))
             })
             .map(|(pid, r)| (pid, r.handle.clone()))
@@ -498,6 +547,7 @@ impl RuntimeSessionManager {
                 originated,
                 handle,
                 reputation_state: ReputationState::Pending,
+                provisional_archive_since: None,
             },
         );
     }

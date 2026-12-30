@@ -35,6 +35,7 @@ pub enum HandshakeStep {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HandshakeState {
     ReadingAuth,
+    ReadingBypassAck,
     ReadingAckOfAuth,
     ReadingAckOfAck,
     Done,
@@ -62,16 +63,29 @@ impl HandshakeMachine {
         let nonce = H256::random();
         match role {
             HandshakeRole::Outbound { remote_id } => {
-                let auth = Self::build_auth(&remote_id, &local_public, &nonce)?;
-                let machine = Self {
-                    state: HandshakeState::ReadingAckOfAuth,
-                    remote_id,
-                    nonce,
-                    local_public,
-                    local_secret,
-                    bypass_crypto,
-                };
-                Ok((machine, Some(auth)))
+                if bypass_crypto {
+                    let machine = Self {
+                        state: HandshakeState::ReadingBypassAck,
+                        remote_id,
+                        nonce,
+                        local_public,
+                        local_secret,
+                        bypass_crypto,
+                    };
+                    Ok((machine, Some(local_public.as_bytes().to_vec())))
+                } else {
+                    let auth =
+                        Self::build_auth(&remote_id, &local_public, &nonce)?;
+                    let machine = Self {
+                        state: HandshakeState::ReadingAckOfAuth,
+                        remote_id,
+                        nonce,
+                        local_public,
+                        local_secret,
+                        bypass_crypto,
+                    };
+                    Ok((machine, Some(auth)))
+                }
             }
             HandshakeRole::Inbound => Ok((
                 Self {
@@ -123,6 +137,18 @@ impl HandshakeMachine {
                 trace!("built ACK_OF_AUTH for {:?}", self.remote_id);
                 Ok(HandshakeStep::SendAndContinue(encrypted))
             }
+            HandshakeState::ReadingBypassAck => {
+                if data.len() != Public::len_bytes()
+                    || data != self.remote_id.as_bytes()
+                {
+                    debug!("failed to read bypass ack, remote id mismatch");
+                    return Err(Error::BadProtocol);
+                }
+                self.state = HandshakeState::Done;
+                Ok(HandshakeStep::Complete {
+                    remote_id: self.remote_id,
+                })
+            }
             HandshakeState::ReadingAckOfAuth => {
                 if data.len() != ACK_OF_AUTH_PACKET_SIZE {
                     debug!(
@@ -159,7 +185,9 @@ impl HandshakeMachine {
                     return Err(Error::BadProtocol);
                 }
                 let nonce = ecies::decrypt(&self.local_secret, &[], data)?;
-                if nonce[..] != self.nonce[..] {
+                if nonce.len() != H256::len_bytes()
+                    || nonce.as_slice() != self.nonce.as_bytes()
+                {
                     debug!("failed to read ack of ack, nonce mismatch");
                     return Err(Error::BadProtocol);
                 }
@@ -347,6 +375,66 @@ mod tests {
         let seen_b = client.await.unwrap();
         assert_eq!(seen_a, a_pub);
         assert_eq!(&seen_b[..], b_pub.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn bypass_cryptography_outbound_and_inbound_roundtrip() {
+        let a_keys = Random.generate().unwrap();
+        let b_keys = Random.generate().unwrap();
+        let wrong_keys = Random.generate().unwrap();
+        let codec = ConfluxFrameCodec::default();
+        let (mut a, mut b) = tokio::io::duplex(2048);
+
+        let a_pub = *a_keys.public();
+        let a_sec = a_keys.secret().clone();
+        let b_pub = *b_keys.public();
+        let b_sec = b_keys.secret().clone();
+
+        let outbound = tokio::spawn(async move {
+            let mut buf = BytesMut::new();
+            run_handshake(
+                &mut a,
+                &mut buf,
+                &codec,
+                HandshakeRole::Outbound { remote_id: b_pub },
+                a_pub,
+                &a_sec,
+                true,
+            )
+            .await
+        });
+
+        let mut b_buf = BytesMut::new();
+        let remote_a = run_handshake(
+            &mut b,
+            &mut b_buf,
+            &codec,
+            HandshakeRole::Inbound,
+            b_pub,
+            &b_sec,
+            true,
+        )
+        .await
+        .unwrap();
+        let remote_b = outbound.await.unwrap().unwrap();
+        assert_eq!(remote_a, a_pub);
+        assert_eq!(remote_b, b_pub);
+
+        // Mismatched peer public key must fail in ReadingBypassAck.
+        let (mut out_m, init) = HandshakeMachine::try_new(
+            HandshakeRole::Outbound {
+                remote_id: *b_keys.public(),
+            },
+            a_pub,
+            a_keys.secret().clone(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(init.unwrap().as_slice(), a_pub.as_bytes());
+        assert!(matches!(
+            out_m.on_frame(wrong_keys.public().as_bytes()),
+            Err(Error::BadProtocol)
+        ));
     }
 
     #[tokio::test]

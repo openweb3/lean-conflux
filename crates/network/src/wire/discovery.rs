@@ -197,6 +197,10 @@ pub fn decode_discovery_packet(
                 return Err(Error::BadProtocol);
             }
             let version: u32 = rlp.val_at(0)?;
+            if version != DISCOVER_PROTOCOL_VERSION {
+                debug!("Unsupported discovery protocol version: {}", version);
+                return Err(Error::BadProtocol);
+            }
             let from = NodeEndpoint::from_rlp(&rlp.at(1)?)?;
             let to = NodeEndpoint::from_rlp(&rlp.at(2)?)?;
             let expire_timestamp: u64 = rlp.val_at(3)?;
@@ -469,5 +473,23 @@ mod tests {
             decode_discovery_packet(&sign_raw(PACKET_PONG, pong_rlp.out().to_vec())),
             Err(Error::BadProtocol)
         ));
+    }
+
+    #[test]
+    fn rejects_ping_with_unsupported_version() {
+        let keys = Random.generate().unwrap();
+        for bad_version in [0u32, DISCOVER_PROTOCOL_VERSION + 1] {
+            let ping = DiscoveryPacket::Ping {
+                version: bad_version,
+                from: ep(32323),
+                to: ep(32324),
+                expire_timestamp: 9_999_999,
+            };
+            let (raw, _) = encode_discovery_packet(&ping, keys.secret()).unwrap();
+            assert!(matches!(
+                decode_discovery_packet(&raw),
+                Err(Error::BadProtocol)
+            ));
+        }
     }
 }

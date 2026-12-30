@@ -324,11 +324,15 @@ impl DiscoveryService {
 
         match decoded.packet {
             DiscoveryPacket::Ping {
+                version,
                 from: ping_from,
                 to: ping_to,
                 expire_timestamp,
-                ..
             } => {
+                if version != DISCOVER_PROTOCOL_VERSION {
+                    debug!("Unsupported discovery protocol version: {}", version);
+                    return Err(Error::BadProtocol);
+                }
                 trace!("Got Ping from {:?}", from);
                 if !self.ping_throttling.try_acquire(from.ip()) {
                     return Err(Error::Throttling(

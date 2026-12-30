@@ -288,7 +288,8 @@ async fn complete_hello_exchange(
         PACKET_HEADER_VERSION,
         None,
         hello.encode(),
-    );
+    )
+    .map_err(|e| (e, Some(UpdateNodeOperation::Failure)))?;
     tokio::time::timeout_at(
         hello_deadline,
         write_frame_with_progress(&mut stream, &codec, hello_frame, |_| {

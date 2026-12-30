@@ -374,31 +374,29 @@ impl TokioNetworkService {
         &self, handler: Arc<dyn NetworkProtocolHandler + Sync>,
         protocol: ProtocolId, version: ProtocolVersion,
     ) -> Result<(), Error> {
-        {
-            let protocols = self.shared.protocols.read();
-            for existing in protocols.iter() {
-                assert_ne!(
-                    protocol, existing.protocol,
-                    "Do not register same protocol twice"
-                );
-            }
-        }
-        // Publish handler before `initialize` so `register_timer` and
-        // `dispatch_work` invoked during initialization are never dropped,
-        // while keeping `protocols` hidden from HELLO until init succeeds.
+        // Atomically reserve the protocol registration before publishing the
+        // handler so concurrent duplicate registrations return an error instead
+        // of panicking or racing, while keeping `protocols` hidden from HELLO
+        // until init succeeds.
         let reg_id = self
             .shared
             .next_handler_reg_id
             .fetch_add(1, Ordering::Relaxed);
         let reg = Arc::new(HandlerRegistration::new(reg_id));
-        self.shared
-            .handlers
-            .write()
-            .insert(protocol, handler.clone());
-        self.shared
-            .handler_regs
-            .write()
-            .insert(protocol, reg.clone());
+        {
+            let mut regs = self.shared.handler_regs.write();
+            if regs.contains_key(&protocol) {
+                return Err(Error::Msg(format!(
+                    "protocol {:?} is already registered",
+                    protocol
+                )));
+            }
+            regs.insert(protocol, reg.clone());
+            self.shared
+                .handlers
+                .write()
+                .insert(protocol, handler.clone());
+        }
 
         let rollback = || {
             reg.cancel();
@@ -441,11 +439,13 @@ impl TokioNetworkService {
 
         {
             let mut protocols = self.shared.protocols.write();
-            for existing in protocols.iter() {
-                assert_ne!(
-                    protocol, existing.protocol,
-                    "Do not register same protocol twice"
-                );
+            if protocols.iter().any(|existing| existing.protocol == protocol) {
+                drop(protocols);
+                rollback();
+                return Err(Error::Msg(format!(
+                    "protocol {:?} is already registered",
+                    protocol
+                )));
             }
             protocols.push(ProtocolInfo { protocol, version });
             self.shared
@@ -628,8 +628,8 @@ impl TokioNetworkService {
 
 impl Drop for TokioNetworkService {
     fn drop(&mut self) {
-        let _ = self.shutdown_tx.send(true);
         let _ = self.shared.swarm_tx.send(SwarmCommand::Shutdown);
+        let _ = self.shutdown_tx.send(true);
         let swarm_done_rx = self.swarm_done_rx.lock().take();
         let save_queue = self.save_queue.clone();
         let save_thread = self.save_thread.lock().take();
@@ -862,7 +862,7 @@ impl<'a> NetworkContextTrait for TokioNetworkContext<'a> {
                 handle.peer_header_version,
                 Some(self.protocol),
                 msg,
-            );
+            )?;
             if ConfluxFrameCodec::default().is_oversized(packet.len()) {
                 return Err(Error::OversizedPacket);
             }
@@ -1097,4 +1097,76 @@ impl<'a> NetworkContextTrait for TokioNetworkContext<'a> {
     }
 
     fn self_node_id(&self) -> NodeId { *self.shared.keys.public() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{keylib::{Generator, Random}, NetworkContext};
+
+    struct NoopHandler;
+    impl NetworkProtocolHandler for NoopHandler {
+        fn minimum_supported_version(&self) -> ProtocolVersion {
+            ProtocolVersion(1)
+        }
+        fn initialize(&self, _io: &dyn NetworkContext) {}
+        fn on_message(
+            &self, _io: &dyn NetworkContext, _node: &NodeId, _data: &[u8],
+        ) {
+        }
+        fn on_peer_connected(
+            &self, _io: &dyn NetworkContext, _node: &NodeId,
+            _peer_protocol_version: ProtocolVersion,
+            _pos_public_key: Option<(ConsensusPublicKey, ConsensusVRFPublicKey)>,
+        ) {
+        }
+        fn on_peer_disconnected(
+            &self, _io: &dyn NetworkContext, _node: &NodeId,
+        ) {
+        }
+        fn on_timeout(&self, _io: &dyn NetworkContext, _token: TimerToken) {}
+        fn send_local_message(
+            &self, _io: &dyn NetworkContext, _message: Vec<u8>,
+        ) {
+        }
+        fn on_work_dispatch(
+            &self, _io: &dyn NetworkContext, _work_type: HandlerWorkType,
+        ) {
+        }
+    }
+
+    #[test]
+    fn duplicate_register_protocol_returns_error_without_panicking() {
+        use crate::DiscoveryConfiguration;
+        use diem_crypto::{PrivateKey, Uniform};
+        use diem_types::validator_config::{
+            ConsensusPrivateKey, ConsensusVRFPrivateKey,
+        };
+        let keys = Random.generate().unwrap();
+        let mut cfg =
+            NetworkConfiguration::new(1, DiscoveryConfiguration::default());
+        cfg.discovery_enabled = false;
+        cfg.udp_port = Some(0);
+        cfg.listen_address = Some("127.0.0.1:0".parse().unwrap());
+        cfg.public_address = None;
+        cfg.use_secret = Some(keys.secret().clone());
+        let mut rng =
+            <rand_08::rngs::StdRng as rand_08::SeedableRng>::seed_from_u64(77);
+        let bls = ConsensusPrivateKey::generate(&mut rng);
+        let vrf = ConsensusVRFPrivateKey::generate(&mut rng);
+        let svc =
+            TokioNetworkService::new(&cfg, (bls.public_key(), vrf.public_key()))
+                .unwrap();
+        let h1 = Arc::new(NoopHandler);
+        let h2 = Arc::new(NoopHandler);
+        let proto = *b"dup";
+
+        svc.register_protocol(h1, proto, ProtocolVersion(2)).unwrap();
+        let err = svc
+            .register_protocol(h2, proto, ProtocolVersion(1))
+            .unwrap_err();
+        assert!(matches!(err, Error::Msg(msg) if msg.contains("already registered")));
+        assert_eq!(svc.shared.protocols.read().len(), 1);
+        assert_eq!(svc.shared.protocols.read()[0].version, ProtocolVersion(2));
+    }
 }

@@ -650,7 +650,7 @@ fn handle_general_callback(state: &Arc<TokioSharedState>, cb: GeneralCallback) {
                 None,
                 None,
                 None,
-                Some(reg),
+                Some(reg.clone()),
             );
             let res = catch_unwind(AssertUnwindSafe(|| {
                 handler.initialize(&ctx);
@@ -666,6 +666,7 @@ fn handle_general_callback(state: &Arc<TokioSharedState>, cb: GeneralCallback) {
                     .to_string()
             });
             if let Err(ref msg) = res {
+                reg.cancel();
                 error!(
                     "Protocol {:?} initialize panicked: {}",
                     protocol, msg
@@ -1632,5 +1633,84 @@ mod tests {
             },
         );
         assert!(seen_second.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn initialize_panic_cancels_registration_before_releasing_lease() {
+        struct PanicInitQueueWork {
+            work_called: Arc<AtomicBool>,
+        }
+        impl NetworkProtocolHandler for PanicInitQueueWork {
+            fn minimum_supported_version(&self) -> ProtocolVersion {
+                ProtocolVersion(1)
+            }
+            fn initialize(&self, io: &dyn NetworkContext) {
+                io.dispatch_work(7);
+                panic!("boom during init");
+            }
+            fn on_message(
+                &self, _io: &dyn NetworkContext, _node: &NodeId, _data: &[u8],
+            ) {
+            }
+            fn on_peer_connected(
+                &self, _io: &dyn NetworkContext, _node: &NodeId,
+                _peer_protocol_version: ProtocolVersion,
+                _pos_public_key: Option<(ConsensusPublicKey, ConsensusVRFPublicKey)>,
+            ) {
+            }
+            fn on_peer_disconnected(
+                &self, _io: &dyn NetworkContext, _node: &NodeId,
+            ) {
+            }
+            fn on_timeout(&self, _io: &dyn NetworkContext, _token: TimerToken) {}
+            fn send_local_message(
+                &self, _io: &dyn NetworkContext, _message: Vec<u8>,
+            ) {
+            }
+            fn on_work_dispatch(
+                &self, _io: &dyn NetworkContext, _work_type: HandlerWorkType,
+            ) {
+                self.work_called.store(true, Ordering::Release);
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (shared, _swarm_rx) = make_test_shared(rt.handle().clone());
+        let pool = Arc::new(DispatchPool::start(shared.clone()).unwrap());
+        let _ = shared.dispatch.set(pool.clone());
+
+        let proto = *b"ini";
+        let work_called = Arc::new(AtomicBool::new(false));
+        let handler: Arc<dyn NetworkProtocolHandler + Sync> =
+            Arc::new(PanicInitQueueWork {
+                work_called: work_called.clone(),
+            });
+        let reg = Arc::new(HandlerRegistration::new(1));
+        shared.handlers.write().insert(proto, handler.clone());
+        shared.handler_regs.write().insert(proto, reg.clone());
+
+        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
+        assert!(pool.send_general(GeneralCallback::Initialize {
+            protocol: proto,
+            handler,
+            reg: reg.clone(),
+            ack: ack_tx,
+        }));
+
+        let res = ack_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(res.is_err());
+        assert!(
+            !reg.is_active(),
+            "registration must be cancelled before init ack/lease release"
+        );
+        // Shutdown drains general workers; queued Work must never execute.
+        pool.shutdown();
+        assert!(
+            !work_called.load(Ordering::Acquire),
+            "queued work must not run after initialize panicked"
+        );
     }
 }

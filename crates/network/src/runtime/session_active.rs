@@ -39,7 +39,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::AsyncWriteExt,
+    io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
     sync::{mpsc, watch},
 };
@@ -363,17 +363,15 @@ pub async fn run_active_session(
                 };
                 break (op, reason);
             }
-            hdr_res = tokio::time::timeout(
+            hdr_res = read_next_frame_header(
+                &mut reader,
+                &mut read_buf,
+                &codec,
                 READ_FRAME_HEADER_TIMEOUT,
-                read_frame_header_with_progress(
-                    &mut reader,
-                    &mut read_buf,
-                    &codec,
-                    |buf_len| handle.record_read(buf_len),
-                ),
+                |buf_len| handle.record_read(buf_len),
             ) => match hdr_res {
-                Ok(result) => result,
-                Err(_) => {
+                Ok(result) => Ok(result),
+                Err(HeaderReadError::Timeout) => {
                     debug!(
                         "Timed out reading session frame header: peer={}, node={:?}",
                         peer_id, node_id
@@ -383,6 +381,7 @@ pub async fn run_active_session(
                         "read frame header timeout".to_string(),
                     );
                 }
+                Err(HeaderReadError::Io(e)) => Err(e),
             },
         };
 
@@ -749,6 +748,48 @@ async fn wait_done(rx: &mut watch::Receiver<bool>) {
     }
 }
 
+/// Read the next frame header length in two phases:
+/// 1. When `read_buf` is empty, wait for the first byte without applying
+///    `header_timeout` so quiet idle connections are governed by protocol
+///    heartbeat/idle policy rather than the partial-header timeout.
+/// 2. Once at least 1 header byte is buffered (and fewer than
+///    `codec.data_len_bytes()`), apply `header_timeout` to the remaining bytes.
+async fn read_next_frame_header<R, F>(
+    reader: &mut R, read_buf: &mut BytesMut, codec: &ConfluxFrameCodec,
+    header_timeout: Duration, mut on_read: F,
+) -> Result<Option<usize>, HeaderReadError>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    F: FnMut(usize),
+{
+    if read_buf.is_empty() {
+        let n = reader
+            .take(codec.data_len_bytes() as u64)
+            .read_buf(read_buf)
+            .await
+            .map_err(|e| HeaderReadError::Io(crate::Error::Io(e)))?;
+        if n == 0 {
+            return Ok(None);
+        }
+        on_read(read_buf.len());
+    }
+    if read_buf.len() >= codec.data_len_bytes() {
+        return codec.peek_frame_len(read_buf).map_err(HeaderReadError::Io);
+    }
+    tokio::time::timeout(
+        header_timeout,
+        read_frame_header_with_progress(reader, read_buf, codec, on_read),
+    )
+    .await
+    .map_err(|_| HeaderReadError::Timeout)?
+    .map_err(HeaderReadError::Io)
+}
+
+enum HeaderReadError {
+    Timeout,
+    Io(crate::Error),
+}
+
 async fn wait_disconnect(
     rx: &mut watch::Receiver<Option<DisconnectReason>>,
 ) -> Option<DisconnectReason> {
@@ -1068,5 +1109,43 @@ mod tests {
             event_rx.try_recv().unwrap(),
             SwarmEvent::SessionClosed { peer_id: 11, .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn idle_connection_survives_past_header_timeout_but_partial_header_times_out()
+    {
+        let codec = ConfluxFrameCodec::default();
+        let (mut writer, mut reader) = tokio::io::duplex(64);
+        let mut read_buf = BytesMut::new();
+        let short_timeout = Duration::from_millis(80);
+
+        // Phase 1: idle stream with 0 bytes must remain pending past header timeout.
+        let mut read_fut = Box::pin(read_next_frame_header(
+            &mut reader,
+            &mut read_buf,
+            &codec,
+            short_timeout,
+            |_| {},
+        ));
+        tokio::select! {
+            _ = &mut read_fut => panic!("idle stream must not complete or time out before first byte"),
+            _ = tokio::time::sleep(short_timeout * 2) => {}
+        }
+        // Writing a full 3-byte header completes the pending read cleanly.
+        writer.write_all(&[10, 0, 0]).await.unwrap();
+        assert_eq!(read_fut.await.ok().flatten(), Some(10));
+
+        // Phase 2: once 1 header byte arrives, partial header times out.
+        read_buf.clear();
+        writer.write_all(&[10]).await.unwrap();
+        let err = read_next_frame_header(
+            &mut reader,
+            &mut read_buf,
+            &codec,
+            short_timeout,
+            |_| {},
+        )
+        .await;
+        assert!(matches!(err, Err(HeaderReadError::Timeout)));
     }
 }
