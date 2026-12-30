@@ -59,9 +59,9 @@ pub enum GeneralCallback {
 /// Isolated thread pools executing synchronous `NetworkProtocolHandler`
 /// callbacks off the Tokio network IO worker threads.
 ///
-/// - `shard_senders`: sharded per-`peer_id` bounded FIFO queues guaranteeing
+/// - `shard_senders`: sharded per-`NodeId` bounded FIFO queues guaranteeing
 ///   strict `on_peer_connected` -> `on_message*` -> `on_peer_disconnected`
-///   ordering for each session.
+///   ordering across sessions for the same peer.
 /// - `general_tx`: shared pool for `initialize`, `on_timeout`, and
 ///   `on_work_dispatch`.
 pub struct DispatchPool {
@@ -118,11 +118,16 @@ impl DispatchPool {
     }
 
     pub fn shard_sender(
-        &self, peer_id: usize,
+        &self, node_id: &NodeId,
     ) -> Option<mpsc::Sender<SessionCallback>> {
         let guard = self.shard_senders.lock();
         let senders = guard.as_ref()?;
-        Some(senders[peer_id % senders.len()].clone())
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in node_id.as_bytes() {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        Some(senders[(hash as usize) % senders.len()].clone())
     }
 
     pub fn send_general(&self, cb: GeneralCallback) -> bool {
@@ -250,5 +255,31 @@ fn handle_general_callback(state: &Arc<TokioSharedState>, cb: GeneralCallback) {
                 warn!("Work is dispatched to unknown handler {:?}", protocol);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shard_sender_is_stable_per_node_id() {
+        let mut senders = Vec::new();
+        let mut receivers = Vec::new();
+        for _ in 0..8 {
+            let (tx, rx) = mpsc::channel(4);
+            senders.push(tx);
+            receivers.push(rx);
+        }
+        let pool = DispatchPool {
+            shard_senders: Mutex::new(Some(senders)),
+            general_tx: Mutex::new(None),
+            threads: Mutex::new(Vec::new()),
+        };
+
+        let node_id = NodeId::from_low_u64_be(42);
+        let tx1 = pool.shard_sender(&node_id).unwrap();
+        let tx2 = pool.shard_sender(&node_id).unwrap();
+        assert!(tx1.same_channel(&tx2));
     }
 }

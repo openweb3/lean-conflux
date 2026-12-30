@@ -7,6 +7,7 @@ use crate::{
     parse_msg_id_leb128_2_bytes_at_most,
     service::{ConnectionDetails, ProtocolVersion, SessionDetails, WriteStatus},
     throttling::ThrottleGuard,
+    wire::frame::ConfluxFrameCodec,
     DisconnectReason, Error, PeerInfo, ProtocolId, ProtocolInfo, SessionId,
     ThrottlingReason,
 };
@@ -196,6 +197,9 @@ impl ActiveSessionHandle {
         if self.is_expired() {
             return Err(Error::Expired);
         }
+        if ConfluxFrameCodec::default().is_oversized(frame.bytes.len()) {
+            return Err(Error::OversizedPacket);
+        }
 
         let (tx, counter) = match priority {
             SendQueuePriority::High => {
@@ -241,6 +245,9 @@ impl ActiveSessionHandle {
     pub fn try_send(
         &self, packet_bytes: Vec<u8>, priority: SendQueuePriority,
     ) -> Result<(), Error> {
+        if ConfluxFrameCodec::default().is_oversized(packet_bytes.len()) {
+            return Err(Error::OversizedPacket);
+        }
         let is_high = matches!(priority, SendQueuePriority::High);
         let guard = ThrottleGuard::try_acquire(packet_bytes.len(), is_high)?;
         let frame = OutboundFrame {
@@ -378,5 +385,34 @@ impl SessionRouter {
 
     pub fn all(&self) -> Vec<Arc<ActiveSessionHandle>> {
         self.sessions.read().values().cloned().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wire::frame::MAX_DATA_LEN;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    #[test]
+    fn try_send_rejects_oversized_packet_before_enqueue() {
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 32323);
+        let (handle, _high_rx, _normal_rx, _disc_rx) = ActiveSessionHandle::new(
+            1,
+            SessionId::default(),
+            NodeId::default(),
+            addr,
+            true,
+            vec![],
+            0,
+        );
+
+        let err = handle
+            .try_send(vec![0u8; MAX_DATA_LEN + 1], SendQueuePriority::Normal)
+            .unwrap_err();
+        assert!(matches!(err, Error::OversizedPacket));
+        assert_eq!(handle.stats.high_queue_len.load(Ordering::Relaxed), 0);
+        assert_eq!(handle.stats.normal_queue_len.load(Ordering::Relaxed), 0);
+        assert!(!handle.is_expired());
     }
 }

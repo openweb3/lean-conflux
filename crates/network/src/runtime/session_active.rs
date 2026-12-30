@@ -39,7 +39,7 @@ const WRITER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[allow(clippy::too_many_arguments)]
 pub async fn run_active_session(
-    stream: TcpStream, mut read_buf: BytesMut,
+    mut stream: TcpStream, mut read_buf: BytesMut,
     handle: Arc<ActiveSessionHandle>,
     mut high_rx: mpsc::Receiver<OutboundFrame>,
     mut normal_rx: mpsc::Receiver<OutboundFrame>,
@@ -48,12 +48,53 @@ pub async fn run_active_session(
     swarm_tx: mpsc::UnboundedSender<SwarmEvent>,
     shared: Arc<TokioSharedState>,
     pos_public_key: Option<(ConsensusPublicKey, ConsensusVRFPublicKey)>,
+    prev_done: Option<watch::Receiver<bool>>,
+    done_tx: watch::Sender<bool>,
 ) {
+    struct SessionDoneGuard(watch::Sender<bool>);
+    impl Drop for SessionDoneGuard {
+        fn drop(&mut self) { let _ = self.0.send(true); }
+    }
+    let done_guard = SessionDoneGuard(done_tx);
+
     let peer_id = handle.peer_id;
     let session_id = handle.session_id.clone();
     let node_id = handle.node_id;
     let peer_protocols = handle.peer_protocols.clone();
     let peer_header_version = handle.peer_header_version;
+
+    // 0. Wait for any previous session for the same NodeId to finish enqueueing
+    //    its Disconnected callback on the shared NodeId FIFO shard before we
+    //    enqueue Connected.
+    if let Some(mut prev_rx) = prev_done {
+        while !*prev_rx.borrow() {
+            if prev_rx.changed().await.is_err() {
+                break;
+            }
+        }
+    }
+
+    let cancelled_reason = disconnect_rx.borrow().clone();
+    if let Some(reason) = cancelled_reason {
+        handle.mark_expired();
+        let codec = ConfluxFrameCodec::default();
+        let disc =
+            SessionPacket::encode_disconnect(&reason, peer_header_version);
+        let _ = tokio::time::timeout(
+            Duration::from_millis(500),
+            write_frame(&mut stream, &codec, disc),
+        )
+        .await;
+        let _ = stream.shutdown().await;
+        drop(done_guard);
+        let _ = swarm_tx.send(SwarmEvent::SessionClosed {
+            peer_id,
+            node_id,
+            op: None,
+            reason: reason.to_string(),
+        });
+        return;
+    }
 
     // 1. Emit Connected strictly before entering the reader loop so
     //    `on_peer_connected` always precedes `on_message`.
@@ -67,6 +108,7 @@ pub async fn run_active_session(
         .await
         .is_err()
     {
+        drop(done_guard);
         let _ = swarm_tx.send(SwarmEvent::SessionClosed {
             peer_id,
             node_id,
@@ -350,15 +392,10 @@ pub async fn run_active_session(
         writer_task.abort();
     }
 
-    // 5. Notify Swarm to release router/ip_limit/tag/reputation state.
-    let _ = swarm_tx.send(SwarmEvent::SessionClosed {
-        peer_id,
-        node_id,
-        op: close_op,
-        reason: close_reason,
-    });
-
-    // 6. Emit Disconnected strictly after the last Message on this shard.
+    // 5. Emit Disconnected strictly after the last Message on this NodeId's
+    //    shard, and before releasing `done_guard` / notifying Swarm, so any
+    //    subsequent session for the same NodeId always enqueues Connected
+    //    after Disconnected.
     let _ = shard_tx
         .send(SessionCallback::Disconnected {
             session_id,
@@ -366,6 +403,18 @@ pub async fn run_active_session(
             peer_protocols,
         })
         .await;
+
+    // Signal any queued replacement session immediately now that Disconnected
+    // is enqueued ahead of it in the same FIFO shard.
+    drop(done_guard);
+
+    // 6. Notify Swarm to release router/ip_limit/tag/reputation state.
+    let _ = swarm_tx.send(SwarmEvent::SessionClosed {
+        peer_id,
+        node_id,
+        op: close_op,
+        reason: close_reason,
+    });
 }
 
 async fn wait_disconnect(

@@ -969,3 +969,283 @@ fn tokio_disconnect_reputation_and_drop_peer() {
     });
     assert_eq!(cfx_c.disconnected_nodes(), vec![id_d]);
 }
+
+#[test]
+fn tokio_oversized_packet_rejected_without_disconnect() {
+    let ka = Random.generate().unwrap();
+    let kb = Random.generate().unwrap();
+    let id_b = *kb.public();
+
+    let (svc_a, cfx_a, _hsb_a, _pk_a, _addr_a) = start_node(ka, 70, false, true);
+    let (svc_b, cfx_b, _hsb_b, _pk_b, addr_b) = start_node(kb, 71, false, true);
+
+    svc_a.add_peer(entry(id_b, addr_b)).unwrap();
+    svc_b.start();
+    svc_a.start();
+
+    wait_until(Duration::from_secs(5), "nodes connected", || {
+        cfx_a.connected_events().len() == 1
+            && cfx_b.connected_events().len() == 1
+    });
+
+    // MAX_DATA_LEN payload becomes > MAX_DATA_LEN once the SessionPacket header
+    // is prepended by `SessionPacket::assemble`.
+    let oversized = vec![0xabu8; network::wire::frame::MAX_DATA_LEN];
+
+    // Immediate path (no latency configured).
+    svc_a
+        .with_context(cfx_a.clone(), PROTO_CFX, |ctx| {
+            let err = ctx
+                .send(
+                    &id_b,
+                    None,
+                    oversized.clone(),
+                    ProtocolVersion(1),
+                    ProtocolVersion(2),
+                    SendQueuePriority::Normal,
+                )
+                .unwrap_err();
+            assert!(
+                matches!(err, network::Error::OversizedPacket),
+                "expected OversizedPacket on immediate send, got {err:?}"
+            );
+        })
+        .unwrap();
+
+    // Delayed path (test-mode latency configured).
+    svc_a.add_latency(id_b, 50.0).unwrap();
+    svc_a
+        .with_context(cfx_a.clone(), PROTO_CFX, |ctx| {
+            let err = ctx
+                .send(
+                    &id_b,
+                    None,
+                    oversized.clone(),
+                    ProtocolVersion(1),
+                    ProtocolVersion(2),
+                    SendQueuePriority::Normal,
+                )
+                .unwrap_err();
+            assert!(
+                matches!(err, network::Error::OversizedPacket),
+                "expected OversizedPacket on delayed send, got {err:?}"
+            );
+        })
+        .unwrap();
+
+    // Reset latency and confirm the session is still alive and usable.
+    svc_a.add_latency(id_b, 0.0).unwrap();
+    let valid_msg = tagged_msg(42, b"still-alive");
+    svc_a
+        .with_context(cfx_a.clone(), PROTO_CFX, |ctx| {
+            ctx.send(
+                &id_b,
+                None,
+                valid_msg.clone(),
+                ProtocolVersion(1),
+                ProtocolVersion(2),
+                SendQueuePriority::Normal,
+            )
+            .unwrap();
+        })
+        .unwrap();
+
+    wait_until(Duration::from_secs(5), "valid message received", || {
+        cfx_b.messages().len() == 1
+    });
+    assert_eq!(cfx_b.messages()[0].data, valid_msg);
+    assert!(cfx_a.disconnected_nodes().is_empty());
+    assert!(cfx_b.disconnected_nodes().is_empty());
+}
+
+#[derive(Default)]
+struct OrderedLifecycleState {
+    events: Vec<(&'static str, SessionId)>,
+    messages: Vec<Vec<u8>>,
+}
+
+struct OrderedLifecycleHandler {
+    state: Mutex<OrderedLifecycleState>,
+}
+
+impl OrderedLifecycleHandler {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(OrderedLifecycleState::default()),
+        })
+    }
+
+    fn events(&self) -> Vec<(&'static str, SessionId)> {
+        self.state.lock().events.clone()
+    }
+
+    fn messages(&self) -> Vec<Vec<u8>> {
+        self.state.lock().messages.clone()
+    }
+}
+
+impl NetworkProtocolHandler for OrderedLifecycleHandler {
+    fn minimum_supported_version(&self) -> ProtocolVersion {
+        ProtocolVersion(1)
+    }
+
+    fn initialize(&self, _io: &dyn NetworkContext) {}
+
+    fn on_message(
+        &self, _io: &dyn NetworkContext, _node_id: &NodeId, data: &[u8],
+    ) {
+        self.state.lock().messages.push(data.to_vec());
+    }
+
+    fn on_peer_connected(
+        &self, io: &dyn NetworkContext, node_id: &NodeId,
+        _peer_protocol_version: ProtocolVersion,
+        _pos_public_key: Option<(ConsensusPublicKey, ConsensusVRFPublicKey)>,
+    ) {
+        let sid = io.session_id().cloned().expect("session_id must be set");
+        assert!(io.is_current_session(node_id));
+        self.state.lock().events.push(("connected", sid));
+    }
+
+    fn on_peer_disconnected(&self, io: &dyn NetworkContext, _node_id: &NodeId) {
+        // Widen the race window so any missing serialization between old
+        // disconnect and replacement connect would reliably invert ordering.
+        std::thread::sleep(Duration::from_millis(40));
+        let sid = io.session_id().cloned().expect("session_id must be set");
+        self.state.lock().events.push(("disconnected", sid));
+    }
+
+    fn on_timeout(&self, _io: &dyn NetworkContext, _timer: TimerToken) {}
+
+    fn send_local_message(&self, _io: &dyn NetworkContext, _message: Vec<u8>) {}
+
+    fn on_work_dispatch(
+        &self, _io: &dyn NetworkContext, _work_type: HandlerWorkType,
+    ) {
+    }
+}
+
+fn connect_raw_inbound(
+    addr_node: SocketAddr, id_node: NodeId, k_client: &KeyPair,
+    pk_client: &(ConsensusPublicKey, ConsensusVRFPublicKey),
+) -> TcpStream {
+    let mut stream = TcpStream::connect(addr_node).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    stream.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+    let codec = ConfluxFrameCodec::default();
+    let mut read_buf = bytes::BytesMut::new();
+
+    let remote_id = raw_handshake(
+        &mut stream,
+        &mut read_buf,
+        &codec,
+        HandshakeRole::Outbound { remote_id: id_node },
+        k_client,
+    );
+    assert_eq!(remote_id, id_node);
+
+    let hello = HelloMessage {
+        network_id: 1029,
+        protocols: vec![ProtocolInfo {
+            protocol: PROTO_CFX,
+            version: ProtocolVersion(2),
+        }],
+        public_endpoint: NodeEndpoint {
+            address: stream.local_addr().unwrap(),
+            udp_port: stream.local_addr().unwrap().port(),
+        },
+        pos_public_key: Some(pk_client.clone()),
+    };
+    write_raw_frame(
+        &mut stream,
+        &codec,
+        SessionPacket::assemble(
+            PACKET_HELLO,
+            PACKET_HEADER_VERSION,
+            None,
+            hello.encode(),
+        ),
+    );
+
+    let hello_frame = read_raw_frame(&mut stream, &mut read_buf, &codec);
+    let hello_pkt = SessionPacket::parse(hello_frame.freeze()).unwrap();
+    assert_eq!(hello_pkt.id, PACKET_HELLO);
+    stream
+}
+
+#[test]
+fn tokio_session_replacement_preserves_disconnect_before_connect_order() {
+    let k_node = Random.generate().unwrap();
+    let id_node = *k_node.public();
+    let k_client = Random.generate().unwrap();
+    let pk_client = pos_keys(81);
+
+    let port = free_tcp_udp_port();
+    let cfg = make_config(&k_node, port, false, false);
+    let mut svc = NetworkService::new(cfg);
+    svc.initialize(pos_keys(80)).unwrap();
+    let handler = OrderedLifecycleHandler::new();
+    svc.register_protocol(handler.clone(), PROTO_CFX, ProtocolVersion(2))
+        .unwrap();
+    let addr_node = svc.local_addr().unwrap();
+    svc.start();
+
+    let mut held_streams = Vec::new();
+    held_streams.push(connect_raw_inbound(
+        addr_node, id_node, &k_client, &pk_client,
+    ));
+    wait_until(Duration::from_secs(5), "initial session connected", || {
+        handler.events().len() == 1
+    });
+
+    // Replace the active session 3 times while keeping old TCP streams open,
+    // forcing `IngressAdmission::ReplaceActive` on the node.
+    for round in 1..=3usize {
+        held_streams.push(connect_raw_inbound(
+            addr_node, id_node, &k_client, &pk_client,
+        ));
+        let expected_len = 1 + round * 2;
+        wait_until(
+            Duration::from_secs(5),
+            "replacement disconnect+connect observed",
+            || handler.events().len() == expected_len,
+        );
+    }
+
+    let events = handler.events();
+    assert_eq!(events.len(), 7);
+    assert_eq!(events[0].0, "connected");
+    let mut seen_sids = vec![events[0].1.clone()];
+    for pair in events[1..].chunks_exact(2) {
+        assert_eq!(pair[0].0, "disconnected", "events={events:?}");
+        assert_eq!(
+            pair[0].1,
+            *seen_sids.last().unwrap(),
+            "disconnect must match the previously connected session: events={events:?}"
+        );
+        assert_eq!(pair[1].0, "connected", "events={events:?}");
+        assert!(
+            !seen_sids.contains(&pair[1].1),
+            "replacement must have a fresh SessionId"
+        );
+        seen_sids.push(pair[1].1.clone());
+    }
+
+    // Verify the final surviving connection can still deliver messages.
+    let codec = ConfluxFrameCodec::default();
+    let payload = tagged_msg(7, b"after-replacements");
+    write_raw_frame(
+        held_streams.last_mut().unwrap(),
+        &codec,
+        SessionPacket::assemble(
+            PACKET_USER,
+            PACKET_HEADER_VERSION,
+            Some(PROTO_CFX),
+            payload.clone(),
+        ),
+    );
+    wait_until(Duration::from_secs(5), "final message received", || {
+        handler.messages().len() == 1
+    });
+    assert_eq!(handler.messages()[0], payload);
+}

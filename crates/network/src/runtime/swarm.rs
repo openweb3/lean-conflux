@@ -20,7 +20,12 @@ use crate::{
     NODE_TAG_NODE_TYPE,
 };
 use log::{debug, trace, warn};
-use std::{cmp::min, collections::HashSet, net::SocketAddr, sync::Arc};
+use std::{
+    cmp::min,
+    collections::{HashMap, HashSet},
+    net::SocketAddr,
+    sync::Arc,
+};
 use tokio::{
     net::{TcpListener, UdpSocket},
     sync::{mpsc, watch},
@@ -73,6 +78,7 @@ pub struct Swarm {
     event_rx: mpsc::UnboundedReceiver<SwarmEvent>,
     shutdown_rx: watch::Receiver<bool>,
     discovery_tx: Option<mpsc::UnboundedSender<DiscoveryCommand>>,
+    last_session_done: HashMap<NodeId, (usize, watch::Receiver<bool>)>,
     started: bool,
 }
 
@@ -99,6 +105,7 @@ impl Swarm {
             event_rx,
             shutdown_rx,
             discovery_tx: None,
+            last_session_done: HashMap::new(),
             started: false,
         }
     }
@@ -461,6 +468,15 @@ impl Swarm {
                 reason,
                 ..
             } => {
+                if self
+                    .last_session_done
+                    .get(&node_id)
+                    .is_some_and(|(latest_peer_id, _)| {
+                        *latest_peer_id == peer_id
+                    })
+                {
+                    self.last_session_done.remove(&node_id);
+                }
                 self.shared.router.remove_if_peer_id(&node_id, peer_id);
                 if let Some(rec) = self.sessions.on_session_closed(peer_id) {
                     debug!(
@@ -564,7 +580,7 @@ impl Swarm {
             .shared
             .dispatch
             .get()
-            .and_then(|d| d.shard_sender(peer_id))
+            .and_then(|d| d.shard_sender(&remote_id))
         else {
             warn!("Dispatch pool not initialized; dropping session {}", peer_id);
             self.sessions.release_rejected_pending(&rec);
@@ -599,6 +615,12 @@ impl Swarm {
             peer_id, remote_id, info.originated, info.remote_addr
         );
 
+        let (done_tx, done_rx) = watch::channel(false);
+        let prev_done = self
+            .last_session_done
+            .insert(remote_id, (peer_id, done_rx))
+            .map(|(_, rx)| rx);
+
         let shared = self.shared.clone();
         let event_tx = self.event_tx.clone();
         tokio::spawn(run_active_session(
@@ -612,6 +634,8 @@ impl Swarm {
             event_tx,
             shared,
             info.pos_public_key,
+            prev_done,
+            done_tx,
         ));
     }
 

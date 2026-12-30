@@ -28,7 +28,10 @@ use crate::{
         load_key, save_key, ProtocolVersion, SessionDetails, DEFAULT_PORT,
     },
     throttling::ThrottleGuard,
-    wire::packet::{SessionPacket, PACKET_USER},
+    wire::{
+        frame::ConfluxFrameCodec,
+        packet::{SessionPacket, PACKET_USER},
+    },
     DisconnectReason, Error, HandlerWorkType, NetworkConfiguration,
     NetworkContext as NetworkContextTrait, NetworkProtocolHandler, PeerInfo,
     ProtocolId, ProtocolInfo, SessionId, TimerToken, UpdateNodeOperation,
@@ -514,6 +517,9 @@ impl<'a> NetworkContextTrait for TokioNetworkContext<'a> {
                 Some(self.protocol),
                 msg,
             );
+            if ConfluxFrameCodec::default().is_oversized(packet.len()) {
+                return Err(Error::OversizedPacket);
+            }
             let latency = self
                 .shared
                 .delay
