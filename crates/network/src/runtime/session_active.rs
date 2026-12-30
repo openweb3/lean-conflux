@@ -15,8 +15,9 @@ use crate::{
     },
     wire::{
         frame::{
-            detach_if_large_slab, read_frame_with_progress, write_frame,
-            ConfluxFrameCodec,
+            detach_if_large_slab, read_frame_header_with_progress,
+            read_frame_with_progress, write_frame, write_frame_with_progress,
+            ConfluxFrameCodec, DATA_LEN_BYTES,
         },
         packet::{
             SessionPacket, PACKET_DISCONNECT, PACKET_HELLO, PACKET_USER,
@@ -42,6 +43,7 @@ use tokio::{
 
 const WRITER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 const WRITE_FRAME_TIMEOUT: Duration = Duration::from_secs(30);
+const READ_FRAME_BODY_TIMEOUT: Duration = Duration::from_secs(60);
 const HIGH_BURST_LIMIT: usize = 8;
 const NORMAL_BURST_LIMIT: usize = 8;
 
@@ -278,10 +280,16 @@ pub async fn run_active_session(
             // and updates `NETWORK_SEND_QUEUE_SIZE`.
             drop(_queue_guard);
             let len = bytes.len();
-            writer_handle.record_write(len);
+            let encoded_len = len + DATA_LEN_BYTES;
+            writer_handle.record_write(encoded_len);
             let res = tokio::time::timeout(
                 WRITE_FRAME_TIMEOUT,
-                write_frame(&mut writer, &codec, bytes),
+                write_frame_with_progress(
+                    &mut writer,
+                    &codec,
+                    bytes,
+                    |remaining| writer_handle.record_write(remaining),
+                ),
             )
             .await;
             if is_high_priority {
@@ -338,6 +346,72 @@ pub async fn run_active_session(
             read_buf = BytesMut::new();
             read_buf_slab_cap = 0;
         }
+        let declared_len = tokio::select! {
+            biased;
+            res = wait_disconnect(&mut reader_stop_rx) => {
+                let reason = res
+                    .map(|r| r.to_string())
+                    .unwrap_or_else(|| "disconnect requested".to_string());
+                let op = if writer_failed.load(Ordering::Acquire) {
+                    Some(UpdateNodeOperation::Failure)
+                } else {
+                    None
+                };
+                break (op, reason);
+            }
+            hdr_res = read_frame_header_with_progress(
+                &mut reader,
+                &mut read_buf,
+                &codec,
+                |buf_len| handle.record_read(buf_len),
+            ) => hdr_res,
+        };
+
+        let body_len = match declared_len {
+            Ok(Some(len)) => len,
+            Ok(None) => {
+                break (
+                    Some(UpdateNodeOperation::Failure),
+                    "connection closed".to_string(),
+                );
+            }
+            Err(e) => {
+                debug!(
+                    "Failed to read session frame header: peer={}, node={:?}, err={:?}",
+                    peer_id, node_id, e
+                );
+                break (
+                    Some(UpdateNodeOperation::Failure),
+                    "session readable error".to_string(),
+                );
+            }
+        };
+
+        // Reserve shard byte budget before buffering the frame body so slow or
+        // oversized bursts apply backpressure before allocating multi-MiB slabs.
+        let permit_cost =
+            body_len.clamp(1, DISPATCH_SHARD_BYTE_BUDGET) as u32;
+        let byte_permit = tokio::select! {
+            biased;
+            res = wait_disconnect(&mut reader_stop_rx) => {
+                let reason = res
+                    .map(|r| r.to_string())
+                    .unwrap_or_else(|| "disconnect requested".to_string());
+                let op = if writer_failed.load(Ordering::Acquire) {
+                    Some(UpdateNodeOperation::Failure)
+                } else {
+                    None
+                };
+                break (op, reason);
+            }
+            permit = shard.byte_budget.clone().acquire_many_owned(permit_cost) => {
+                match permit {
+                    Ok(p) => p,
+                    Err(_) => break (None, "dispatch closed".to_string()),
+                }
+            }
+        };
+
         let maybe_frame = tokio::select! {
             biased;
             res = wait_disconnect(&mut reader_stop_rx) => {
@@ -351,29 +425,32 @@ pub async fn run_active_session(
                 };
                 break (op, reason);
             }
-            frame_res = read_frame_with_progress(
-                &mut reader,
-                &mut read_buf,
-                &codec,
-                |buf_len| handle.record_read(buf_len),
+            frame_res = tokio::time::timeout(
+                READ_FRAME_BODY_TIMEOUT,
+                read_frame_with_progress(
+                    &mut reader,
+                    &mut read_buf,
+                    &codec,
+                    |buf_len| handle.record_read(buf_len),
+                ),
             ) => frame_res,
         };
 
         let frame = match maybe_frame {
-            Ok(Some(f)) => {
+            Ok(Ok(Some(f))) => {
                 read_buf_slab_cap =
                     read_buf_slab_cap.max(read_buf.capacity()).max(f.len());
                 handle.set_recv_buf_bytes(read_buf.len());
                 READ_METER.mark(f.len());
                 f
             }
-            Ok(None) => {
+            Ok(Ok(None)) => {
                 break (
                     Some(UpdateNodeOperation::Failure),
                     "connection closed".to_string(),
                 );
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 debug!(
                     "Failed to read session frame: peer={}, node={:?}, err={:?}",
                     peer_id, node_id, e
@@ -381,6 +458,16 @@ pub async fn run_active_session(
                 break (
                     Some(UpdateNodeOperation::Failure),
                     "session readable error".to_string(),
+                );
+            }
+            Err(_) => {
+                debug!(
+                    "Timed out reading session frame body: peer={}, node={:?}, body_len={}",
+                    peer_id, node_id, body_len
+                );
+                break (
+                    Some(UpdateNodeOperation::Failure),
+                    "read frame timeout".to_string(),
                 );
             }
         };
@@ -412,30 +499,6 @@ pub async fn run_active_session(
                 if negotiated && shared.handlers.read().contains_key(&protocol) {
                     let data =
                         detach_if_large_slab(packet.data, read_buf_slab_cap);
-                    let permit_cost = data
-                        .len()
-                        .clamp(1, DISPATCH_SHARD_BYTE_BUDGET)
-                        as u32;
-                    let byte_permit = tokio::select! {
-                        biased;
-                        res = wait_disconnect(&mut reader_stop_rx) => {
-                            let reason = res
-                                .map(|r| r.to_string())
-                                .unwrap_or_else(|| "disconnect requested".to_string());
-                            let op = if writer_failed.load(Ordering::Acquire) {
-                                Some(UpdateNodeOperation::Failure)
-                            } else {
-                                None
-                            };
-                            break (op, reason);
-                        }
-                        permit = shard.byte_budget.clone().acquire_many_owned(permit_cost) => {
-                            match permit {
-                                Ok(p) => p,
-                                Err(_) => break (None, "dispatch closed".to_string()),
-                            }
-                        }
-                    };
                     let msg = SessionCallback::Message {
                         protocol,
                         peer_id,
@@ -684,6 +747,8 @@ mod tests {
             protocols: parking_lot::RwLock::new(vec![]),
             minimum_peer_protocol_version: parking_lot::RwLock::new(vec![]),
             handlers: parking_lot::RwLock::new(std::collections::HashMap::new()),
+            handler_regs: parking_lot::RwLock::new(std::collections::HashMap::new()),
+            next_handler_reg_id: std::sync::atomic::AtomicU64::new(1),
             router: crate::runtime::session_router::SessionRouter::new(),
             node_db: Arc::new(parking_lot::RwLock::new(
                 crate::node_database::NodeDatabase::new(None, 1),
@@ -858,6 +923,8 @@ mod tests {
             protocols: parking_lot::RwLock::new(vec![]),
             minimum_peer_protocol_version: parking_lot::RwLock::new(vec![]),
             handlers: parking_lot::RwLock::new(std::collections::HashMap::new()),
+            handler_regs: parking_lot::RwLock::new(std::collections::HashMap::new()),
+            next_handler_reg_id: std::sync::atomic::AtomicU64::new(1),
             router: crate::runtime::session_router::SessionRouter::new(),
             node_db: Arc::new(parking_lot::RwLock::new(
                 crate::node_database::NodeDatabase::new(None, 1),

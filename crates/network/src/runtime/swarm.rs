@@ -594,17 +594,21 @@ impl Swarm {
     }
 
     fn on_accept(&mut self, stream: tokio::net::TcpStream, addr: SocketAddr) {
-        let (conn_id, cancel_rx) = match self.sessions.try_begin_inbound(addr) {
-            Ok(pair) => pair,
-            Err(reason) => {
-                debug!("Rejected incoming connection from {:?}: {}", addr, reason);
-                return;
-            }
-        };
+        let (conn_id, cancel_rx, progress) =
+            match self.sessions.try_begin_inbound(addr) {
+                Ok(triple) => triple,
+                Err(reason) => {
+                    debug!(
+                        "Rejected incoming connection from {:?}: {}",
+                        addr, reason
+                    );
+                    return;
+                }
+            };
         let shared = self.shared.clone();
         let event_tx = self.event_tx.clone();
         tokio::spawn(run_pending_inbound(
-            conn_id, stream, addr, shared, event_tx, cancel_rx,
+            conn_id, stream, addr, shared, event_tx, cancel_rx, progress,
         ));
     }
 
@@ -620,6 +624,9 @@ impl Swarm {
         {
             return;
         }
+
+        let now = tokio::time::Instant::now();
+        self.reserved_backoff.retain(|_, until| *until > now);
 
         let self_id = *self.shared.keys.public();
         let sampled_archive_nodes = self.sample_archive_nodes(&self_id);
@@ -639,9 +646,6 @@ impl Swarm {
             egress_attempt_count as u32,
             &self.shared.config.ip_filter,
         );
-
-        let now = tokio::time::Instant::now();
-        self.reserved_backoff.retain(|_, until| *until > now);
 
         let mut reserved_nodes: Vec<NodeId> =
             self.shared.reserved_nodes.read().iter().copied().collect();
@@ -701,40 +705,24 @@ impl Swarm {
                 continue;
             }
             if remaining_non_reserved == 0 {
-                // Verify target is actually dialable before evicting an
-                // ordinary outgoing peer to satisfy the archive target.
-                let dialable = self
-                    .shared
-                    .node_db
-                    .read()
-                    .get(&id, true)
-                    .is_some_and(|n| {
-                        self.sessions.is_ip_allowed(&n.endpoint.address.ip())
-                    });
-                if !dialable {
-                    continue;
-                }
-                let Some((evict_pid, evict_handle)) = self
+                // Only dial past `max_outgoing_peers` when an ordinary outgoing
+                // peer is currently evictable. Defer the actual eviction until
+                // this archive dial passes admission in `on_pending_ready` so
+                // offline archive candidates never drop healthy peers.
+                let has_evictable = self
                     .sessions
                     .find_evictable_ordinary_egress(
                         &reserved_set,
                         &archive_key,
                         &archive_val,
                     )
-                else {
+                    .is_some();
+                if !has_evictable {
                     break;
-                };
-                if !self.connect_peer(&id, true) {
-                    continue;
                 }
-                let evict_node = evict_handle.node_id;
-                evict_handle.mark_expired();
-                self.shared.router.remove_if_peer_id(&evict_node, evict_pid);
-                let _ = self.sessions.mark_reputation_applied(evict_pid, None);
-                evict_handle.trigger_disconnect(DisconnectReason::Custom(
-                    "replaced by archive peer".into(),
-                ));
-                started += 1;
+                if self.connect_peer(&id, true) {
+                    started += 1;
+                }
             } else if self.connect_peer(&id, true) {
                 started += 1;
                 remaining_non_reserved -= 1;
@@ -785,6 +773,7 @@ impl Swarm {
         sampled.retain(|id| {
             *id != *self_id
                 && !self.sessions.contains_node(id)
+                && !self.reserved_backoff.contains_key(id)
                 && db
                     .get(id, true)
                     .is_some_and(|n| self.sessions.is_ip_allowed(&n.endpoint.address.ip()))
@@ -805,11 +794,11 @@ impl Swarm {
             return false;
         }
 
-        let (conn_id, cancel_rx) = match self
+        let (conn_id, cancel_rx, progress) = match self
             .sessions
             .try_begin_outbound(*id, address, is_archive_dial)
         {
-            Ok(pair) => pair,
+            Ok(triple) => triple,
             Err(reason) => {
                 debug!("Failed to begin outbound {:?}: {}", id, reason);
                 return false;
@@ -819,7 +808,7 @@ impl Swarm {
         let shared = self.shared.clone();
         let event_tx = self.event_tx.clone();
         tokio::spawn(run_pending_outbound(
-            conn_id, *id, address, shared, event_tx, cancel_rx,
+            conn_id, *id, address, shared, event_tx, cancel_rx, progress,
         ));
         true
     }
@@ -1008,6 +997,33 @@ impl Swarm {
             return;
         };
 
+        if rec.originated
+            && !self.shared.reserved_nodes.read().contains(&remote_id)
+        {
+            let admitted = if rec.is_archive_dial {
+                self.admit_archive_outgoing_slot()
+            } else {
+                self.sessions.egress_count()
+                    < self.shared.config.max_outgoing_peers
+            };
+            if !admitted {
+                self.sessions.release_rejected_pending(&rec);
+                let mut stream = info.stream;
+                tokio::spawn(async move {
+                    let codec = ConfluxFrameCodec::default();
+                    send_disconnect_best_effort(
+                        &mut stream,
+                        &codec,
+                        &DisconnectReason::Custom(
+                            "max outgoing peers reached".into(),
+                        ),
+                    )
+                    .await;
+                });
+                return;
+            }
+        }
+
         let session_id = SessionId::default();
         let (handle, high_rx, normal_rx, low_rx, disconnect_rx) =
             ActiveSessionHandle::new(
@@ -1067,6 +1083,16 @@ impl Swarm {
         ));
     }
 
+    fn admit_archive_outgoing_slot(&mut self) -> bool {
+        let reserved_set = self.shared.reserved_nodes.read().clone();
+        evict_ordinary_for_archive(
+            &mut self.sessions,
+            &self.shared.router,
+            &reserved_set,
+            self.shared.config.max_outgoing_peers,
+        )
+    }
+
     fn apply_reputation(&self, node_id: &NodeId, op: UpdateNodeOperation) {
         match op {
             UpdateNodeOperation::Failure => {
@@ -1087,10 +1113,98 @@ impl Swarm {
     }
 }
 
+fn evict_ordinary_for_archive(
+    sessions: &mut RuntimeSessionManager,
+    router: &crate::runtime::session_router::SessionRouter,
+    reserved_set: &HashSet<NodeId>, max_outgoing_peers: usize,
+) -> bool {
+    if sessions.egress_count() < max_outgoing_peers {
+        return true;
+    }
+    let archive_key: String = NODE_TAG_NODE_TYPE.into();
+    let archive_val: String = NODE_TAG_ARCHIVE.into();
+    let Some((evict_pid, evict_handle)) = sessions
+        .find_evictable_ordinary_egress(
+            reserved_set,
+            &archive_key,
+            &archive_val,
+        )
+    else {
+        return false;
+    };
+    let evict_node = evict_handle.node_id;
+    evict_handle.mark_expired();
+    router.remove_if_peer_id(&evict_node, evict_pid);
+    let _ = sessions.mark_reputation_applied(evict_pid, None);
+    evict_handle.trigger_disconnect(DisconnectReason::Custom(
+        "replaced by archive peer".into(),
+    ));
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::node_database::NodeDatabase;
+
+    #[test]
+    fn evict_ordinary_for_archive_evicts_at_capacity_and_rejects_when_full_of_protected() {
+        use crate::{
+            ip::SessionIpLimitConfig,
+            runtime::session_router::SessionRouter,
+        };
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let own = NodeId::from_low_u64_be(1);
+        let ordinary_id = NodeId::from_low_u64_be(2);
+        let reserved_id = NodeId::from_low_u64_be(3);
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 32323);
+        let mut sessions = RuntimeSessionManager::new(
+            own,
+            4,
+            4,
+            &SessionIpLimitConfig::default(),
+        );
+        let router = SessionRouter::new();
+        let reserved: HashSet<NodeId> = [reserved_id].into_iter().collect();
+
+        let (ord_handle, ..) = ActiveSessionHandle::new(
+            10,
+            SessionId::default(),
+            ordinary_id,
+            addr,
+            true,
+            vec![],
+            0,
+        );
+        sessions.insert_active(ord_handle.clone());
+        router.insert_if_live(ord_handle.clone());
+
+        // Below capacity: does not evict ordinary peer.
+        assert!(evict_ordinary_for_archive(&mut sessions, &router, &reserved, 2));
+        assert!(!ord_handle.is_expired());
+
+        // At capacity with evictable ordinary peer: evicts ordinary peer.
+        assert!(evict_ordinary_for_archive(&mut sessions, &router, &reserved, 1));
+        assert!(ord_handle.is_expired());
+        assert!(router.get_by_id(&ordinary_id).is_none());
+
+        // At capacity with only reserved peer: rejects without evicting it.
+        let (res_handle, ..) = ActiveSessionHandle::new(
+            11,
+            SessionId::default(),
+            reserved_id,
+            addr,
+            true,
+            vec![],
+            0,
+        );
+        sessions.insert_active(res_handle.clone());
+        router.insert_if_live(res_handle.clone());
+        assert!(!evict_ordinary_for_archive(&mut sessions, &router, &reserved, 1));
+        assert!(!res_handle.is_expired());
+        assert!(router.get_by_id(&reserved_id).is_some());
+    }
 
     #[test]
     fn save_queue_coalesces_snapshots_and_preserves_acks() {

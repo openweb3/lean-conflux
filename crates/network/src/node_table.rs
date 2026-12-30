@@ -904,7 +904,26 @@ impl NodeTableSaveSnapshot {
         let tmp_path = self.path.with_file_name(tmp_name);
 
         let write_result = (|| -> std::io::Result<()> {
-            let file = fs::File::create(&tmp_path)?;
+            #[cfg(unix)]
+            let file = {
+                use std::os::unix::fs::OpenOptionsExt;
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&tmp_path)?
+            };
+            #[cfg(not(unix))]
+            let file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)?;
+            #[cfg(unix)]
+            match fs::metadata(&self.path) {
+                Ok(meta) => file.set_permissions(meta.permissions())?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
             let mut writer = BufWriter::new(&file);
             serde_json::to_writer_pretty(&mut writer, &self.table)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
@@ -1014,5 +1033,40 @@ mod json {
                 tags: node.tags.clone(),
             }
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod unix_perm_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn node_table_save_creates_private_and_preserves_existing_permissions() {
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/cfx-node-table-perm-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("nodes.json");
+        let table = NodeTable::new(
+            Some(dir.to_string_lossy().to_string()),
+            "nodes.json",
+        );
+
+        // First write creates a restrictive 0600 file.
+        table.snapshot_for_save().unwrap().write();
+        let mode1 = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode1, 0o600);
+
+        // Subsequent write preserves an existing custom permission mode.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        table.snapshot_for_save().unwrap().write();
+        let mode2 = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode2, 0o640);
+
+        drop(table);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

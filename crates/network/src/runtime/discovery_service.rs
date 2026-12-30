@@ -334,7 +334,7 @@ impl DiscoveryService {
                     echo_hash: hash,
                     expire_timestamp: self.config.expire_timestamp(),
                 };
-                let _ = self.send_packet(&pong, from).await;
+                self.send_packet(&pong, from).await?;
 
                 let entry = NodeEntry {
                     id: sender_id,

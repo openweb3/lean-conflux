@@ -20,6 +20,11 @@ pub const PACKET_HEADER_VERSION: u8 = 0;
 pub const HEADER_VERSION_WITH_EXTENSION: u8 = 0;
 /// Maximum number of chained trailer extensions permitted per packet.
 pub const MAX_PACKET_EXTENSIONS: usize = 16;
+/// Maximum encoded payload length allowed for a `PACKET_DISCONNECT` body
+/// (1-byte reason code + up to 1023 UTF-8 bytes for `DisconnectReason::Custom`).
+pub const MAX_DISCONNECT_PAYLOAD_LEN: usize = 1024;
+/// Maximum UTF-8 byte length allowed for `DisconnectReason::Custom`.
+pub const MAX_DISCONNECT_CUSTOM_MSG_LEN: usize = MAX_DISCONNECT_PAYLOAD_LEN - 1;
 
 /// Wire-compatible Conflux session packet using trailer-based framing:
 /// `[data || extensions || protocol_3B? || header_byte || packet_id]`.
@@ -146,12 +151,25 @@ impl SessionPacket {
     pub fn encode_disconnect(
         reason: &DisconnectReason, header_version: u8,
     ) -> Vec<u8> {
-        let payload = rlp::encode(reason).to_vec();
+        let bounded = match reason {
+            DisconnectReason::Custom(msg)
+                if msg.len() > MAX_DISCONNECT_CUSTOM_MSG_LEN =>
+            {
+                let mut end = MAX_DISCONNECT_CUSTOM_MSG_LEN;
+                while !msg.is_char_boundary(end) {
+                    end -= 1;
+                }
+                std::borrow::Cow::Owned(DisconnectReason::Custom(
+                    msg[..end].to_owned(),
+                ))
+            }
+            _ => std::borrow::Cow::Borrowed(reason),
+        };
+        let payload = rlp::encode(&*bounded).to_vec();
         Self::assemble(PACKET_DISCONNECT, header_version, None, payload)
     }
 
     pub fn decode_disconnect(data: &[u8]) -> Result<DisconnectReason, Error> {
-        const MAX_DISCONNECT_PAYLOAD_LEN: usize = 1024;
         if data.len() > MAX_DISCONNECT_PAYLOAD_LEN {
             bail!(Error::BadProtocol);
         }
@@ -315,5 +333,27 @@ mod tests {
             SessionPacket::decode_disconnect(&oversized),
             Err(Error::BadProtocol)
         ));
+    }
+
+    #[test]
+    fn encode_disconnect_truncates_utf8_custom_message_within_limit() {
+        let long_msg = "你".repeat(400); // 1200 UTF-8 bytes
+        assert!(long_msg.len() > MAX_DISCONNECT_CUSTOM_MSG_LEN);
+        let disc = SessionPacket::encode_disconnect(
+            &DisconnectReason::Custom(long_msg.clone()),
+            PACKET_HEADER_VERSION,
+        );
+        let parsed = SessionPacket::parse(Bytes::from(disc)).unwrap();
+        assert_eq!(parsed.id, PACKET_DISCONNECT);
+        assert!(parsed.data.len() <= MAX_DISCONNECT_PAYLOAD_LEN);
+        let decoded = SessionPacket::decode_disconnect(&parsed.data).unwrap();
+        match decoded {
+            DisconnectReason::Custom(msg) => {
+                assert!(msg.len() <= MAX_DISCONNECT_CUSTOM_MSG_LEN);
+                assert_eq!(msg.len() % 3, 0);
+                assert!(long_msg.starts_with(&msg));
+            }
+            other => panic!("unexpected disconnect reason: {:?}", other),
+        }
     }
 }

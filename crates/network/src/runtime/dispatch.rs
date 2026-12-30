@@ -6,7 +6,7 @@ use crate::{
     node_table::NodeId,
     runtime::{
         session_router::ActiveSessionHandle, swarm::SwarmCommand,
-        TokioNetworkContext, TokioSharedState,
+        HandlerRegistration, TokioNetworkContext, TokioSharedState,
     },
     DisconnectReason, HandlerWorkType, NetworkProtocolHandler, ProtocolId,
     ProtocolInfo, SessionId, TimerToken,
@@ -40,7 +40,7 @@ pub struct ShardHandle {
 
 struct GeneralQueueState {
     queue: VecDeque<GeneralCallback>,
-    pending_timeouts: HashSet<(ProtocolId, TimerToken)>,
+    pending_timeouts: HashSet<(ProtocolId, TimerToken, u64)>,
     closed: bool,
 }
 
@@ -70,8 +70,14 @@ impl GeneralQueue {
         }
         // Only coalesce timer ticks; Work callbacks are counting notifications
         // (e.g. AsyncTaskQueue::dispatch pops one task per callback).
-        if let GeneralCallback::Timeout { protocol, token } = &cb {
-            if !state.pending_timeouts.insert((*protocol, *token)) {
+        if let GeneralCallback::Timeout {
+            protocol,
+            token,
+            reg,
+        } = &cb
+        {
+            let reg_id = reg.as_ref().map_or(0, |r| r.id);
+            if !state.pending_timeouts.insert((*protocol, *token, reg_id)) {
                 return true;
             }
         }
@@ -85,8 +91,14 @@ impl GeneralQueue {
         let mut state = self.inner.0.lock();
         loop {
             if let Some(cb) = state.queue.pop_front() {
-                if let GeneralCallback::Timeout { protocol, token } = &cb {
-                    state.pending_timeouts.remove(&(*protocol, *token));
+                if let GeneralCallback::Timeout {
+                    protocol,
+                    token,
+                    reg,
+                } = &cb
+                {
+                    let reg_id = reg.as_ref().map_or(0, |r| r.id);
+                    state.pending_timeouts.remove(&(*protocol, *token, reg_id));
                 }
                 return Some(cb);
             }
@@ -147,15 +159,18 @@ pub enum GeneralCallback {
     Initialize {
         protocol: ProtocolId,
         handler: Arc<dyn NetworkProtocolHandler + Sync>,
+        reg: Arc<HandlerRegistration>,
         ack: std::sync::mpsc::SyncSender<Result<(), String>>,
     },
     Timeout {
         protocol: ProtocolId,
         token: TimerToken,
+        reg: Option<Arc<HandlerRegistration>>,
     },
     Work {
         protocol: ProtocolId,
         work_type: HandlerWorkType,
+        reg: Option<Arc<HandlerRegistration>>,
     },
 }
 
@@ -543,15 +558,21 @@ fn handle_general_callback(state: &Arc<TokioSharedState>, cb: GeneralCallback) {
         GeneralCallback::Initialize {
             protocol,
             handler,
+            reg,
             ack,
         } => {
-            let ctx = TokioNetworkContext::new(
+            if !reg.is_active() {
+                let _ = ack.try_send(Err("registration cancelled".into()));
+                return;
+            }
+            let ctx = TokioNetworkContext::new_with_registration(
                 state,
                 handler.clone(),
                 protocol,
                 None,
                 None,
                 None,
+                Some(reg),
             );
             let res = catch_unwind(AssertUnwindSafe(|| {
                 handler.initialize(&ctx);
@@ -574,16 +595,24 @@ fn handle_general_callback(state: &Arc<TokioSharedState>, cb: GeneralCallback) {
             }
             let _ = ack.try_send(res);
         }
-        GeneralCallback::Timeout { protocol, token } => {
+        GeneralCallback::Timeout {
+            protocol,
+            token,
+            reg,
+        } => {
+            if reg.as_ref().is_some_and(|r| !r.is_active()) {
+                return;
+            }
             let handler = state.handlers.read().get(&protocol).cloned();
             if let Some(handler) = handler {
-                let ctx = TokioNetworkContext::new(
+                let ctx = TokioNetworkContext::new_with_registration(
                     state,
                     handler.clone(),
                     protocol,
                     None,
                     None,
                     None,
+                    reg,
                 );
                 handler.on_timeout(&ctx, token);
             }
@@ -591,16 +620,21 @@ fn handle_general_callback(state: &Arc<TokioSharedState>, cb: GeneralCallback) {
         GeneralCallback::Work {
             protocol,
             work_type,
+            reg,
         } => {
+            if reg.as_ref().is_some_and(|r| !r.is_active()) {
+                return;
+            }
             let handler = state.handlers.read().get(&protocol).cloned();
             if let Some(handler) = handler {
-                let ctx = TokioNetworkContext::new(
+                let ctx = TokioNetworkContext::new_with_registration(
                     state,
                     handler.clone(),
                     protocol,
                     None,
                     None,
                     None,
+                    reg,
                 );
                 handler.on_work_dispatch(&ctx, work_type);
             } else {
@@ -733,26 +767,32 @@ mod tests {
         assert!(q.push(GeneralCallback::Timeout {
             protocol: proto,
             token: 1,
+            reg: None,
         }));
         assert!(q.push(GeneralCallback::Timeout {
             protocol: proto,
             token: 1,
+            reg: None,
         }));
         assert!(q.push(GeneralCallback::Timeout {
             protocol: proto,
             token: 2,
+            reg: None,
         }));
         assert!(q.push(GeneralCallback::Work {
             protocol: proto,
             work_type: 7,
+            reg: None,
         }));
         assert!(q.push(GeneralCallback::Work {
             protocol: proto,
             work_type: 7,
+            reg: None,
         }));
         assert!(q.push(GeneralCallback::Work {
             protocol: proto,
             work_type: 7,
+            reg: None,
         }));
         q.close();
 
@@ -898,6 +938,8 @@ mod tests {
             protocols: parking_lot::RwLock::new(vec![]),
             minimum_peer_protocol_version: parking_lot::RwLock::new(vec![]),
             handlers: parking_lot::RwLock::new(std::collections::HashMap::new()),
+            handler_regs: parking_lot::RwLock::new(std::collections::HashMap::new()),
+            next_handler_reg_id: std::sync::atomic::AtomicU64::new(1),
             router: SessionRouter::new(),
             node_db: Arc::new(parking_lot::RwLock::new(NodeDatabase::new(None, 1))),
             reserved_nodes: parking_lot::RwLock::new(HashSet::new()),
@@ -1175,12 +1217,108 @@ mod tests {
             GeneralCallback::Initialize {
                 protocol: *b"cfx",
                 handler: Arc::new(PanicOnInitHandler),
+                reg: Arc::new(HandlerRegistration::new(1)),
                 ack: ack_tx,
             },
         );
         let res = ack_rx.recv_timeout(Duration::from_secs(1)).unwrap();
         assert!(res.is_err());
         assert!(res.unwrap_err().contains("init boom"));
+    }
+
+    #[test]
+    fn cancelled_registration_skips_queued_timeout_and_work() {
+        use std::sync::atomic::AtomicUsize;
+        struct CountingHandler {
+            timeouts: Arc<AtomicUsize>,
+            works: Arc<AtomicUsize>,
+        }
+        impl NetworkProtocolHandler for CountingHandler {
+            fn minimum_supported_version(&self) -> ProtocolVersion {
+                ProtocolVersion(1)
+            }
+            fn initialize(&self, _io: &dyn NetworkContext) {}
+            fn on_peer_connected(
+                &self, _io: &dyn NetworkContext, _node_id: &NodeId,
+                _peer_protocol_version: ProtocolVersion,
+                _pos_public_key: Option<(
+                    ConsensusPublicKey,
+                    ConsensusVRFPublicKey,
+                )>,
+            ) {
+            }
+            fn on_message(
+                &self, _io: &dyn NetworkContext, _node_id: &NodeId, _data: &[u8],
+            ) {
+            }
+            fn on_peer_disconnected(
+                &self, _io: &dyn NetworkContext, _node_id: &NodeId,
+            ) {
+            }
+            fn on_timeout(&self, _io: &dyn NetworkContext, _timer: TimerToken) {
+                self.timeouts.fetch_add(1, Ordering::Relaxed);
+            }
+            fn on_work_dispatch(
+                &self, _io: &dyn NetworkContext, _work_type: HandlerWorkType,
+            ) {
+                self.works.fetch_add(1, Ordering::Relaxed);
+            }
+            fn send_local_message(
+                &self, _io: &dyn NetworkContext, _message: Vec<u8>,
+            ) {
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (shared, _swarm_rx) = make_test_shared(rt.handle().clone());
+        let proto = *b"cfx";
+        let timeouts = Arc::new(AtomicUsize::new(0));
+        let works = Arc::new(AtomicUsize::new(0));
+        shared.handlers.write().insert(
+            proto,
+            Arc::new(CountingHandler {
+                timeouts: timeouts.clone(),
+                works: works.clone(),
+            }),
+        );
+
+        let reg_old = Arc::new(HandlerRegistration::new(1));
+        let reg_new = Arc::new(HandlerRegistration::new(2));
+        reg_old.cancel();
+
+        // Queued callbacks from failed old registration must not coalesce with
+        // or block the retry registration, and must be dropped on execution.
+        let q = GeneralQueue::new();
+        assert!(q.push(GeneralCallback::Timeout {
+            protocol: proto,
+            token: 42,
+            reg: Some(reg_old.clone()),
+        }));
+        assert!(q.push(GeneralCallback::Timeout {
+            protocol: proto,
+            token: 42,
+            reg: Some(reg_new.clone()),
+        }));
+        assert!(q.push(GeneralCallback::Work {
+            protocol: proto,
+            work_type: 9,
+            reg: Some(reg_old),
+        }));
+        assert!(q.push(GeneralCallback::Work {
+            protocol: proto,
+            work_type: 9,
+            reg: Some(reg_new),
+        }));
+        q.close();
+
+        while let Some(cb) = q.pop() {
+            handle_general_callback_guarded(&shared, cb);
+        }
+        assert_eq!(timeouts.load(Ordering::Relaxed), 1);
+        assert_eq!(works.load(Ordering::Relaxed), 1);
     }
 
     #[test]

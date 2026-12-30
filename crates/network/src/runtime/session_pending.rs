@@ -4,9 +4,14 @@
 
 use crate::{
     node_table::{NodeEndpoint, NodeEntry, NodeId},
-    runtime::{swarm::SwarmEvent, TokioSharedState},
+    runtime::{
+        session_manager::PendingProgress, swarm::SwarmEvent, TokioSharedState,
+    },
     wire::{
-        frame::{read_frame, write_frame, ConfluxFrameCodec, DATA_LEN_BYTES},
+        frame::{
+            read_frame_with_progress, write_frame, write_frame_with_progress,
+            ConfluxFrameCodec, DATA_LEN_BYTES,
+        },
         handshake::{
             run_handshake, HandshakeRole, AUTH_PACKET_SIZE, HANDSHAKE_TIMEOUT,
         },
@@ -42,7 +47,7 @@ pub struct PendingReadyInfo {
 pub async fn run_pending_outbound(
     conn_id: usize, remote_id: NodeId, remote_addr: SocketAddr,
     shared: Arc<TokioSharedState>, swarm_tx: mpsc::UnboundedSender<SwarmEvent>,
-    mut cancel_rx: watch::Receiver<bool>,
+    mut cancel_rx: watch::Receiver<bool>, progress: Arc<PendingProgress>,
 ) {
     let result = tokio::select! {
         biased;
@@ -55,7 +60,7 @@ pub async fn run_pending_outbound(
             });
             return;
         }
-        res = pending_outbound_inner(conn_id, remote_id, remote_addr, &shared) => res,
+        res = pending_outbound_inner(conn_id, remote_id, remote_addr, &shared, &progress) => res,
     };
 
     match result {
@@ -80,7 +85,7 @@ pub async fn run_pending_outbound(
 pub async fn run_pending_inbound(
     conn_id: usize, stream: TcpStream, remote_addr: SocketAddr,
     shared: Arc<TokioSharedState>, swarm_tx: mpsc::UnboundedSender<SwarmEvent>,
-    mut cancel_rx: watch::Receiver<bool>,
+    mut cancel_rx: watch::Receiver<bool>, progress: Arc<PendingProgress>,
 ) {
     let mut observed_id: Option<NodeId> = None;
     let result = tokio::select! {
@@ -94,7 +99,7 @@ pub async fn run_pending_inbound(
             });
             return;
         }
-        res = pending_inbound_inner(conn_id, stream, remote_addr, &shared, &mut observed_id) => res,
+        res = pending_inbound_inner(conn_id, stream, remote_addr, &shared, &mut observed_id, &progress) => res,
     };
 
     match result {
@@ -126,7 +131,7 @@ async fn wait_cancelled(cancel_rx: &mut watch::Receiver<bool>) {
 
 async fn pending_outbound_inner(
     conn_id: usize, remote_id: NodeId, remote_addr: SocketAddr,
-    shared: &TokioSharedState,
+    shared: &TokioSharedState, progress: &PendingProgress,
 ) -> Result<PendingReadyInfo, (Error, Option<UpdateNodeOperation>)> {
     let mut stream =
         match tokio::time::timeout(HANDSHAKE_TIMEOUT, TcpStream::connect(remote_addr))
@@ -168,6 +173,8 @@ async fn pending_outbound_inner(
     .map_err(|_| (Error::Msg("handshake timeout".into()), Some(UpdateNodeOperation::Failure)))?
     .map_err(|e| (e, Some(UpdateNodeOperation::Failure)))?;
 
+    progress.record_read();
+    progress.record_write();
     let codec = ConfluxFrameCodec::default();
     complete_hello_exchange(
         conn_id,
@@ -178,6 +185,7 @@ async fn pending_outbound_inner(
         remote_addr,
         true,
         shared,
+        progress,
     )
     .await
 }
@@ -185,6 +193,7 @@ async fn pending_outbound_inner(
 async fn pending_inbound_inner(
     conn_id: usize, mut stream: TcpStream, remote_addr: SocketAddr,
     shared: &TokioSharedState, observed_id: &mut Option<NodeId>,
+    progress: &PendingProgress,
 ) -> Result<PendingReadyInfo, (Error, Option<UpdateNodeOperation>)> {
     let _ = stream.set_nodelay(true);
     let handshake_codec = ConfluxFrameCodec::new(
@@ -211,6 +220,8 @@ async fn pending_inbound_inner(
     .map_err(|e| (e, Some(UpdateNodeOperation::Failure)))?;
 
     *observed_id = Some(remote_id);
+    progress.record_read();
+    progress.record_write();
 
     let codec = ConfluxFrameCodec::default();
     if shared.node_db.write().evaluate_blacklisted(&remote_id) {
@@ -231,6 +242,7 @@ async fn pending_inbound_inner(
         remote_addr,
         false,
         shared,
+        progress,
     )
     .await
 }
@@ -239,7 +251,7 @@ async fn pending_inbound_inner(
 async fn complete_hello_exchange(
     conn_id: usize, mut stream: TcpStream, mut read_buf: BytesMut,
     codec: ConfluxFrameCodec, remote_id: NodeId, remote_addr: SocketAddr,
-    originated: bool, shared: &TokioSharedState,
+    originated: bool, shared: &TokioSharedState, progress: &PendingProgress,
 ) -> Result<PendingReadyInfo, (Error, Option<UpdateNodeOperation>)> {
     let mut nat_ready = shared.nat_ready.clone();
     if !*nat_ready.borrow() {
@@ -279,7 +291,9 @@ async fn complete_hello_exchange(
     );
     tokio::time::timeout_at(
         hello_deadline,
-        write_frame(&mut stream, &codec, hello_frame),
+        write_frame_with_progress(&mut stream, &codec, hello_frame, |_| {
+            progress.record_write();
+        }),
     )
     .await
     .map_err(|_| (Error::Msg("hello timeout".into()), Some(UpdateNodeOperation::Failure)))?
@@ -287,7 +301,9 @@ async fn complete_hello_exchange(
 
     let raw_frame = tokio::time::timeout_at(
         hello_deadline,
-        read_frame(&mut stream, &mut read_buf, &codec),
+        read_frame_with_progress(&mut stream, &mut read_buf, &codec, |_| {
+            progress.record_read();
+        }),
     )
     .await
     .map_err(|_| (Error::Msg("hello timeout".into()), Some(UpdateNodeOperation::Failure)))?

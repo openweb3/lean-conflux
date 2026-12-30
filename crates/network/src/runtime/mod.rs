@@ -47,7 +47,10 @@ use std::{
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     path::Path,
     str::FromStr,
-    sync::{Arc, OnceLock},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, OnceLock,
+    },
     time::Duration,
 };
 use tokio::{
@@ -55,6 +58,26 @@ use tokio::{
     sync::{mpsc, watch},
     time::MissedTickBehavior,
 };
+
+pub struct HandlerRegistration {
+    pub id: u64,
+    active: AtomicBool,
+}
+
+impl HandlerRegistration {
+    pub fn new(id: u64) -> Self {
+        Self {
+            id,
+            active: AtomicBool::new(true),
+        }
+    }
+
+    #[inline]
+    pub fn is_active(&self) -> bool { self.active.load(Ordering::Acquire) }
+
+    #[inline]
+    pub fn cancel(&self) { self.active.store(false, Ordering::Release); }
+}
 
 pub struct TokioSharedState {
     pub network_id: u64,
@@ -66,6 +89,8 @@ pub struct TokioSharedState {
     pub minimum_peer_protocol_version: RwLock<Vec<ProtocolInfo>>,
     pub handlers:
         RwLock<HashMap<ProtocolId, Arc<dyn NetworkProtocolHandler + Sync>>>,
+    pub handler_regs: RwLock<HashMap<ProtocolId, Arc<HandlerRegistration>>>,
+    pub next_handler_reg_id: AtomicU64,
     pub router: SessionRouter,
     pub node_db: Arc<RwLock<NodeDatabase>>,
     pub reserved_nodes: RwLock<HashSet<NodeId>>,
@@ -255,6 +280,8 @@ impl TokioNetworkService {
             protocols: RwLock::new(Vec::new()),
             minimum_peer_protocol_version: RwLock::new(Vec::new()),
             handlers: RwLock::new(HashMap::new()),
+            handler_regs: RwLock::new(HashMap::new()),
+            next_handler_reg_id: AtomicU64::new(1),
             router: SessionRouter::new(),
             node_db,
             reserved_nodes: RwLock::new(reserved_nodes),
@@ -359,34 +386,53 @@ impl TokioNetworkService {
         // Publish handler before `initialize` so `register_timer` and
         // `dispatch_work` invoked during initialization are never dropped,
         // while keeping `protocols` hidden from HELLO until init succeeds.
-        self.shared.handlers.write().insert(protocol, handler.clone());
+        let reg_id = self
+            .shared
+            .next_handler_reg_id
+            .fetch_add(1, Ordering::Relaxed);
+        let reg = Arc::new(HandlerRegistration::new(reg_id));
+        self.shared
+            .handlers
+            .write()
+            .insert(protocol, handler.clone());
+        self.shared
+            .handler_regs
+            .write()
+            .insert(protocol, reg.clone());
+
+        let rollback = || {
+            reg.cancel();
+            self.shared.handlers.write().remove(&protocol);
+            self.shared.handler_regs.write().remove(&protocol);
+        };
 
         let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
         if !self.dispatch.send_general(GeneralCallback::Initialize {
             protocol,
             handler: handler.clone(),
+            reg: reg.clone(),
             ack: ack_tx,
         }) {
-            self.shared.handlers.write().remove(&protocol);
+            rollback();
             return Err(Error::Expired);
         }
         match ack_rx.recv_timeout(Duration::from_secs(30)) {
             Ok(Ok(())) => {}
             Ok(Err(msg)) => {
-                self.shared.handlers.write().remove(&protocol);
+                rollback();
                 return Err(Error::Msg(format!(
                     "protocol register error: initialize panicked: {}",
                     msg
                 )));
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                self.shared.handlers.write().remove(&protocol);
+                rollback();
                 return Err(Error::Msg(
                     "protocol register error: initialize worker exited".into(),
                 ));
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                self.shared.handlers.write().remove(&protocol);
+                rollback();
                 return Err(Error::Msg(
                     "protocol register error: initialize timed out".into(),
                 ));
@@ -641,6 +687,7 @@ pub struct TokioNetworkContext<'a> {
     session_id: Option<&'a SessionId>,
     callback_node_id: Option<NodeId>,
     callback_peer_id: Option<usize>,
+    registration: Option<Arc<HandlerRegistration>>,
 }
 
 impl<'a> TokioNetworkContext<'a> {
@@ -649,6 +696,24 @@ impl<'a> TokioNetworkContext<'a> {
         handler: Arc<dyn NetworkProtocolHandler + Sync>, protocol: ProtocolId,
         session_id: Option<&'a SessionId>, callback_node_id: Option<NodeId>,
         callback_peer_id: Option<usize>,
+    ) -> Self {
+        Self::new_with_registration(
+            shared,
+            handler,
+            protocol,
+            session_id,
+            callback_node_id,
+            callback_peer_id,
+            None,
+        )
+    }
+
+    pub fn new_with_registration(
+        shared: &'a Arc<TokioSharedState>,
+        handler: Arc<dyn NetworkProtocolHandler + Sync>, protocol: ProtocolId,
+        session_id: Option<&'a SessionId>, callback_node_id: Option<NodeId>,
+        callback_peer_id: Option<usize>,
+        registration: Option<Arc<HandlerRegistration>>,
     ) -> Self {
         let min_supported_version = handler.minimum_supported_version();
         Self {
@@ -659,6 +724,7 @@ impl<'a> TokioNetworkContext<'a> {
             session_id,
             callback_node_id,
             callback_peer_id,
+            registration,
         }
     }
 
@@ -881,6 +947,13 @@ impl<'a> NetworkContextTrait for TokioNetworkContext<'a> {
         let protocol = self.protocol;
         let dispatch = self.shared.dispatch.get().cloned();
         let mut shutdown_rx = self.shared.shutdown_rx.clone();
+        let reg = self
+            .registration
+            .clone()
+            .or_else(|| self.shared.handler_regs.read().get(&protocol).cloned());
+        if reg.as_ref().is_some_and(|r| !r.is_active()) {
+            return Ok(());
+        }
 
         self.shared.rt_handle.spawn(async move {
             let Some(dispatch) = dispatch else {
@@ -900,9 +973,13 @@ impl<'a> NetworkContextTrait for TokioNetworkContext<'a> {
                         }
                     }
                     _ = interval.tick() => {
+                        if reg.as_ref().is_some_and(|r| !r.is_active()) {
+                            break;
+                        }
                         if !dispatch.send_general(GeneralCallback::Timeout {
                             protocol,
                             token,
+                            reg: reg.clone(),
                         }) {
                             break;
                         }
@@ -914,10 +991,17 @@ impl<'a> NetworkContextTrait for TokioNetworkContext<'a> {
     }
 
     fn dispatch_work(&self, work_type: HandlerWorkType) {
+        let reg = self.registration.clone().or_else(|| {
+            self.shared.handler_regs.read().get(&self.protocol).cloned()
+        });
+        if reg.as_ref().is_some_and(|r| !r.is_active()) {
+            return;
+        }
         if let Some(dispatch) = self.shared.dispatch.get() {
             let _ = dispatch.send_general(GeneralCallback::Work {
                 protocol: self.protocol,
                 work_type,
+                reg,
             });
         }
     }

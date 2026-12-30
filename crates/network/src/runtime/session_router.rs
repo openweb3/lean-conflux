@@ -16,7 +16,7 @@ use lazy_static::lazy_static;
 use metrics::{
     register_meter_with_group, Gauge, GaugeUsize, Histogram, Meter, Sample,
 };
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use priority_send_queue::SendQueuePriority;
 use std::{
     collections::HashMap,
@@ -65,7 +65,7 @@ lazy_static! {
         );
 }
 
-static TOTAL_SEND_QUEUE_LEN: AtomicUsize = AtomicUsize::new(0);
+static TOTAL_SEND_QUEUE_LEN: Mutex<usize> = Mutex::new(0);
 
 pub(crate) struct QueueLenGuard {
     handle: std::sync::Weak<ActiveSessionHandle>,
@@ -75,8 +75,11 @@ pub(crate) struct QueueLenGuard {
 impl QueueLenGuard {
     fn new(handle: &Arc<ActiveSessionHandle>, priority: SendQueuePriority) -> Self {
         handle.queue_counter(priority).fetch_add(1, Ordering::Relaxed);
-        let total = TOTAL_SEND_QUEUE_LEN.fetch_add(1, Ordering::Relaxed) + 1;
-        NETWORK_SEND_QUEUE_SIZE.update(total);
+        {
+            let mut total = TOTAL_SEND_QUEUE_LEN.lock();
+            *total += 1;
+            NETWORK_SEND_QUEUE_SIZE.update(*total);
+        }
         Self {
             handle: Arc::downgrade(handle),
             priority,
@@ -91,10 +94,11 @@ impl Drop for QueueLenGuard {
                 .queue_counter(self.priority)
                 .fetch_sub(1, Ordering::Relaxed);
         }
-        let total = TOTAL_SEND_QUEUE_LEN
-            .fetch_sub(1, Ordering::Relaxed)
-            .saturating_sub(1);
-        NETWORK_SEND_QUEUE_SIZE.update(total);
+        {
+            let mut total = TOTAL_SEND_QUEUE_LEN.lock();
+            *total = total.saturating_sub(1);
+            NETWORK_SEND_QUEUE_SIZE.update(*total);
+        }
     }
 }
 

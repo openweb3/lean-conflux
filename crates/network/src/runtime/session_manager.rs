@@ -12,7 +12,11 @@ use crate::{
 use std::{
     collections::{HashMap, HashSet},
     net::{IpAddr, SocketAddr},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
 };
 use tokio::sync::watch;
 
@@ -43,12 +47,41 @@ pub fn simultaneous_dial_outcome(
     }
 }
 
+pub struct PendingProgress {
+    pub started_at: Instant,
+    pub last_read_ms: AtomicU64,
+    pub last_write_ms: AtomicU64,
+}
+
+impl Default for PendingProgress {
+    fn default() -> Self {
+        Self {
+            started_at: Instant::now(),
+            last_read_ms: AtomicU64::new(0),
+            last_write_ms: AtomicU64::new(0),
+        }
+    }
+}
+
+impl PendingProgress {
+    pub fn record_read(&self) {
+        self.last_read_ms
+            .store(self.started_at.elapsed().as_millis() as u64, Ordering::Relaxed);
+    }
+
+    pub fn record_write(&self) {
+        self.last_write_ms
+            .store(self.started_at.elapsed().as_millis() as u64, Ordering::Relaxed);
+    }
+}
+
 pub struct PendingRecord {
     pub remote_id: Option<NodeId>,
     pub remote_addr: SocketAddr,
     pub originated: bool,
     pub is_archive_dial: bool,
     pub cancel_tx: watch::Sender<bool>,
+    pub progress: Arc<PendingProgress>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,23 +164,35 @@ impl RuntimeSessionManager {
         self.pending_by_conn
             .iter()
             .filter(|(_, rec)| node_id.is_none() || rec.remote_id == node_id)
-            .map(|(conn_id, rec)| SessionDetails {
-                originated: rec.originated,
-                node_id: rec.remote_id,
-                address: rec.remote_addr,
-                connection: ConnectionDetails {
-                    token: *conn_id,
-                    recv_buf: 0,
-                    sending_buf: 0,
-                    priority_queue_normal: 0,
-                    priority_queue_high: 0,
-                    interest: "Tokio".to_string(),
-                    registered: true,
-                },
-                status: "handshaking".to_string(),
-                last_read: "0ns".to_string(),
-                last_write: "0ns".to_string(),
-                last_write_status: "Complete".to_string(),
+            .map(|(conn_id, rec)| {
+                let elapsed = rec.progress.started_at.elapsed();
+                let last_read = Duration::from_millis(
+                    rec.progress.last_read_ms.load(Ordering::Relaxed),
+                );
+                let last_write = Duration::from_millis(
+                    rec.progress.last_write_ms.load(Ordering::Relaxed),
+                );
+                SessionDetails {
+                    originated: rec.originated,
+                    node_id: rec.remote_id,
+                    address: rec.remote_addr,
+                    connection: ConnectionDetails {
+                        token: *conn_id,
+                        recv_buf: 0,
+                        sending_buf: 0,
+                        priority_queue_normal: 0,
+                        priority_queue_high: 0,
+                        interest: "Tokio".to_string(),
+                        registered: true,
+                    },
+                    status: format!("handshaking ({:?})", elapsed),
+                    last_read: format!("{:?}", elapsed.saturating_sub(last_read)),
+                    last_write: format!(
+                        "{:?}",
+                        elapsed.saturating_sub(last_write)
+                    ),
+                    last_write_status: "Complete".to_string(),
+                }
             })
             .collect()
     }
@@ -281,7 +326,7 @@ impl RuntimeSessionManager {
     pub fn try_begin_outbound(
         &mut self, remote_id: NodeId, remote_addr: SocketAddr,
         is_archive_dial: bool,
-    ) -> Result<(usize, watch::Receiver<bool>), String> {
+    ) -> Result<(usize, watch::Receiver<bool>, Arc<PendingProgress>), String> {
         if self.contains_node(&remote_id) {
             return Err(format!("session already exists for {:?}", remote_id));
         }
@@ -295,6 +340,7 @@ impl RuntimeSessionManager {
         let conn_id = self.next_conn_id;
         self.next_conn_id = self.next_conn_id.wrapping_add(1);
         let (cancel_tx, cancel_rx) = watch::channel(false);
+        let progress = Arc::new(PendingProgress::default());
         assert!(self.ip_limit.add(ip));
         self.pending_outbound_by_node.insert(remote_id, conn_id);
         self.pending_by_conn.insert(
@@ -305,14 +351,15 @@ impl RuntimeSessionManager {
                 originated: true,
                 is_archive_dial,
                 cancel_tx,
+                progress: progress.clone(),
             },
         );
-        Ok((conn_id, cancel_rx))
+        Ok((conn_id, cancel_rx, progress))
     }
 
     pub fn try_begin_inbound(
         &mut self, remote_addr: SocketAddr,
-    ) -> Result<(usize, watch::Receiver<bool>), String> {
+    ) -> Result<(usize, watch::Receiver<bool>, Arc<PendingProgress>), String> {
         if self.cur_ingress >= self.max_ingress {
             return Err("maximum ingress sessions reached".to_string());
         }
@@ -326,6 +373,7 @@ impl RuntimeSessionManager {
         let conn_id = self.next_conn_id;
         self.next_conn_id = self.next_conn_id.wrapping_add(1);
         let (cancel_tx, cancel_rx) = watch::channel(false);
+        let progress = Arc::new(PendingProgress::default());
         assert!(self.ip_limit.add(ip));
         self.cur_ingress += 1;
         self.pending_by_conn.insert(
@@ -336,9 +384,10 @@ impl RuntimeSessionManager {
                 originated: false,
                 is_archive_dial: false,
                 cancel_tx,
+                progress: progress.clone(),
             },
         );
-        Ok((conn_id, cancel_rx))
+        Ok((conn_id, cancel_rx, progress))
     }
 
     pub fn finish_pending_failed(&mut self, conn_id: usize) -> Option<PendingRecord> {
@@ -620,7 +669,7 @@ mod tests {
             &SessionIpLimitConfig::default(),
         );
 
-        let (_conn_id, cancel_rx) =
+        let (_conn_id, cancel_rx, _progress) =
             mgr.try_begin_outbound(remote, addr, false).unwrap();
         assert_eq!(mgr.pending_outbound_count(), 1);
         assert_eq!(mgr.pending_archive_outbound_count(), 0);
@@ -647,9 +696,9 @@ mod tests {
             &SessionIpLimitConfig::default(),
         );
 
-        let (c1, _) = mgr.try_begin_outbound(a1, addr, true).unwrap();
-        let (c2, _) = mgr.try_begin_outbound(a2, addr, true).unwrap();
-        let (_c3, _) = mgr.try_begin_outbound(a3, addr, true).unwrap();
+        let (c1, _, _) = mgr.try_begin_outbound(a1, addr, true).unwrap();
+        let (c2, _, _) = mgr.try_begin_outbound(a2, addr, true).unwrap();
+        let (_c3, _, _) = mgr.try_begin_outbound(a3, addr, true).unwrap();
         assert_eq!(mgr.pending_archive_outbound_count(), 3);
 
         mgr.finish_pending_failed(c1);
@@ -837,7 +886,7 @@ mod tests {
 
         let all = mgr.pending_session_details(None);
         assert_eq!(all.len(), 2);
-        assert!(all.iter().all(|d| d.status == "handshaking"));
+        assert!(all.iter().all(|d| d.status.starts_with("handshaking (")));
 
         let filtered = mgr.pending_session_details(Some(r1));
         assert_eq!(filtered.len(), 1);

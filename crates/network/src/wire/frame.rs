@@ -88,6 +88,28 @@ impl ConfluxFrameCodec {
         Ok(())
     }
 
+    /// Peek the declared body length prefix without consuming bytes.
+    ///
+    /// Returns:
+    /// - `Ok(Some(data_size))` when the length prefix is available and valid.
+    /// - `Ok(None)` when fewer than `data_len_bytes` are buffered.
+    /// - `Err(Error::OversizedPacket)` when `data_size > max_data_len`.
+    pub fn peek_frame_len(&self, src: &[u8]) -> Result<Option<usize>, Error> {
+        let n = self.data_len_bytes;
+        if src.len() < n {
+            return Ok(None);
+        }
+
+        let mut le_bytes = [0u8; 8];
+        le_bytes[..n].copy_from_slice(&src[..n]);
+        let data_size = usize::from_le_bytes(le_bytes);
+
+        if data_size > self.max_data_len {
+            return Err(Error::OversizedPacket);
+        }
+        Ok(Some(data_size))
+    }
+
     /// Attempt to decode a single frame from `src`.
     ///
     /// Returns:
@@ -146,6 +168,36 @@ impl Default for ConfluxFrameCodec {
     }
 }
 
+/// Read until at least `data_len_bytes` are buffered and return the validated
+/// declared frame body length. Returns `Ok(None)` on clean EOF with an empty
+/// buffer.
+pub async fn read_frame_header_with_progress<R, F>(
+    reader: &mut R, buf: &mut BytesMut, codec: &ConfluxFrameCodec,
+    mut on_read: F,
+) -> Result<Option<usize>, Error>
+where
+    R: AsyncRead + Unpin,
+    F: FnMut(usize),
+{
+    loop {
+        if let Some(len) = codec.peek_frame_len(buf)? {
+            return Ok(Some(len));
+        }
+        let read_bytes = reader.read_buf(buf).await?;
+        if read_bytes > 0 {
+            on_read(buf.len());
+            continue;
+        }
+        if buf.is_empty() {
+            return Ok(None);
+        }
+        return Err(Error::Io(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "connection closed mid-frame header",
+        )));
+    }
+}
+
 /// Read the next frame from `reader` using `buf` as the persistent read buffer.
 ///
 /// Calls `on_read(buf.len())` only when a read returns positive bytes, so
@@ -193,13 +245,37 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
     read_frame_with_progress(reader, buf, codec, |_| {}).await
 }
 
+/// Encode `payload` and write the entire frame to `writer`, reporting the
+/// remaining encoded byte count via `on_progress` after each positive write.
+pub async fn write_frame_with_progress<W, F>(
+    writer: &mut W, codec: &ConfluxFrameCodec, payload: Vec<u8>,
+    mut on_progress: F,
+) -> Result<(), Error>
+where
+    W: AsyncWrite + Unpin,
+    F: FnMut(usize),
+{
+    let encoded = codec.encode_vec(payload)?;
+    let mut written = 0usize;
+    while written < encoded.len() {
+        let n = writer.write(&encoded[written..]).await?;
+        if n == 0 {
+            return Err(Error::Io(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "failed to write whole frame",
+            )));
+        }
+        written += n;
+        on_progress(encoded.len() - written);
+    }
+    Ok(())
+}
+
 /// Encode `payload` and write the entire frame to `writer`.
 pub async fn write_frame<W: AsyncWrite + Unpin>(
     writer: &mut W, codec: &ConfluxFrameCodec, payload: Vec<u8>,
 ) -> Result<(), Error> {
-    let encoded = codec.encode_vec(payload)?;
-    writer.write_all(&encoded).await?;
-    Ok(())
+    write_frame_with_progress(writer, codec, payload, |_| {}).await
 }
 
 #[cfg(test)]
@@ -375,5 +451,63 @@ mod tests {
             !(orig_start..orig_end).contains(&detached_ptr),
             "small frame still points into large backing slab ({orig_start:#x}..{orig_end:#x}, ptr={detached_ptr:#x})"
         );
+    }
+
+    #[test]
+    fn peek_frame_len_validates_prefix_and_limit() {
+        let codec = ConfluxFrameCodec::new(3, Some(10));
+        assert_eq!(codec.peek_frame_len(&[1, 0]).unwrap(), None);
+        assert_eq!(codec.peek_frame_len(&[7, 0, 0]).unwrap(), Some(7));
+        assert!(matches!(
+            codec.peek_frame_len(&[8, 0, 0]),
+            Err(Error::OversizedPacket)
+        ));
+    }
+
+    #[tokio::test]
+    async fn write_frame_with_progress_reports_partial_writes() {
+        use std::{
+            pin::Pin,
+            task::{Context, Poll},
+        };
+        struct ShortWriter {
+            max_chunk: usize,
+            written: Vec<u8>,
+        }
+        impl AsyncWrite for ShortWriter {
+            fn poll_write(
+                mut self: Pin<&mut Self>, _cx: &mut Context<'_>, buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                let n = buf.len().min(self.max_chunk);
+                self.written.extend_from_slice(&buf[..n]);
+                Poll::Ready(Ok(n))
+            }
+            fn poll_flush(
+                self: Pin<&mut Self>, _cx: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: Pin<&mut Self>, _cx: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let codec = ConfluxFrameCodec::default();
+        let payload = vec![0x42u8; 7]; // encoded len = 10
+        let mut writer = ShortWriter {
+            max_chunk: 4,
+            written: Vec::new(),
+        };
+        let mut progress = Vec::new();
+        write_frame_with_progress(&mut writer, &codec, payload.clone(), |rem| {
+            progress.push(rem);
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(progress, vec![6, 2, 0]);
+        assert_eq!(writer.written, codec.encode_vec(payload).unwrap());
     }
 }
