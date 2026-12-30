@@ -260,9 +260,14 @@ async fn complete_hello_exchange(
     }
     let hello_deadline = tokio::time::Instant::now() + HELLO_TIMEOUT;
     let public_endpoint: NodeEndpoint = shared.public_endpoint.read().clone();
+    let (advertised_protocols, min_versions) = {
+        let protocols = shared.protocols.read();
+        let min_versions = shared.minimum_peer_protocol_version.read();
+        (protocols.clone(), min_versions.clone())
+    };
     let hello = HelloMessage {
         network_id: shared.network_id,
-        protocols: shared.protocols.read().clone(),
+        protocols: advertised_protocols,
         public_endpoint,
         pos_public_key: shared.pos_public_key.clone(),
     };
@@ -316,8 +321,6 @@ async fn complete_hello_exchange(
                     }
                 };
 
-            let min_versions =
-                shared.minimum_peer_protocol_version.read().clone();
             let peer_protocols = match peer_hello.intersect_protocols(&min_versions) {
                 Ok(caps) => caps,
                 Err(reason) => {

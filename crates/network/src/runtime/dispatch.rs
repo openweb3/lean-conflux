@@ -147,7 +147,7 @@ pub enum GeneralCallback {
     Initialize {
         protocol: ProtocolId,
         handler: Arc<dyn NetworkProtocolHandler + Sync>,
-        ack: std::sync::mpsc::SyncSender<()>,
+        ack: std::sync::mpsc::SyncSender<Result<(), String>>,
     },
     Timeout {
         protocol: ProtocolId,
@@ -426,7 +426,9 @@ fn handle_session_callback(state: &Arc<TokioSharedState>, cb: SessionCallback) {
             // FIFO dispatch shard after all callbacks from any previous
             // session for this NodeId have completed.
             let peer_id = handle.peer_id;
+            let handle_for_retire = handle.clone();
             state.router.insert_if_live(handle);
+            let mut connect_panicked = false;
             for proto in peer_protocols {
                 let handler = state.handlers.read().get(&proto.protocol).cloned();
                 if let Some(handler) = handler {
@@ -438,13 +440,38 @@ fn handle_session_callback(state: &Arc<TokioSharedState>, cb: SessionCallback) {
                         Some(node_id),
                         Some(peer_id),
                     );
-                    handler.on_peer_connected(
-                        &ctx,
-                        &node_id,
-                        proto.version,
-                        pos_public_key.clone(),
-                    );
+                    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
+                        handler.on_peer_connected(
+                            &ctx,
+                            &node_id,
+                            proto.version,
+                            pos_public_key.clone(),
+                        );
+                    })) {
+                        let msg = payload
+                            .downcast_ref::<&str>()
+                            .copied()
+                            .or_else(|| {
+                                payload
+                                    .downcast_ref::<String>()
+                                    .map(|s| s.as_str())
+                            })
+                            .unwrap_or("non-string panic payload");
+                        error!(
+                            "Connect handler panicked for protocol={:?}, node={:?}, peer={}: {}",
+                            proto.protocol, node_id, peer_id, msg
+                        );
+                        connect_panicked = true;
+                    }
                 }
+            }
+            if connect_panicked {
+                retire_panicked_session(
+                    state,
+                    node_id,
+                    &session_id,
+                    Some(&handle_for_retire),
+                );
             }
         }
         SessionCallback::Message {
@@ -526,8 +553,26 @@ fn handle_general_callback(state: &Arc<TokioSharedState>, cb: GeneralCallback) {
                 None,
                 None,
             );
-            handler.initialize(&ctx);
-            let _ = ack.try_send(());
+            let res = catch_unwind(AssertUnwindSafe(|| {
+                handler.initialize(&ctx);
+            }))
+            .map_err(|payload| {
+                payload
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| {
+                        payload.downcast_ref::<String>().map(|s| s.as_str())
+                    })
+                    .unwrap_or("non-string panic payload")
+                    .to_string()
+            });
+            if let Err(ref msg) = res {
+                error!(
+                    "Protocol {:?} initialize panicked: {}",
+                    protocol, msg
+                );
+            }
+            let _ = ack.try_send(res);
         }
         GeneralCallback::Timeout { protocol, token } => {
             let handler = state.handlers.read().get(&protocol).cloned();
@@ -961,6 +1006,181 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    struct PanicOnConnectHandler;
+    impl NetworkProtocolHandler for PanicOnConnectHandler {
+        fn minimum_supported_version(&self) -> ProtocolVersion {
+            ProtocolVersion(1)
+        }
+        fn initialize(&self, _io: &dyn NetworkContext) {}
+        fn on_peer_connected(
+            &self, _io: &dyn NetworkContext, _node_id: &NodeId,
+            _peer_protocol_version: ProtocolVersion,
+            _pos_public_key: Option<(ConsensusPublicKey, ConsensusVRFPublicKey)>,
+        ) {
+            panic!("connect boom");
+        }
+        fn on_peer_disconnected(
+            &self, _io: &dyn NetworkContext, _node_id: &NodeId,
+        ) {
+        }
+        fn on_timeout(&self, _io: &dyn NetworkContext, _timer: TimerToken) {}
+        fn send_local_message(
+            &self, _io: &dyn NetworkContext, _message: Vec<u8>,
+        ) {
+        }
+        fn on_work_dispatch(
+            &self, _io: &dyn NetworkContext, _work_type: HandlerWorkType,
+        ) {
+        }
+        fn on_message(
+            &self, _io: &dyn NetworkContext, _node: &NodeId, _data: &[u8],
+        ) {
+        }
+    }
+
+    struct RecordConnectHandler {
+        called: Arc<AtomicBool>,
+    }
+    impl NetworkProtocolHandler for RecordConnectHandler {
+        fn minimum_supported_version(&self) -> ProtocolVersion {
+            ProtocolVersion(1)
+        }
+        fn initialize(&self, _io: &dyn NetworkContext) {}
+        fn on_peer_connected(
+            &self, _io: &dyn NetworkContext, _node_id: &NodeId,
+            _peer_protocol_version: ProtocolVersion,
+            _pos_public_key: Option<(ConsensusPublicKey, ConsensusVRFPublicKey)>,
+        ) {
+            self.called.store(true, Ordering::Release);
+        }
+        fn on_peer_disconnected(
+            &self, _io: &dyn NetworkContext, _node_id: &NodeId,
+        ) {
+        }
+        fn on_timeout(&self, _io: &dyn NetworkContext, _timer: TimerToken) {}
+        fn send_local_message(
+            &self, _io: &dyn NetworkContext, _message: Vec<u8>,
+        ) {
+        }
+        fn on_work_dispatch(
+            &self, _io: &dyn NetworkContext, _work_type: HandlerWorkType,
+        ) {
+        }
+        fn on_message(
+            &self, _io: &dyn NetworkContext, _node: &NodeId, _data: &[u8],
+        ) {
+        }
+    }
+
+    struct PanicOnInitHandler;
+    impl NetworkProtocolHandler for PanicOnInitHandler {
+        fn minimum_supported_version(&self) -> ProtocolVersion {
+            ProtocolVersion(1)
+        }
+        fn initialize(&self, _io: &dyn NetworkContext) {
+            panic!("init boom");
+        }
+        fn on_peer_connected(
+            &self, _io: &dyn NetworkContext, _node_id: &NodeId,
+            _peer_protocol_version: ProtocolVersion,
+            _pos_public_key: Option<(ConsensusPublicKey, ConsensusVRFPublicKey)>,
+        ) {
+        }
+        fn on_peer_disconnected(
+            &self, _io: &dyn NetworkContext, _node_id: &NodeId,
+        ) {
+        }
+        fn on_timeout(&self, _io: &dyn NetworkContext, _timer: TimerToken) {}
+        fn send_local_message(
+            &self, _io: &dyn NetworkContext, _message: Vec<u8>,
+        ) {
+        }
+        fn on_work_dispatch(
+            &self, _io: &dyn NetworkContext, _work_type: HandlerWorkType,
+        ) {
+        }
+        fn on_message(
+            &self, _io: &dyn NetworkContext, _node: &NodeId, _data: &[u8],
+        ) {
+        }
+    }
+
+    #[test]
+    fn connected_callback_panic_notifies_other_protocols_and_retires_session() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (shared, mut swarm_rx) = make_test_shared(rt.handle().clone());
+        let p1 = *b"aaa";
+        let p2 = *b"bbb";
+        let second_called = Arc::new(AtomicBool::new(false));
+        shared
+            .handlers
+            .write()
+            .insert(p1, Arc::new(PanicOnConnectHandler));
+        shared.handlers.write().insert(
+            p2,
+            Arc::new(RecordConnectHandler {
+                called: second_called.clone(),
+            }),
+        );
+
+        let node_id = NodeId::from_low_u64_be(33);
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 32323);
+        let sid = SessionId::default();
+        let (handle, ..) =
+            ActiveSessionHandle::new(33, sid.clone(), node_id, addr, true, vec![], 0);
+
+        handle_session_callback_guarded(
+            &shared,
+            SessionCallback::Connected {
+                handle: handle.clone(),
+                session_id: sid,
+                node_id,
+                peer_protocols: vec![
+                    ProtocolInfo {
+                        protocol: p1,
+                        version: ProtocolVersion(1),
+                    },
+                    ProtocolInfo {
+                        protocol: p2,
+                        version: ProtocolVersion(1),
+                    },
+                ],
+                pos_public_key: None,
+            },
+        );
+        assert!(second_called.load(Ordering::Acquire));
+        assert!(handle.is_expired());
+        assert!(shared.router.get_by_id(&node_id).is_none());
+        assert!(matches!(
+            swarm_rx.try_recv().unwrap(),
+            SwarmCommand::Disconnect { peer_id: Some(33), .. }
+        ));
+    }
+
+    #[test]
+    fn initialize_panic_returns_error_on_ack_channel() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (shared, _swarm_rx) = make_test_shared(rt.handle().clone());
+        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
+        handle_general_callback_guarded(
+            &shared,
+            GeneralCallback::Initialize {
+                protocol: *b"cfx",
+                handler: Arc::new(PanicOnInitHandler),
+                ack: ack_tx,
+            },
+        );
+        let res = ack_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(res.is_err());
+        assert!(res.unwrap_err().contains("init boom"));
     }
 
     #[test]

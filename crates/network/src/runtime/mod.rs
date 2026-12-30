@@ -347,21 +347,52 @@ impl TokioNetworkService {
         &self, handler: Arc<dyn NetworkProtocolHandler + Sync>,
         protocol: ProtocolId, version: ProtocolVersion,
     ) -> Result<(), Error> {
+        {
+            let protocols = self.shared.protocols.read();
+            for existing in protocols.iter() {
+                assert_ne!(
+                    protocol, existing.protocol,
+                    "Do not register same protocol twice"
+                );
+            }
+        }
+        // Publish handler before `initialize` so `register_timer` and
+        // `dispatch_work` invoked during initialization are never dropped,
+        // while keeping `protocols` hidden from HELLO until init succeeds.
+        self.shared.handlers.write().insert(protocol, handler.clone());
+
         let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
         if !self.dispatch.send_general(GeneralCallback::Initialize {
             protocol,
             handler: handler.clone(),
             ack: ack_tx,
         }) {
+            self.shared.handlers.write().remove(&protocol);
             return Err(Error::Expired);
         }
-        ack_rx.recv().map_err(|_| {
-            Error::Msg(
-                "protocol register error: initialize failed or panicked".into(),
-            )
-        })?;
+        match ack_rx.recv_timeout(Duration::from_secs(30)) {
+            Ok(Ok(())) => {}
+            Ok(Err(msg)) => {
+                self.shared.handlers.write().remove(&protocol);
+                return Err(Error::Msg(format!(
+                    "protocol register error: initialize panicked: {}",
+                    msg
+                )));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                self.shared.handlers.write().remove(&protocol);
+                return Err(Error::Msg(
+                    "protocol register error: initialize worker exited".into(),
+                ));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                self.shared.handlers.write().remove(&protocol);
+                return Err(Error::Msg(
+                    "protocol register error: initialize timed out".into(),
+                ));
+            }
+        }
 
-        self.shared.handlers.write().insert(protocol, handler.clone());
         {
             let mut protocols = self.shared.protocols.write();
             for existing in protocols.iter() {

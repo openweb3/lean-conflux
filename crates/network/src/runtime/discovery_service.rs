@@ -504,11 +504,11 @@ impl DiscoveryService {
 
     async fn round(&mut self) {
         let now = Instant::now();
-        let mut expired_ids = Vec::new();
+        let mut expired: Vec<(NodeId, SocketAddr)> = Vec::new();
         let ping_timeout = self.config.ping_timeout;
         self.in_flight_pings.retain(|node_id, req| {
             if now.duration_since(req.sent_at) > ping_timeout {
-                expired_ids.push(*node_id);
+                expired.push((*node_id, req.node.endpoint.udp_address()));
                 false
             } else {
                 true
@@ -519,7 +519,7 @@ impl DiscoveryService {
         self.in_flight_find_nodes.retain(|node_id, req| {
             if now.duration_since(req.sent_at) > find_timeout {
                 if req.should_penalize_timeout() {
-                    expired_ids.push(*node_id);
+                    expired.push((*node_id, req.endpoint));
                 } else if !req.is_completed() {
                     confirm_liveness_ids.push(*node_id);
                 }
@@ -528,10 +528,21 @@ impl DiscoveryService {
                 true
             }
         });
-        for id in expired_ids {
-            self.node_db.write().note_failure(
-                &id, false, /* by_connection */ true, /* trusted_only */
-            );
+        if !expired.is_empty() {
+            let mut db = self.node_db.write();
+            for (id, queried_addr) in expired {
+                // Only penalize if the queried endpoint still matches the
+                // current trusted entry (avoids failing a live node due to a
+                // stale Neighbours endpoint).
+                if db
+                    .get(&id, true)
+                    .is_some_and(|n| n.endpoint.udp_address() == queried_addr)
+                {
+                    db.note_failure(
+                        &id, false, /* by_connection */ true, /* trusted_only */
+                    );
+                }
+            }
         }
         for id in confirm_liveness_ids {
             let entry = self.node_db.read().get(&id, true).map(|n| NodeEntry {

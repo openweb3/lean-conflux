@@ -260,6 +260,24 @@ impl RuntimeSessionManager {
             .collect()
     }
 
+    pub fn find_evictable_ordinary_egress(
+        &self, reserved: &HashSet<NodeId>, archive_key: &String,
+        archive_value: &String,
+    ) -> Option<(usize, Arc<ActiveSessionHandle>)> {
+        let archive_sessions =
+            self.tag_index.sessions_with_tag(archive_key, archive_value);
+        self.active_node_to_peer
+            .values()
+            .filter_map(|pid| self.active_by_peer.get(pid).map(|r| (*pid, r)))
+            .find(|(pid, r)| {
+                r.originated
+                    && !r.handle.is_expired()
+                    && !reserved.contains(&r.node_id)
+                    && archive_sessions.is_none_or(|s| !s.contains(pid))
+            })
+            .map(|(pid, r)| (pid, r.handle.clone()))
+    }
+
     pub fn try_begin_outbound(
         &mut self, remote_id: NodeId, remote_addr: SocketAddr,
         is_archive_dial: bool,

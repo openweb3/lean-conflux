@@ -65,9 +65,23 @@ lazy_static! {
         );
 }
 
+static TOTAL_SEND_QUEUE_LEN: AtomicUsize = AtomicUsize::new(0);
+
 pub(crate) struct QueueLenGuard {
     handle: std::sync::Weak<ActiveSessionHandle>,
     priority: SendQueuePriority,
+}
+
+impl QueueLenGuard {
+    fn new(handle: &Arc<ActiveSessionHandle>, priority: SendQueuePriority) -> Self {
+        handle.queue_counter(priority).fetch_add(1, Ordering::Relaxed);
+        let total = TOTAL_SEND_QUEUE_LEN.fetch_add(1, Ordering::Relaxed) + 1;
+        NETWORK_SEND_QUEUE_SIZE.update(total);
+        Self {
+            handle: Arc::downgrade(handle),
+            priority,
+        }
+    }
 }
 
 impl Drop for QueueLenGuard {
@@ -76,8 +90,11 @@ impl Drop for QueueLenGuard {
             handle
                 .queue_counter(self.priority)
                 .fetch_sub(1, Ordering::Relaxed);
-            NETWORK_SEND_QUEUE_SIZE.update(handle.total_queue_len());
         }
+        let total = TOTAL_SEND_QUEUE_LEN
+            .fetch_sub(1, Ordering::Relaxed)
+            .saturating_sub(1);
+        NETWORK_SEND_QUEUE_SIZE.update(total);
     }
 }
 
@@ -133,12 +150,8 @@ impl ReservedOutboundSlot {
             return Err(Error::OversizedPacket);
         }
         let len = frame.bytes.len();
-        let counter = self.handle.queue_counter(self.priority);
-        counter.fetch_add(1, Ordering::Relaxed);
-        frame._queue_guard = Some(QueueLenGuard {
-            handle: Arc::downgrade(&self.handle),
-            priority: self.priority,
-        });
+        frame._queue_guard =
+            Some(QueueLenGuard::new(&self.handle, self.priority));
         self.permit.send(frame);
         self.handle.record_enqueued(len, self.priority);
         Ok(())
@@ -277,6 +290,7 @@ impl ActiveSessionHandle {
         }
     }
 
+    #[cfg(test)]
     pub fn total_queue_len(&self) -> usize {
         self.stats.high_queue_len.load(Ordering::Relaxed)
             + self.stats.normal_queue_len.load(Ordering::Relaxed)
@@ -296,7 +310,6 @@ impl ActiveSessionHandle {
                 SEND_LOW_PRIORITY_METER.mark(len);
             }
         }
-        NETWORK_SEND_QUEUE_SIZE.update(self.total_queue_len());
     }
 
     pub fn try_reserve_slot(
@@ -333,14 +346,9 @@ impl ActiveSessionHandle {
         }
 
         let tx = self.queue_sender(priority);
-        let counter = self.queue_counter(priority);
 
         let len = frame.bytes.len();
-        counter.fetch_add(1, Ordering::Relaxed);
-        frame._queue_guard = Some(QueueLenGuard {
-            handle: Arc::downgrade(self),
-            priority,
-        });
+        frame._queue_guard = Some(QueueLenGuard::new(self, priority));
         match tx.try_send(frame) {
             Ok(()) => {
                 self.record_enqueued(len, priority);

@@ -115,7 +115,6 @@ impl ConfluxFrameCodec {
             return Ok(None);
         }
 
-        let src_cap = src.capacity();
         let mut packet = src.split_to(total_len);
         if data_size >= n {
             let swapped = packet.split_off(data_size);
@@ -123,16 +122,21 @@ impl ConfluxFrameCodec {
         } else {
             let _ = packet.split_to(n);
         }
-        // Detach small frames from disproportionately large receive buffers so
-        // queued dispatch callbacks do not pin multi-MiB backing allocations.
-        // Check `src_cap` before `split_to` because `BytesMut::split_to` sets
-        // the child's reported capacity to `total_len` while still pinning the
-        // original allocation.
-        if src_cap > total_len.saturating_mul(2).max(4096) {
-            packet = BytesMut::from(&packet[..]);
-        }
 
         Ok(Some(packet))
+    }
+}
+
+/// Detach a `Bytes` payload from a disproportionately large receive slab so
+/// queued dispatch callbacks do not pin multi-MiB backing allocations.
+/// Detaching once at dispatch avoids double-copying on the receive path.
+pub(crate) fn detach_if_large_slab(
+    data: bytes::Bytes, slab_cap: usize,
+) -> bytes::Bytes {
+    if slab_cap > data.len().saturating_mul(2).max(4096) {
+        bytes::Bytes::copy_from_slice(&data)
+    } else {
+        data
     }
 }
 
@@ -353,25 +357,23 @@ mod tests {
 
     #[test]
     fn small_frame_detaches_from_large_backing_buffer() {
-        let codec = ConfluxFrameCodec::default();
         let large_len = 256 * 1024;
         let small = vec![0xABu8; 16];
-        let mut src = BytesMut::with_capacity(large_len + 64);
-        src.extend_from_slice(&(small.len() as u32).to_le_bytes()[..3]);
-        src.extend_from_slice(&small);
-        src.extend_from_slice(&(large_len as u32).to_le_bytes()[..3]);
-        src.resize(src.len() + large_len, 0x11);
-        let orig_start = src.as_ptr() as usize;
-        let orig_end = orig_start + src.capacity();
+        let mut slab = BytesMut::with_capacity(large_len + 64);
+        slab.resize(large_len, 0x11);
+        slab.extend_from_slice(&small);
+        let orig_start = slab.as_ptr() as usize;
+        let orig_end = orig_start + slab.capacity();
+        let slab_cap = slab.capacity();
 
-        let first = codec.decode(&mut src).unwrap().unwrap();
-        assert_eq!(&first[..], &small[..]);
-        let first_ptr = first.as_ptr() as usize;
+        let _large = slab.split_to(large_len);
+        let tail = slab.freeze();
+        let detached = detach_if_large_slab(tail, slab_cap);
+        assert_eq!(&detached[..], &small[..]);
+        let detached_ptr = detached.as_ptr() as usize;
         assert!(
-            !(orig_start..orig_end).contains(&first_ptr),
-            "small frame still points into large backing slab ({orig_start:#x}..{orig_end:#x}, ptr={first_ptr:#x})"
+            !(orig_start..orig_end).contains(&detached_ptr),
+            "small frame still points into large backing slab ({orig_start:#x}..{orig_end:#x}, ptr={detached_ptr:#x})"
         );
-        let second = codec.decode(&mut src).unwrap().unwrap();
-        assert_eq!(second.len(), large_len);
     }
 }

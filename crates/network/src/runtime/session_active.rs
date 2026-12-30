@@ -14,14 +14,17 @@ use crate::{
         TokioSharedState,
     },
     wire::{
-        frame::{read_frame_with_progress, write_frame, ConfluxFrameCodec},
+        frame::{
+            detach_if_large_slab, read_frame_with_progress, write_frame,
+            ConfluxFrameCodec,
+        },
         packet::{
             SessionPacket, PACKET_DISCONNECT, PACKET_HELLO, PACKET_USER,
         },
     },
     DisconnectReason, UpdateNodeOperation,
 };
-use bytes::{Bytes, BytesMut};
+use bytes::BytesMut;
 use diem_types::validator_config::{ConsensusPublicKey, ConsensusVRFPublicKey};
 use log::{debug, trace, warn};
 use std::{
@@ -407,13 +410,8 @@ pub async fn run_active_session(
                 let negotiated =
                     peer_protocols.iter().any(|p| p.protocol == protocol);
                 if negotiated && shared.handlers.read().contains_key(&protocol) {
-                    let data = if read_buf_slab_cap
-                        > packet.data.len().saturating_mul(2).max(4096)
-                    {
-                        Bytes::copy_from_slice(&packet.data)
-                    } else {
-                        packet.data
-                    };
+                    let data =
+                        detach_if_large_slab(packet.data, read_buf_slab_cap);
                     let permit_cost = data
                         .len()
                         .clamp(1, DISPATCH_SHARD_BYTE_BUDGET)

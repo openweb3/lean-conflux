@@ -197,6 +197,8 @@ pub struct Swarm {
     save_queue: SaveQueue,
     discovery_tx: Option<mpsc::UnboundedSender<DiscoveryCommand>>,
     last_session_done: HashMap<NodeId, (usize, watch::Receiver<bool>)>,
+    reserved_cursor: usize,
+    reserved_backoff: HashMap<NodeId, tokio::time::Instant>,
     started: bool,
 }
 
@@ -225,6 +227,8 @@ impl Swarm {
             save_queue,
             discovery_tx: None,
             last_session_done: HashMap::new(),
+            reserved_cursor: 0,
+            reserved_backoff: HashMap::new(),
             started: false,
         }
     }
@@ -636,8 +640,17 @@ impl Swarm {
             &self.shared.config.ip_filter,
         );
 
-        let reserved_nodes: Vec<NodeId> =
+        let now = tokio::time::Instant::now();
+        self.reserved_backoff.retain(|_, until| *until > now);
+
+        let mut reserved_nodes: Vec<NodeId> =
             self.shared.reserved_nodes.read().iter().copied().collect();
+        reserved_nodes.sort();
+        if !reserved_nodes.is_empty() {
+            let rot = self.reserved_cursor % reserved_nodes.len();
+            reserved_nodes.rotate_left(rot);
+            self.reserved_cursor = self.reserved_cursor.wrapping_add(1);
+        }
         let max_handshakes_per_round =
             (self.shared.config.max_handshakes / 2).max(1);
         let budget = min(
@@ -655,6 +668,10 @@ impl Swarm {
             .max_outgoing_peers
             .saturating_sub(egress_count + pending_egress_count);
         let mut seen = HashSet::new();
+        let reserved_set = self.shared.reserved_nodes.read().clone();
+        let archive_key: String = NODE_TAG_NODE_TYPE.into();
+        let archive_val: String = NODE_TAG_ARCHIVE.into();
+
         for id in reserved_nodes {
             if started >= budget {
                 break;
@@ -662,6 +679,7 @@ impl Swarm {
             if id == self_id
                 || !seen.insert(id)
                 || self.sessions.contains_node(&id)
+                || self.reserved_backoff.contains_key(&id)
             {
                 continue;
             }
@@ -672,7 +690,57 @@ impl Swarm {
                     remaining_non_reserved.saturating_sub(1);
             }
         }
-        for id in sampled_archive_nodes.iter().copied().chain(samples) {
+        for id in sampled_archive_nodes.iter().copied() {
+            if started >= budget {
+                break;
+            }
+            if id == self_id
+                || !seen.insert(id)
+                || self.sessions.contains_node(&id)
+            {
+                continue;
+            }
+            if remaining_non_reserved == 0 {
+                // Verify target is actually dialable before evicting an
+                // ordinary outgoing peer to satisfy the archive target.
+                let dialable = self
+                    .shared
+                    .node_db
+                    .read()
+                    .get(&id, true)
+                    .is_some_and(|n| {
+                        self.sessions.is_ip_allowed(&n.endpoint.address.ip())
+                    });
+                if !dialable {
+                    continue;
+                }
+                let Some((evict_pid, evict_handle)) = self
+                    .sessions
+                    .find_evictable_ordinary_egress(
+                        &reserved_set,
+                        &archive_key,
+                        &archive_val,
+                    )
+                else {
+                    break;
+                };
+                if !self.connect_peer(&id, true) {
+                    continue;
+                }
+                let evict_node = evict_handle.node_id;
+                evict_handle.mark_expired();
+                self.shared.router.remove_if_peer_id(&evict_node, evict_pid);
+                let _ = self.sessions.mark_reputation_applied(evict_pid, None);
+                evict_handle.trigger_disconnect(DisconnectReason::Custom(
+                    "replaced by archive peer".into(),
+                ));
+                started += 1;
+            } else if self.connect_peer(&id, true) {
+                started += 1;
+                remaining_non_reserved -= 1;
+            }
+        }
+        for id in samples {
             if started >= budget || remaining_non_reserved == 0 {
                 break;
             }
@@ -682,8 +750,7 @@ impl Swarm {
             {
                 continue;
             }
-            let is_archive = sampled_archive_nodes.contains(&id);
-            if self.connect_peer(&id, is_archive) {
+            if self.connect_peer(&id, false) {
                 started += 1;
                 remaining_non_reserved -= 1;
             }
@@ -768,6 +835,17 @@ impl Swarm {
                 ..
             } => {
                 if self.sessions.finish_pending_failed(conn_id).is_some() {
+                    if originated {
+                        if let Some(id) = remote_id {
+                            if self.shared.reserved_nodes.read().contains(&id) {
+                                self.reserved_backoff.insert(
+                                    id,
+                                    tokio::time::Instant::now()
+                                        + Duration::from_secs(30),
+                                );
+                            }
+                        }
+                    }
                     if let (Some(id), Some(UpdateNodeOperation::Failure)) =
                         (remote_id, op)
                     {
@@ -829,6 +907,7 @@ impl Swarm {
         };
 
         let remote_id = info.remote_id;
+        self.reserved_backoff.remove(&remote_id);
         // Recheck blacklist right before admission/replacement in case the peer
         // was blacklisted while its handshake was in flight.
         if self.shared.node_db.write().evaluate_blacklisted(&remote_id) {
