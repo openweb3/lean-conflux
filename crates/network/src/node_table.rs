@@ -7,7 +7,9 @@ use cfx_types::H512;
 use cfx_util_macros::bail;
 use enum_map::{Enum, EnumMap};
 use crate::StreamToken;
+use lazy_static::lazy_static;
 use log::{debug, warn};
+use parking_lot::Mutex;
 use rand::{self, prelude::SliceRandom, Rng};
 use rlp::{Decodable, DecoderError, Encodable, Rlp, RlpStream};
 use serde::Deserialize;
@@ -25,6 +27,7 @@ use std::{
     path::PathBuf,
     slice,
     str::FromStr,
+    sync::atomic::{AtomicU64, Ordering},
     time::{self, Duration, SystemTime},
 };
 use strum::IntoEnumIterator;
@@ -862,23 +865,50 @@ pub struct NodeTableSaveSnapshot {
     table: json::NodeTable,
 }
 
+lazy_static! {
+    /// Serializes all node-table disk writes across periodic background
+    /// snapshots, explicit `save_node_db()` calls, and `NodeTable::drop`.
+    static ref NODE_TABLE_IO_LOCK: Mutex<()> = Mutex::new(());
+}
+static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+
 impl NodeTableSaveSnapshot {
     pub fn write(self) {
+        let _guard = NODE_TABLE_IO_LOCK.lock();
         if let Some(dir) = self.path.parent() {
-            if let Err(e) = fs::create_dir_all(dir) {
-                warn!("Error creating node table directory: {:?}", e);
-                return;
-            }
-        }
-        match fs::File::create(&self.path) {
-            Ok(file) => {
-                if let Err(e) = serde_json::to_writer_pretty(file, &self.table) {
-                    warn!("Error writing node table file: {:?}", e);
+            if !dir.as_os_str().is_empty() {
+                if let Err(e) = fs::create_dir_all(dir) {
+                    warn!("Error creating node table directory: {:?}", e);
+                    return;
                 }
             }
-            Err(e) => {
-                warn!("Error creating node table file: {:?}", e);
-            }
+        }
+        let Some(file_name) = self.path.file_name() else {
+            warn!("Invalid node table path without file name: {:?}", self.path);
+            return;
+        };
+        let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(
+            "{}.tmp.{}.{}",
+            file_name.to_string_lossy(),
+            std::process::id(),
+            seq
+        );
+        let tmp_path = self.path.with_file_name(tmp_name);
+
+        let write_result = (|| -> std::io::Result<()> {
+            let file = fs::File::create(&tmp_path)?;
+            serde_json::to_writer_pretty(&file, &self.table)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp_path, &self.path)?;
+            Ok(())
+        })();
+
+        if let Err(e) = write_result {
+            warn!("Error writing node table file {:?}: {:?}", self.path, e);
+            let _ = fs::remove_file(&tmp_path);
         }
     }
 }

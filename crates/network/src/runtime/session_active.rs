@@ -15,7 +15,7 @@ use crate::{
         TokioSharedState,
     },
     wire::{
-        frame::{read_frame, write_frame, ConfluxFrameCodec},
+        frame::{read_frame_with_progress, write_frame, ConfluxFrameCodec},
         packet::{
             SessionPacket, PACKET_DISCONNECT, PACKET_HELLO, PACKET_USER,
         },
@@ -40,6 +40,8 @@ use tokio::{
 
 const WRITER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 const WRITE_FRAME_TIMEOUT: Duration = Duration::from_secs(30);
+const HIGH_BURST_LIMIT: usize = 8;
+const NORMAL_BURST_LIMIT: usize = 8;
 
 #[allow(clippy::too_many_arguments)]
 pub async fn run_active_session(
@@ -68,14 +70,45 @@ pub async fn run_active_session(
     let peer_protocols = handle.peer_protocols.clone();
     let peer_header_version = handle.peer_header_version;
 
+    let mut reader_stop_rx = disconnect_rx.clone();
+
     // 0. Wait for any previous session for the same NodeId to finish enqueueing
     //    its Disconnected callback on the shared NodeId FIFO shard before we
     //    enqueue Connected.
     if let Some(mut prev_rx) = prev_done {
-        while !*prev_rx.borrow() {
-            if prev_rx.changed().await.is_err() {
-                break;
-            }
+        let cancelled_while_waiting = tokio::select! {
+            biased;
+            res = wait_disconnect(&mut reader_stop_rx) => Some(res),
+            _ = async {
+                while !*prev_rx.borrow() {
+                    if prev_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            } => None,
+        };
+        if let Some(maybe_reason) = cancelled_while_waiting {
+            handle.mark_expired();
+            let reason = maybe_reason.unwrap_or_else(|| {
+                DisconnectReason::Custom("disconnect requested".into())
+            });
+            let codec = ConfluxFrameCodec::default();
+            let disc =
+                SessionPacket::encode_disconnect(&reason, peer_header_version);
+            let _ = tokio::time::timeout(
+                Duration::from_millis(500),
+                write_frame(&mut stream, &codec, disc),
+            )
+            .await;
+            let _ = stream.shutdown().await;
+            drop(done_guard);
+            let _ = swarm_tx.send(SwarmEvent::SessionClosed {
+                peer_id,
+                node_id,
+                op: None,
+                reason: reason.to_string(),
+            });
+            return;
         }
     }
 
@@ -101,10 +134,54 @@ pub async fn run_active_session(
         return;
     }
 
-    // 1. Emit Connected strictly before entering the reader loop so
-    //    `on_peer_connected` always precedes `on_message`. Interrupt if
-    //    disconnected while waiting for a full dispatch shard.
-    let mut reader_stop_rx = disconnect_rx.clone();
+    // 1. Reserve a guaranteed slot for `Disconnected` BEFORE publishing
+    //    `Connected` so teardown can never block on a full dispatch shard,
+    //    holding up Swarm slot release or replacement sessions.
+    let disconnect_permit = tokio::select! {
+        biased;
+        res = wait_disconnect(&mut reader_stop_rx) => {
+            handle.mark_expired();
+            let reason = res.unwrap_or_else(|| {
+                DisconnectReason::Custom("disconnect requested".into())
+            });
+            let codec = ConfluxFrameCodec::default();
+            let disc =
+                SessionPacket::encode_disconnect(&reason, peer_header_version);
+            let _ = tokio::time::timeout(
+                Duration::from_millis(500),
+                write_frame(&mut stream, &codec, disc),
+            )
+            .await;
+            let _ = stream.shutdown().await;
+            drop(done_guard);
+            let _ = swarm_tx.send(SwarmEvent::SessionClosed {
+                peer_id,
+                node_id,
+                op: None,
+                reason: reason.to_string(),
+            });
+            return;
+        }
+        res = shard_tx.clone().reserve_owned() => {
+            match res {
+                Ok(permit) => permit,
+                Err(_) => {
+                    drop(done_guard);
+                    let _ = swarm_tx.send(SwarmEvent::SessionClosed {
+                        peer_id,
+                        node_id,
+                        op: None,
+                        reason: "dispatch closed".to_string(),
+                    });
+                    return;
+                }
+            }
+        }
+    };
+
+    // Emit Connected strictly before entering the reader loop so
+    // `on_peer_connected` always precedes `on_message`. Interrupt if
+    // disconnected while waiting for a full dispatch shard.
     let connect_cb = SessionCallback::Connected {
         session_id: session_id.clone(),
         node_id,
@@ -116,6 +193,7 @@ pub async fn run_active_session(
         res = wait_disconnect(&mut reader_stop_rx) => Some(res),
         sent = shard_tx.send(connect_cb) => {
             if sent.is_err() {
+                drop(disconnect_permit);
                 drop(done_guard);
                 let _ = swarm_tx.send(SwarmEvent::SessionClosed {
                     peer_id,
@@ -129,6 +207,7 @@ pub async fn run_active_session(
         }
     };
     if let Some(maybe_reason) = cancelled_during_connect {
+        drop(disconnect_permit);
         handle.mark_expired();
         let reason = maybe_reason
             .unwrap_or_else(|| DisconnectReason::Custom("disconnect requested".into()));
@@ -159,9 +238,12 @@ pub async fn run_active_session(
     let writer_failed_tx = writer_failed.clone();
 
     // 2. Writer task: `write_frame` always runs outside `select!` so frames
-    //    are never truncated mid-write, and polls High > Normal > Low.
+    //    are never truncated mid-write. Prefers High > Normal > Low with
+    //    bounded burst limits so lower queues cannot be starved.
     let writer_task = tokio::spawn(async move {
         let mut disconnect_reason: Option<DisconnectReason> = None;
+        let mut high_streak = 0usize;
+        let mut normal_streak = 0usize;
         loop {
             enum WriteAction {
                 Disconnect(DisconnectReason),
@@ -171,30 +253,108 @@ pub async fn run_active_session(
                 Stop,
             }
 
-            let action = tokio::select! {
-                biased;
-                res = wait_disconnect(&mut writer_stop_rx) => {
-                    match res {
-                        Some(reason) => WriteAction::Disconnect(reason),
-                        None => WriteAction::Stop,
+            let pending_disc = writer_stop_rx.borrow().clone();
+            let action = if let Some(reason) = pending_disc {
+                WriteAction::Disconnect(reason)
+            } else if high_streak >= HIGH_BURST_LIMIT {
+                if let Ok(f) = normal_rx.try_recv() {
+                    high_streak = 0;
+                    normal_streak = 1;
+                    WriteAction::Normal(f)
+                } else if let Ok(f) = low_rx.try_recv() {
+                    high_streak = 0;
+                    normal_streak = 0;
+                    WriteAction::Low(f)
+                } else {
+                    high_streak = 0;
+                    tokio::select! {
+                        biased;
+                        res = wait_disconnect(&mut writer_stop_rx) => {
+                            match res {
+                                Some(reason) => WriteAction::Disconnect(reason),
+                                None => WriteAction::Stop,
+                            }
+                        }
+                        frame = high_rx.recv() => {
+                            match frame {
+                                Some(f) => { high_streak = 1; normal_streak = 0; WriteAction::High(f) }
+                                None => WriteAction::Stop,
+                            }
+                        }
+                        frame = normal_rx.recv() => {
+                            match frame {
+                                Some(f) => { high_streak = 0; normal_streak = 1; WriteAction::Normal(f) }
+                                None => WriteAction::Stop,
+                            }
+                        }
+                        frame = low_rx.recv() => {
+                            match frame {
+                                Some(f) => { high_streak = 0; normal_streak = 0; WriteAction::Low(f) }
+                                None => WriteAction::Stop,
+                            }
+                        }
                     }
                 }
-                frame = high_rx.recv() => {
-                    match frame {
-                        Some(f) => WriteAction::High(f),
-                        None => WriteAction::Stop,
+            } else if normal_streak >= NORMAL_BURST_LIMIT {
+                if let Ok(f) = low_rx.try_recv() {
+                    normal_streak = 0;
+                    WriteAction::Low(f)
+                } else {
+                    normal_streak = 0;
+                    tokio::select! {
+                        biased;
+                        res = wait_disconnect(&mut writer_stop_rx) => {
+                            match res {
+                                Some(reason) => WriteAction::Disconnect(reason),
+                                None => WriteAction::Stop,
+                            }
+                        }
+                        frame = high_rx.recv() => {
+                            match frame {
+                                Some(f) => { high_streak += 1; normal_streak = 0; WriteAction::High(f) }
+                                None => WriteAction::Stop,
+                            }
+                        }
+                        frame = normal_rx.recv() => {
+                            match frame {
+                                Some(f) => { high_streak = 0; normal_streak = 1; WriteAction::Normal(f) }
+                                None => WriteAction::Stop,
+                            }
+                        }
+                        frame = low_rx.recv() => {
+                            match frame {
+                                Some(f) => { high_streak = 0; normal_streak = 0; WriteAction::Low(f) }
+                                None => WriteAction::Stop,
+                            }
+                        }
                     }
                 }
-                frame = normal_rx.recv() => {
-                    match frame {
-                        Some(f) => WriteAction::Normal(f),
-                        None => WriteAction::Stop,
+            } else {
+                tokio::select! {
+                    biased;
+                    res = wait_disconnect(&mut writer_stop_rx) => {
+                        match res {
+                            Some(reason) => WriteAction::Disconnect(reason),
+                            None => WriteAction::Stop,
+                        }
                     }
-                }
-                frame = low_rx.recv() => {
-                    match frame {
-                        Some(f) => WriteAction::Low(f),
-                        None => WriteAction::Stop,
+                    frame = high_rx.recv() => {
+                        match frame {
+                            Some(f) => { high_streak += 1; normal_streak = 0; WriteAction::High(f) }
+                            None => WriteAction::Stop,
+                        }
+                    }
+                    frame = normal_rx.recv() => {
+                        match frame {
+                            Some(f) => { high_streak = 0; normal_streak += 1; WriteAction::Normal(f) }
+                            None => WriteAction::Stop,
+                        }
+                    }
+                    frame = low_rx.recv() => {
+                        match frame {
+                            Some(f) => { high_streak = 0; normal_streak = 0; WriteAction::Low(f) }
+                            None => WriteAction::Stop,
+                        }
                     }
                 }
             };
@@ -272,7 +432,11 @@ pub async fn run_active_session(
         }
         let _ = writer.shutdown().await;
         // Dropping `high_rx`, `normal_rx`, and `low_rx` releases all remaining
-        // ThrottleGuards immediately.
+        // ThrottleGuards immediately; zero queue counters to match.
+        drop(high_rx);
+        drop(normal_rx);
+        drop(low_rx);
+        writer_handle.clear_queue_lens();
     });
 
     // 3. Reader loop.
@@ -290,13 +454,17 @@ pub async fn run_active_session(
                 };
                 break (op, reason);
             }
-            frame_res = read_frame(&mut reader, &mut read_buf, &codec) => frame_res,
+            frame_res = read_frame_with_progress(
+                &mut reader,
+                &mut read_buf,
+                &codec,
+                |buf_len| handle.record_read(buf_len),
+            ) => frame_res,
         };
-
-        handle.record_read(read_buf.len());
 
         let frame = match maybe_frame {
             Ok(Some(f)) => {
+                handle.set_recv_buf_bytes(read_buf.len());
                 READ_METER.mark(f.len());
                 f
             }
@@ -347,7 +515,7 @@ pub async fn run_active_session(
                         protocol,
                         session_id: session_id.clone(),
                         node_id,
-                        data: packet.data.to_vec(),
+                        data: packet.data,
                     };
                     let send_ok = tokio::select! {
                         biased;
@@ -418,16 +586,15 @@ pub async fn run_active_session(
     }
 
     // 5. Emit Disconnected strictly after the last Message on this NodeId's
-    //    shard, and before releasing `done_guard` / notifying Swarm, so any
+    //    shard using the pre-reserved permit (non-blocking even if the shard
+    //    is full), and before releasing `done_guard` / notifying Swarm, so any
     //    subsequent session for the same NodeId always enqueues Connected
     //    after Disconnected.
-    let _ = shard_tx
-        .send(SessionCallback::Disconnected {
-            session_id,
-            node_id,
-            peer_protocols,
-        })
-        .await;
+    disconnect_permit.send(SessionCallback::Disconnected {
+        session_id,
+        node_id,
+        peer_protocols,
+    });
 
     // Signal any queued replacement session immediately now that Disconnected
     // is enqueued ahead of it in the same FIFO shard.
@@ -452,5 +619,132 @@ async fn wait_disconnect(
         if rx.changed().await.is_err() {
             return None;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        keylib::{Generator, Random},
+        node_table::{NodeEndpoint, NodeId},
+        runtime::nat::resolve_initial_public_endpoint,
+        NetworkConfiguration, ProtocolInfo, ProtocolVersion, SessionId,
+    };
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    #[tokio::test]
+    async fn full_dispatch_shard_does_not_block_teardown_or_reorder_disconnected() {
+        let cfg = NetworkConfiguration::new_with_port(
+            1,
+            0,
+            crate::DiscoveryConfiguration::default(),
+        );
+        let keys = Random.generate().unwrap();
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 32323);
+        let local_ep = NodeEndpoint {
+            address: addr,
+            udp_port: 32323,
+        };
+        let pub_ep = resolve_initial_public_endpoint(&cfg, &local_ep);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (swarm_tx, _swarm_rx) = mpsc::unbounded_channel();
+        let (_nat_tx, nat_ready) = watch::channel(true);
+        let shared = Arc::new(TokioSharedState {
+            network_id: 1,
+            keys,
+            config: cfg,
+            local_address: addr,
+            public_endpoint: Arc::new(parking_lot::RwLock::new(pub_ep)),
+            protocols: parking_lot::RwLock::new(vec![]),
+            minimum_peer_protocol_version: parking_lot::RwLock::new(vec![]),
+            handlers: parking_lot::RwLock::new(std::collections::HashMap::new()),
+            router: crate::runtime::session_router::SessionRouter::new(),
+            node_db: Arc::new(parking_lot::RwLock::new(
+                crate::node_database::NodeDatabase::new(None, 1),
+            )),
+            reserved_nodes: parking_lot::RwLock::new(
+                std::collections::HashSet::new(),
+            ),
+            pos_public_key: None,
+            delay: None,
+            swarm_tx,
+            dispatch: std::sync::OnceLock::new(),
+            rt_handle: tokio::runtime::Handle::current(),
+            shutdown_rx,
+            nat_ready,
+        });
+
+        // Capacity 2: 1 slot reserved for Disconnected, 1 slot for Connected.
+        let (shard_tx, mut shard_rx) = mpsc::channel(2);
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let (done_tx, done_rx) = watch::channel(false);
+        let (handle, high_rx, normal_rx, low_rx, disc_rx) =
+            ActiveSessionHandle::new(
+                7,
+                SessionId::default(),
+                NodeId::from_low_u64_be(9),
+                addr,
+                true,
+                vec![ProtocolInfo {
+                    protocol: *b"cfx",
+                    version: ProtocolVersion(1),
+                }],
+                0,
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let listen_addr = listener.local_addr().unwrap();
+        let client_fut = TcpStream::connect(listen_addr);
+        let server_fut = listener.accept();
+        let (client_res, server_res) = tokio::join!(client_fut, server_fut);
+        let _client = client_res.unwrap();
+        let (server, _) = server_res.unwrap();
+
+        let task = tokio::spawn(run_active_session(
+            server,
+            BytesMut::new(),
+            handle.clone(),
+            high_rx,
+            normal_rx,
+            low_rx,
+            disc_rx,
+            shard_tx,
+            event_tx,
+            shared,
+            None,
+            None,
+            done_tx,
+        ));
+
+        // Give run_active_session a moment to reserve the permit and enqueue Connected.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // Shard is now full (1 Connected queued + 1 Disconnected permit held).
+        assert_eq!(shard_rx.len(), 1);
+
+        handle.trigger_disconnect(DisconnectReason::Custom("test".into()));
+
+        // Teardown must complete promptly without draining shard_rx.
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("teardown must not block on full shard")
+            .unwrap();
+        assert!(*done_rx.borrow());
+        assert!(matches!(
+            event_rx.try_recv().unwrap(),
+            SwarmEvent::SessionClosed { peer_id: 7, .. }
+        ));
+
+        assert!(matches!(
+            shard_rx.try_recv().unwrap(),
+            SessionCallback::Connected { .. }
+        ));
+        assert!(matches!(
+            shard_rx.try_recv().unwrap(),
+            SessionCallback::Disconnected { .. }
+        ));
+        drop(shutdown_tx);
     }
 }

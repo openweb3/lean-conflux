@@ -292,15 +292,19 @@ impl TokioNetworkService {
     }
 
     pub fn drop_peer(&self, node: NodeEntry) -> Result<(), Error> {
-        self.shared.node_db.write().remove(&node.id);
         let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(0);
-        self.shared
+        if self
+            .shared
             .swarm_tx
             .send(SwarmCommand::DropPeer {
                 node_id: node.id,
                 ack: Some(ack_tx),
             })
-            .map_err(|_| Error::Expired)?;
+            .is_err()
+        {
+            self.shared.node_db.write().remove(&node.id);
+            return Err(Error::Expired);
+        }
         let _ = ack_rx.recv_timeout(Duration::from_secs(2));
         Ok(())
     }
@@ -447,7 +451,20 @@ impl TokioNetworkService {
         true
     }
 
-    pub fn save_node_db(&self) { self.shared.node_db.write().save(); }
+    pub fn save_node_db(&self) {
+        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(0);
+        if self
+            .shared
+            .swarm_tx
+            .send(SwarmCommand::SaveNodeDb { ack: ack_tx })
+            .is_ok()
+        {
+            if ack_rx.recv().is_ok() {
+                return;
+            }
+        }
+        self.shared.node_db.write().save();
+    }
 }
 
 impl Drop for TokioNetworkService {
@@ -455,12 +472,12 @@ impl Drop for TokioNetworkService {
         let _ = self.shutdown_tx.send(true);
         let _ = self.shared.swarm_tx.send(SwarmCommand::Shutdown);
         if let Some(rt) = self.runtime.take() {
-            if tokio::runtime::Handle::try_current().is_ok() {
+            if tokio::runtime::Handle::try_current().is_ok()
+                || self.dispatch.is_pool_thread()
+            {
                 // Dropping a Tokio Runtime from inside another Tokio runtime
-                // (e.g., PoS EpochManager shutdown holding the last
-                // Arc<NetworkService>) panics with "Cannot drop a runtime in a
-                // context where blocking is not allowed". Hand off shutdown to
-                // a dedicated OS thread.
+                // or from a DispatchPool worker thread panics / deadlocks.
+                // Hand off shutdown to a dedicated OS thread.
                 let dispatch = self.dispatch.clone();
                 let _ = std::thread::Builder::new()
                     .name("p2p-rt-shutdown".into())

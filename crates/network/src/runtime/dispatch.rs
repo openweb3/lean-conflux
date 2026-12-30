@@ -8,6 +8,7 @@ use crate::{
     HandlerWorkType, NetworkProtocolHandler, ProtocolId, ProtocolInfo,
     SessionId, TimerToken,
 };
+use bytes::Bytes;
 use diem_types::validator_config::{ConsensusPublicKey, ConsensusVRFPublicKey};
 use log::warn;
 use parking_lot::Mutex;
@@ -31,7 +32,7 @@ pub enum SessionCallback {
         protocol: ProtocolId,
         session_id: SessionId,
         node_id: NodeId,
-        data: Vec<u8>,
+        data: Bytes,
     },
     Disconnected {
         session_id: SessionId,
@@ -138,11 +139,20 @@ impl DispatchPool {
         }
     }
 
+    pub fn is_pool_thread(&self) -> bool {
+        let cur = thread::current().id();
+        self.threads.lock().iter().any(|h| h.thread().id() == cur)
+    }
+
     pub fn shutdown(&self) {
         self.shard_senders.lock().take();
         self.general_tx.lock().take();
+        let cur = thread::current().id();
         let threads: Vec<_> = self.threads.lock().drain(..).collect();
         for handle in threads {
+            if handle.thread().id() == cur {
+                continue;
+            }
             let _ = handle.join();
         }
     }
@@ -281,5 +291,29 @@ mod tests {
         let tx1 = pool.shard_sender(&node_id).unwrap();
         let tx2 = pool.shard_sender(&node_id).unwrap();
         assert!(tx1.same_channel(&tx2));
+    }
+
+    #[test]
+    fn shutdown_from_pool_thread_does_not_panic() {
+        let (tx, rx) = std::sync::mpsc::channel::<Arc<DispatchPool>>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let handle = thread::Builder::new()
+            .name("p2p-worker-test".into())
+            .spawn(move || {
+                let pool = rx.recv().unwrap();
+                assert!(pool.is_pool_thread());
+                pool.shutdown();
+                let _ = done_tx.send(());
+            })
+            .unwrap();
+        let pool = Arc::new(DispatchPool {
+            shard_senders: Mutex::new(Some(Vec::new())),
+            general_tx: Mutex::new(None),
+            threads: Mutex::new(vec![handle]),
+        });
+        tx.send(pool.clone()).unwrap();
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("shutdown from pool thread should return without deadlocking");
     }
 }

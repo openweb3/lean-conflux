@@ -304,6 +304,8 @@ impl Service {
 pub(crate) struct ThrottleGuard {
     bytes: usize,
     is_high_priority: bool,
+    #[cfg(test)]
+    service: Option<Arc<RwLock<Service>>>,
 }
 
 impl ThrottleGuard {
@@ -316,6 +318,20 @@ impl ThrottleGuard {
         Ok(Self {
             bytes,
             is_high_priority,
+            #[cfg(test)]
+            service: None,
+        })
+    }
+
+    #[cfg(test)]
+    fn try_acquire_with_service(
+        service: Arc<RwLock<Service>>, bytes: usize, is_high_priority: bool,
+    ) -> Result<Self, Error> {
+        service.read().on_enqueue(bytes, is_high_priority)?;
+        Ok(Self {
+            bytes,
+            is_high_priority,
+            service: Some(service),
         })
     }
 }
@@ -323,6 +339,11 @@ impl ThrottleGuard {
 impl Drop for ThrottleGuard {
     fn drop(&mut self) {
         if self.bytes > 0 {
+            #[cfg(test)]
+            if let Some(ref service) = self.service {
+                service.read().on_dequeue(self.bytes, self.is_high_priority);
+                return;
+            }
             THROTTLING_SERVICE
                 .read()
                 .on_dequeue(self.bytes, self.is_high_priority);
@@ -468,16 +489,19 @@ mod tests {
 
     #[test]
     fn test_throttle_guard_releases_on_drop() {
-        let before = THROTTLING_SERVICE.read().current_queue_size();
+        let service = Arc::new(RwLock::new(Service::new()));
+        assert_eq!(service.read().current_queue_size(), 0);
         {
-            let guard = ThrottleGuard::try_acquire(2048, true).unwrap();
-            assert!(
-                THROTTLING_SERVICE.read().current_queue_size() >= before + 2048
-            );
+            let guard = ThrottleGuard::try_acquire_with_service(
+                service.clone(),
+                2048,
+                true,
+            )
+            .unwrap();
+            assert_eq!(service.read().current_queue_size(), 2048);
             drop(guard);
         }
-        let after = THROTTLING_SERVICE.read().current_queue_size();
-        assert!(after <= before);
+        assert_eq!(service.read().current_queue_size(), 0);
     }
 
     fn assert_throttling_ratio(service: &Service, percentage: usize) {

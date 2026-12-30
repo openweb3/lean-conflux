@@ -18,6 +18,8 @@ pub const PACKET_USER: u8 = 0x10;
 pub const PACKET_HEADER_VERSION: u8 = 0;
 /// Header version where extensions are introduced.
 pub const HEADER_VERSION_WITH_EXTENSION: u8 = 0;
+/// Maximum number of chained trailer extensions permitted per packet.
+pub const MAX_PACKET_EXTENSIONS: usize = 16;
 
 /// Wire-compatible Conflux session packet using trailer-based framing:
 /// `[data || extensions || protocol_3B? || header_byte || packet_id]`.
@@ -109,7 +111,15 @@ impl SessionPacket {
     pub fn strip_extensions(
         mut data: Bytes, mut has_extension: bool,
     ) -> Result<Bytes, Error> {
+        let mut count = 0usize;
         while has_extension {
+            if count >= MAX_PACKET_EXTENSIONS {
+                debug!(
+                    "failed to parse session packet, too many extensions (max {})",
+                    MAX_PACKET_EXTENSIONS
+                );
+                bail!(Error::BadProtocol);
+            }
             let Some((&extension_byte, rest)) = data.split_last() else {
                 debug!(
                     "failed to parse session packet, extension data exhausted"
@@ -123,6 +133,7 @@ impl SessionPacket {
                 bail!(Error::BadProtocol);
             };
             data.truncate(len);
+            count += 1;
         }
 
         Ok(data)
@@ -247,5 +258,31 @@ mod tests {
             SessionPacket::parse(Bytes::from_static(&[b'c', b'f', 0x01, PACKET_USER])),
             Err(Error::BadProtocol)
         ));
+    }
+
+    #[test]
+    fn enforce_max_packet_extensions() {
+        let build_with_extensions = |count: usize| {
+            let mut raw = vec![0xAAu8, 0xBBu8];
+            for i in 0..count {
+                // 0-byte extension payload; low bit indicates whether another follows.
+                raw.push(if i == 0 { 0x00 } else { 0x01 });
+            }
+            raw.push(0x10); // header_version = 0, has_extension = true
+            raw.push(PACKET_HELLO);
+            raw
+        };
+
+        let ok = SessionPacket::parse(Bytes::from(build_with_extensions(
+            MAX_PACKET_EXTENSIONS,
+        )))
+        .unwrap();
+        assert_eq!(&ok.data[..], &[0xAAu8, 0xBBu8]);
+
+        let err = SessionPacket::parse(Bytes::from(build_with_extensions(
+            MAX_PACKET_EXTENSIONS + 1,
+        )))
+        .unwrap_err();
+        assert!(matches!(err, Error::BadProtocol));
     }
 }

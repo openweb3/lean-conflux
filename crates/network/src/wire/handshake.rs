@@ -348,4 +348,39 @@ mod tests {
         assert_eq!(seen_a, a_pub);
         assert_eq!(&seen_b[..], b_pub.as_bytes());
     }
+
+    #[tokio::test]
+    async fn handshake_codec_rejects_oversized_frame() {
+        use crate::wire::frame::DATA_LEN_BYTES;
+        use tokio::io::AsyncWriteExt;
+
+        let keys = Random.generate().unwrap();
+        let pub_key = *keys.public();
+        let secret = keys.secret().clone();
+        let handshake_codec = ConfluxFrameCodec::new(
+            DATA_LEN_BYTES,
+            Some(DATA_LEN_BYTES + AUTH_PACKET_SIZE),
+        );
+        let (mut client, mut server) = tokio::io::duplex(256);
+
+        let oversized_len = (AUTH_PACKET_SIZE + 1).to_le_bytes();
+        client
+            .write_all(&oversized_len[..DATA_LEN_BYTES])
+            .await
+            .unwrap();
+
+        let mut buf = BytesMut::new();
+        let err = run_handshake(
+            &mut server,
+            &mut buf,
+            &handshake_codec,
+            HandshakeRole::Inbound,
+            pub_key,
+            &secret,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::OversizedPacket));
+    }
 }

@@ -111,7 +111,7 @@ impl HelloMessage {
 
         let public_endpoint = NodeEndpoint::from_rlp(&rlp.at(2)?)?;
 
-        let pos_public_key = match rlp.item_count()? {
+        let pos_public_key = match rlp.iter().take(5).count() {
             3 => None,
             4 => {
                 let pos_public_key_bytes = rlp.at(3)?.data()?;
@@ -383,5 +383,22 @@ mod tests {
             .validate_endpoint(socket_ip, self_id, &self_id, &IpFilter::default())
             .unwrap_err();
         assert_eq!(err, DisconnectReason::IpLimited);
+    }
+
+    #[test]
+    fn reject_hello_with_extra_rlp_items() {
+        let mut s = RlpStream::new_list(5);
+        s.append(&1029u64);
+        s.begin_list(0);
+        sample_endpoint(32323).to_rlp_list(&mut s);
+        s.append(&vec![0u8; BLS_PUBLIC_KEY_LENGTH]);
+        s.append(&42u64);
+
+        let raw = s.out();
+        let err = HelloMessage::decode(&raw, 1029).unwrap_err();
+        assert!(matches!(
+            err,
+            HelloValidationError::Protocol(Error::Decoder(_))
+        ));
     }
 }

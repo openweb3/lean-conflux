@@ -107,7 +107,9 @@ impl ReservedOutboundSlot {
     pub fn is_expired(&self) -> bool { self.handle.is_expired() }
 
     pub fn send(self, frame: OutboundFrame) -> Result<(), Error> {
-        if self.handle.is_expired() {
+        if self.handle.is_expired()
+            || self.handle.queue_sender(self.priority).is_closed()
+        {
             return Err(Error::Expired);
         }
         if ConfluxFrameCodec::default().is_oversized(frame.bytes.len()) {
@@ -260,6 +262,13 @@ impl ActiveSessionHandle {
             + self.stats.low_queue_len.load(Ordering::Relaxed)
     }
 
+    pub fn clear_queue_lens(&self) {
+        self.stats.high_queue_len.store(0, Ordering::Relaxed);
+        self.stats.normal_queue_len.store(0, Ordering::Relaxed);
+        self.stats.low_queue_len.store(0, Ordering::Relaxed);
+        NETWORK_SEND_QUEUE_SIZE.update(0);
+    }
+
     fn record_enqueued(&self, len: usize, priority: SendQueuePriority) {
         SEND_METER.mark(len);
         match priority {
@@ -347,6 +356,10 @@ impl ActiveSessionHandle {
         self.try_send_frame(frame, priority)
     }
 
+    pub fn set_recv_buf_bytes(&self, buf_len: usize) {
+        self.stats.recv_buf_bytes.store(buf_len, Ordering::Relaxed);
+    }
+
     pub fn record_read(&self, buf_len: usize) {
         self.stats.recv_buf_bytes.store(buf_len, Ordering::Relaxed);
         self.stats.last_read_ms.store(
@@ -386,6 +399,12 @@ impl ActiveSessionHandle {
         } else {
             format!("communicating ({:?})", elapsed)
         };
+        let sending_buf = self.stats.sending_buf_bytes.load(Ordering::Relaxed);
+        let last_write_status = if sending_buf > 0 {
+            WriteStatus::Ongoing
+        } else {
+            WriteStatus::Complete
+        };
         SessionDetails {
             originated: self.originated,
             node_id: Some(self.node_id),
@@ -393,10 +412,7 @@ impl ActiveSessionHandle {
             connection: ConnectionDetails {
                 token: self.peer_id,
                 recv_buf: self.stats.recv_buf_bytes.load(Ordering::Relaxed),
-                sending_buf: self
-                    .stats
-                    .sending_buf_bytes
-                    .load(Ordering::Relaxed),
+                sending_buf,
                 priority_queue_normal: self
                     .stats
                     .normal_queue_len
@@ -412,7 +428,7 @@ impl ActiveSessionHandle {
             status,
             last_read: format!("{:?}", elapsed.saturating_sub(last_read)),
             last_write: format!("{:?}", elapsed.saturating_sub(last_write)),
-            last_write_status: format!("{:?}", WriteStatus::Complete),
+            last_write_status: format!("{:?}", last_write_status),
         }
     }
 }
@@ -543,5 +559,38 @@ mod tests {
         assert_eq!(handle.stats.normal_queue_len.load(Ordering::Relaxed), 1);
         assert_eq!(low_rx.try_recv().unwrap().bytes, vec![1u8; 4]);
         assert_eq!(normal_rx.try_recv().unwrap().bytes, vec![2u8; 4]);
+    }
+
+    #[test]
+    fn reserved_slot_closed_receiver_and_details_write_status() {
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 32323);
+        let (handle, _high_rx, normal_rx, _low_rx, _disc_rx) =
+            ActiveSessionHandle::new(
+                3,
+                SessionId::default(),
+                NodeId::default(),
+                addr,
+                true,
+                vec![],
+                0,
+            );
+
+        assert_eq!(handle.details().last_write_status, "Complete");
+        handle.record_write(128);
+        assert_eq!(handle.details().last_write_status, "Ongoing");
+        handle.record_write(0);
+        assert_eq!(handle.details().last_write_status, "Complete");
+
+        let slot = handle.try_reserve_slot(SendQueuePriority::Normal).unwrap();
+        drop(normal_rx);
+        let guard = ThrottleGuard::try_acquire(4, false).unwrap();
+        let frame = OutboundFrame {
+            bytes: vec![0u8; 4],
+            created_at: Instant::now(),
+            is_high_priority: false,
+            _guard: guard,
+        };
+        assert!(matches!(slot.send(frame), Err(Error::Expired)));
+        assert_eq!(handle.total_queue_len(), 0);
     }
 }

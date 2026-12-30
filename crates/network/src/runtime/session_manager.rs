@@ -65,7 +65,6 @@ pub enum IngressAdmission {
     },
     ReplacePendingOutbound {
         old_conn_id: usize,
-        cancel_tx: watch::Sender<bool>,
     },
     DropNew,
 }
@@ -151,8 +150,23 @@ impl RuntimeSessionManager {
             .count()
     }
 
+    #[cfg(test)]
     pub fn count_with_tag(&self, key: &String, value: &String) -> usize {
         self.tag_index.count_with_tag(key, value)
+    }
+
+    pub fn count_egress_with_tag(&self, key: &String, value: &String) -> usize {
+        let Some(sessions) = self.tag_index.sessions_with_tag(key, value) else {
+            return 0;
+        };
+        sessions
+            .iter()
+            .filter(|pid| {
+                self.active_by_peer
+                    .get(pid)
+                    .is_some_and(|r| r.originated && !r.handle.is_expired())
+            })
+            .count()
     }
 
     pub fn add_tag_by_node(
@@ -278,6 +292,12 @@ impl RuntimeSessionManager {
     pub fn decide_ingress_admission(&self, remote_id: &NodeId) -> IngressAdmission {
         if let Some(&old_peer_id) = self.active_node_to_peer.get(remote_id) {
             if let Some(old_rec) = self.active_by_peer.get(&old_peer_id) {
+                if old_rec.handle.is_expired() {
+                    return IngressAdmission::ReplaceActive {
+                        old_peer_id,
+                        old_handle: old_rec.handle.clone(),
+                    };
+                }
                 match simultaneous_dial_outcome(
                     &self.own_node_id,
                     remote_id,
@@ -297,7 +317,7 @@ impl RuntimeSessionManager {
         }
 
         if let Some(&old_conn_id) = self.pending_outbound_by_node.get(remote_id) {
-            if let Some(old_pending) = self.pending_by_conn.get(&old_conn_id) {
+            if self.pending_by_conn.contains_key(&old_conn_id) {
                 match simultaneous_dial_outcome(
                     &self.own_node_id,
                     remote_id,
@@ -306,7 +326,6 @@ impl RuntimeSessionManager {
                     SimDialOutcome::KeepNew => {
                         return IngressAdmission::ReplacePendingOutbound {
                             old_conn_id,
-                            cancel_tx: old_pending.cancel_tx.clone(),
                         };
                     }
                     SimDialOutcome::KeepExisting => {
@@ -319,8 +338,11 @@ impl RuntimeSessionManager {
         IngressAdmission::Insert
     }
 
-    pub fn has_active_node(&self, node_id: &NodeId) -> bool {
-        self.active_node_to_peer.contains_key(node_id)
+    pub fn has_live_active_node(&self, node_id: &NodeId) -> bool {
+        self.active_node_to_peer
+            .get(node_id)
+            .and_then(|pid| self.active_by_peer.get(pid))
+            .is_some_and(|r| !r.handle.is_expired())
     }
 
     pub fn insert_active(&mut self, handle: Arc<ActiveSessionHandle>) {
@@ -389,12 +411,7 @@ impl RuntimeSessionManager {
             if self.active_node_to_peer.get(&rec.node_id) == Some(&old_peer_id) {
                 self.active_node_to_peer.remove(&rec.node_id);
             }
-        }
-    }
-
-    pub fn remove_pending_outbound_index(&mut self, node_id: &NodeId, conn_id: usize) {
-        if self.pending_outbound_by_node.get(node_id) == Some(&conn_id) {
-            self.pending_outbound_by_node.remove(node_id);
+            self.tag_index.remove(old_peer_id);
         }
     }
 }
@@ -454,12 +471,19 @@ impl SessionTagIndex {
             .insert(idx);
     }
 
+    #[cfg(test)]
     fn count_with_tag(&self, key: &String, value: &String) -> usize {
+        self.sessions_with_tag(key, value)
+            .map(|s| s.len())
+            .unwrap_or(0)
+    }
+
+    fn sessions_with_tag(
+        &self, key: &String, value: &String,
+    ) -> Option<&HashSet<usize>> {
         self.tag_key_to_value_to_sessions
             .get(key)
             .and_then(|m| m.get(value))
-            .map(|s| s.len())
-            .unwrap_or(0)
     }
 }
 
@@ -489,5 +513,70 @@ mod tests {
         assert_eq!(mgr.pending_count(), 0);
         assert!(*cancel_rx.borrow());
         assert!(mgr.try_begin_inbound(addr).is_ok());
+    }
+
+    #[test]
+    fn expired_outbound_is_replaced_and_egress_tag_excludes_inbound() {
+        use crate::SessionId;
+
+        // own > remote so a LIVE outbound would win the tie-break with DropNew.
+        let own = NodeId::from_low_u64_be(10);
+        let remote = NodeId::from_low_u64_be(2);
+        let inbound_node = NodeId::from_low_u64_be(3);
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 32323);
+        let mut mgr = RuntimeSessionManager::new(
+            own,
+            4,
+            4,
+            &SessionIpLimitConfig::default(),
+        );
+
+        let (out_handle, ..) = ActiveSessionHandle::new(
+            1,
+            SessionId::default(),
+            remote,
+            addr,
+            true,
+            vec![],
+            0,
+        );
+        let (in_handle, ..) = ActiveSessionHandle::new(
+            2,
+            SessionId::default(),
+            inbound_node,
+            addr,
+            false,
+            vec![],
+            0,
+        );
+
+        mgr.insert_active(out_handle.clone());
+        mgr.insert_active(in_handle);
+
+        let key = "node_type".to_string();
+        let val = "archive".to_string();
+        mgr.add_tag_by_node(&remote, key.clone(), val.clone());
+        mgr.add_tag_by_node(&inbound_node, key.clone(), val.clone());
+        assert_eq!(mgr.count_with_tag(&key, &val), 2);
+        assert_eq!(mgr.count_egress_with_tag(&key, &val), 1);
+
+        // Live outbound wins tie-break (own > remote).
+        assert!(matches!(
+            mgr.decide_ingress_admission(&remote),
+            IngressAdmission::DropNew
+        ));
+
+        // Once expired, healthy inbound replaces it immediately.
+        out_handle.mark_expired();
+        assert!(!mgr.has_live_active_node(&remote));
+        assert_eq!(mgr.count_egress_with_tag(&key, &val), 0);
+        assert!(matches!(
+            mgr.decide_ingress_admission(&remote),
+            IngressAdmission::ReplaceActive { old_peer_id: 1, .. }
+        ));
+
+        // Detaching clears tag index immediately.
+        mgr.detach_replaced_active(1);
+        assert_eq!(mgr.count_with_tag(&key, &val), 1);
     }
 }

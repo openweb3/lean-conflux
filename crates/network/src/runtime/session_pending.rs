@@ -6,8 +6,10 @@ use crate::{
     node_table::{NodeEndpoint, NodeEntry, NodeId},
     runtime::{swarm::SwarmEvent, TokioSharedState},
     wire::{
-        frame::{read_frame, write_frame, ConfluxFrameCodec},
-        handshake::{run_handshake, HandshakeRole, HANDSHAKE_TIMEOUT},
+        frame::{read_frame, write_frame, ConfluxFrameCodec, DATA_LEN_BYTES},
+        handshake::{
+            run_handshake, HandshakeRole, AUTH_PACKET_SIZE, HANDSHAKE_TIMEOUT,
+        },
         hello::{HelloMessage, HelloValidationError},
         packet::{SessionPacket, PACKET_HEADER_VERSION, PACKET_HELLO, PACKET_DISCONNECT},
     },
@@ -143,7 +145,10 @@ async fn pending_outbound_inner(
         };
     let _ = stream.set_nodelay(true);
 
-    let codec = ConfluxFrameCodec::default();
+    let handshake_codec = ConfluxFrameCodec::new(
+        DATA_LEN_BYTES,
+        Some(DATA_LEN_BYTES + AUTH_PACKET_SIZE),
+    );
     let mut read_buf = BytesMut::new();
     let bypass = shared.config.test_mode;
 
@@ -152,7 +157,7 @@ async fn pending_outbound_inner(
         run_handshake(
             &mut stream,
             &mut read_buf,
-            &codec,
+            &handshake_codec,
             HandshakeRole::Outbound { remote_id },
             *shared.keys.public(),
             shared.keys.secret(),
@@ -163,6 +168,7 @@ async fn pending_outbound_inner(
     .map_err(|_| (Error::Msg("handshake timeout".into()), Some(UpdateNodeOperation::Failure)))?
     .map_err(|e| (e, Some(UpdateNodeOperation::Failure)))?;
 
+    let codec = ConfluxFrameCodec::default();
     complete_hello_exchange(
         conn_id,
         stream,
@@ -181,7 +187,10 @@ async fn pending_inbound_inner(
     shared: &TokioSharedState, observed_id: &mut Option<NodeId>,
 ) -> Result<PendingReadyInfo, (Error, Option<UpdateNodeOperation>)> {
     let _ = stream.set_nodelay(true);
-    let codec = ConfluxFrameCodec::default();
+    let handshake_codec = ConfluxFrameCodec::new(
+        DATA_LEN_BYTES,
+        Some(DATA_LEN_BYTES + AUTH_PACKET_SIZE),
+    );
     let mut read_buf = BytesMut::new();
     let bypass = shared.config.test_mode;
 
@@ -190,7 +199,7 @@ async fn pending_inbound_inner(
         run_handshake(
             &mut stream,
             &mut read_buf,
-            &codec,
+            &handshake_codec,
             HandshakeRole::Inbound,
             *shared.keys.public(),
             shared.keys.secret(),
@@ -203,6 +212,7 @@ async fn pending_inbound_inner(
 
     *observed_id = Some(remote_id);
 
+    let codec = ConfluxFrameCodec::default();
     if shared.node_db.write().evaluate_blacklisted(&remote_id) {
         let disc = SessionPacket::encode_disconnect(
             &DisconnectReason::Blacklisted,

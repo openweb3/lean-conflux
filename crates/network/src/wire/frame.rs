@@ -135,28 +135,49 @@ impl Default for ConfluxFrameCodec {
 
 /// Read the next frame from `reader` using `buf` as the persistent read buffer.
 ///
+/// Calls `on_read(buf.len())` only when a read returns positive bytes, so
+/// callers can track partial-frame progress without bumping last-read times on
+/// EOF or error.
+///
 /// Returns `Ok(None)` on clean EOF with no buffered bytes remaining, and
 /// `Err(Error::Io(UnexpectedEof))` if EOF happens mid-frame.
-pub async fn read_frame<R: AsyncRead + Unpin>(
+pub async fn read_frame_with_progress<R, F>(
     reader: &mut R, buf: &mut BytesMut, codec: &ConfluxFrameCodec,
-) -> Result<Option<BytesMut>, Error> {
+    mut on_read: F,
+) -> Result<Option<BytesMut>, Error>
+where
+    R: AsyncRead + Unpin,
+    F: FnMut(usize),
+{
     loop {
         if let Some(frame) = codec.decode(buf)? {
             return Ok(Some(frame));
         }
 
         let read_bytes = reader.read_buf(buf).await?;
-        if read_bytes == 0 {
-            if buf.is_empty() {
-                return Ok(None);
-            } else {
-                return Err(Error::Io(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "connection closed mid-frame",
-                )));
-            }
+        if read_bytes > 0 {
+            on_read(buf.len());
+            continue;
+        }
+        if buf.is_empty() {
+            return Ok(None);
+        } else {
+            return Err(Error::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "connection closed mid-frame",
+            )));
         }
     }
+}
+
+/// Read the next frame from `reader` using `buf` as the persistent read buffer.
+///
+/// Returns `Ok(None)` on clean EOF with no buffered bytes remaining, and
+/// `Err(Error::Io(UnexpectedEof))` if EOF happens mid-frame.
+pub async fn read_frame<R: AsyncRead + Unpin>(
+    reader: &mut R, buf: &mut BytesMut, codec: &ConfluxFrameCodec,
+) -> Result<Option<BytesMut>, Error> {
+    read_frame_with_progress(reader, buf, codec, |_| {}).await
 }
 
 /// Encode `payload` and write the entire frame to `writer`.
