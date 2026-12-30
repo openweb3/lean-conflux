@@ -40,6 +40,9 @@ impl ConfluxFrameCodec {
     }
 
     #[inline]
+    pub fn data_len_bytes(&self) -> usize { self.data_len_bytes }
+
+    #[inline]
     pub fn max_data_len(&self) -> usize { self.max_data_len }
 
     #[inline]
@@ -183,7 +186,8 @@ where
         if let Some(len) = codec.peek_frame_len(buf)? {
             return Ok(Some(len));
         }
-        let read_bytes = reader.read_buf(buf).await?;
+        let missing = codec.data_len_bytes().saturating_sub(buf.len());
+        let read_bytes = reader.take(missing as u64).read_buf(buf).await?;
         if read_bytes > 0 {
             on_read(buf.len());
             continue;
@@ -219,7 +223,12 @@ where
             return Ok(Some(frame));
         }
 
-        let read_bytes = reader.read_buf(buf).await?;
+        let missing = match codec.peek_frame_len(buf)? {
+            None => codec.data_len_bytes().saturating_sub(buf.len()),
+            Some(body_len) => (codec.data_len_bytes() + body_len)
+                .saturating_sub(buf.len()),
+        };
+        let read_bytes = reader.take(missing as u64).read_buf(buf).await?;
         if read_bytes > 0 {
             on_read(buf.len());
             continue;
@@ -509,5 +518,35 @@ mod tests {
 
         assert_eq!(progress, vec![6, 2, 0]);
         assert_eq!(writer.written, codec.encode_vec(payload).unwrap());
+    }
+
+    #[tokio::test]
+    async fn bounded_header_and_body_reads_do_not_read_ahead() {
+        let codec = ConfluxFrameCodec::default();
+        let f1 = vec![0x11u8; 10];
+        let f2 = vec![0x22u8; 25];
+        let (mut a, mut b) = tokio::io::duplex(256);
+        write_frame(&mut a, &codec, f1.clone()).await.unwrap();
+        write_frame(&mut a, &codec, f2.clone()).await.unwrap();
+        a.shutdown().await.unwrap();
+
+        let mut buf = BytesMut::with_capacity(128);
+        let len1 = read_frame_header_with_progress(&mut b, &mut buf, &codec, |_| {})
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(len1, f1.len());
+        assert_eq!(buf.len(), DATA_LEN_BYTES);
+
+        let got1 = read_frame_with_progress(&mut b, &mut buf, &codec, |_| {})
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&got1[..], &f1[..]);
+        assert!(buf.is_empty(), "body read must not pull bytes from next frame");
+
+        let got2 = read_frame(&mut b, &mut buf, &codec).await.unwrap().unwrap();
+        assert_eq!(&got2[..], &f2[..]);
+        assert!(buf.is_empty());
     }
 }

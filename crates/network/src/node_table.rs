@@ -25,7 +25,7 @@ use std::{
         Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6,
         ToSocketAddrs,
     },
-    path::PathBuf,
+    path::{Path, PathBuf},
     slice,
     str::FromStr,
     sync::atomic::{AtomicU64, Ordering},
@@ -858,6 +858,7 @@ impl NodeTable {
             .collect();
         Some(NodeTableSaveSnapshot {
             path,
+            generation: SNAPSHOT_GEN.fetch_add(1, Ordering::AcqRel),
             table: json::NodeTable { nodes },
         })
     }
@@ -869,20 +870,126 @@ impl NodeTable {
 
 pub struct NodeTableSaveSnapshot {
     path: PathBuf,
+    generation: u64,
     table: json::NodeTable,
 }
 
-lazy_static! {
-    /// Serializes all node-table disk writes across periodic background
-    /// snapshots, explicit `save_node_db()` calls, and `NodeTable::drop`.
-    static ref NODE_TABLE_IO_LOCK: Mutex<()> = Mutex::new(());
-}
+static SNAPSHOT_GEN: AtomicU64 = AtomicU64::new(1);
 static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+lazy_static! {
+    /// Per-destination locks holding the latest persisted snapshot generation so
+    /// unrelated node databases persist concurrently while same-path writers
+    /// stay serialized and cannot overwrite a newer snapshot with an older one.
+    static ref PATH_SAVE_LOCKS: Mutex<HashMap<PathBuf, std::sync::Arc<Mutex<u64>>>> =
+        Mutex::new(HashMap::new());
+}
+
+fn lock_for_path(path: &Path) -> std::sync::Arc<Mutex<u64>> {
+    PATH_SAVE_LOCKS
+        .lock()
+        .entry(path.to_path_buf())
+        .or_insert_with(|| std::sync::Arc::new(Mutex::new(0)))
+        .clone()
+}
+
+fn resolve_save_target(path: &Path) -> std::io::Result<PathBuf> {
+    const MAX_SYMLINK_HOPS: usize = 40;
+    let mut current = path.to_path_buf();
+    for _ in 0..MAX_SYMLINK_HOPS {
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let link_target = fs::read_link(&current)?;
+                current = if link_target.is_absolute() {
+                    link_target
+                } else if let Some(parent) = current.parent() {
+                    parent.join(link_target)
+                } else {
+                    link_target
+                };
+            }
+            Ok(_) => return Ok(current),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(current);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        format!("too many symlink levels resolving {:?}", path),
+    ))
+}
+
+fn normalize_lock_key(target: &Path) -> PathBuf {
+    if let (Some(parent), Some(name)) = (target.parent(), target.file_name()) {
+        let dir = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        if let Ok(canon_dir) = fs::canonicalize(dir) {
+            return canon_dir.join(name);
+        }
+    }
+    target.to_path_buf()
+}
+
+fn write_snapshot_with_tmp(
+    target: &Path, tmp_path: &Path, table: &json::NodeTable,
+) -> std::io::Result<()> {
+    let mut created_tmp = false;
+    let res = (|| -> std::io::Result<()> {
+        #[cfg(unix)]
+        let file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(tmp_path)?
+        };
+        #[cfg(not(unix))]
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(tmp_path)?;
+        created_tmp = true;
+        #[cfg(unix)]
+        match fs::metadata(target) {
+            Ok(meta) => file.set_permissions(meta.permissions())?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let mut writer = BufWriter::new(&file);
+        serde_json::to_writer_pretty(&mut writer, table)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+        writer.flush()?;
+        drop(writer);
+        file.sync_all()?;
+        drop(file);
+        fs::rename(tmp_path, target)?;
+        Ok(())
+    })();
+    if res.is_err() && created_tmp {
+        let _ = fs::remove_file(tmp_path);
+    }
+    res
+}
 
 impl NodeTableSaveSnapshot {
     pub fn write(self) {
-        let _guard = NODE_TABLE_IO_LOCK.lock();
-        if let Some(dir) = self.path.parent() {
+        let target = match resolve_save_target(&self.path) {
+            Ok(t) => t,
+            Err(e) => {
+                warn!(
+                    "Error resolving node table path {:?}: {:?}",
+                    self.path, e
+                );
+                return;
+            }
+        };
+        if let Some(dir) = target.parent() {
             if !dir.as_os_str().is_empty() {
                 if let Err(e) = fs::create_dir_all(dir) {
                     warn!("Error creating node table directory: {:?}", e);
@@ -890,10 +997,18 @@ impl NodeTableSaveSnapshot {
                 }
             }
         }
-        let Some(file_name) = self.path.file_name() else {
-            warn!("Invalid node table path without file name: {:?}", self.path);
+        let Some(file_name) = target.file_name() else {
+            warn!("Invalid node table path without file name: {:?}", target);
             return;
         };
+
+        let lock_key = normalize_lock_key(&target);
+        let path_lock = lock_for_path(&lock_key);
+        let mut last_gen = path_lock.lock();
+        if self.generation <= *last_gen {
+            return;
+        }
+
         let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_name = format!(
             "{}.tmp.{}.{}",
@@ -901,43 +1016,15 @@ impl NodeTableSaveSnapshot {
             std::process::id(),
             seq
         );
-        let tmp_path = self.path.with_file_name(tmp_name);
+        let tmp_path = target.with_file_name(tmp_name);
 
-        let write_result = (|| -> std::io::Result<()> {
-            #[cfg(unix)]
-            let file = {
-                use std::os::unix::fs::OpenOptionsExt;
-                fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(&tmp_path)?
-            };
-            #[cfg(not(unix))]
-            let file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_path)?;
-            #[cfg(unix)]
-            match fs::metadata(&self.path) {
-                Ok(meta) => file.set_permissions(meta.permissions())?,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
+        match write_snapshot_with_tmp(&target, &tmp_path, &self.table) {
+            Ok(()) => {
+                *last_gen = self.generation;
             }
-            let mut writer = BufWriter::new(&file);
-            serde_json::to_writer_pretty(&mut writer, &self.table)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-            writer.flush()?;
-            drop(writer);
-            file.sync_all()?;
-            drop(file);
-            fs::rename(&tmp_path, &self.path)?;
-            Ok(())
-        })();
-
-        if let Err(e) = write_result {
-            warn!("Error writing node table file {:?}: {:?}", self.path, e);
-            let _ = fs::remove_file(&tmp_path);
+            Err(e) => {
+                warn!("Error writing node table file {:?}: {:?}", target, e);
+            }
         }
     }
 }
@@ -1067,6 +1154,106 @@ mod unix_perm_tests {
         assert_eq!(mode2, 0o640);
 
         drop(table);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn older_snapshot_does_not_overwrite_newer_snapshot() {
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/cfx-node-table-gen-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("nodes.json");
+        let mut table = NodeTable::new(
+            Some(dir.to_string_lossy().to_string()),
+            "nodes.json",
+        );
+        table.set_save_on_drop(false);
+
+        let snap_old = table.snapshot_for_save().unwrap();
+        table.add_node(
+            Node::new(
+                NodeId::from_low_u64_be(99),
+                NodeEndpoint {
+                    address: "127.0.0.1:32323".parse().unwrap(),
+                    udp_port: 32323,
+                },
+            ),
+            false,
+        );
+        let snap_new = table.snapshot_for_save().unwrap();
+
+        snap_new.write();
+        let after_new = fs::read_to_string(&path).unwrap();
+        assert!(after_new.contains("0000000000000000000000000000000000000000000000000000000000000063"));
+
+        snap_old.write();
+        let after_old = fs::read_to_string(&path).unwrap();
+        assert_eq!(after_old, after_new);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn node_table_save_follows_symlink_target() {
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/cfx-node-table-symlink-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let real_path = dir.join("real_nodes.json");
+        let link_path = dir.join("nodes.json");
+        fs::write(&real_path, r#"{"nodes":[]}"#).unwrap();
+        std::os::unix::fs::symlink(&real_path, &link_path).unwrap();
+
+        let mut table = NodeTable::new(
+            Some(dir.to_string_lossy().to_string()),
+            "nodes.json",
+        );
+        table.set_save_on_drop(false);
+        table.add_node(
+            Node::new(
+                NodeId::from_low_u64_be(7),
+                NodeEndpoint {
+                    address: "127.0.0.1:32324".parse().unwrap(),
+                    udp_port: 32324,
+                },
+            ),
+            false,
+        );
+        table.snapshot_for_save().unwrap().write();
+
+        assert!(fs::symlink_metadata(&link_path).unwrap().file_type().is_symlink());
+        let content = fs::read_to_string(&real_path).unwrap();
+        assert!(content.contains("127.0.0.1:32324"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_snapshot_does_not_delete_preexisting_tmp_file_on_collision() {
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/cfx-node-table-tmp-collision-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("nodes.json");
+        let tmp = dir.join("nodes.json.tmp.existing");
+        fs::write(&tmp, "keep-me").unwrap();
+
+        let err = write_snapshot_with_tmp(
+            &target,
+            &tmp,
+            &json::NodeTable { nodes: Vec::new() },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&tmp).unwrap(), "keep-me");
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -16,7 +16,7 @@ use lazy_static::lazy_static;
 use metrics::{
     register_meter_with_group, Gauge, GaugeUsize, Histogram, Meter, Sample,
 };
-use parking_lot::{Mutex, RwLock};
+use parking_lot::RwLock;
 use priority_send_queue::SendQueuePriority;
 use std::{
     collections::HashMap,
@@ -65,7 +65,15 @@ lazy_static! {
         );
 }
 
-static TOTAL_SEND_QUEUE_LEN: Mutex<usize> = Mutex::new(0);
+static TOTAL_SEND_QUEUE_LEN: AtomicUsize = AtomicUsize::new(0);
+
+/// Publish the aggregate send queue depth to the metrics gauge.
+/// Called periodically from the single-owner Swarm housekeeping loop so
+/// outbound writers never contend on a global mutex for telemetry.
+pub(crate) fn publish_send_queue_size_metric() {
+    NETWORK_SEND_QUEUE_SIZE
+        .update(TOTAL_SEND_QUEUE_LEN.load(Ordering::Relaxed));
+}
 
 pub(crate) struct QueueLenGuard {
     handle: std::sync::Weak<ActiveSessionHandle>,
@@ -75,11 +83,7 @@ pub(crate) struct QueueLenGuard {
 impl QueueLenGuard {
     fn new(handle: &Arc<ActiveSessionHandle>, priority: SendQueuePriority) -> Self {
         handle.queue_counter(priority).fetch_add(1, Ordering::Relaxed);
-        {
-            let mut total = TOTAL_SEND_QUEUE_LEN.lock();
-            *total += 1;
-            NETWORK_SEND_QUEUE_SIZE.update(*total);
-        }
+        TOTAL_SEND_QUEUE_LEN.fetch_add(1, Ordering::Relaxed);
         Self {
             handle: Arc::downgrade(handle),
             priority,
@@ -94,11 +98,7 @@ impl Drop for QueueLenGuard {
                 .queue_counter(self.priority)
                 .fetch_sub(1, Ordering::Relaxed);
         }
-        {
-            let mut total = TOTAL_SEND_QUEUE_LEN.lock();
-            *total = total.saturating_sub(1);
-            NETWORK_SEND_QUEUE_SIZE.update(*total);
-        }
+        TOTAL_SEND_QUEUE_LEN.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -350,22 +350,18 @@ impl ActiveSessionHandle {
         }
 
         let tx = self.queue_sender(priority);
+        let permit = tx.try_reserve().map_err(|err| match err {
+            mpsc::error::TrySendError::Full(()) => {
+                Error::Throttling(ThrottlingReason::QueueFull)
+            }
+            mpsc::error::TrySendError::Closed(()) => Error::Expired,
+        })?;
 
         let len = frame.bytes.len();
         frame._queue_guard = Some(QueueLenGuard::new(self, priority));
-        match tx.try_send(frame) {
-            Ok(()) => {
-                self.record_enqueued(len, priority);
-                Ok(())
-            }
-            Err(mpsc::error::TrySendError::Full(_frame)) => {
-                // Dropping `_frame` drops its `QueueLenGuard` and decrements counter.
-                Err(Error::Throttling(ThrottlingReason::QueueFull))
-            }
-            Err(mpsc::error::TrySendError::Closed(_frame)) => {
-                Err(Error::Expired)
-            }
-        }
+        permit.send(frame);
+        self.record_enqueued(len, priority);
+        Ok(())
     }
 
     pub fn try_send(

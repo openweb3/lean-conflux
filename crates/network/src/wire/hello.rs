@@ -65,6 +65,16 @@ impl HelloMessage {
         raw: &[u8], expected_network_id: u64,
     ) -> Result<Self, HelloValidationError> {
         let rlp = Rlp::new(raw);
+        if !rlp.is_list() {
+            return Err(rlp::DecoderError::RlpExpectedToBeList.into());
+        }
+        let outer_info = rlp.payload_info()?;
+        if outer_info.header_len.checked_add(outer_info.value_len)
+            != Some(raw.len())
+        {
+            return Err(rlp::DecoderError::RlpInvalidLength.into());
+        }
+
         let remote_network_id: u64 = rlp.val_at(0)?;
         if remote_network_id != expected_network_id {
             debug!(
@@ -76,11 +86,17 @@ impl HelloMessage {
             ));
         }
 
-        let peer_caps_count = rlp
-            .at(1)?
-            .iter()
-            .take(MAX_PEER_PROTOCOLS_IN_HELLO + 1)
-            .count();
+        let caps_rlp = rlp.at(1)?;
+        if !caps_rlp.is_list() {
+            return Err(rlp::DecoderError::RlpExpectedToBeList.into());
+        }
+        let caps_info = caps_rlp.payload_info()?;
+        let mut peer_caps_count = 0usize;
+        let mut caps_consumed = 0usize;
+        for item in caps_rlp.iter().take(MAX_PEER_PROTOCOLS_IN_HELLO + 1) {
+            peer_caps_count += 1;
+            caps_consumed += item.as_raw().len();
+        }
         if peer_caps_count > MAX_PEER_PROTOCOLS_IN_HELLO {
             debug!(
                 "Too many protocols in hello: {}, remote = {}",
@@ -91,6 +107,9 @@ impl HelloMessage {
                     "Invalid protocol list: too many protocols.".into(),
                 ),
             ));
+        }
+        if caps_consumed != caps_info.value_len {
+            return Err(rlp::DecoderError::RlpInvalidLength.into());
         }
 
         let protocols: Vec<ProtocolInfo> = rlp.list_at(1)?;
@@ -111,7 +130,17 @@ impl HelloMessage {
 
         let public_endpoint = NodeEndpoint::from_rlp(&rlp.at(2)?)?;
 
-        let pos_public_key = match rlp.iter().take(5).count() {
+        let mut outer_count = 0usize;
+        let mut outer_consumed = 0usize;
+        for item in rlp.iter().take(5) {
+            outer_count += 1;
+            outer_consumed += item.as_raw().len();
+        }
+        if outer_consumed != outer_info.value_len {
+            return Err(rlp::DecoderError::RlpInvalidLength.into());
+        }
+
+        let pos_public_key = match outer_count {
             3 => None,
             4 => {
                 let key_item = rlp.at(3)?;
@@ -421,5 +450,33 @@ mod tests {
             err,
             HelloValidationError::Protocol(Error::Decoder(_))
         ));
+    }
+
+    #[test]
+    fn reject_hello_with_truncated_fourth_item_or_trailing_bytes() {
+        let mut valid3 = RlpStream::new_list(3);
+        valid3.append(&1029u64);
+        valid3.begin_list(0);
+        sample_endpoint(32323).to_rlp_list(&mut valid3);
+        let valid3_raw = valid3.out().to_vec();
+        assert!(HelloMessage::decode(&valid3_raw, 1029).is_ok());
+
+        // Trailing byte outside the outer RLP list must fail.
+        let mut trailing = valid3_raw.clone();
+        trailing.push(0x01);
+        assert!(HelloMessage::decode(&trailing, 1029).is_err());
+
+        // 3 valid items + truncated 4th item inside the list payload must fail
+        // instead of silently decoding as a 3-item HELLO.
+        let mut inner = RlpStream::new();
+        inner.append(&1029u64);
+        inner.begin_list(0);
+        sample_endpoint(32323).to_rlp_list(&mut inner);
+        let mut payload = inner.out().to_vec();
+        // RLP prefix claiming a 10-byte string, followed by only 2 bytes.
+        payload.extend_from_slice(&[0x8a, 0xaa, 0xbb]);
+        let mut wrapped = vec![0xc0u8 + payload.len() as u8];
+        wrapped.extend_from_slice(&payload);
+        assert!(HelloMessage::decode(&wrapped, 1029).is_err());
     }
 }

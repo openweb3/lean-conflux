@@ -613,6 +613,7 @@ impl Swarm {
     }
 
     fn on_housekeeping(&mut self) {
+        crate::runtime::session_router::publish_send_queue_size_metric();
         if self.shared.config.is_consortium {
             return;
         }

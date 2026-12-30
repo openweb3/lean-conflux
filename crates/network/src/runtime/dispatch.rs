@@ -16,7 +16,7 @@ use diem_types::validator_config::{ConsensusPublicKey, ConsensusVRFPublicKey};
 use log::{error, warn};
 use parking_lot::{Condvar, Mutex};
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     panic::{catch_unwind, AssertUnwindSafe},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -29,6 +29,9 @@ use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 
 pub const DISPATCH_SHARD_CAPACITY: usize = 4096;
 pub const DISPATCH_SHARD_BYTE_BUDGET: usize = 64 * 1024 * 1024;
+pub const DISPATCH_SHARD_LARGE_READ_BUDGET: usize = 48 * 1024 * 1024;
+pub const DISPATCH_SHARD_SMALL_READ_BUDGET: usize = 16 * 1024 * 1024;
+pub const SMALL_FRAME_THRESHOLD: usize = 64 * 1024;
 const GENERAL_WORKERS: usize = 4;
 const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -36,10 +39,14 @@ const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct ShardHandle {
     pub tx: mpsc::Sender<SessionCallback>,
     pub byte_budget: Arc<Semaphore>,
+    pub read_budget: Arc<Semaphore>,
+    pub small_read_budget: Arc<Semaphore>,
 }
 
 struct GeneralQueueState {
-    queue: VecDeque<GeneralCallback>,
+    per_protocol: HashMap<ProtocolId, VecDeque<GeneralCallback>>,
+    ready_order: VecDeque<ProtocolId>,
+    in_flight: HashSet<ProtocolId>,
     pending_timeouts: HashSet<(ProtocolId, TimerToken, u64)>,
     closed: bool,
 }
@@ -49,12 +56,44 @@ struct GeneralQueue {
     inner: Arc<(Mutex<GeneralQueueState>, Condvar)>,
 }
 
+struct ProtocolLease {
+    queue: GeneralQueue,
+    protocol: ProtocolId,
+}
+
+impl Drop for ProtocolLease {
+    fn drop(&mut self) {
+        let mut state = self.queue.inner.0.lock();
+        state.in_flight.remove(&self.protocol);
+        let has_more = state
+            .per_protocol
+            .get(&self.protocol)
+            .is_some_and(|q| !q.is_empty());
+        if has_more {
+            state.ready_order.push_back(self.protocol);
+            drop(state);
+            self.queue.inner.1.notify_one();
+        } else {
+            state.per_protocol.remove(&self.protocol);
+            if state.closed
+                && state.in_flight.is_empty()
+                && state.ready_order.is_empty()
+            {
+                drop(state);
+                self.queue.inner.1.notify_all();
+            }
+        }
+    }
+}
+
 impl GeneralQueue {
     fn new() -> Self {
         Self {
             inner: Arc::new((
                 Mutex::new(GeneralQueueState {
-                    queue: VecDeque::new(),
+                    per_protocol: HashMap::new(),
+                    ready_order: VecDeque::new(),
+                    in_flight: HashSet::new(),
                     pending_timeouts: HashSet::new(),
                     closed: false,
                 }),
@@ -81,16 +120,32 @@ impl GeneralQueue {
                 return true;
             }
         }
-        state.queue.push_back(cb);
-        drop(state);
-        self.inner.1.notify_one();
+        let protocol = cb.protocol();
+        let became_ready = {
+            let entry = state.per_protocol.entry(protocol).or_default();
+            entry.push_back(cb);
+            entry.len() == 1 && !state.in_flight.contains(&protocol)
+        };
+        if became_ready {
+            state.ready_order.push_back(protocol);
+            drop(state);
+            self.inner.1.notify_one();
+        }
         true
     }
 
-    fn pop(&self) -> Option<GeneralCallback> {
+    fn pop(&self) -> Option<(GeneralCallback, ProtocolLease)> {
         let mut state = self.inner.0.lock();
         loop {
-            if let Some(cb) = state.queue.pop_front() {
+            if let Some(protocol) = state.ready_order.pop_front() {
+                let cb = state
+                    .per_protocol
+                    .get_mut(&protocol)
+                    .and_then(|q| q.pop_front());
+                let Some(cb) = cb else {
+                    state.per_protocol.remove(&protocol);
+                    continue;
+                };
                 if let GeneralCallback::Timeout {
                     protocol,
                     token,
@@ -100,9 +155,16 @@ impl GeneralQueue {
                     let reg_id = reg.as_ref().map_or(0, |r| r.id);
                     state.pending_timeouts.remove(&(*protocol, *token, reg_id));
                 }
-                return Some(cb);
+                state.in_flight.insert(protocol);
+                return Some((
+                    cb,
+                    ProtocolLease {
+                        queue: self.clone(),
+                        protocol,
+                    },
+                ));
             }
-            if state.closed {
+            if state.closed && state.in_flight.is_empty() {
                 return None;
             }
             self.inner.1.wait(&mut state);
@@ -174,6 +236,16 @@ pub enum GeneralCallback {
     },
 }
 
+impl GeneralCallback {
+    fn protocol(&self) -> ProtocolId {
+        match self {
+            GeneralCallback::Initialize { protocol, .. }
+            | GeneralCallback::Timeout { protocol, .. }
+            | GeneralCallback::Work { protocol, .. } => *protocol,
+        }
+    }
+}
+
 /// Isolated thread pools executing synchronous `NetworkProtocolHandler`
 /// callbacks off the Tokio network IO worker threads.
 ///
@@ -242,6 +314,12 @@ impl DispatchPool {
                 byte_budget: Arc::new(Semaphore::new(
                     DISPATCH_SHARD_BYTE_BUDGET,
                 )),
+                read_budget: Arc::new(Semaphore::new(
+                    DISPATCH_SHARD_LARGE_READ_BUDGET,
+                )),
+                small_read_budget: Arc::new(Semaphore::new(
+                    DISPATCH_SHARD_SMALL_READ_BUDGET,
+                )),
             });
             let state = shared.clone();
             let finished = Arc::new(AtomicBool::new(false));
@@ -290,7 +368,7 @@ impl DispatchPool {
                         finished: guard_finished,
                         active_workers: guard_active,
                     };
-                    while let Some(cb) = queue.pop() {
+                    while let Some((cb, _lease)) = queue.pop() {
                         handle_general_callback_guarded(&state, cb);
                     }
                 }) {
@@ -710,6 +788,8 @@ mod tests {
             senders.push(ShardHandle {
                 tx,
                 byte_budget: Arc::new(Semaphore::new(1024)),
+                read_budget: Arc::new(Semaphore::new(1024)),
+                small_read_budget: Arc::new(Semaphore::new(1024)),
             });
             receivers.push(rx);
         }
@@ -798,12 +878,13 @@ mod tests {
 
         let mut timeouts = Vec::new();
         let mut works = Vec::new();
-        while let Some(cb) = q.pop() {
+        while let Some((cb, lease)) = q.pop() {
             match cb {
                 GeneralCallback::Timeout { token, .. } => timeouts.push(token),
                 GeneralCallback::Work { work_type, .. } => works.push(work_type),
                 GeneralCallback::Initialize { .. } => {}
             }
+            drop(lease);
         }
         assert_eq!(timeouts, vec![1, 2]);
         assert_eq!(works, vec![7, 7, 7]);
@@ -1314,11 +1395,177 @@ mod tests {
         }));
         q.close();
 
-        while let Some(cb) = q.pop() {
+        while let Some((cb, lease)) = q.pop() {
             handle_general_callback_guarded(&shared, cb);
+            drop(lease);
         }
         assert_eq!(timeouts.load(Ordering::Relaxed), 1);
         assert_eq!(works.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn general_queue_serializes_per_protocol_and_runs_distinct_protocols_parallel() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct SerialTestHandler {
+            in_init: Arc<AtomicBool>,
+            init_entered_tx: Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
+            init_release_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+            active: Arc<AtomicUsize>,
+            saw_overlap: Arc<AtomicBool>,
+            saw_cb_during_init: Arc<AtomicBool>,
+            events: Arc<Mutex<Vec<&'static str>>>,
+            other_done_tx: Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
+        }
+        impl NetworkProtocolHandler for SerialTestHandler {
+            fn minimum_supported_version(&self) -> ProtocolVersion {
+                ProtocolVersion(1)
+            }
+            fn initialize(&self, _io: &dyn NetworkContext) {
+                self.in_init.store(true, Ordering::Release);
+                self.events.lock().push("init_start");
+                if let Some(tx) = self.init_entered_tx.lock().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.init_release_rx.lock().take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(2));
+                }
+                self.events.lock().push("init_end");
+                self.in_init.store(false, Ordering::Release);
+            }
+            fn on_peer_connected(
+                &self, _io: &dyn NetworkContext, _node_id: &NodeId,
+                _peer_protocol_version: ProtocolVersion,
+                _pos_public_key: Option<(
+                    ConsensusPublicKey,
+                    ConsensusVRFPublicKey,
+                )>,
+            ) {
+            }
+            fn on_message(
+                &self, _io: &dyn NetworkContext, _node_id: &NodeId, _data: &[u8],
+            ) {
+            }
+            fn on_peer_disconnected(
+                &self, _io: &dyn NetworkContext, _node_id: &NodeId,
+            ) {
+            }
+            fn on_timeout(&self, _io: &dyn NetworkContext, _timer: TimerToken) {
+                if self.in_init.load(Ordering::Acquire) {
+                    self.saw_cb_during_init.store(true, Ordering::Release);
+                }
+                if self.active.fetch_add(1, Ordering::AcqRel) > 0 {
+                    self.saw_overlap.store(true, Ordering::Release);
+                }
+                self.events.lock().push("timeout");
+                if let Some(tx) = self.other_done_tx.lock().take() {
+                    let _ = tx.send(());
+                }
+                thread::sleep(Duration::from_millis(10));
+                self.active.fetch_sub(1, Ordering::AcqRel);
+            }
+            fn on_work_dispatch(
+                &self, _io: &dyn NetworkContext, _work_type: HandlerWorkType,
+            ) {
+                if self.in_init.load(Ordering::Acquire) {
+                    self.saw_cb_during_init.store(true, Ordering::Release);
+                }
+                if self.active.fetch_add(1, Ordering::AcqRel) > 0 {
+                    self.saw_overlap.store(true, Ordering::Release);
+                }
+                self.events.lock().push("work");
+                thread::sleep(Duration::from_millis(10));
+                self.active.fetch_sub(1, Ordering::AcqRel);
+            }
+            fn send_local_message(
+                &self, _io: &dyn NetworkContext, _message: Vec<u8>,
+            ) {
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (shared, _swarm_rx) = make_test_shared(rt.handle().clone());
+        let p1 = *b"p01";
+        let p2 = *b"p02";
+
+        let (init_entered_tx, init_entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (init_release_tx, init_release_rx) = std::sync::mpsc::sync_channel(1);
+        let (p2_done_tx, p2_done_rx) = std::sync::mpsc::sync_channel(1);
+
+        let p1_events = Arc::new(Mutex::new(Vec::new()));
+        let p1_overlap = Arc::new(AtomicBool::new(false));
+        let p1_cb_during_init = Arc::new(AtomicBool::new(false));
+
+        let h1 = Arc::new(SerialTestHandler {
+            in_init: Arc::new(AtomicBool::new(false)),
+            init_entered_tx: Mutex::new(Some(init_entered_tx)),
+            init_release_rx: Mutex::new(Some(init_release_rx)),
+            active: Arc::new(AtomicUsize::new(0)),
+            saw_overlap: p1_overlap.clone(),
+            saw_cb_during_init: p1_cb_during_init.clone(),
+            events: p1_events.clone(),
+            other_done_tx: Mutex::new(None),
+        });
+        let h2 = Arc::new(SerialTestHandler {
+            in_init: Arc::new(AtomicBool::new(false)),
+            init_entered_tx: Mutex::new(None),
+            init_release_rx: Mutex::new(None),
+            active: Arc::new(AtomicUsize::new(0)),
+            saw_overlap: Arc::new(AtomicBool::new(false)),
+            saw_cb_during_init: Arc::new(AtomicBool::new(false)),
+            events: Arc::new(Mutex::new(Vec::new())),
+            other_done_tx: Mutex::new(Some(p2_done_tx)),
+        });
+        shared.handlers.write().insert(p1, h1.clone());
+        shared.handlers.write().insert(p2, h2);
+
+        let pool = DispatchPool::start(shared).unwrap();
+        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
+        let reg = Arc::new(HandlerRegistration::new(1));
+        assert!(pool.send_general(GeneralCallback::Initialize {
+            protocol: p1,
+            handler: h1,
+            reg: reg.clone(),
+            ack: ack_tx,
+        }));
+        init_entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // Enqueue p1 timeout + work while p1::initialize is still running;
+        // they must wait until init returns.
+        assert!(pool.send_general(GeneralCallback::Timeout {
+            protocol: p1,
+            token: 1,
+            reg: Some(reg.clone()),
+        }));
+        assert!(pool.send_general(GeneralCallback::Work {
+            protocol: p1,
+            work_type: 2,
+            reg: Some(reg),
+        }));
+        // Enqueue p2 timeout; it must run in parallel while p1 is still blocked.
+        assert!(pool.send_general(GeneralCallback::Timeout {
+            protocol: p2,
+            token: 99,
+            reg: None,
+        }));
+        p2_done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("distinct protocol must not be blocked by p1 initialize");
+
+        // Now release p1::initialize and wait for shutdown to drain p1 callbacks.
+        init_release_tx.send(()).unwrap();
+        ack_rx.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+        pool.shutdown();
+
+        assert!(!p1_cb_during_init.load(Ordering::Acquire));
+        assert!(!p1_overlap.load(Ordering::Acquire));
+        assert_eq!(
+            *p1_events.lock(),
+            vec!["init_start", "init_end", "timeout", "work"]
+        );
     }
 
     #[test]

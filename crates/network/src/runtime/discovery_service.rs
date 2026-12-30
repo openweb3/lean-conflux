@@ -32,6 +32,7 @@ use tokio::{
 
 const DISCOVERY_MAX_STEPS: u16 = 4;
 const MAX_PENDING_PINGS: usize = 1024;
+const MAX_BLOCKED_RETRIES_PER_ROUND: u16 = 8;
 
 #[derive(Default)]
 struct PendingPingQueue {
@@ -61,7 +62,15 @@ impl PendingPingQueue {
 
 fn advance_discovery_round(
     round: u16, tried_count: usize, has_in_flight: bool,
+    blocked_by_in_flight: bool, blocked_retries: &mut u16,
 ) -> Option<u16> {
+    if blocked_by_in_flight
+        && has_in_flight
+        && *blocked_retries < MAX_BLOCKED_RETRIES_PER_ROUND
+    {
+        *blocked_retries += 1;
+        return Some(round);
+    }
     if (tried_count == 0 && !has_in_flight) || round + 1 >= DISCOVERY_MAX_STEPS
     {
         None
@@ -160,7 +169,9 @@ pub struct DiscoveryService {
     archive_first: bool,
     in_flight_pings: HashMap<NodeId, PingRequest>,
     in_flight_find_nodes: HashMap<NodeId, FindNodeRequest>,
+    confirm_liveness_pings: PendingPingQueue,
     adding_nodes: PendingPingQueue,
+    blocked_retries: u16,
     ip_filter: IpFilter,
     disc_general: bool,
     disc_archive: bool,
@@ -189,7 +200,9 @@ impl DiscoveryService {
             archive_first: false,
             in_flight_pings: HashMap::new(),
             in_flight_find_nodes: HashMap::new(),
+            confirm_liveness_pings: PendingPingQueue::default(),
             adding_nodes: PendingPingQueue::default(),
+            blocked_retries: 0,
             ip_filter: net_config.ip_filter.clone(),
             disc_general: true,
             disc_archive: false,
@@ -454,36 +467,57 @@ impl DiscoveryService {
         if !self.is_allowed(&node)
             || self.in_flight_pings.contains_key(&node.id)
             || self.in_flight_find_nodes.contains_key(&node.id)
+            || self.confirm_liveness_pings.contains(&node.id)
             || self.adding_nodes.contains(&node.id)
         {
             return;
         }
 
         if self.in_flight_pings.len() < self.config.max_nodes_ping {
-            let from_ep = self.public_endpoint.read().clone();
-            let ping = DiscoveryPacket::Ping {
-                version: DISCOVER_PROTOCOL_VERSION,
-                from: from_ep,
-                to: node.endpoint.clone(),
-                expire_timestamp: self.config.expire_timestamp(),
-            };
-            match self.send_packet(&ping, node.endpoint.udp_address()).await {
-                Ok(hash) => {
-                    self.in_flight_pings.insert(
-                        node.id,
-                        PingRequest {
-                            sent_at: Instant::now(),
-                            node,
-                            echo_hash: hash,
-                        },
-                    );
-                }
-                Err(e) => {
-                    warn!("Error sending Ping packet: {:?}", e);
-                }
-            }
+            self.send_ping(node).await;
         } else {
             self.adding_nodes.push(node);
+        }
+    }
+
+    async fn try_confirm_liveness_ping(&mut self, node: NodeEntry) {
+        if !self.is_allowed(&node)
+            || self.in_flight_pings.contains_key(&node.id)
+            || self.in_flight_find_nodes.contains_key(&node.id)
+            || self.confirm_liveness_pings.contains(&node.id)
+        {
+            return;
+        }
+
+        if self.in_flight_pings.len() < self.config.max_nodes_ping {
+            self.send_ping(node).await;
+        } else {
+            self.confirm_liveness_pings.push(node);
+        }
+    }
+
+    async fn send_ping(&mut self, node: NodeEntry) {
+        let from_ep = self.public_endpoint.read().clone();
+        let ping = DiscoveryPacket::Ping {
+            version: DISCOVER_PROTOCOL_VERSION,
+            from: from_ep,
+            to: node.endpoint.clone(),
+            expire_timestamp: self.config.expire_timestamp(),
+        };
+        match self.send_packet(&ping, node.endpoint.udp_address()).await {
+            Ok(hash) => {
+                self.in_flight_pings.insert(
+                    node.id,
+                    PingRequest {
+                        sent_at: Instant::now(),
+                        node,
+                        echo_hash: hash,
+                    },
+                );
+            }
+            Err(e) => {
+                warn!("Error sending Ping packet: {:?}", e);
+            }
         }
     }
 
@@ -491,6 +525,7 @@ impl DiscoveryService {
         self.discovery_round = Some(0);
         self.general_discovery_nodes.clear();
         self.archive_discovery_nodes.clear();
+        self.blocked_retries = 0;
         self.archive_first = !self.archive_first;
     }
 
@@ -498,6 +533,7 @@ impl DiscoveryService {
         self.discovery_round = None;
         self.general_discovery_nodes.clear();
         self.archive_discovery_nodes.clear();
+        self.blocked_retries = 0;
         self.disc_general = false;
         self.disc_archive = false;
     }
@@ -550,11 +586,20 @@ impl DiscoveryService {
                 endpoint: n.endpoint.clone(),
             });
             if let Some(entry) = entry {
-                self.try_ping(entry).await;
+                self.try_confirm_liveness_ping(entry).await;
             }
         }
 
         while self.in_flight_pings.len() < self.config.max_nodes_ping {
+            if let Some(confirm) = self.confirm_liveness_pings.pop() {
+                if self.is_allowed(&confirm)
+                    && !self.in_flight_pings.contains_key(&confirm.id)
+                    && !self.in_flight_find_nodes.contains_key(&confirm.id)
+                {
+                    self.send_ping(confirm).await;
+                }
+                continue;
+            }
             match self.adding_nodes.pop() {
                 Some(next) => self.try_ping(next).await,
                 None => break,
@@ -579,32 +624,53 @@ impl DiscoveryService {
         }
 
         let mut tried_count = 0usize;
+        let mut blocked_by_in_flight = false;
         if self.archive_first {
             if self.disc_archive {
-                tried_count += self.discover_archive().await;
+                let (sent, blocked) = self.discover_archive().await;
+                tried_count += sent;
+                blocked_by_in_flight |= blocked;
             }
             if self.disc_general {
-                tried_count += self.discover_general().await;
+                let (sent, blocked) = self.discover_general().await;
+                tried_count += sent;
+                blocked_by_in_flight |= blocked;
             }
         } else {
             if self.disc_general {
-                tried_count += self.discover_general().await;
+                let (sent, blocked) = self.discover_general().await;
+                tried_count += sent;
+                blocked_by_in_flight |= blocked;
             }
             if self.disc_archive {
-                tried_count += self.discover_archive().await;
+                let (sent, blocked) = self.discover_archive().await;
+                tried_count += sent;
+                blocked_by_in_flight |= blocked;
             }
+        }
+
+        if blocked_by_in_flight {
+            self.archive_first = !self.archive_first;
         }
 
         let has_in_flight = !self.in_flight_find_nodes.is_empty()
             || !self.in_flight_pings.is_empty()
+            || !self.confirm_liveness_pings.is_empty()
             || !self.adding_nodes.is_empty();
-        match advance_discovery_round(round, tried_count, has_in_flight) {
+        match advance_discovery_round(
+            round,
+            tried_count,
+            has_in_flight,
+            blocked_by_in_flight,
+            &mut self.blocked_retries,
+        ) {
             Some(next) => self.discovery_round = Some(next),
             None => self.stop_round(),
         }
     }
 
-    async fn discover_general(&mut self) -> usize {
+    async fn discover_general(&mut self) -> (usize, bool) {
+        let mut skipped_in_flight = false;
         let sampled: Vec<NodeEntry> = self
             .node_db
             .read()
@@ -614,16 +680,24 @@ impl DiscoveryService {
             )
             .into_iter()
             .filter(|n| {
-                !self.general_discovery_nodes.contains(&n.id)
-                    && !self.in_flight_find_nodes.contains_key(&n.id)
+                if self.general_discovery_nodes.contains(&n.id) {
+                    return false;
+                }
+                if self.in_flight_find_nodes.contains_key(&n.id) {
+                    skipped_in_flight = true;
+                    return false;
+                }
+                true
             })
             .collect();
-        self.send_find_nodes(sampled, None, None).await
+        let sent = self.send_find_nodes(sampled, None, None).await;
+        (sent, sent == 0 && skipped_in_flight)
     }
 
-    async fn discover_archive(&mut self) -> usize {
+    async fn discover_archive(&mut self) -> (usize, bool) {
         let key: String = NODE_TAG_NODE_TYPE.into();
         let value: String = NODE_TAG_ARCHIVE.into();
+        let mut skipped_in_flight = false;
         let sampled_nodes = {
             let db = self.node_db.read();
             let tagged = db.sample_trusted_node_ids_with_tag(
@@ -637,14 +711,22 @@ impl DiscoveryService {
                 .into_iter()
                 .chain(random)
                 .filter(|id| {
-                    !self.archive_discovery_nodes.contains(id)
-                        && !self.in_flight_find_nodes.contains_key(id)
+                    if self.archive_discovery_nodes.contains(id) {
+                        return false;
+                    }
+                    if self.in_flight_find_nodes.contains_key(id) {
+                        skipped_in_flight = true;
+                        return false;
+                    }
+                    true
                 })
                 .collect();
             db.get_nodes(ids, true)
         };
-        self.send_find_nodes(sampled_nodes, Some(key), Some(value))
-            .await
+        let sent = self
+            .send_find_nodes(sampled_nodes, Some(key), Some(value))
+            .await;
+        (sent, sent == 0 && skipped_in_flight)
     }
 
     async fn send_find_nodes(
@@ -788,17 +870,56 @@ mod tests {
 
     #[test]
     fn discovery_round_ends_immediately_on_last_step() {
-        assert_eq!(advance_discovery_round(0, 1, false), Some(1));
-        assert_eq!(advance_discovery_round(0, 0, true), Some(1));
+        let mut retries = 0;
         assert_eq!(
-            advance_discovery_round(DISCOVERY_MAX_STEPS - 2, 1, false),
+            advance_discovery_round(0, 1, false, false, &mut retries),
+            Some(1)
+        );
+        assert_eq!(
+            advance_discovery_round(0, 0, true, false, &mut retries),
+            Some(1)
+        );
+        assert_eq!(
+            advance_discovery_round(
+                DISCOVERY_MAX_STEPS - 2,
+                1,
+                false,
+                false,
+                &mut retries,
+            ),
             Some(DISCOVERY_MAX_STEPS - 1)
         );
         assert_eq!(
-            advance_discovery_round(DISCOVERY_MAX_STEPS - 1, 1, true),
+            advance_discovery_round(
+                DISCOVERY_MAX_STEPS - 1,
+                1,
+                true,
+                false,
+                &mut retries,
+            ),
             None
         );
-        assert_eq!(advance_discovery_round(0, 0, false), None);
+        assert_eq!(
+            advance_discovery_round(0, 0, false, false, &mut retries),
+            None
+        );
+    }
+
+    #[test]
+    fn discovery_round_holds_step_when_class_blocked_by_in_flight() {
+        let mut retries = 0;
+        for expected in 1..=MAX_BLOCKED_RETRIES_PER_ROUND {
+            assert_eq!(
+                advance_discovery_round(1, 2, true, true, &mut retries),
+                Some(1)
+            );
+            assert_eq!(retries, expected);
+        }
+        // Once retry cap is reached, round advances normally.
+        assert_eq!(
+            advance_discovery_round(1, 2, true, true, &mut retries),
+            Some(2)
+        );
     }
 
     #[test]

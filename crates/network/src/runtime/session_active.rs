@@ -4,7 +4,10 @@
 
 use crate::{
     runtime::{
-        dispatch::{SessionCallback, ShardHandle, DISPATCH_SHARD_BYTE_BUDGET},
+        dispatch::{
+            SessionCallback, ShardHandle, DISPATCH_SHARD_BYTE_BUDGET,
+            DISPATCH_SHARD_LARGE_READ_BUDGET, SMALL_FRAME_THRESHOLD,
+        },
         session_router::{
             ActiveSessionHandle, OutboundFrame,
             HIGH_PACKET_SEND_TO_WRITE_ELAPSED_TIME,
@@ -43,6 +46,7 @@ use tokio::{
 
 const WRITER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 const WRITE_FRAME_TIMEOUT: Duration = Duration::from_secs(30);
+const READ_FRAME_HEADER_TIMEOUT: Duration = Duration::from_secs(60);
 const READ_FRAME_BODY_TIMEOUT: Duration = Duration::from_secs(60);
 const HIGH_BURST_LIMIT: usize = 8;
 const NORMAL_BURST_LIMIT: usize = 8;
@@ -359,12 +363,27 @@ pub async fn run_active_session(
                 };
                 break (op, reason);
             }
-            hdr_res = read_frame_header_with_progress(
-                &mut reader,
-                &mut read_buf,
-                &codec,
-                |buf_len| handle.record_read(buf_len),
-            ) => hdr_res,
+            hdr_res = tokio::time::timeout(
+                READ_FRAME_HEADER_TIMEOUT,
+                read_frame_header_with_progress(
+                    &mut reader,
+                    &mut read_buf,
+                    &codec,
+                    |buf_len| handle.record_read(buf_len),
+                ),
+            ) => match hdr_res {
+                Ok(result) => result,
+                Err(_) => {
+                    debug!(
+                        "Timed out reading session frame header: peer={}, node={:?}",
+                        peer_id, node_id
+                    );
+                    break (
+                        Some(UpdateNodeOperation::Failure),
+                        "read frame header timeout".to_string(),
+                    );
+                }
+            },
         };
 
         let body_len = match declared_len {
@@ -387,11 +406,21 @@ pub async fn run_active_session(
             }
         };
 
-        // Reserve shard byte budget before buffering the frame body so slow or
-        // oversized bursts apply backpressure before allocating multi-MiB slabs.
-        let permit_cost =
-            body_len.clamp(1, DISPATCH_SHARD_BYTE_BUDGET) as u32;
-        let byte_permit = tokio::select! {
+        // Reserve from a dedicated in-flight read budget (split between small
+        // and large frames) so slow body reads cannot stall already-buffered
+        // callbacks or starve small control/data frames on the shard.
+        let (read_sem, read_cost) = if body_len <= SMALL_FRAME_THRESHOLD {
+            (
+                shard.small_read_budget.clone(),
+                body_len.max(1) as u32,
+            )
+        } else {
+            (
+                shard.read_budget.clone(),
+                body_len.min(DISPATCH_SHARD_LARGE_READ_BUDGET) as u32,
+            )
+        };
+        let read_permit = tokio::select! {
             biased;
             res = wait_disconnect(&mut reader_stop_rx) => {
                 let reason = res
@@ -404,7 +433,7 @@ pub async fn run_active_session(
                 };
                 break (op, reason);
             }
-            permit = shard.byte_budget.clone().acquire_many_owned(permit_cost) => {
+            permit = read_sem.acquire_many_owned(read_cost) => {
                 match permit {
                     Ok(p) => p,
                     Err(_) => break (None, "dispatch closed".to_string()),
@@ -499,6 +528,29 @@ pub async fn run_active_session(
                 if negotiated && shared.handlers.read().contains_key(&protocol) {
                     let data =
                         detach_if_large_slab(packet.data, read_buf_slab_cap);
+                    let dispatch_cost =
+                        data.len().clamp(1, DISPATCH_SHARD_BYTE_BUDGET) as u32;
+                    let byte_permit = tokio::select! {
+                        biased;
+                        res = wait_disconnect(&mut reader_stop_rx) => {
+                            let reason = res
+                                .map(|r| r.to_string())
+                                .unwrap_or_else(|| "disconnect requested".to_string());
+                            let op = if writer_failed.load(Ordering::Acquire) {
+                                Some(UpdateNodeOperation::Failure)
+                            } else {
+                                None
+                            };
+                            break (op, reason);
+                        }
+                        permit = shard.byte_budget.clone().acquire_many_owned(dispatch_cost) => {
+                            match permit {
+                                Ok(p) => p,
+                                Err(_) => break (None, "dispatch closed".to_string()),
+                            }
+                        }
+                    };
+                    drop(read_permit);
                     let msg = SessionCallback::Message {
                         protocol,
                         peer_id,
@@ -772,6 +824,12 @@ mod tests {
             byte_budget: Arc::new(tokio::sync::Semaphore::new(
                 DISPATCH_SHARD_BYTE_BUDGET,
             )),
+            read_budget: Arc::new(tokio::sync::Semaphore::new(
+                DISPATCH_SHARD_LARGE_READ_BUDGET,
+            )),
+            small_read_budget: Arc::new(tokio::sync::Semaphore::new(
+                crate::runtime::dispatch::DISPATCH_SHARD_SMALL_READ_BUDGET,
+            )),
         };
         let (event_tx, mut event_rx) = mpsc::unbounded_channel();
         let (done_tx, done_rx) = watch::channel(false);
@@ -948,6 +1006,12 @@ mod tests {
             tx: shard_tx,
             byte_budget: Arc::new(tokio::sync::Semaphore::new(
                 DISPATCH_SHARD_BYTE_BUDGET,
+            )),
+            read_budget: Arc::new(tokio::sync::Semaphore::new(
+                DISPATCH_SHARD_LARGE_READ_BUDGET,
+            )),
+            small_read_budget: Arc::new(tokio::sync::Semaphore::new(
+                crate::runtime::dispatch::DISPATCH_SHARD_SMALL_READ_BUDGET,
             )),
         };
         let (event_tx, mut event_rx) = mpsc::unbounded_channel();
