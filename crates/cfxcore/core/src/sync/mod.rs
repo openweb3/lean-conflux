@@ -18,7 +18,11 @@ mod synchronization_state;
 pub mod utils;
 
 pub use self::{
-    era_checkpoint::EraCheckpointConfig,
+    era_checkpoint::{
+        is_fresh_for_checkpoint_sync, CheckpointBoundaryHeader,
+        CheckpointLocalBlockInfo, CheckpointStatus, EraCheckpointBundle,
+        EraCheckpointConfig,
+    },
     error::Error,
     state::StateSyncConfiguration,
     synchronization_graph::{

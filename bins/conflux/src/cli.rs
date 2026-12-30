@@ -232,6 +232,33 @@ pub struct Cli {
     )]
     pub pos_started_as_voter: Option<String>,
 
+    /// HTTP(S) endpoint to fetch an era checkpoint bundle when bootstrapping a
+    /// fresh database.
+    #[arg(
+        id = "checkpoint-sync-url",
+        long = "checkpoint-sync-url",
+        value_name = "URL"
+    )]
+    pub checkpoint_sync_url: Option<String>,
+
+    /// Optional expected era pivot block hash (64 hex chars, optional 0x
+    /// prefix) verified against the fetched checkpoint bundle.
+    #[arg(
+        id = "checkpoint-sync-trusted-hash",
+        long = "checkpoint-sync-trusted-hash",
+        value_name = "HASH"
+    )]
+    pub checkpoint_sync_trusted_hash: Option<String>,
+
+    /// Listen address (e.g. 0.0.0.0:12540) to serve era checkpoint bundles over
+    /// HTTP.
+    #[arg(
+        id = "checkpoint-sync-listen-addr",
+        long = "checkpoint-sync-listen-addr",
+        value_name = "ADDR"
+    )]
+    pub checkpoint_sync_listen_addr: Option<String>,
+
     #[arg(long)]
     pub light: bool,
     #[arg(long)]
@@ -1464,6 +1491,33 @@ mod tests {
         let raw = RawConfiguration::parse(&matches).expect("config parses");
         assert_eq!(raw.rocksdb_cache_size, Some(256));
         assert_eq!(raw.rocksdb_compaction_profile, Some("hdd".to_string()));
+    }
+
+    #[test]
+    fn checkpoint_sync_flags_override_config() {
+        let hash =
+            "0x000000000000000000000000000000000000000000000000000000000000abcd";
+        let matches = Cli::command()
+            .try_get_matches_from([
+                "conflux",
+                "--checkpoint-sync-url",
+                "http://127.0.0.1:12540",
+                "--checkpoint-sync-trusted-hash",
+                hash,
+                "--checkpoint-sync-listen-addr",
+                "127.0.0.1:12540",
+            ])
+            .expect("checkpoint sync flags should parse");
+        let raw = RawConfiguration::parse(&matches).expect("config parses");
+        assert_eq!(
+            raw.checkpoint_sync_url,
+            Some("http://127.0.0.1:12540".to_string())
+        );
+        assert_eq!(raw.checkpoint_sync_trusted_hash, Some(hash.to_string()));
+        assert_eq!(
+            raw.checkpoint_sync_listen_addr,
+            Some("127.0.0.1:12540".to_string())
+        );
     }
 
     // Guards against the id/field mismatch class: a declared option whose clap
