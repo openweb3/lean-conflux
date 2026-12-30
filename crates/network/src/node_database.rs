@@ -7,7 +7,7 @@ use crate::{
     node_table::{Node, NodeContact, NodeEntry, NodeId, NodeTable},
     IpFilter,
 };
-use io::StreamToken;
+use crate::StreamToken;
 use std::{collections::HashSet, net::IpAddr, time::Duration};
 
 const TRUSTED_NODES_FILE: &str = "trusted_nodes.json";

@@ -1,0 +1,254 @@
+// Copyright 2026 Conflux Foundation. All rights reserved.
+// Conflux is free software and distributed under GNU General Public License.
+// See http://www.gnu.org/licenses/
+
+use crate::{
+    node_table::NodeId,
+    runtime::{TokioNetworkContext, TokioSharedState},
+    HandlerWorkType, NetworkProtocolHandler, ProtocolId, ProtocolInfo,
+    SessionId, TimerToken,
+};
+use diem_types::validator_config::{ConsensusPublicKey, ConsensusVRFPublicKey};
+use log::warn;
+use parking_lot::Mutex;
+use std::{
+    sync::Arc,
+    thread::{self, JoinHandle},
+};
+use tokio::sync::mpsc;
+
+pub const DISPATCH_SHARD_CAPACITY: usize = 4096;
+const GENERAL_WORKERS: usize = 4;
+
+pub enum SessionCallback {
+    Connected {
+        session_id: SessionId,
+        node_id: NodeId,
+        peer_protocols: Vec<ProtocolInfo>,
+        pos_public_key: Option<(ConsensusPublicKey, ConsensusVRFPublicKey)>,
+    },
+    Message {
+        protocol: ProtocolId,
+        session_id: SessionId,
+        node_id: NodeId,
+        data: Vec<u8>,
+    },
+    Disconnected {
+        session_id: SessionId,
+        node_id: NodeId,
+        peer_protocols: Vec<ProtocolInfo>,
+    },
+}
+
+pub enum GeneralCallback {
+    Initialize {
+        protocol: ProtocolId,
+        handler: Arc<dyn NetworkProtocolHandler + Sync>,
+        ack: std::sync::mpsc::SyncSender<()>,
+    },
+    Timeout {
+        protocol: ProtocolId,
+        token: TimerToken,
+    },
+    Work {
+        protocol: ProtocolId,
+        work_type: HandlerWorkType,
+    },
+}
+
+/// Isolated thread pools executing synchronous `NetworkProtocolHandler`
+/// callbacks off the Tokio network IO worker threads.
+///
+/// - `shard_senders`: sharded per-`peer_id` bounded FIFO queues guaranteeing
+///   strict `on_peer_connected` -> `on_message*` -> `on_peer_disconnected`
+///   ordering for each session.
+/// - `general_tx`: shared pool for `initialize`, `on_timeout`, and
+///   `on_work_dispatch`.
+pub struct DispatchPool {
+    shard_senders: Mutex<Option<Vec<mpsc::Sender<SessionCallback>>>>,
+    general_tx: Mutex<Option<crossbeam_channel::Sender<GeneralCallback>>>,
+    threads: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl DispatchPool {
+    pub fn start(shared: Arc<TokioSharedState>) -> Self {
+        let num_shards = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(4, 16))
+            .unwrap_or(4);
+
+        let mut shard_senders = Vec::with_capacity(num_shards);
+        let mut threads = Vec::with_capacity(num_shards + GENERAL_WORKERS);
+
+        for idx in 0..num_shards {
+            let (tx, mut rx) = mpsc::channel(DISPATCH_SHARD_CAPACITY);
+            shard_senders.push(tx);
+            let state = shared.clone();
+            let handle = thread::Builder::new()
+                .name(format!("p2p-dispatch-{idx}"))
+                .spawn(move || {
+                    while let Some(cb) = rx.blocking_recv() {
+                        handle_session_callback(&state, cb);
+                    }
+                })
+                .expect("failed to spawn p2p-dispatch thread");
+            threads.push(handle);
+        }
+
+        let (general_tx, general_rx) =
+            crossbeam_channel::unbounded::<GeneralCallback>();
+        for idx in 0..GENERAL_WORKERS {
+            let rx = general_rx.clone();
+            let state = shared.clone();
+            let handle = thread::Builder::new()
+                .name(format!("p2p-worker-{idx}"))
+                .spawn(move || {
+                    while let Ok(cb) = rx.recv() {
+                        handle_general_callback(&state, cb);
+                    }
+                })
+                .expect("failed to spawn p2p-worker thread");
+            threads.push(handle);
+        }
+
+        Self {
+            shard_senders: Mutex::new(Some(shard_senders)),
+            general_tx: Mutex::new(Some(general_tx)),
+            threads: Mutex::new(threads),
+        }
+    }
+
+    pub fn shard_sender(
+        &self, peer_id: usize,
+    ) -> Option<mpsc::Sender<SessionCallback>> {
+        let guard = self.shard_senders.lock();
+        let senders = guard.as_ref()?;
+        Some(senders[peer_id % senders.len()].clone())
+    }
+
+    pub fn send_general(&self, cb: GeneralCallback) -> bool {
+        let guard = self.general_tx.lock();
+        match guard.as_ref() {
+            Some(tx) => tx.send(cb).is_ok(),
+            None => false,
+        }
+    }
+
+    pub fn shutdown(&self) {
+        self.shard_senders.lock().take();
+        self.general_tx.lock().take();
+        let threads: Vec<_> = self.threads.lock().drain(..).collect();
+        for handle in threads {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn handle_session_callback(state: &Arc<TokioSharedState>, cb: SessionCallback) {
+    match cb {
+        SessionCallback::Connected {
+            session_id,
+            node_id,
+            peer_protocols,
+            pos_public_key,
+        } => {
+            for proto in peer_protocols {
+                let handler = state.handlers.read().get(&proto.protocol).cloned();
+                if let Some(handler) = handler {
+                    let ctx = TokioNetworkContext::new(
+                        state,
+                        handler.clone(),
+                        proto.protocol,
+                        Some(&session_id),
+                    );
+                    handler.on_peer_connected(
+                        &ctx,
+                        &node_id,
+                        proto.version,
+                        pos_public_key.clone(),
+                    );
+                }
+            }
+        }
+        SessionCallback::Message {
+            protocol,
+            session_id,
+            node_id,
+            data,
+        } => {
+            let handler = state.handlers.read().get(&protocol).cloned();
+            if let Some(handler) = handler {
+                let ctx = TokioNetworkContext::new(
+                    state,
+                    handler.clone(),
+                    protocol,
+                    Some(&session_id),
+                );
+                handler.on_message(&ctx, &node_id, &data);
+            } else {
+                warn!("Work is handled by unknown handler {:?}", protocol);
+            }
+        }
+        SessionCallback::Disconnected {
+            session_id,
+            node_id,
+            peer_protocols,
+        } => {
+            for proto in peer_protocols {
+                let handler = state.handlers.read().get(&proto.protocol).cloned();
+                if let Some(handler) = handler {
+                    let ctx = TokioNetworkContext::new(
+                        state,
+                        handler.clone(),
+                        proto.protocol,
+                        Some(&session_id),
+                    );
+                    handler.on_peer_disconnected(&ctx, &node_id);
+                }
+            }
+        }
+    }
+}
+
+fn handle_general_callback(state: &Arc<TokioSharedState>, cb: GeneralCallback) {
+    match cb {
+        GeneralCallback::Initialize {
+            protocol,
+            handler,
+            ack,
+        } => {
+            let ctx =
+                TokioNetworkContext::new(state, handler.clone(), protocol, None);
+            handler.initialize(&ctx);
+            let _ = ack.send(());
+        }
+        GeneralCallback::Timeout { protocol, token } => {
+            let handler = state.handlers.read().get(&protocol).cloned();
+            if let Some(handler) = handler {
+                let ctx = TokioNetworkContext::new(
+                    state,
+                    handler.clone(),
+                    protocol,
+                    None,
+                );
+                handler.on_timeout(&ctx, token);
+            }
+        }
+        GeneralCallback::Work {
+            protocol,
+            work_type,
+        } => {
+            let handler = state.handlers.read().get(&protocol).cloned();
+            if let Some(handler) = handler {
+                let ctx = TokioNetworkContext::new(
+                    state,
+                    handler.clone(),
+                    protocol,
+                    None,
+                );
+                handler.on_work_dispatch(&ctx, work_type);
+            } else {
+                warn!("Work is dispatched to unknown handler {:?}", protocol);
+            }
+        }
+    }
+}

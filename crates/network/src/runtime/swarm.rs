@@ -1,0 +1,636 @@
+// Copyright 2026 Conflux Foundation. All rights reserved.
+// Conflux is free software and distributed under GNU General Public License.
+// See http://www.gnu.org/licenses/
+
+use crate::{
+    node_table::NodeId,
+    runtime::{
+        discovery_service::{DiscoveryCommand, DiscoveryService},
+        session_active::run_active_session,
+        session_manager::{IngressAdmission, RuntimeSessionManager},
+        session_pending::{
+            run_pending_inbound, run_pending_outbound,
+            send_disconnect_best_effort, PendingReadyInfo,
+        },
+        session_router::ActiveSessionHandle,
+        TokioSharedState,
+    },
+    wire::frame::ConfluxFrameCodec,
+    DisconnectReason, SessionId, UpdateNodeOperation, NODE_TAG_ARCHIVE,
+    NODE_TAG_NODE_TYPE,
+};
+use log::{debug, trace, warn};
+use std::{cmp::min, collections::HashSet, net::SocketAddr, sync::Arc};
+use tokio::{
+    net::{TcpListener, UdpSocket},
+    sync::{mpsc, watch},
+    time::MissedTickBehavior,
+};
+
+pub enum SwarmCommand {
+    Start,
+    Disconnect {
+        peer_id: usize,
+        node_id: NodeId,
+        op: Option<UpdateNodeOperation>,
+        reason: String,
+        ack: Option<std::sync::mpsc::SyncSender<()>>,
+    },
+    DropPeer {
+        node_id: NodeId,
+    },
+    AddTag {
+        node_id: NodeId,
+        key: String,
+        value: String,
+    },
+    Shutdown,
+}
+
+pub enum SwarmEvent {
+    PendingReady(PendingReadyInfo),
+    PendingFailed {
+        conn_id: usize,
+        remote_id: Option<NodeId>,
+        originated: bool,
+        op: Option<UpdateNodeOperation>,
+    },
+    SessionClosed {
+        peer_id: usize,
+        node_id: NodeId,
+        op: Option<UpdateNodeOperation>,
+        reason: String,
+    },
+}
+
+pub struct Swarm {
+    shared: Arc<TokioSharedState>,
+    sessions: RuntimeSessionManager,
+    tcp_listener: TcpListener,
+    udp_socket: Option<UdpSocket>,
+    cmd_rx: mpsc::UnboundedReceiver<SwarmCommand>,
+    event_tx: mpsc::UnboundedSender<SwarmEvent>,
+    event_rx: mpsc::UnboundedReceiver<SwarmEvent>,
+    shutdown_rx: watch::Receiver<bool>,
+    discovery_tx: Option<mpsc::UnboundedSender<DiscoveryCommand>>,
+    started: bool,
+}
+
+impl Swarm {
+    pub fn new(
+        shared: Arc<TokioSharedState>, tcp_listener: TcpListener,
+        udp_socket: UdpSocket, cmd_rx: mpsc::UnboundedReceiver<SwarmCommand>,
+        shutdown_rx: watch::Receiver<bool>,
+    ) -> Self {
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let sessions = RuntimeSessionManager::new(
+            *shared.keys.public(),
+            shared.config.max_incoming_peers,
+            shared.config.max_handshakes,
+            &shared.config.session_ip_limit_config,
+        );
+        Self {
+            shared,
+            sessions,
+            tcp_listener,
+            udp_socket: Some(udp_socket),
+            cmd_rx,
+            event_tx,
+            event_rx,
+            shutdown_rx,
+            discovery_tx: None,
+            started: false,
+        }
+    }
+
+    pub async fn run(mut self) {
+        // Phase 1: Wait for `Start` (or `Shutdown`) before accepting TCP or
+        // starting discovery/housekeeping, matching legacy startup order.
+        while !self.started {
+            tokio::select! {
+                biased;
+                _ = self.shutdown_rx.changed() => {
+                    if *self.shutdown_rx.borrow() {
+                        return;
+                    }
+                }
+                cmd = self.cmd_rx.recv() => {
+                    match cmd {
+                        Some(SwarmCommand::Start) => {
+                            self.on_start();
+                        }
+                        Some(SwarmCommand::Shutdown) | None => return,
+                        Some(other) => self.handle_command(other),
+                    }
+                }
+            }
+        }
+
+        let hk_delay = self.shared.config.housekeeping_timeout;
+        let mut housekeeping = tokio::time::interval_at(
+            tokio::time::Instant::now() + hk_delay,
+            hk_delay,
+        );
+        housekeeping.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
+        let nt_delay = self.shared.config.node_table_timeout;
+        let mut node_table = tokio::time::interval_at(
+            tokio::time::Instant::now() + nt_delay,
+            nt_delay,
+        );
+        node_table.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
+        let fast_delay = self.shared.config.fast_discovery_refresh_timeout;
+        let mut fast_discovery = tokio::time::interval_at(
+            tokio::time::Instant::now() + fast_delay,
+            fast_delay,
+        );
+        fast_discovery.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
+        let slow_delay = self.shared.config.discovery_refresh_timeout;
+        let mut slow_discovery = tokio::time::interval_at(
+            tokio::time::Instant::now() + slow_delay,
+            slow_delay,
+        );
+        slow_discovery.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
+        loop {
+            tokio::select! {
+                biased;
+                _ = self.shutdown_rx.changed() => {
+                    if *self.shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                cmd = self.cmd_rx.recv() => {
+                    match cmd {
+                        Some(SwarmCommand::Shutdown) | None => break,
+                        Some(c) => self.handle_command(c),
+                    }
+                }
+                ev = self.event_rx.recv() => {
+                    match ev {
+                        Some(e) => self.handle_event(e),
+                        None => break,
+                    }
+                }
+                accepted = self.tcp_listener.accept() => {
+                    match accepted {
+                        Ok((stream, addr)) => self.on_accept(stream, addr),
+                        Err(e) => debug!("Error accepting connection: {:?}", e),
+                    }
+                }
+                _ = housekeeping.tick() => {
+                    self.on_housekeeping();
+                }
+                _ = node_table.tick() => {
+                    let incoming_ids = self.sessions.live_incoming_node_ids();
+                    let mut db = self.shared.node_db.write();
+                    db.promote(
+                        incoming_ids,
+                        self.shared.config.connection_lifetime_for_promotion,
+                    );
+                    db.save();
+                }
+                _ = fast_discovery.tick() => {
+                    self.maybe_refresh_discovery(true);
+                }
+                _ = slow_discovery.tick() => {
+                    self.maybe_refresh_discovery(false);
+                }
+            }
+        }
+    }
+
+    fn on_start(&mut self) {
+        if self.started {
+            return;
+        }
+        self.started = true;
+
+        if self.shared.config.discovery_enabled {
+            if let Some(udp_socket) = self.udp_socket.take() {
+                let (disc_tx, disc_rx) = mpsc::unbounded_channel();
+                let service = DiscoveryService::new(
+                    &self.shared.keys,
+                    self.shared.public_endpoint.clone(),
+                    &self.shared.config,
+                    self.shared.node_db.clone(),
+                    udp_socket,
+                );
+                let round_timeout = self.shared.config.discovery_round_timeout;
+                let shutdown_rx = self.shutdown_rx.clone();
+                let _ = disc_tx.send(DiscoveryCommand::PingSeedNodes);
+                self.discovery_tx = Some(disc_tx);
+                tokio::spawn(service.run(round_timeout, disc_rx, shutdown_rx));
+            }
+        }
+    }
+
+    fn maybe_refresh_discovery(&self, fast: bool) {
+        let Some(ref tx) = self.discovery_tx else {
+            return;
+        };
+        let egress = self.sessions.egress_count();
+        let archive_key: String = NODE_TAG_NODE_TYPE.into();
+        let archive_val: String = NODE_TAG_ARCHIVE.into();
+        let archive = self.sessions.count_with_tag(&archive_key, &archive_val);
+
+        let enough_general = egress >= self.shared.config.max_outgoing_peers;
+        let enough_archive =
+            archive >= self.shared.config.max_outgoing_peers_archive;
+
+        let (disc_general, disc_archive) = if fast {
+            (!enough_general, !enough_archive)
+        } else {
+            (enough_general, enough_archive)
+        };
+
+        if disc_general || disc_archive {
+            let _ = tx.send(DiscoveryCommand::UpdateRefreshFlags {
+                general: disc_general,
+                archive: disc_archive,
+            });
+        }
+    }
+
+    fn handle_command(&mut self, cmd: SwarmCommand) {
+        match cmd {
+            SwarmCommand::Start | SwarmCommand::Shutdown => {}
+            SwarmCommand::Disconnect {
+                peer_id,
+                node_id,
+                op,
+                reason,
+                ack,
+            } => {
+                if let Some(handle) = self.sessions.get_active_by_peer(peer_id) {
+                    self.shared.router.remove_if_peer_id(&node_id, peer_id);
+                    handle.mark_expired();
+                    handle.trigger_disconnect(DisconnectReason::Custom(reason));
+                }
+                if let Some(op) = self.sessions.mark_reputation_applied(peer_id, op)
+                {
+                    self.apply_reputation(&node_id, op);
+                }
+                if let Some(tx) = ack {
+                    let _ = tx.send(());
+                }
+            }
+            SwarmCommand::DropPeer { node_id } => {
+                let removed = self.shared.node_db.write().remove(&node_id);
+                if removed.is_some() {
+                    if let Some((peer_id, handle)) =
+                        self.sessions.get_active_by_node(&node_id)
+                    {
+                        self.shared.router.remove_if_peer_id(&node_id, peer_id);
+                        handle.mark_expired();
+                        handle.trigger_disconnect(DisconnectReason::Custom(
+                            "peer dropped in manual".into(),
+                        ));
+                        if let Some(op) = self.sessions.mark_reputation_applied(
+                            peer_id,
+                            Some(UpdateNodeOperation::Failure),
+                        ) {
+                            self.apply_reputation(&node_id, op);
+                        }
+                    }
+                }
+            }
+            SwarmCommand::AddTag {
+                node_id,
+                key,
+                value,
+            } => {
+                self.sessions.add_tag_by_node(&node_id, key, value);
+            }
+        }
+    }
+
+    fn on_accept(&mut self, stream: tokio::net::TcpStream, addr: SocketAddr) {
+        let (conn_id, cancel_rx) = match self.sessions.try_begin_inbound(addr) {
+            Ok(pair) => pair,
+            Err(reason) => {
+                debug!("Rejected incoming connection from {:?}: {}", addr, reason);
+                return;
+            }
+        };
+        let shared = self.shared.clone();
+        let event_tx = self.event_tx.clone();
+        tokio::spawn(run_pending_inbound(
+            conn_id, stream, addr, shared, event_tx, cancel_rx,
+        ));
+    }
+
+    fn on_housekeeping(&mut self) {
+        if self.shared.config.is_consortium {
+            unimplemented!();
+        }
+        if self
+            .shared
+            .minimum_peer_protocol_version
+            .read()
+            .is_empty()
+        {
+            return;
+        }
+
+        let self_id = *self.shared.keys.public();
+        let sampled_archive_nodes = self.sample_archive_nodes();
+        let handshake_count = self.sessions.pending_count();
+        let egress_count = self.sessions.egress_count();
+        let ingress_count = self.sessions.ingress_count();
+
+        let egress_attempt_count = self
+            .shared
+            .config
+            .max_outgoing_peers
+            .saturating_sub(egress_count + sampled_archive_nodes.len());
+        let samples = self.shared.node_db.read().sample_trusted_node_ids(
+            egress_attempt_count as u32,
+            &self.shared.config.ip_filter,
+        );
+
+        let reserved_nodes: Vec<NodeId> =
+            self.shared.reserved_nodes.read().iter().copied().collect();
+        let max_handshakes_per_round =
+            (self.shared.config.max_handshakes / 2).max(1);
+        let budget = min(
+            max_handshakes_per_round,
+            self.shared
+                .config
+                .max_handshakes
+                .saturating_sub(handshake_count),
+        );
+
+        let candidates: Vec<NodeId> = reserved_nodes
+            .into_iter()
+            .chain(sampled_archive_nodes)
+            .chain(samples)
+            .filter(|id| !self.sessions.contains_node(id) && *id != self_id)
+            .take(budget)
+            .collect();
+
+        let mut started = 0usize;
+        for id in candidates {
+            if self.connect_peer(&id) {
+                started += 1;
+            }
+        }
+        debug!(
+            "Connecting peers: {} sessions, {} pending + {} started",
+            egress_count + ingress_count,
+            handshake_count,
+            started
+        );
+    }
+
+    fn sample_archive_nodes(&self) -> HashSet<NodeId> {
+        if self.shared.config.max_outgoing_peers_archive == 0 {
+            return HashSet::new();
+        }
+        let key: String = NODE_TAG_NODE_TYPE.into();
+        let value: String = NODE_TAG_ARCHIVE.into();
+        let archive_sessions = self.sessions.count_with_tag(&key, &value);
+        if archive_sessions >= self.shared.config.max_outgoing_peers_archive {
+            return HashSet::new();
+        }
+        self.shared.node_db.read().sample_trusted_node_ids_with_tag(
+            (self.shared.config.max_outgoing_peers_archive - archive_sessions)
+                as u32,
+            &key,
+            &value,
+        )
+    }
+
+    fn connect_peer(&mut self, id: &NodeId) -> bool {
+        if self.sessions.contains_node(id) {
+            return false;
+        }
+        let address = match self.shared.node_db.read().get(id, true) {
+            Some(node) => node.endpoint.address,
+            None => return false,
+        };
+        if !self.sessions.is_ip_allowed(&address.ip()) {
+            trace!("Cannot dial node {:?} at {:?}: IP limited", id, address);
+            return false;
+        }
+
+        let (conn_id, cancel_rx) =
+            match self.sessions.try_begin_outbound(*id, address) {
+                Ok(pair) => pair,
+                Err(reason) => {
+                    debug!("Failed to begin outbound {:?}: {}", id, reason);
+                    return false;
+                }
+            };
+
+        let shared = self.shared.clone();
+        let event_tx = self.event_tx.clone();
+        tokio::spawn(run_pending_outbound(
+            conn_id, *id, address, shared, event_tx, cancel_rx,
+        ));
+        true
+    }
+
+    fn handle_event(&mut self, event: SwarmEvent) {
+        match event {
+            SwarmEvent::PendingReady(info) => self.on_pending_ready(info),
+            SwarmEvent::PendingFailed {
+                conn_id,
+                remote_id,
+                originated,
+                op,
+                ..
+            } => {
+                if self.sessions.finish_pending_failed(conn_id).is_some() {
+                    if let (Some(id), Some(UpdateNodeOperation::Failure)) =
+                        (remote_id, op)
+                    {
+                        self.shared.node_db.write().note_failure(
+                            &id, true,       /* by_connection */
+                            originated, /* trusted_only */
+                        );
+                    }
+                }
+            }
+            SwarmEvent::SessionClosed {
+                peer_id,
+                node_id,
+                op,
+                reason,
+                ..
+            } => {
+                self.shared.router.remove_if_peer_id(&node_id, peer_id);
+                if let Some(rec) = self.sessions.on_session_closed(peer_id) {
+                    debug!(
+                        "Session closed: peer={}, node={:?}, reason={}, rep_applied={}",
+                        peer_id, node_id, reason, rec.reputation_applied
+                    );
+                    if !rec.reputation_applied {
+                        if let Some(op) = op {
+                            self.apply_reputation(&node_id, op);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn on_pending_ready(&mut self, info: PendingReadyInfo) {
+        let Some(rec) = self.sessions.take_pending(info.conn_id) else {
+            // Cancelled or already cleaned up while PendingReady was in flight.
+            let mut stream = info.stream;
+            tokio::spawn(async move {
+                let codec = ConfluxFrameCodec::default();
+                send_disconnect_best_effort(
+                    &mut stream,
+                    &codec,
+                    &DisconnectReason::Custom("session cancelled".into()),
+                )
+                .await;
+            });
+            return;
+        };
+
+        let remote_id = info.remote_id;
+        if !info.originated {
+            match self.sessions.decide_ingress_admission(&remote_id) {
+                IngressAdmission::Insert => {}
+                IngressAdmission::ReplaceActive {
+                    old_peer_id,
+                    old_handle,
+                } => {
+                    debug!(
+                        "kill connection by token, deregister = true, reason = \"Remove old session from the same node\" (id={})",
+                        old_peer_id
+                    );
+                    self.sessions.detach_replaced_active(old_peer_id);
+                    self.shared.router.remove_if_peer_id(&remote_id, old_peer_id);
+                    old_handle.mark_expired();
+                    old_handle.trigger_disconnect(DisconnectReason::Custom(
+                        "Remove old session from the same node".into(),
+                    ));
+                }
+                IngressAdmission::ReplacePendingOutbound {
+                    old_conn_id,
+                    cancel_tx,
+                } => {
+                    debug!(
+                        "kill connection by token, deregister = true, reason = \"Remove old session from the same node\" (id={})",
+                        old_conn_id
+                    );
+                    self.sessions
+                        .remove_pending_outbound_index(&remote_id, old_conn_id);
+                    let _ = cancel_tx.send(true);
+                }
+                IngressAdmission::DropNew => {
+                    self.sessions.release_rejected_pending(&rec);
+                    let mut stream = info.stream;
+                    tokio::spawn(async move {
+                        let codec = ConfluxFrameCodec::default();
+                        send_disconnect_best_effort(
+                            &mut stream,
+                            &codec,
+                            &DisconnectReason::Custom(
+                                "simultaneous dial: drop new connection".into(),
+                            ),
+                        )
+                        .await;
+                    });
+                    return;
+                }
+            }
+        } else if self.sessions.has_active_node(&remote_id) {
+            // An ingress that won the simultaneous-dial tie-break beat us.
+            self.sessions.release_rejected_pending(&rec);
+            let mut stream = info.stream;
+            tokio::spawn(async move {
+                let codec = ConfluxFrameCodec::default();
+                send_disconnect_best_effort(
+                    &mut stream,
+                    &codec,
+                    &DisconnectReason::Custom(
+                        "simultaneous dial: drop outbound".into(),
+                    ),
+                )
+                .await;
+            });
+            return;
+        }
+
+        let peer_id = self.sessions.alloc_peer_id();
+        let Some(shard_tx) = self
+            .shared
+            .dispatch
+            .get()
+            .and_then(|d| d.shard_sender(peer_id))
+        else {
+            warn!("Dispatch pool not initialized; dropping session {}", peer_id);
+            self.sessions.release_rejected_pending(&rec);
+            return;
+        };
+
+        let session_id = SessionId::default();
+        let (handle, high_rx, normal_rx, disconnect_rx) =
+            ActiveSessionHandle::new(
+                peer_id,
+                session_id,
+                remote_id,
+                info.remote_addr,
+                info.originated,
+                info.peer_protocols,
+                info.peer_header_version,
+            );
+
+        self.sessions.insert_active(handle.clone());
+        self.shared.router.insert(handle.clone());
+
+        {
+            let mut db = self.shared.node_db.write();
+            if info.originated {
+                db.note_success(&remote_id, Some(peer_id), true);
+            }
+            db.insert_with_token(info.node_entry, peer_id);
+        }
+
+        debug!(
+            "Session ready (Tokio): peer={}, node={:?}, originated={}, addr={:?}",
+            peer_id, remote_id, info.originated, info.remote_addr
+        );
+
+        let shared = self.shared.clone();
+        let event_tx = self.event_tx.clone();
+        tokio::spawn(run_active_session(
+            info.stream,
+            info.read_buf,
+            handle,
+            high_rx,
+            normal_rx,
+            disconnect_rx,
+            shard_tx,
+            event_tx,
+            shared,
+            info.pos_public_key,
+        ));
+    }
+
+    fn apply_reputation(&self, node_id: &NodeId, op: UpdateNodeOperation) {
+        match op {
+            UpdateNodeOperation::Failure => {
+                self.shared.node_db.write().note_failure(
+                    node_id, true,  /* by_connection */
+                    false, /* trusted_only */
+                );
+            }
+            UpdateNodeOperation::Demotion => {
+                let mut db = self.shared.node_db.write();
+                db.demote(node_id);
+                db.note_demoted(node_id, true /* by_connection */);
+            }
+            UpdateNodeOperation::Remove => {
+                self.shared.node_db.write().set_blacklisted(node_id);
+            }
+        }
+    }
+}

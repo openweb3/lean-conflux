@@ -1,0 +1,650 @@
+// Copyright 2026 Conflux Foundation. All rights reserved.
+// Conflux is free software and distributed under GNU General Public License.
+// See http://www.gnu.org/licenses/
+
+pub mod delay;
+pub mod discovery_service;
+pub mod dispatch;
+pub mod nat;
+pub mod session_active;
+pub mod session_manager;
+pub mod session_pending;
+pub mod session_router;
+pub mod swarm;
+
+use crate::{
+    keylib::{sign, Generator, KeyPair, Random},
+    node_database::NodeDatabase,
+    node_table::{Node, NodeEndpoint, NodeEntry, NodeId},
+    parse_msg_id_leb128_2_bytes_at_most,
+    runtime::{
+        delay::DelayScheduler,
+        dispatch::{DispatchPool, GeneralCallback},
+        nat::{resolve_initial_public_endpoint, spawn_nat_mapping},
+        session_router::{OutboundFrame, SessionRouter},
+        swarm::{Swarm, SwarmCommand},
+    },
+    service::{
+        load_key, save_key, ProtocolVersion, SessionDetails, DEFAULT_PORT,
+    },
+    throttling::ThrottleGuard,
+    wire::packet::{SessionPacket, PACKET_USER},
+    DisconnectReason, Error, HandlerWorkType, NetworkConfiguration,
+    NetworkContext as NetworkContextTrait, NetworkProtocolHandler, PeerInfo,
+    ProtocolId, ProtocolInfo, SessionId, TimerToken, UpdateNodeOperation,
+};
+use cfx_util_macros::bail;
+use diem_types::validator_config::{ConsensusPublicKey, ConsensusVRFPublicKey};
+use keccak_hash::keccak;
+use log::{debug, info, trace, warn};
+use parking_lot::RwLock;
+use priority_send_queue::SendQueuePriority;
+use std::{
+    collections::{HashMap, HashSet},
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    path::Path,
+    str::FromStr,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
+use tokio::{
+    runtime::{Builder as RuntimeBuilder, Handle, Runtime},
+    sync::{mpsc, watch},
+    time::MissedTickBehavior,
+};
+
+pub struct TokioSharedState {
+    pub network_id: u64,
+    pub keys: KeyPair,
+    pub config: NetworkConfiguration,
+    pub local_address: SocketAddr,
+    pub public_endpoint: Arc<RwLock<NodeEndpoint>>,
+    pub protocols: RwLock<Vec<ProtocolInfo>>,
+    pub minimum_peer_protocol_version: RwLock<Vec<ProtocolInfo>>,
+    pub handlers:
+        RwLock<HashMap<ProtocolId, Arc<dyn NetworkProtocolHandler + Sync>>>,
+    pub router: SessionRouter,
+    pub node_db: Arc<RwLock<NodeDatabase>>,
+    pub reserved_nodes: RwLock<HashSet<NodeId>>,
+    pub pos_public_key: Option<(ConsensusPublicKey, ConsensusVRFPublicKey)>,
+    pub delay: Option<DelayScheduler>,
+    pub swarm_tx: mpsc::UnboundedSender<SwarmCommand>,
+    pub dispatch: OnceLock<Arc<DispatchPool>>,
+    pub rt_handle: Handle,
+    pub shutdown_rx: watch::Receiver<bool>,
+}
+
+pub struct TokioNetworkService {
+    runtime: Option<Runtime>,
+    shared: Arc<TokioSharedState>,
+    dispatch: Arc<DispatchPool>,
+    shutdown_tx: watch::Sender<bool>,
+}
+
+impl TokioNetworkService {
+    pub fn new(
+        config: &NetworkConfiguration,
+        pos_pub_keys: (ConsensusPublicKey, ConsensusVRFPublicKey),
+    ) -> Result<Self, Error> {
+        let mut listen_address = match config.listen_address {
+            None => SocketAddr::V4(SocketAddrV4::new(
+                Ipv4Addr::new(0, 0, 0, 0),
+                DEFAULT_PORT,
+            )),
+            Some(addr) => addr,
+        };
+
+        let keys = if let Some(ref secret) = config.use_secret {
+            KeyPair::from_secret(secret.clone())?
+        } else {
+            config
+                .config_path
+                .clone()
+                .and_then(|ref p| load_key(Path::new(p)))
+                .map_or_else(
+                    || {
+                        let key = Random
+                            .generate()
+                            .expect("Error generating random key pair");
+                        if let Some(ref path) = config.config_path {
+                            save_key(Path::new(path), key.secret());
+                        }
+                        key
+                    },
+                    |s| {
+                        KeyPair::from_secret(s)
+                            .expect("Error creating node secret key")
+                    },
+                )
+        };
+
+        info!("Self pos public key (Tokio): {:?}", pos_pub_keys);
+        info!("Self node id (Tokio): {:?}", *keys.public());
+
+        // Bind std sockets first so errors propagate synchronously from
+        // `initialize()`.
+        let std_tcp = std::net::TcpListener::bind(listen_address)?;
+        std_tcp.set_nonblocking(true)?;
+        listen_address = SocketAddr::new(
+            listen_address.ip(),
+            std_tcp.local_addr()?.port(),
+        );
+        debug!("Tokio backend listening at {:?}", listen_address);
+
+        let udp_port = config.udp_port.unwrap_or_else(|| listen_address.port());
+        let local_endpoint = NodeEndpoint {
+            address: listen_address,
+            udp_port,
+        };
+        let mut udp_addr = local_endpoint.address;
+        udp_addr.set_port(local_endpoint.udp_port);
+        let std_udp = std::net::UdpSocket::bind(udp_addr)
+            .expect("Error binding UDP socket");
+        std_udp.set_nonblocking(true)?;
+
+        let initial_public =
+            resolve_initial_public_endpoint(config, &local_endpoint);
+        let public_endpoint = Arc::new(RwLock::new(initial_public));
+
+        let worker_threads = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 8))
+            .unwrap_or(2);
+        let runtime = RuntimeBuilder::new_multi_thread()
+            .worker_threads(worker_threads)
+            .thread_name("p2p-io")
+            .enable_all()
+            .build()?;
+        let rt_handle = runtime.handle().clone();
+
+        let (tcp_listener, udp_socket) = {
+            let _enter = rt_handle.enter();
+            let tcp = tokio::net::TcpListener::from_std(std_tcp)?;
+            let udp = tokio::net::UdpSocket::from_std(std_udp)?;
+            (tcp, udp)
+        };
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (swarm_tx, swarm_rx) = mpsc::unbounded_channel();
+
+        let delay = if config.test_mode {
+            Some(DelayScheduler::spawn(&rt_handle, shutdown_rx.clone()))
+        } else {
+            None
+        };
+
+        let node_db = Arc::new(RwLock::new(NodeDatabase::new(
+            config.config_path.clone(),
+            config.subnet_quota,
+        )));
+
+        let mut reserved_nodes = HashSet::new();
+        for n in &config.boot_nodes {
+            match Node::from_str(n) {
+                Ok(node) => {
+                    node_db.write().insert_trusted(NodeEntry {
+                        id: node.id,
+                        endpoint: node.endpoint,
+                    });
+                }
+                Err(e) => debug!("Could not add boot node {}: {:?}", n, e),
+            }
+        }
+        for n in &config.reserved_nodes {
+            match Node::from_str(n) {
+                Ok(node) => {
+                    node_db.write().insert_trusted(NodeEntry {
+                        id: node.id,
+                        endpoint: node.endpoint,
+                    });
+                    reserved_nodes.insert(node.id);
+                }
+                Err(e) => debug!("Could not add reserved node {}: {:?}", n, e),
+            }
+        }
+
+        let shared = Arc::new(TokioSharedState {
+            network_id: config.id,
+            keys,
+            config: config.clone(),
+            local_address: listen_address,
+            public_endpoint: public_endpoint.clone(),
+            protocols: RwLock::new(Vec::new()),
+            minimum_peer_protocol_version: RwLock::new(Vec::new()),
+            handlers: RwLock::new(HashMap::new()),
+            router: SessionRouter::new(),
+            node_db,
+            reserved_nodes: RwLock::new(reserved_nodes),
+            pos_public_key: Some(pos_pub_keys),
+            delay,
+            swarm_tx,
+            dispatch: OnceLock::new(),
+            rt_handle: rt_handle.clone(),
+            shutdown_rx: shutdown_rx.clone(),
+        });
+
+        let dispatch = Arc::new(DispatchPool::start(shared.clone()));
+        let _ = shared.dispatch.set(dispatch.clone());
+
+        spawn_nat_mapping(&rt_handle, config, local_endpoint, public_endpoint);
+
+        let swarm = Swarm::new(
+            shared.clone(),
+            tcp_listener,
+            udp_socket,
+            swarm_rx,
+            shutdown_rx,
+        );
+        rt_handle.spawn(swarm.run());
+
+        Ok(Self {
+            runtime: Some(runtime),
+            shared,
+            dispatch,
+            shutdown_tx,
+        })
+    }
+
+    pub fn start(&self) {
+        let _ = self.shared.swarm_tx.send(SwarmCommand::Start);
+    }
+
+    pub fn add_peer(&self, node: NodeEntry) -> Result<(), Error> {
+        self.shared.node_db.write().insert_trusted(node);
+        Ok(())
+    }
+
+    pub fn drop_peer(&self, node: NodeEntry) -> Result<(), Error> {
+        self.shared
+            .swarm_tx
+            .send(SwarmCommand::DropPeer { node_id: node.id })
+            .map_err(|_| Error::Expired)
+    }
+
+    pub fn local_addr(&self) -> SocketAddr { self.shared.local_address }
+
+    pub fn register_protocol(
+        &self, handler: Arc<dyn NetworkProtocolHandler + Sync>,
+        protocol: ProtocolId, version: ProtocolVersion,
+    ) -> Result<(), Error> {
+        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(0);
+        if !self.dispatch.send_general(GeneralCallback::Initialize {
+            protocol,
+            handler: handler.clone(),
+            ack: ack_tx,
+        }) {
+            return Err(Error::Expired);
+        }
+        ack_rx.recv().expect("protocol register error");
+
+        self.shared.handlers.write().insert(protocol, handler.clone());
+        {
+            let mut protocols = self.shared.protocols.write();
+            for existing in protocols.iter() {
+                assert_ne!(
+                    protocol, existing.protocol,
+                    "Do not register same protocol twice"
+                );
+            }
+            protocols.push(ProtocolInfo { protocol, version });
+            self.shared
+                .minimum_peer_protocol_version
+                .write()
+                .push(ProtocolInfo {
+                    protocol,
+                    version: handler.minimum_supported_version(),
+                });
+        }
+        info!("Protocol {:?} version {:?} registered (Tokio).", protocol, version);
+        Ok(())
+    }
+
+    pub fn make_context(
+        &self, handler: Arc<dyn NetworkProtocolHandler + Sync>,
+        protocol: ProtocolId,
+    ) -> TokioNetworkContext<'_> {
+        TokioNetworkContext::new(&self.shared, handler, protocol, None)
+    }
+
+    pub fn get_peer_info(&self) -> Vec<PeerInfo> {
+        self.shared
+            .router
+            .all()
+            .into_iter()
+            .filter(|h| !h.is_expired())
+            .map(|h| h.peer_info())
+            .collect()
+    }
+
+    pub fn sign_challenge(&self, challenge: Vec<u8>) -> Result<Vec<u8>, Error> {
+        let hash = keccak(challenge);
+        let signature = match sign(self.shared.keys.secret(), &hash) {
+            Ok(s) => s,
+            Err(e) => {
+                warn!("Error signing challenge");
+                return Err(Error::from(e));
+            }
+        };
+        Ok(signature[..].to_owned())
+    }
+
+    pub fn net_key_pair(&self) -> KeyPair { self.shared.keys.clone() }
+
+    pub fn pos_public_key(&self) -> Option<ConsensusPublicKey> {
+        self.shared.pos_public_key.as_ref().map(|k| k.0.clone())
+    }
+
+    pub fn add_latency(
+        &self, id: NodeId, latency_ms: f64,
+    ) -> Result<(), Error> {
+        match self.shared.delay {
+            Some(ref delay) => {
+                delay.set_latency(id, latency_ms);
+                Ok(())
+            }
+            None => Err(
+                "conflux not in test mode, and does not support add_latency"
+                    .into(),
+            ),
+        }
+    }
+
+    pub fn get_node(&self, id: &NodeId) -> Option<(bool, Node)> {
+        let node_db = self.shared.node_db.read();
+        let (trusted, node) = node_db.get_with_trusty(id)?;
+        Some((trusted, node.clone()))
+    }
+
+    pub fn get_detailed_sessions(
+        &self, node_id: Option<NodeId>,
+    ) -> Option<Vec<SessionDetails>> {
+        match node_id {
+            None => Some(
+                self.shared
+                    .router
+                    .all()
+                    .into_iter()
+                    .map(|h| h.details())
+                    .collect(),
+            ),
+            Some(id) => {
+                let handle = self.shared.router.get_by_id(&id)?;
+                Some(vec![handle.details()])
+            }
+        }
+    }
+
+    pub fn disconnect_node(
+        &self, id: &NodeId, op: Option<UpdateNodeOperation>,
+    ) -> bool {
+        if let Some(handle) = self.shared.router.remove_by_id(id) {
+            if handle.mark_expired() {
+                handle.trigger_disconnect(DisconnectReason::Custom(
+                    "disconnect requested".into(),
+                ));
+                let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(0);
+                if self
+                    .shared
+                    .swarm_tx
+                    .send(SwarmCommand::Disconnect {
+                        peer_id: handle.peer_id,
+                        node_id: *id,
+                        op,
+                        reason: "disconnect requested".into(),
+                        ack: Some(ack_tx),
+                    })
+                    .is_ok()
+                {
+                    let _ = ack_rx.recv_timeout(Duration::from_secs(2));
+                }
+            }
+        }
+        true
+    }
+
+    pub fn save_node_db(&self) { self.shared.node_db.write().save(); }
+}
+
+impl Drop for TokioNetworkService {
+    fn drop(&mut self) {
+        let _ = self.shutdown_tx.send(true);
+        let _ = self.shared.swarm_tx.send(SwarmCommand::Shutdown);
+        if let Some(rt) = self.runtime.take() {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                // Dropping a Tokio Runtime from inside another Tokio runtime
+                // (e.g., PoS EpochManager shutdown holding the last
+                // Arc<NetworkService>) panics with "Cannot drop a runtime in a
+                // context where blocking is not allowed". Hand off shutdown to
+                // a dedicated OS thread.
+                let dispatch = self.dispatch.clone();
+                let _ = std::thread::Builder::new()
+                    .name("p2p-rt-shutdown".into())
+                    .spawn(move || {
+                        rt.shutdown_timeout(Duration::from_secs(2));
+                        dispatch.shutdown();
+                    });
+                return;
+            }
+            rt.shutdown_timeout(Duration::from_secs(2));
+        }
+        self.dispatch.shutdown();
+    }
+}
+
+pub struct TokioNetworkContext<'a> {
+    shared: &'a Arc<TokioSharedState>,
+    handler: Arc<dyn NetworkProtocolHandler + Sync>,
+    protocol: ProtocolId,
+    min_supported_version: ProtocolVersion,
+    session_id: Option<&'a SessionId>,
+}
+
+impl<'a> TokioNetworkContext<'a> {
+    pub fn new(
+        shared: &'a Arc<TokioSharedState>,
+        handler: Arc<dyn NetworkProtocolHandler + Sync>, protocol: ProtocolId,
+        session_id: Option<&'a SessionId>,
+    ) -> Self {
+        let min_supported_version = handler.minimum_supported_version();
+        Self {
+            shared,
+            handler,
+            protocol,
+            min_supported_version,
+            session_id,
+        }
+    }
+
+    pub fn protocol_handler(&self) -> &dyn NetworkProtocolHandler {
+        &*self.handler
+    }
+}
+
+impl<'a> NetworkContextTrait for TokioNetworkContext<'a> {
+    fn get_protocol(&self) -> ProtocolId { self.protocol }
+
+    fn session_id(&self) -> Option<&SessionId> { self.session_id }
+
+    fn is_current_session(&self, node_id: &NodeId) -> bool {
+        self.session_id
+            .is_some_and(|id| self.shared.router.get_by_session(node_id, id).is_ok())
+    }
+
+    fn get_peer_connection_origin(&self, node_id: &NodeId) -> Option<bool> {
+        self.shared
+            .router
+            .get_by_id(node_id)
+            .map(|h| h.originated)
+    }
+
+    fn send(
+        &self, node_id: &NodeId, expected: Option<&SessionId>, msg: Vec<u8>,
+        min_protocol_version: ProtocolVersion,
+        version_valid_till: ProtocolVersion, priority: SendQueuePriority,
+    ) -> Result<(), Error> {
+        if version_valid_till < self.min_supported_version {
+            bail!(Error::SendUnsupportedMessage {
+                protocol: self.protocol,
+                msg_id: parse_msg_id_leb128_2_bytes_at_most(&mut &*msg)
+                    .expect("locally encoded message must contain a valid leb128 msg id"),
+                peer_protocol_version: None,
+                min_supported_version: Some(self.min_supported_version),
+            });
+        }
+
+        if expected.is_none() && *node_id == *self.shared.keys.public() {
+            self.handler.send_local_message(self, msg);
+            return Ok(());
+        }
+
+        let handle = match expected {
+            Some(id) => Some(self.shared.router.get_by_session(node_id, id)?),
+            None => self.shared.router.get_by_id(node_id),
+        };
+
+        trace!("Sending {} bytes to {} (Tokio)", msg.len(), node_id);
+        if let Some(handle) = handle {
+            handle.check_message_protocol_version(
+                self.protocol,
+                min_protocol_version,
+                &msg,
+            )?;
+            let packet = SessionPacket::assemble(
+                PACKET_USER,
+                handle.peer_header_version,
+                Some(self.protocol),
+                msg,
+            );
+            let latency = self
+                .shared
+                .delay
+                .as_ref()
+                .and_then(|d| d.latency_for(&handle.node_id));
+
+            match latency {
+                Some(delay) => {
+                    let is_high = matches!(priority, SendQueuePriority::High);
+                    let guard =
+                        ThrottleGuard::try_acquire(packet.len(), is_high)?;
+                    let frame = OutboundFrame {
+                        bytes: packet,
+                        created_at: std::time::Instant::now(),
+                        is_high_priority: is_high,
+                        _guard: guard,
+                    };
+                    self.shared
+                        .delay
+                        .as_ref()
+                        .unwrap()
+                        .schedule(delay, handle, frame, priority)?;
+                }
+                None => {
+                    handle.try_send(packet, priority)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn disconnect_peer(
+        &self, node_id: &NodeId, op: Option<UpdateNodeOperation>, reason: &str,
+    ) {
+        if let Some(handle) = self.shared.router.remove_by_id(node_id) {
+            if handle.mark_expired() {
+                handle.trigger_disconnect(DisconnectReason::Custom(
+                    reason.into(),
+                ));
+                let _ = self.shared.swarm_tx.send(SwarmCommand::Disconnect {
+                    peer_id: handle.peer_id,
+                    node_id: *node_id,
+                    op,
+                    reason: reason.into(),
+                    ack: None,
+                });
+            }
+        }
+    }
+
+    fn disconnect_session(
+        &self, node_id: &NodeId, session: &SessionId,
+        op: Option<UpdateNodeOperation>, reason: &str,
+    ) {
+        if let Some(handle) =
+            self.shared.router.remove_if_matches(node_id, session)
+        {
+            if handle.mark_expired() {
+                handle.trigger_disconnect(DisconnectReason::Custom(
+                    reason.into(),
+                ));
+                let _ = self.shared.swarm_tx.send(SwarmCommand::Disconnect {
+                    peer_id: handle.peer_id,
+                    node_id: *node_id,
+                    op,
+                    reason: reason.into(),
+                    ack: None,
+                });
+            }
+        }
+    }
+
+    fn register_timer(
+        &self, token: TimerToken, delay: Duration,
+    ) -> Result<(), Error> {
+        let protocol = self.protocol;
+        let dispatch = self.shared.dispatch.get().cloned();
+        let mut shutdown_rx = self.shared.shutdown_rx.clone();
+
+        self.shared.rt_handle.spawn(async move {
+            let Some(dispatch) = dispatch else {
+                return;
+            };
+            let mut interval = tokio::time::interval_at(
+                tokio::time::Instant::now() + delay,
+                delay,
+            );
+            interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = interval.tick() => {
+                        if !dispatch.send_general(GeneralCallback::Timeout {
+                            protocol,
+                            token,
+                        }) {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        Ok(())
+    }
+
+    fn dispatch_work(&self, work_type: HandlerWorkType) {
+        if let Some(dispatch) = self.shared.dispatch.get() {
+            let _ = dispatch.send_general(GeneralCallback::Work {
+                protocol: self.protocol,
+                work_type,
+            });
+        }
+    }
+
+    fn insert_peer_node_tag(&self, peer: NodeId, key: &str, value: &str) {
+        self.shared.node_db.write().set_tag(peer, key, value);
+        let _ = self.shared.swarm_tx.send(SwarmCommand::AddTag {
+            node_id: peer,
+            key: key.to_string(),
+            value: value.to_string(),
+        });
+    }
+
+    fn is_peer_self(&self, node_id: &NodeId) -> bool {
+        *node_id == *self.shared.keys.public()
+    }
+
+    fn self_node_id(&self) -> NodeId { *self.shared.keys.public() }
+}

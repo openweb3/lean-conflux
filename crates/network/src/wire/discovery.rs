@@ -1,0 +1,364 @@
+// Copyright 2026 Conflux Foundation. All rights reserved.
+// Conflux is free software and distributed under GNU General Public License.
+// See http://www.gnu.org/licenses/
+
+use crate::{
+    hash::keccak,
+    node_table::{NodeEndpoint, NodeEntry, NodeId},
+    Error,
+};
+use cfx_types::{H256, H520};
+use cfxkey::{recover, sign, Secret};
+use log::{debug, warn};
+use rlp::{Encodable, Rlp, RlpStream};
+use rlp_derive::{RlpDecodable, RlpEncodable};
+
+pub const DISCOVER_PROTOCOL_VERSION: u32 = 1;
+pub const UDP_PROTOCOL_DISCOVERY: u8 = 1;
+pub const MAX_DATAGRAM_SIZE: usize = 1280;
+pub const NEIGHBORS_CHUNK_SIZE: usize = (MAX_DATAGRAM_SIZE - (1 + 109)) / 90;
+
+pub const PACKET_PING: u8 = 1;
+pub const PACKET_PONG: u8 = 2;
+pub const PACKET_FIND_NODE: u8 = 3;
+pub const PACKET_NEIGHBOURS: u8 = 4;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiscoveryPacket {
+    Ping {
+        version: u32,
+        from: NodeEndpoint,
+        to: NodeEndpoint,
+        expire_timestamp: u64,
+    },
+    Pong {
+        to: NodeEndpoint,
+        echo_hash: H256,
+        expire_timestamp: u64,
+    },
+    FindNode {
+        tag_key: Option<String>,
+        tag_value: Option<String>,
+        expire_timestamp: u64,
+    },
+    Neighbours {
+        neighbors: Vec<NodeEntry>,
+        num_chunks: usize,
+        chunk_index: usize,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedDiscoveryPacket {
+    pub sender_id: NodeId,
+    pub packet_hash: H256,
+    pub packet: DiscoveryPacket,
+}
+
+#[derive(RlpEncodable, RlpDecodable)]
+struct WireFindNode {
+    tag_key: Option<String>,
+    tag_value: Option<String>,
+    expire_timestamp: u64,
+}
+
+#[derive(RlpEncodable, RlpDecodable)]
+struct WireNeighboursChunk {
+    neighbors: Vec<NodeEntry>,
+    num_chunks: usize,
+    chunk_index: usize,
+}
+
+pub fn chunk_neighbors(neighbors: Vec<NodeEntry>) -> Vec<DiscoveryPacket> {
+    let chunks = neighbors.chunks(NEIGHBORS_CHUNK_SIZE);
+    let num_chunks = chunks.len();
+    chunks
+        .enumerate()
+        .map(|(chunk_index, chunk)| DiscoveryPacket::Neighbours {
+            neighbors: chunk.to_vec(),
+            num_chunks,
+            chunk_index,
+        })
+        .collect()
+}
+
+/// Encode and sign a UDP discovery packet, prepending `UDP_PROTOCOL_DISCOVERY`.
+///
+/// Layout: `[1B proto=1 || 32B keccak(sig||body) || 65B sig(keccak(body)) || 1B packet_id || rlp]`.
+pub fn encode_discovery_packet(
+    packet: &DiscoveryPacket, secret: &Secret,
+) -> Result<(Vec<u8>, H256), Error> {
+    let (packet_id, body) = match packet {
+        DiscoveryPacket::Ping {
+            version,
+            from,
+            to,
+            expire_timestamp,
+        } => {
+            let mut rlp = RlpStream::new_list(4);
+            rlp.append(version);
+            from.to_rlp_list(&mut rlp);
+            to.to_rlp_list(&mut rlp);
+            rlp.append(expire_timestamp);
+            (PACKET_PING, rlp.out().to_vec())
+        }
+        DiscoveryPacket::Pong {
+            to,
+            echo_hash,
+            expire_timestamp,
+        } => {
+            let mut rlp = RlpStream::new_list(3);
+            to.to_rlp_list(&mut rlp);
+            rlp.append(echo_hash);
+            rlp.append(expire_timestamp);
+            (PACKET_PONG, rlp.out().to_vec())
+        }
+        DiscoveryPacket::FindNode {
+            tag_key,
+            tag_value,
+            expire_timestamp,
+        } => {
+            let msg = WireFindNode {
+                tag_key: tag_key.clone(),
+                tag_value: tag_value.clone(),
+                expire_timestamp: *expire_timestamp,
+            };
+            (PACKET_FIND_NODE, msg.rlp_bytes().to_vec())
+        }
+        DiscoveryPacket::Neighbours {
+            neighbors,
+            num_chunks,
+            chunk_index,
+        } => {
+            let msg = WireNeighboursChunk {
+                neighbors: neighbors.clone(),
+                num_chunks: *num_chunks,
+                chunk_index: *chunk_index,
+            };
+            (PACKET_NEIGHBOURS, msg.rlp_bytes().to_vec())
+        }
+    };
+
+    let mut out = Vec::with_capacity(body.len() + 32 + 65 + 1 + 1);
+    out.push(UDP_PROTOCOL_DISCOVERY);
+    out.resize(1 + 32 + 65, 0);
+    out.push(packet_id);
+    out.extend_from_slice(&body);
+
+    let hash = keccak(&out[(1 + 32 + 65)..]);
+    let signature = match sign(secret, &hash) {
+        Ok(s) => s,
+        Err(e) => {
+            warn!("Error signing UDP packet");
+            return Err(Error::from(e));
+        }
+    };
+    out[(1 + 32)..(1 + 32 + 65)].copy_from_slice(&signature[..]);
+    let packet_hash = keccak(&out[(1 + 32)..]);
+    out[1..=32].copy_from_slice(packet_hash.as_bytes());
+    Ok((out, packet_hash))
+}
+
+/// Decode and verify a full UDP datagram (including the leading
+/// `UDP_PROTOCOL_DISCOVERY` byte).
+///
+/// Returns `Ok(None)` for unknown packet IDs (matching legacy discovery
+/// behavior) and `Err(Error::BadProtocol)` for invalid/corrupted frames.
+pub fn decode_discovery_packet(
+    datagram: &[u8],
+) -> Result<Option<DecodedDiscoveryPacket>, Error> {
+    if datagram.is_empty() || datagram[0] != UDP_PROTOCOL_DISCOVERY {
+        return Err(Error::BadProtocol);
+    }
+
+    let packet = &datagram[1..];
+    if packet.len() < 32 + 65 + 4 + 1 {
+        return Err(Error::BadProtocol);
+    }
+
+    let packet_hash = keccak(&packet[32..]);
+    if packet_hash.as_bytes() != &packet[0..32] {
+        return Err(Error::BadProtocol);
+    }
+
+    let signed = &packet[(32 + 65)..];
+    let signature = H520::from_slice(&packet[32..(32 + 65)]);
+    let sender_id = recover(&signature.into(), &keccak(signed))?;
+
+    let packet_id = signed[0];
+    let rlp = Rlp::new(&signed[1..]);
+    let decoded = match packet_id {
+        PACKET_PING => {
+            let version: u32 = rlp.val_at(0)?;
+            let from = NodeEndpoint::from_rlp(&rlp.at(1)?)?;
+            let to = NodeEndpoint::from_rlp(&rlp.at(2)?)?;
+            let expire_timestamp: u64 = rlp.val_at(3)?;
+            DiscoveryPacket::Ping {
+                version,
+                from,
+                to,
+                expire_timestamp,
+            }
+        }
+        PACKET_PONG => {
+            let to = NodeEndpoint::from_rlp(&rlp.at(0)?)?;
+            let echo_hash: H256 = rlp.val_at(1)?;
+            let expire_timestamp: u64 = rlp.val_at(2)?;
+            DiscoveryPacket::Pong {
+                to,
+                echo_hash,
+                expire_timestamp,
+            }
+        }
+        PACKET_FIND_NODE => {
+            let msg: WireFindNode = rlp.as_val()?;
+            DiscoveryPacket::FindNode {
+                tag_key: msg.tag_key,
+                tag_value: msg.tag_value,
+                expire_timestamp: msg.expire_timestamp,
+            }
+        }
+        PACKET_NEIGHBOURS => {
+            let msg: WireNeighboursChunk = rlp.as_val()?;
+            DiscoveryPacket::Neighbours {
+                neighbors: msg.neighbors,
+                num_chunks: msg.num_chunks,
+                chunk_index: msg.chunk_index,
+            }
+        }
+        _ => {
+            debug!("Unknown UDP packet: {}", packet_id);
+            return Ok(None);
+        }
+    };
+
+    Ok(Some(DecodedDiscoveryPacket {
+        sender_id,
+        packet_hash,
+        packet: decoded,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keylib::{Generator, Random};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    fn ep(port: u16) -> NodeEndpoint {
+        NodeEndpoint {
+            address: SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+                port,
+            ),
+            udp_port: port,
+        }
+    }
+
+    #[test]
+    fn roundtrip_all_discovery_packets() {
+        let keys = Random.generate().unwrap();
+        let peer_keys = Random.generate().unwrap();
+
+        let packets = vec![
+            DiscoveryPacket::Ping {
+                version: DISCOVER_PROTOCOL_VERSION,
+                from: ep(32323),
+                to: ep(32324),
+                expire_timestamp: 9_999_999,
+            },
+            DiscoveryPacket::Pong {
+                to: ep(32324),
+                echo_hash: H256::from_low_u64_be(0xdead_beef),
+                expire_timestamp: 9_999_999,
+            },
+            DiscoveryPacket::FindNode {
+                tag_key: None,
+                tag_value: None,
+                expire_timestamp: 9_999_999,
+            },
+            DiscoveryPacket::FindNode {
+                tag_key: Some("node_type".into()),
+                tag_value: Some("archive".into()),
+                expire_timestamp: 9_999_999,
+            },
+            DiscoveryPacket::Neighbours {
+                neighbors: vec![NodeEntry {
+                    id: *peer_keys.public(),
+                    endpoint: ep(32325),
+                }],
+                num_chunks: 1,
+                chunk_index: 0,
+            },
+        ];
+
+        for pkt in packets {
+            let (raw, hash) = encode_discovery_packet(&pkt, keys.secret()).unwrap();
+            assert_eq!(raw[0], UDP_PROTOCOL_DISCOVERY);
+            assert_eq!(&raw[1..=32], hash.as_bytes());
+            let decoded = decode_discovery_packet(&raw).unwrap().unwrap();
+            assert_eq!(decoded.sender_id, *keys.public());
+            assert_eq!(decoded.packet_hash, hash);
+            assert_eq!(decoded.packet, pkt);
+        }
+    }
+
+    #[test]
+    fn chunk_neighbors_splits_large_lists() {
+        let count = NEIGHBORS_CHUNK_SIZE * 2 + 1;
+        let nodes: Vec<NodeEntry> = (0..count)
+            .map(|i| NodeEntry {
+                id: NodeId::from_low_u64_be(i as u64 + 1),
+                endpoint: ep(30000 + i as u16),
+            })
+            .collect();
+        let chunks = chunk_neighbors(nodes);
+        assert_eq!(chunks.len(), 3);
+        for (idx, chunk) in chunks.iter().enumerate() {
+            match chunk {
+                DiscoveryPacket::Neighbours {
+                    num_chunks,
+                    chunk_index,
+                    neighbors,
+                } => {
+                    assert_eq!(*num_chunks, 3);
+                    assert_eq!(*chunk_index, idx);
+                    assert!(!neighbors.is_empty());
+                }
+                _ => panic!("expected Neighbours"),
+            }
+        }
+    }
+
+    #[test]
+    fn reject_corrupted_and_truncated_datagrams() {
+        let keys = Random.generate().unwrap();
+        let pkt = DiscoveryPacket::FindNode {
+            tag_key: None,
+            tag_value: None,
+            expire_timestamp: 123,
+        };
+        let (mut raw, _) = encode_discovery_packet(&pkt, keys.secret()).unwrap();
+
+        // Wrong protocol prefix.
+        let mut wrong_proto = raw.clone();
+        wrong_proto[0] = 2;
+        assert!(matches!(
+            decode_discovery_packet(&wrong_proto),
+            Err(Error::BadProtocol)
+        ));
+
+        // Corrupted payload hash.
+        raw[10] ^= 0xff;
+        assert!(matches!(
+            decode_discovery_packet(&raw),
+            Err(Error::BadProtocol)
+        ));
+
+        // Truncated datagram.
+        assert!(matches!(
+            decode_discovery_packet(&[UDP_PROTOCOL_DISCOVERY; 10]),
+            Err(Error::BadProtocol)
+        ));
+    }
+}

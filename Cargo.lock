@@ -2868,20 +2868,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "crossbeam"
-version = "0.8.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2801af0d36612ae591caa9568261fddce32ce6e08a7275ea334a06a4ad021a2c"
-dependencies = [
- "cfg-if 1.0.0",
- "crossbeam-channel",
- "crossbeam-deque",
- "crossbeam-epoch",
- "crossbeam-queue",
- "crossbeam-utils",
-]
-
-[[package]]
 name = "crossbeam-channel"
 version = "0.5.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2907,16 +2893,6 @@ version = "0.9.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2d6914041f254d6e9176c01941b21115dcfb7089e55135a35411081bd106ef3f"
 dependencies = [
- "crossbeam-utils",
-]
-
-[[package]]
-name = "crossbeam-queue"
-version = "0.3.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d1cfb3ea8a53f37c40dea2c7bedcbd88bdfae54f5e2175d6ecaff1c988353add"
-dependencies = [
- "cfg-if 1.0.0",
  "crossbeam-utils",
 ]
 
@@ -4849,22 +4825,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "io"
-version = "0.1.0"
-dependencies = [
- "crossbeam-channel",
- "crossbeam-deque",
- "lazy_static",
- "log",
- "metrics",
- "mio",
- "mio-misc",
- "mio-timer",
- "parking_lot 0.12.1",
- "slab",
-]
-
-[[package]]
 name = "ipnet"
 version = "2.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5702,32 +5662,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1788edb87fdc09c7e26304471e2f5be8cdefb1b6930d6e3985fc02ff53bf86ee"
 dependencies = [
  "libc",
- "log",
  "wasi 0.11.0+wasi-snapshot-preview1",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "mio-misc"
-version = "2.1.0"
-source = "git+https://github.com/Conflux-Chain/mio-misc?rev=27ad80f#27ad80f084dd94ff560c93d4abfdab79189d0927"
-dependencies = [
- "crossbeam",
- "crossbeam-queue",
- "log",
- "mio",
-]
-
-[[package]]
-name = "mio-timer"
-version = "0.2.0"
-source = "git+https://github.com/Conflux-Chain/mio-timer?rev=91a02cc#91a02cc74c9b92b2939638949aafe36aed730a5c"
-dependencies = [
- "lazycell",
- "log",
- "mio",
- "mio-misc",
- "slab",
 ]
 
 [[package]]
@@ -5813,16 +5749,15 @@ dependencies = [
  "byte-unit",
  "bytes",
  "cfx-addr",
- "cfx-bytes",
  "cfx-crypto",
  "cfx-types",
  "cfx-util-macros",
  "cfxkey",
+ "crossbeam-channel",
  "diem-crypto",
  "diem-types",
  "enum-map",
  "igd",
- "io",
  "ipnetwork",
  "keccak-hash",
  "lazy_static",
@@ -5830,22 +5765,22 @@ dependencies = [
  "log",
  "malloc_size_of",
  "metrics",
- "mio",
  "natpmp",
  "parity-path",
  "parking_lot 0.12.1",
  "priority-send-queue",
+ "rand 0.8.6",
  "rand 0.9.3",
  "rlp 0.6.1",
  "rlp-derive",
  "serde",
  "serde_derive",
  "serde_json",
- "slab",
  "strum 0.26.3",
  "strum_macros 0.26.4",
  "thiserror 2.0.18",
  "throttling",
+ "tokio",
 ]
 
 [[package]]

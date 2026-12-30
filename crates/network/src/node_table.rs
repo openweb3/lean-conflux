@@ -6,7 +6,7 @@ use crate::{ip_utils::*, AllowIP, Error, IpFilter};
 use cfx_types::H512;
 use cfx_util_macros::bail;
 use enum_map::{Enum, EnumMap};
-use io::StreamToken;
+use crate::StreamToken;
 use log::{debug, warn};
 use rand::{self, prelude::SliceRandom, Rng};
 use rlp::{Decodable, DecoderError, Encodable, Rlp, RlpStream};
@@ -33,7 +33,7 @@ use strum_macros::EnumIter;
 /// Node public key
 pub type NodeId = H512;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 /// Node address info
 pub struct NodeEndpoint {
@@ -164,7 +164,7 @@ impl FromStr for NodeEndpoint {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NodeEntry {
     pub id: NodeId,
     pub endpoint: NodeEndpoint,
