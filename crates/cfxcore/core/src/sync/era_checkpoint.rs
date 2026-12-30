@@ -321,18 +321,41 @@ impl CheckpointStatus {
         }
     }
 
+    pub fn from_bundle(bundle: &EraCheckpointBundle) -> Self {
+        Self {
+            version: bundle.version,
+            ready: true,
+            true_genesis_hash: bundle.true_genesis_hash,
+            era_epoch_count: bundle.era_epoch_count,
+            era_epoch: bundle.era_epoch,
+            era_pivot_hash: bundle.era_pivot_hash,
+            stable_epoch: bundle.stable_epoch,
+            stable_hash: bundle.stable_hash,
+            stable_state_root: bundle.stable_state_root,
+            checkpoint_commitment: Some(bundle.checkpoint_commitment),
+        }
+    }
+
     pub fn from_data_manager(
         data_man: &BlockDataManager, era_epoch_count: u64,
         pow_config: &ProofOfWorkConfig, min_pivot_epoch: Option<u64>,
     ) -> Self {
-        Self::from_data_manager_for_era(
-            data_man,
-            era_epoch_count,
-            pow_config,
-            min_pivot_epoch,
-            None,
-        )
-        .expect("no expected era mismatch")
+        for _ in 0..4 {
+            match Self::from_data_manager_for_era(
+                data_man,
+                era_epoch_count,
+                pow_config,
+                min_pivot_epoch,
+                None,
+            ) {
+                Ok(status) => return status,
+                Err(ExtractCheckpointError::EraChanged) => continue,
+                Err(ExtractCheckpointError::Failed(_)) => {
+                    return Self::unavailable(data_man, era_epoch_count);
+                }
+            }
+        }
+        Self::unavailable(data_man, era_epoch_count)
     }
 
     pub fn from_data_manager_for_era(
@@ -1335,6 +1358,20 @@ impl EraCheckpointBundle {
                         hdr.height()
                     ));
                 }
+                if !is_consortium {
+                    let (min_diff, max_diff) = pow_config
+                        .child_difficulty_bounds(
+                            0,
+                            pow_config.initial_difficulty.into(),
+                        );
+                    let my_diff = *hdr.difficulty();
+                    if my_diff < min_diff || my_diff > max_diff {
+                        return Err(format!(
+                            "header {:?} difficulty {} outside [{}, {}]",
+                            hash, my_diff, min_diff, max_diff
+                        ));
+                    }
+                }
             } else if let Some((parent_hdr, parent_info)) =
                 decoded_boundary.get(hdr.parent_hash())
             {
@@ -1346,6 +1383,20 @@ impl EraCheckpointBundle {
                         hdr.parent_hash(),
                         parent_hdr.height()
                     ));
+                }
+                if !is_consortium {
+                    let (min_diff, max_diff) = pow_config
+                        .child_difficulty_bounds(
+                            parent_hdr.height(),
+                            *parent_hdr.difficulty(),
+                        );
+                    let my_diff = *hdr.difficulty();
+                    if my_diff < min_diff || my_diff > max_diff {
+                        return Err(format!(
+                            "header {:?} difficulty {} outside [{}, {}]",
+                            hash, my_diff, min_diff, max_diff
+                        ));
+                    }
                 }
                 if hdr.timestamp() < parent_hdr.timestamp() {
                     return Err(format!(
@@ -1809,27 +1860,64 @@ impl EraCheckpointBundle {
                 }
             }
 
-            // When the epoch set is below `EPOCH_EXECUTED_BLOCK_BOUND`, ensure
-            // no provably same-era block in `Past(P_epoch) \ Past(P_{epoch-1})`
-            // was omitted (even if `pivot_era_hash` lies outside the window).
+            // Collect provably same-era candidates in
+            // `Past(P_epoch) \ Past(P_{epoch-1})` that were not included in
+            // `supplied`.
+            let mut extra_same_era: Vec<H256> = Vec::new();
+            for candidate in &epoch_new_past {
+                if *candidate == pivot_hash
+                    || non_pivot_set.contains(candidate)
+                {
+                    continue;
+                }
+                if classify_era(*candidate, &mut era_memo)
+                    == EraRelation::SameEra
+                {
+                    extra_same_era.push(*candidate);
+                }
+            }
+
             if supplied.len() < EPOCH_EXECUTED_BLOCK_BOUND {
-                for candidate in &epoch_new_past {
-                    if *candidate == pivot_hash
-                        || non_pivot_set.contains(candidate)
-                    {
-                        continue;
-                    }
-                    if classify_era(*candidate, &mut era_memo)
-                        == EraRelation::SameEra
-                    {
-                        return Err(format!(
-                            "executed_epoch_sets for epoch {} is missing same-era block {:?} from verified Past(P_{}) \\ Past(P_{})",
-                            epoch,
-                            candidate,
-                            epoch,
-                            epoch.saturating_sub(1)
-                        ));
-                    }
+                // Below `EPOCH_EXECUTED_BLOCK_BOUND`, no provably same-era
+                // block may be omitted (even if `pivot_era_hash` lies outside
+                // the window).
+                if let Some(candidate) = extra_same_era.first() {
+                    return Err(format!(
+                        "executed_epoch_sets for epoch {} is missing same-era block {:?} from verified Past(P_{}) \\ Past(P_{})",
+                        epoch,
+                        candidate,
+                        epoch,
+                        epoch.saturating_sub(1)
+                    ));
+                }
+            } else if !extra_same_era.is_empty() {
+                // At `EPOCH_EXECUTED_BLOCK_BOUND`, verify that consensus
+                // truncation (sort all same-era non-pivot candidates, append
+                // pivot, keep the final `EPOCH_EXECUTED_BLOCK_BOUND` entries)
+                // produces the exact supplied epoch set.
+                let mut full_set = non_pivot_set.clone();
+                full_set.extend(extra_same_era.iter().copied());
+                let mut full_order: Vec<H256> = dag::topological_sort(
+                    full_set,
+                    |h| {
+                        let Some(hdr) = get_header(&h) else {
+                            return Vec::new();
+                        };
+                        let mut preds = hdr.referee_hashes().to_vec();
+                        preds.push(*hdr.parent_hash());
+                        preds
+                    },
+                    |h| h,
+                );
+                full_order.push(pivot_hash);
+                let cut_off = full_order
+                    .len()
+                    .saturating_sub(EPOCH_EXECUTED_BLOCK_BOUND);
+                if &full_order[cut_off..] != supplied.as_slice() {
+                    return Err(format!(
+                        "executed_epoch_sets for epoch {} does not match canonical EPOCH_EXECUTED_BLOCK_BOUND ({}) truncation",
+                        epoch, EPOCH_EXECUTED_BLOCK_BOUND
+                    ));
                 }
             }
 
@@ -3559,13 +3647,29 @@ mod tests {
     #[test]
     fn test_extract_requires_reward_sets_and_honors_min_pivot_epoch() {
         let dir = TempDir::new();
-        let era_epoch_count = 20u64;
+        let era_epoch_count = 40u64;
         let pow_cfg = make_pow_config();
         let (src_dm, _) =
             build_sample_checkpoint_source(dir.path(), era_epoch_count);
 
-        // Asking for min_pivot_epoch earlier than the reward window includes
-        // epochs back to min_pivot_epoch.
+        // With era_epoch_count = 40 and diff_period = 20, the baseline window
+        // starts at epoch 21 and does not include epoch 3.
+        let baseline = EraCheckpointBundle::extract_from_data_manager(
+            &src_dm,
+            era_epoch_count,
+            &pow_cfg,
+            None,
+            None,
+        )
+        .expect("extract baseline without min_pivot_epoch");
+        assert_eq!(
+            baseline.executed_epoch_sets.first().map(|(e, _)| *e),
+            Some(21)
+        );
+        assert!(!baseline.executed_epoch_sets.iter().any(|(e, _)| *e == 3));
+
+        // Asking for min_pivot_epoch earlier than the baseline window extends
+        // executed_epoch_sets back to min_pivot_epoch.
         let bundle = EraCheckpointBundle::extract_from_data_manager(
             &src_dm,
             era_epoch_count,
@@ -3574,6 +3678,10 @@ mod tests {
             Some(3),
         )
         .expect("extract with min_pivot_epoch=3");
+        assert_eq!(
+            bundle.executed_epoch_sets.first().map(|(e, _)| *e),
+            Some(3)
+        );
         assert!(bundle.executed_epoch_sets.iter().any(|(e, _)| *e == 3));
         assert!(bundle
             .executed_epoch_sets
@@ -4310,5 +4418,318 @@ mod tests {
         );
         assert!(!bad_status.ready);
         assert_eq!(bad_status.checkpoint_commitment, None);
+    }
+
+    #[test]
+    fn test_epoch_set_truncation_at_executed_block_bound() {
+        let pow = make_pow();
+        let pow_cfg = make_pow_config();
+        let vc = make_verification_config();
+        let era_epoch_count = 20u64;
+        let src_dir = TempDir::new();
+        let src_dm = make_data_man(src_dir.path());
+        let genesis_hash = src_dm.true_genesis.hash();
+
+        let mut parent = genesis_hash;
+        let mut seq = 1u64;
+        for height in 1..era_epoch_count {
+            let (hash, block) = mine_simple_block(
+                &pow,
+                &vc,
+                parent,
+                vec![],
+                height,
+                height * 1000,
+                U256::from(10),
+            );
+            src_dm.insert_block_header(
+                hash,
+                Arc::new(block.block_header.clone()),
+                true,
+            );
+            src_dm.insert_local_block_info(
+                &hash,
+                LocalBlockInfo::new(
+                    BlockStatus::Valid,
+                    seq,
+                    src_dm.get_instance_id(),
+                ),
+            );
+            seq += 1;
+            src_dm.insert_executed_epoch_set_hashes_to_db(height, &vec![hash]);
+            parent = hash;
+        }
+
+        // Build 200 same-era side blocks at era_epoch: 198 independent leaves
+        // + 2 collectors referencing 99 leaves each. Combined with era_pivot,
+        // the epoch has 201 same-era blocks (> EPOCH_EXECUTED_BLOCK_BOUND = 200).
+        let mut leaves = Vec::new();
+        for i in 0..198u64 {
+            let (hash, block) = mine_simple_block(
+                &pow,
+                &vc,
+                parent,
+                vec![],
+                era_epoch_count,
+                100_000 + i * 100,
+                U256::from(10),
+            );
+            src_dm.insert_block_header(
+                hash,
+                Arc::new(block.block_header.clone()),
+                true,
+            );
+            src_dm.insert_local_block_info(
+                &hash,
+                LocalBlockInfo::new(
+                    BlockStatus::Valid,
+                    seq,
+                    src_dm.get_instance_id(),
+                ),
+            );
+            seq += 1;
+            leaves.push(hash);
+        }
+        let mut non_pivot_set: HashSet<H256> =
+            leaves.iter().copied().collect();
+        let mut collectors = Vec::new();
+        for (idx, chunk) in leaves.chunks(99).enumerate() {
+            let (hash, block) = mine_simple_block(
+                &pow,
+                &vc,
+                parent,
+                chunk.to_vec(),
+                era_epoch_count,
+                200_000 + (idx as u64) * 100,
+                U256::from(10),
+            );
+            src_dm.insert_block_header(
+                hash,
+                Arc::new(block.block_header.clone()),
+                true,
+            );
+            src_dm.insert_local_block_info(
+                &hash,
+                LocalBlockInfo::new(
+                    BlockStatus::Valid,
+                    seq,
+                    src_dm.get_instance_id(),
+                ),
+            );
+            seq += 1;
+            non_pivot_set.insert(hash);
+            collectors.push(hash);
+        }
+
+        let (era_hash, era_block) = mine_simple_block(
+            &pow,
+            &vc,
+            parent,
+            collectors,
+            era_epoch_count,
+            300_000,
+            U256::from(10),
+        );
+        src_dm.insert_block_header(
+            era_hash,
+            Arc::new(era_block.block_header.clone()),
+            true,
+        );
+        src_dm.insert_local_block_info(
+            &era_hash,
+            LocalBlockInfo::new(
+                BlockStatus::Valid,
+                seq,
+                src_dm.get_instance_id(),
+            ),
+        );
+        src_dm.insert_epoch_execution_context(
+            era_hash,
+            EpochExecutionContext {
+                start_block_number: 100,
+            },
+            true,
+        );
+
+        let mut full_order: Vec<H256> = dag::topological_sort(
+            non_pivot_set,
+            |h| {
+                let hdr = src_dm.block_header_by_hash(&h).unwrap();
+                let mut preds = hdr.referee_hashes().to_vec();
+                preds.push(*hdr.parent_hash());
+                preds
+            },
+            |h| h,
+        );
+        full_order.push(era_hash);
+        assert_eq!(full_order.len(), EPOCH_EXECUTED_BLOCK_BOUND + 1);
+
+        let cut_off = full_order.len() - EPOCH_EXECUTED_BLOCK_BOUND;
+        let canonical = full_order[cut_off..].to_vec();
+        src_dm.insert_executed_epoch_set_hashes_to_db(
+            era_epoch_count,
+            &canonical,
+        );
+        src_dm.set_cur_consensus_era_genesis_hash(&era_hash, &era_hash);
+
+        let canonical_bundle = EraCheckpointBundle::extract_from_data_manager(
+            &src_dm,
+            era_epoch_count,
+            &pow_cfg,
+            None,
+            None,
+        )
+        .expect("extract canonical truncated bundle");
+
+        let dst_ok = TempDir::new();
+        let dst_ok_dm = make_data_man(dst_ok.path());
+        assert!(canonical_bundle
+            .apply_to_fresh_db(
+                &dst_ok_dm,
+                era_epoch_count,
+                canonical_bundle.checkpoint_commitment,
+                &vc,
+                &pow_cfg,
+                &pow,
+                false,
+            )
+            .expect("canonical truncated bundle must verify"));
+
+        // Replace the second-lowest-hash independent leaf with the dropped
+        // lowest-hash leaf so the tampered set still has length 200 and stays
+        // in valid topological order, yet violates consensus truncation.
+        let mut tampered = canonical_bundle.clone();
+        let mut tampered_set = canonical.clone();
+        tampered_set[0] = full_order[0];
+        let epoch_entry = tampered
+            .executed_epoch_sets
+            .iter_mut()
+            .find(|(e, _)| *e == era_epoch_count)
+            .unwrap();
+        epoch_entry.1 = tampered_set;
+        tampered.checkpoint_commitment = tampered.checkpoint_commitment_hash();
+
+        let dst_bad = TempDir::new();
+        let dst_bad_dm = make_data_man(dst_bad.path());
+        let err = tampered
+            .apply_to_fresh_db(
+                &dst_bad_dm,
+                era_epoch_count,
+                tampered.checkpoint_commitment,
+                &vc,
+                &pow_cfg,
+                &pow,
+                false,
+            )
+            .expect_err("wrong truncation subset must be rejected");
+        assert!(
+            err.contains("EPOCH_EXECUTED_BLOCK_BOUND"),
+            "unexpected error: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_bundle_rejects_invalid_parent_child_difficulty() {
+        let pow = make_pow();
+        let pow_cfg = make_pow_config();
+        let vc = make_verification_config();
+        let era_epoch_count = 40u64;
+
+        let build_with_diffs = |diffs: &BTreeMap<u64, U256>| {
+            let dir = TempDir::new();
+            let dm = make_data_man(dir.path());
+            let mut parent = dm.true_genesis.hash();
+            for height in 1..=era_epoch_count {
+                let diff = diffs.get(&height).copied().unwrap_or(U256::from(10));
+                let (hash, block) = mine_simple_block(
+                    &pow,
+                    &vc,
+                    parent,
+                    vec![],
+                    height,
+                    height * 1000,
+                    diff,
+                );
+                dm.insert_block_header(
+                    hash,
+                    Arc::new(block.block_header.clone()),
+                    true,
+                );
+                dm.insert_local_block_info(
+                    &hash,
+                    LocalBlockInfo::new(
+                        BlockStatus::Valid,
+                        height,
+                        dm.get_instance_id(),
+                    ),
+                );
+                dm.insert_executed_epoch_set_hashes_to_db(height, &vec![hash]);
+                if height == era_epoch_count {
+                    dm.insert_epoch_execution_context(
+                        hash,
+                        EpochExecutionContext {
+                            start_block_number: 100,
+                        },
+                        true,
+                    );
+                    dm.set_cur_consensus_era_genesis_hash(&hash, &hash);
+                }
+                parent = hash;
+            }
+            EraCheckpointBundle::extract_from_data_manager(
+                &dm,
+                era_epoch_count,
+                &pow_cfg,
+                None,
+                None,
+            )
+            .expect("extract bundle")
+        };
+
+        // 1. Out-of-bounds adjustment at period boundary (parent_height = 20,
+        //    bounds for diff 10 are [10, 15]).
+        let mut boundary_diffs = BTreeMap::new();
+        for h in 21..=era_epoch_count {
+            boundary_diffs.insert(h, U256::from(100));
+        }
+        let boundary_bundle = build_with_diffs(&boundary_diffs);
+        let dst1 = TempDir::new();
+        let dst1_dm = make_data_man(dst1.path());
+        let err1 = boundary_bundle
+            .apply_to_fresh_db(
+                &dst1_dm,
+                era_epoch_count,
+                boundary_bundle.checkpoint_commitment,
+                &vc,
+                &pow_cfg,
+                &pow,
+                false,
+            )
+            .expect_err("out-of-bounds boundary difficulty must be rejected");
+        assert!(err1.contains("difficulty"), "unexpected error: {}", err1);
+
+        // 2. Mid-period difficulty change (height 21 validly adjusts to 12,
+        //    height 22 changes mid-period to 13 != 12).
+        let mut mid_diffs = BTreeMap::new();
+        mid_diffs.insert(21, U256::from(12));
+        for h in 22..=era_epoch_count {
+            mid_diffs.insert(h, U256::from(13));
+        }
+        let mid_bundle = build_with_diffs(&mid_diffs);
+        let dst2 = TempDir::new();
+        let dst2_dm = make_data_man(dst2.path());
+        let err2 = mid_bundle
+            .apply_to_fresh_db(
+                &dst2_dm,
+                era_epoch_count,
+                mid_bundle.checkpoint_commitment,
+                &vc,
+                &pow_cfg,
+                &pow,
+                false,
+            )
+            .expect_err("mid-period difficulty change must be rejected");
+        assert!(err2.contains("difficulty"), "unexpected error: {}", err2);
     }
 }

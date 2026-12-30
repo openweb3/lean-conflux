@@ -135,31 +135,92 @@ impl TargetDifficultyManager {
             assert!(max_time >= min_time);
         }
 
-        let expected_diff = pow_config.target_difficulty(
+        let target_diff = compute_clamped_target_difficulty(
+            pow_config,
+            epoch,
             block_count,
             max_time - min_time,
-            &cur_difficulty,
+            cur_difficulty,
         );
-        // d_{t+1}=0.8*d_t+0.2*d'
-        // where d_t is the difficulty of the current period, and d' is the
-        // expected difficulty to reach the ideal block_generation_period.
-        let mut target_diff = if epoch < pow_config.cip86_height {
-            expected_diff
-        } else {
-            cur_difficulty / 5 * 4 + expected_diff / 5
-        };
-
-        let (lower, upper) = pow_config.get_adjustment_bound(cur_difficulty);
-        if target_diff > upper {
-            target_diff = upper;
-        }
-        if target_diff < lower {
-            target_diff = lower;
-        }
 
         // Caching the computed target difficulty of this period.
         self.set(*cur_hash, target_diff);
 
         target_diff
     }
+
+    /// Fallible single-pass variant of `target_difficulty` that returns `None`
+    /// if any required header or executed epoch set is missing (or timestamps
+    /// are invalid) without performing a redundant pre-validation walk.
+    pub fn try_target_difficulty<C>(
+        &self, consensus: C, pow_config: &ProofOfWorkConfig, cur_hash: &H256,
+    ) -> Option<U256>
+    where C: ConsensusProvider {
+        if let Some(target_diff) = self.get(cur_hash) {
+            return Some(target_diff);
+        }
+
+        let mut cur_header = consensus.block_header_by_hash(cur_hash)?;
+        let epoch = cur_header.height();
+        if epoch == 0 {
+            return None;
+        }
+        let period = pow_config.difficulty_adjustment_epoch_period(epoch);
+        debug_assert!(epoch == (epoch / period) * period);
+
+        let mut cur = *cur_hash;
+        let cur_difficulty = *cur_header.difficulty();
+        let mut block_count = 0u64;
+        let max_time = cur_header.timestamp();
+        let mut min_time = 0u64;
+
+        for _ in 0..period {
+            block_count += consensus.try_num_blocks_in_epoch(&cur)?;
+            cur = *cur_header.parent_hash();
+            cur_header = consensus.block_header_by_hash(&cur)?;
+            if cur_header.timestamp() != 0 {
+                min_time = cur_header.timestamp();
+            }
+            if max_time < min_time {
+                return None;
+            }
+        }
+
+        let target_diff = compute_clamped_target_difficulty(
+            pow_config,
+            epoch,
+            block_count,
+            max_time - min_time,
+            cur_difficulty,
+        );
+        self.set(*cur_hash, target_diff);
+
+        Some(target_diff)
+    }
+}
+
+fn compute_clamped_target_difficulty(
+    pow_config: &ProofOfWorkConfig, epoch: u64, block_count: u64,
+    timespan: u64, cur_difficulty: U256,
+) -> U256 {
+    let expected_diff =
+        pow_config.target_difficulty(block_count, timespan, &cur_difficulty);
+    // d_{t+1}=0.8*d_t+0.2*d'
+    // where d_t is the difficulty of the current period, and d' is the
+    // expected difficulty to reach the ideal block_generation_period.
+    let mut target_diff = if epoch < pow_config.cip86_height {
+        expected_diff
+    } else {
+        cur_difficulty / 5 * 4 + expected_diff / 5
+    };
+
+    let (lower, upper) = pow_config.get_adjustment_bound(cur_difficulty);
+    if target_diff > upper {
+        target_diff = upper;
+    }
+    if target_diff < lower {
+        target_diff = lower;
+    }
+
+    target_diff
 }

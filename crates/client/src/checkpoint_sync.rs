@@ -67,6 +67,7 @@ struct CheckpointServerState {
     pos_verifier: Option<Arc<PosVerifier>>,
     era_epoch_count: u64,
     pow_config: ProofOfWorkConfig,
+    max_bundle_bytes: usize,
     bundle_cache: Arc<parking_lot::RwLock<Option<CachedBundle>>>,
     bundle_build_lock: Arc<tokio::sync::Mutex<()>>,
     status_cache: Arc<parking_lot::RwLock<Option<CachedStatus>>>,
@@ -486,11 +487,26 @@ pub fn build_checkpoint_sync_router(
     pos_verifier: Option<Arc<PosVerifier>>, era_epoch_count: u64,
     pow_config: ProofOfWorkConfig,
 ) -> Router {
+    build_checkpoint_sync_router_with_max_bytes(
+        data_man,
+        pos_verifier,
+        era_epoch_count,
+        pow_config,
+        MAX_CHECKPOINT_BUNDLE_BYTES,
+    )
+}
+
+fn build_checkpoint_sync_router_with_max_bytes(
+    data_man: Arc<BlockDataManager>,
+    pos_verifier: Option<Arc<PosVerifier>>, era_epoch_count: u64,
+    pow_config: ProofOfWorkConfig, max_bundle_bytes: usize,
+) -> Router {
     let state = CheckpointServerState {
         data_man,
         pos_verifier,
         era_epoch_count,
         pow_config,
+        max_bundle_bytes,
         bundle_cache: Arc::new(parking_lot::RwLock::new(None)),
         bundle_build_lock: Arc::new(tokio::sync::Mutex::new(())),
         status_cache: Arc::new(parking_lot::RwLock::new(None)),
@@ -536,10 +552,46 @@ fn lookup_pos_min_pivot_epoch(
     Ok(Some(height))
 }
 
-fn build_latest_bundle_bytes(
+struct LimitedVecWriter {
+    buf: Vec<u8>,
+    limit: usize,
+}
+
+impl LimitedVecWriter {
+    fn new(limit: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            limit,
+        }
+    }
+}
+
+impl std::io::Write for LimitedVecWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let next_len = self.buf.len().checked_add(data.len()).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "checkpoint bundle size overflow",
+            )
+        })?;
+        if next_len > self.limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "checkpoint bundle size limit exceeded",
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+}
+
+fn extract_and_serialize_latest_bundle(
     data_man: &BlockDataManager, pos_verifier: Option<&PosVerifier>,
     era_epoch_count: u64, pow_config: &ProofOfWorkConfig,
-) -> Result<(H256, H256, bool, Bytes), String> {
+    max_bundle_bytes: usize,
+) -> Result<(EraCheckpointBundle, Bytes), String> {
     let true_genesis_hash = data_man.true_genesis.hash();
     for _ in 0..MAX_ERA_CHANGE_RETRIES {
         let era_pivot_hash = data_man.get_cur_consensus_era_genesis_hash();
@@ -571,15 +623,22 @@ fn build_latest_bundle_bytes(
             Some(era_pivot_hash),
         ) {
             Ok(bundle) => {
-                let bytes = serde_json::to_vec(&bundle).map_err(|e| {
-                    format!("failed to serialize checkpoint bundle: {}", e)
-                })?;
-                return Ok((
-                    bundle.era_pivot_hash,
-                    bundle.stable_hash,
-                    bundle.stable_state_root.is_some(),
-                    Bytes::from(bytes),
-                ));
+                let mut writer = LimitedVecWriter::new(max_bundle_bytes);
+                if let Err(err) = serde_json::to_writer(&mut writer, &bundle) {
+                    if err.io_error_kind()
+                        == Some(std::io::ErrorKind::InvalidData)
+                    {
+                        return Err(format!(
+                            "serialized checkpoint bundle exceeds maximum allowed size ({} bytes)",
+                            max_bundle_bytes
+                        ));
+                    }
+                    return Err(format!(
+                        "failed to serialize checkpoint bundle: {}",
+                        err
+                    ));
+                }
+                return Ok((bundle, Bytes::from(writer.buf)));
             }
             Err(ExtractCheckpointError::EraChanged) => continue,
             Err(ExtractCheckpointError::Failed(err)) => return Err(err),
@@ -589,63 +648,44 @@ fn build_latest_bundle_bytes(
         .into())
 }
 
-fn build_checkpoint_status(
+fn build_latest_bundle_bytes_with_limit(
     data_man: &BlockDataManager, pos_verifier: Option<&PosVerifier>,
     era_epoch_count: u64, pow_config: &ProofOfWorkConfig,
+    max_bundle_bytes: usize,
+) -> Result<(H256, H256, bool, Bytes), String> {
+    let (bundle, payload) = extract_and_serialize_latest_bundle(
+        data_man,
+        pos_verifier,
+        era_epoch_count,
+        pow_config,
+        max_bundle_bytes,
+    )?;
+    Ok((
+        bundle.era_pivot_hash,
+        bundle.stable_hash,
+        bundle.stable_state_root.is_some(),
+        payload,
+    ))
+}
+
+fn build_checkpoint_status_with_limit(
+    data_man: &BlockDataManager, pos_verifier: Option<&PosVerifier>,
+    era_epoch_count: u64, pow_config: &ProofOfWorkConfig,
+    max_bundle_bytes: usize,
 ) -> (CheckpointStatus, bool) {
-    let true_genesis_hash = data_man.true_genesis.hash();
-    for _ in 0..MAX_ERA_CHANGE_RETRIES {
-        let era_pivot_hash = data_man.get_cur_consensus_era_genesis_hash();
-        let min_pivot_epoch = if era_pivot_hash == true_genesis_hash {
-            None
-        } else {
-            match lookup_pos_min_pivot_epoch(
-                data_man,
-                pos_verifier,
-                era_pivot_hash,
-            ) {
-                Ok(min_ep) => min_ep,
-                Err(_) => {
-                    if data_man.get_cur_consensus_era_genesis_hash()
-                        != era_pivot_hash
-                    {
-                        continue;
-                    }
-                    return (
-                        CheckpointStatus::unavailable(
-                            data_man,
-                            era_epoch_count,
-                        ),
-                        false,
-                    );
-                }
-            }
-        };
-        match CheckpointStatus::from_data_manager_for_era(
-            data_man,
-            era_epoch_count,
-            pow_config,
-            min_pivot_epoch,
-            Some(era_pivot_hash),
-        ) {
-            Ok(status) => {
-                let cacheable =
-                    status.ready && status.checkpoint_commitment.is_some();
-                return (status, cacheable);
-            }
-            Err(ExtractCheckpointError::EraChanged) => continue,
-            Err(ExtractCheckpointError::Failed(_)) => {
-                return (
-                    CheckpointStatus::unavailable(data_man, era_epoch_count),
-                    false,
-                );
-            }
-        }
+    match extract_and_serialize_latest_bundle(
+        data_man,
+        pos_verifier,
+        era_epoch_count,
+        pow_config,
+        max_bundle_bytes,
+    ) {
+        Ok((bundle, _)) => (CheckpointStatus::from_bundle(&bundle), true),
+        Err(_) => (
+            CheckpointStatus::unavailable(data_man, era_epoch_count),
+            false,
+        ),
     }
-    (
-        CheckpointStatus::unavailable(data_man, era_epoch_count),
-        false,
-    )
 }
 
 fn try_get_cached_bundle(
@@ -713,7 +753,9 @@ async fn handle_latest(
     }
 
     // Single-flight rebuild without holding the cache lock across `.await`.
-    let _single_flight = state.bundle_build_lock.lock().await;
+    // Move the owned lock guard into `spawn_blocking` so disconnecting clients
+    // cannot drop the guard while extraction is still running.
+    let single_flight = state.bundle_build_lock.clone().lock_owned().await;
     let cur_era = state.data_man.get_cur_consensus_era_genesis_hash();
     let cur_stable = state.data_man.get_cur_consensus_era_stable_hash();
     if let Some(payload) =
@@ -743,14 +785,17 @@ async fn handle_latest(
     let pos_verifier = state.pos_verifier.clone();
     let era_epoch_count = state.era_epoch_count;
     let pow_config = state.pow_config.clone();
+    let max_bundle_bytes = state.max_bundle_bytes;
     let bundle_cache = state.bundle_cache.clone();
     let build_res = tokio::task::spawn_blocking(move || {
+        let _single_flight = single_flight;
         let _blocking_permit = blocking_permit;
-        let res = build_latest_bundle_bytes(
+        let res = build_latest_bundle_bytes_with_limit(
             &data_man,
             pos_verifier.as_deref(),
             era_epoch_count,
             &pow_config,
+            max_bundle_bytes,
         );
         if let Ok((
             era_pivot_hash,
@@ -814,7 +859,7 @@ async fn handle_status(
         return (StatusCode::OK, Json(status)).into_response();
     }
 
-    let _single_flight = state.status_build_lock.lock().await;
+    let single_flight = state.status_build_lock.clone().lock_owned().await;
     let cur_era = state.data_man.get_cur_consensus_era_genesis_hash();
     let cur_stable = state.data_man.get_cur_consensus_era_stable_hash();
     if let Some(status) =
@@ -839,14 +884,17 @@ async fn handle_status(
     let pos_verifier = state.pos_verifier.clone();
     let era_epoch_count = state.era_epoch_count;
     let pow_config = state.pow_config.clone();
+    let max_bundle_bytes = state.max_bundle_bytes;
     let status_cache = state.status_cache.clone();
     match tokio::task::spawn_blocking(move || {
+        let _single_flight = single_flight;
         let _blocking_permit = blocking_permit;
-        let (status, cacheable) = build_checkpoint_status(
+        let (status, cacheable) = build_checkpoint_status_with_limit(
             &data_man,
             pos_verifier.as_deref(),
             era_epoch_count,
             &pow_config,
+            max_bundle_bytes,
         );
         if cacheable {
             *status_cache.write() = Some(CachedStatus {
@@ -1466,6 +1514,7 @@ mod tests {
             pos_verifier: None,
             era_epoch_count,
             pow_config: pow_cfg.clone(),
+            max_bundle_bytes: MAX_CHECKPOINT_BUNDLE_BYTES,
             bundle_cache: Arc::new(parking_lot::RwLock::new(None)),
             bundle_build_lock: Arc::new(tokio::sync::Mutex::new(())),
             status_cache: Arc::new(parking_lot::RwLock::new(None)),
@@ -1517,6 +1566,7 @@ mod tests {
             pos_verifier: None,
             era_epoch_count,
             pow_config: pow_cfg,
+            max_bundle_bytes: MAX_CHECKPOINT_BUNDLE_BYTES,
             bundle_cache: Arc::new(parking_lot::RwLock::new(None)),
             bundle_build_lock: Arc::new(tokio::sync::Mutex::new(())),
             status_cache: Arc::new(parking_lot::RwLock::new(None)),
@@ -1684,6 +1734,7 @@ mod tests {
             pos_verifier: None,
             era_epoch_count,
             pow_config: pow_cfg,
+            max_bundle_bytes: MAX_CHECKPOINT_BUNDLE_BYTES,
             bundle_cache: Arc::new(parking_lot::RwLock::new(None)),
             bundle_build_lock: Arc::new(tokio::sync::Mutex::new(())),
             status_cache: Arc::new(parking_lot::RwLock::new(None)),
@@ -2072,11 +2123,12 @@ mod tests {
             1,
         );
 
-        let (status, cacheable) = build_checkpoint_status(
+        let (status, cacheable) = build_checkpoint_status_with_limit(
             &dm,
             Some(&pos_verifier),
             era_epoch_count,
             &pow_cfg,
+            MAX_CHECKPOINT_BUNDLE_BYTES,
         );
         assert!(!cacheable);
         assert!(!status.ready);
@@ -2111,6 +2163,7 @@ mod tests {
             pos_verifier: None,
             era_epoch_count,
             pow_config: pow_cfg,
+            max_bundle_bytes: MAX_CHECKPOINT_BUNDLE_BYTES,
             bundle_cache: Arc::new(parking_lot::RwLock::new(Some(
                 CachedBundle {
                     era_pivot_hash: era_hash,
@@ -2181,6 +2234,71 @@ mod tests {
                 b"{\"cached\":true}"
             );
             assert_eq!(status_res.status(), reqwest::StatusCode::OK);
+            server_handle.abort();
+        });
+    }
+
+    #[test]
+    fn test_checkpoint_server_rejects_oversized_bundle_and_marks_status_not_ready()
+    {
+        let era_epoch_count = 20u64;
+        let base_conf = make_test_conf(era_epoch_count);
+        let vc = make_test_verification_config(&base_conf);
+        let pow = make_test_pow();
+        let pow_cfg = make_test_pow_config();
+        let src_dir = TempDir::new();
+        let src_dm = make_data_man(src_dir.path());
+        anchor_sample_source(&src_dm, era_epoch_count, &vc, &pow);
+        let runtime = TokioRuntime::new().expect("tokio runtime");
+        let router = build_checkpoint_sync_router_with_max_bytes(
+            src_dm,
+            None,
+            era_epoch_count,
+            pow_cfg,
+            128,
+        );
+
+        runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let server_handle = tokio::spawn(async move {
+                let _ = axum::serve(listener, router).await;
+            });
+
+            let http_client = reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .expect("http client");
+
+            let status_res = http_client
+                .get(format!("http://{}{}", addr, CHECKPOINT_STATUS_PATH))
+                .send()
+                .await
+                .expect("status req");
+            assert_eq!(status_res.status(), reqwest::StatusCode::OK);
+            let status: CheckpointStatus =
+                status_res.json().await.expect("parse status");
+            assert!(!status.ready);
+            assert_eq!(status.checkpoint_commitment, None);
+
+            let latest_res = http_client
+                .get(format!("http://{}{}", addr, CHECKPOINT_LATEST_PATH))
+                .send()
+                .await
+                .expect("latest req");
+            assert_eq!(
+                latest_res.status(),
+                reqwest::StatusCode::SERVICE_UNAVAILABLE
+            );
+            let body = latest_res.text().await.expect("latest body");
+            assert!(
+                body.contains("exceeds maximum allowed size"),
+                "unexpected body: {}",
+                body
+            );
+
             server_handle.abort();
         });
     }

@@ -207,6 +207,26 @@ impl ProofOfWorkConfig {
 
         (min_diff, max_diff)
     }
+
+    /// Return the allowed `(min_difficulty, max_difficulty)` range for a child
+    /// block whose parent is at `parent_height` with `parent_difficulty`
+    /// on non-consortium networks.
+    pub fn child_difficulty_bounds(
+        &self, parent_height: u64, parent_difficulty: U256,
+    ) -> (U256, U256) {
+        let period = self.difficulty_adjustment_epoch_period(parent_height);
+        if parent_height < period {
+            let initial: U256 = self.initial_difficulty.into();
+            (initial, initial)
+        } else {
+            let last_period_upper = (parent_height / period) * period;
+            if last_period_upper != parent_height {
+                (parent_difficulty, parent_difficulty)
+            } else {
+                self.get_adjustment_bound(parent_difficulty)
+            }
+        }
+    }
 }
 
 // We will use the top 128 bits (excluding the highest bit) to be the lower

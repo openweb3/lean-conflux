@@ -809,50 +809,11 @@ impl SynchronizationGraphInner {
 
         if !self.config.is_consortium {
             // Verify difficulty being correctly set
-            let mut difficulty_invalid = false;
             let my_diff = *self.arena[index].block_header.difficulty();
-            let mut min_diff = my_diff;
-            let mut max_diff = my_diff;
-            let initial_difficulty: U256 =
-                self.pow_config.initial_difficulty.into();
-
-            if parent_height
-                < self
-                    .pow_config
-                    .difficulty_adjustment_epoch_period(parent_height)
-            {
-                if my_diff != initial_difficulty {
-                    difficulty_invalid = true;
-                    min_diff = initial_difficulty;
-                    max_diff = initial_difficulty;
-                }
-            } else {
-                let last_period_upper = (parent_height
-                    / self
-                        .pow_config
-                        .difficulty_adjustment_epoch_period(parent_height))
-                    * self
-                        .pow_config
-                        .difficulty_adjustment_epoch_period(parent_height);
-                if last_period_upper != parent_height {
-                    // parent_epoch should not trigger difficulty adjustment
-                    if my_diff != parent_difficulty {
-                        difficulty_invalid = true;
-                        min_diff = parent_difficulty;
-                        max_diff = parent_difficulty;
-                    }
-                } else {
-                    let (lower, upper) =
-                        self.pow_config.get_adjustment_bound(parent_difficulty);
-                    min_diff = lower;
-                    max_diff = upper;
-                    if my_diff < min_diff || my_diff > max_diff {
-                        difficulty_invalid = true;
-                    }
-                }
-            }
-
-            if difficulty_invalid {
+            let (min_diff, max_diff) = self
+                .pow_config
+                .child_difficulty_bounds(parent_height, parent_difficulty);
+            if my_diff < min_diff || my_diff > max_diff {
                 return Err(From::from(BlockError::InvalidDifficulty(
                     OutOfBounds {
                         min: Some(min_diff),
