@@ -93,14 +93,15 @@ impl BlockStore {
             // This is not needed for correctness/liveness, but we still add the
             // waiting here to make the syncing more predictable and
             // avoid unnecessarily message processing.
+            let pivot_decision = finality_proof
+                .ledger_info()
+                .pivot_decision()
+                .clone()
+                .unwrap();
             self.pow_handler
                 .wait_for_initialization(
-                    finality_proof
-                        .ledger_info()
-                        .pivot_decision()
-                        .clone()
-                        .unwrap()
-                        .block_hash,
+                    pivot_decision.height,
+                    pivot_decision.block_hash,
                 )
                 .await;
         }

@@ -4,18 +4,24 @@
 
 use crate::configuration::Configuration;
 use axum::{
-    extract::State, http::StatusCode, response::IntoResponse, routing::get,
+    body::Bytes,
+    extract::State,
+    http::{header, StatusCode},
+    response::IntoResponse,
+    routing::get,
     Json, Router,
 };
+use cfx_types::H256;
 use cfxcore::{
     block_data_manager::BlockDataManager,
+    consensus::pos_handler::PosVerifier,
     sync::{
         is_fresh_for_checkpoint_sync, CheckpointStatus, EraCheckpointBundle,
     },
     NodeType,
 };
 use log::{info, warn};
-use reqwest::Url;
+use reqwest::{redirect, Url};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::runtime::Runtime as TokioRuntime;
 
@@ -23,44 +29,25 @@ pub const CHECKPOINT_LATEST_PATH: &str = "/v1/checkpoint/latest";
 pub const CHECKPOINT_STATUS_PATH: &str = "/v1/checkpoint/status";
 
 const DEFAULT_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
-const ERROR_BODY_SNIPPET_LEN: usize = 256;
+const MAX_CHECKPOINT_BUNDLE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_ERROR_BODY_BYTES: usize = 1024;
+const MAX_REDIRECTS: usize = 5;
+
+struct CachedBundle {
+    era_pivot_hash: H256,
+    stable_hash: H256,
+    payload: Bytes,
+}
 
 #[derive(Clone)]
 struct CheckpointServerState {
     data_man: Arc<BlockDataManager>,
+    pos_verifier: Option<Arc<PosVerifier>>,
     era_epoch_count: u64,
+    bundle_cache: Arc<tokio::sync::Mutex<Option<CachedBundle>>>,
 }
 
-/// Normalize a user-supplied checkpoint sync URL.
-///
-/// Accepts `http://` or `https://` URLs. If the path is empty or `/`, it is
-/// rewritten to [`CHECKPOINT_LATEST_PATH`]; otherwise the path is preserved.
-pub fn normalize_checkpoint_bundle_url(raw_url: &str) -> Result<String, String> {
-    let trimmed = raw_url.trim();
-    if trimmed.is_empty() {
-        return Err("checkpoint_sync_url must not be empty".into());
-    }
-    let mut parsed = Url::parse(trimmed)
-        .map_err(|e| format!("invalid checkpoint_sync_url {:?}: {}", raw_url, e))?;
-    match parsed.scheme() {
-        "http" | "https" => {}
-        scheme => {
-            return Err(format!(
-                "unsupported checkpoint_sync_url scheme {:?}; expected http or https",
-                scheme
-            ));
-        }
-    }
-    if parsed.path().is_empty() || parsed.path() == "/" {
-        parsed.set_path(CHECKPOINT_LATEST_PATH);
-    }
-    Ok(parsed.into())
-}
-
-fn is_loopback_host(url: &str) -> bool {
-    let Ok(parsed) = Url::parse(url) else {
-        return false;
-    };
+fn is_loopback_parsed(parsed: &Url) -> bool {
     let Some(host) = parsed.host_str() else {
         return false;
     };
@@ -76,52 +63,191 @@ fn is_loopback_host(url: &str) -> bool {
         .is_ok_and(|ip| ip.is_loopback())
 }
 
-/// Fetch and deserialize an [`EraCheckpointBundle`] from an HTTP(S) endpoint.
-pub async fn fetch_checkpoint_bundle(
-    url: &str, timeout: Duration,
+fn is_loopback_host(url: &str) -> bool {
+    Url::parse(url).is_ok_and(|parsed| is_loopback_parsed(&parsed))
+}
+
+/// Return only the origin (`scheme://host[:port]`) of `raw_url` for safe
+/// logging, stripping userinfo, path, query parameters, and fragments.
+pub fn redact_url_for_log(raw_url: &str) -> String {
+    let Ok(parsed) = Url::parse(raw_url.trim()) else {
+        return "<invalid-url>".into();
+    };
+    let Some(host) = parsed.host_str() else {
+        return "<invalid-url>".into();
+    };
+    match parsed.port() {
+        Some(port) => format!("{}://{}:{}", parsed.scheme(), host, port),
+        None => format!("{}://{}", parsed.scheme(), host),
+    }
+}
+
+/// Normalize a user-supplied checkpoint sync URL.
+///
+/// Accepts `https://` for any host and `http://` only for loopback addresses
+/// (`localhost`, `127.0.0.0/8`, `::1`). If the path is empty or `/`, it is
+/// rewritten to [`CHECKPOINT_LATEST_PATH`]; otherwise the path is preserved.
+pub fn normalize_checkpoint_bundle_url(raw_url: &str) -> Result<String, String> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return Err("checkpoint_sync_url must not be empty".into());
+    }
+    let mut parsed = Url::parse(trimmed)
+        .map_err(|e| format!("invalid checkpoint_sync_url: {}", e))?;
+    if parsed.host_str().is_none() {
+        return Err("checkpoint_sync_url must include a host".into());
+    }
+    match parsed.scheme() {
+        "https" => {}
+        "http" => {
+            if !is_loopback_parsed(&parsed) {
+                return Err(
+                    "checkpoint_sync_url must use https:// for non-loopback hosts (http:// is only allowed for loopback addresses)"
+                        .into(),
+                );
+            }
+        }
+        scheme => {
+            return Err(format!(
+                "unsupported checkpoint_sync_url scheme {:?}; expected https (or http for loopback)",
+                scheme
+            ));
+        }
+    }
+    if parsed.path().is_empty() || parsed.path() == "/" {
+        parsed.set_path(CHECKPOINT_LATEST_PATH);
+    }
+    Ok(parsed.into())
+}
+
+async fn read_body_bounded(
+    mut response: reqwest::Response, max_bytes: usize,
+    reject_on_overflow: bool,
+) -> Result<Vec<u8>, String> {
+    if reject_on_overflow {
+        if let Some(content_len) = response.content_length() {
+            if content_len > max_bytes as u64 {
+                return Err(format!(
+                    "response content-length {} exceeds maximum allowed {} bytes",
+                    content_len, max_bytes
+                ));
+            }
+        }
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| format!("{}", e.without_url()))?
+    {
+        if reject_on_overflow {
+            if buf.len().saturating_add(chunk.len()) > max_bytes {
+                return Err(format!(
+                    "response body exceeds maximum allowed {} bytes",
+                    max_bytes
+                ));
+            }
+            buf.extend_from_slice(&chunk);
+        } else {
+            let remaining = max_bytes.saturating_sub(buf.len());
+            if remaining == 0 {
+                break;
+            }
+            let take = remaining.min(chunk.len());
+            buf.extend_from_slice(&chunk[..take]);
+            if buf.len() >= max_bytes {
+                break;
+            }
+        }
+    }
+    Ok(buf)
+}
+
+fn checkpoint_redirect_policy() -> redirect::Policy {
+    redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= MAX_REDIRECTS {
+            return attempt.error("too many redirects");
+        }
+        let target = attempt.url();
+        if target.host_str().is_none() {
+            return attempt.error("redirect URL missing host");
+        }
+        match target.scheme() {
+            "https" => attempt.follow(),
+            "http" => {
+                if attempt.previous().iter().any(|u| u.scheme() == "https") {
+                    return attempt
+                        .error("refusing HTTPS-to-HTTP redirect downgrade");
+                }
+                if !is_loopback_parsed(target) {
+                    return attempt
+                        .error("refusing redirect to non-loopback HTTP URL");
+                }
+                attempt.follow()
+            }
+            _ => attempt.error("refusing redirect to unsupported URL scheme"),
+        }
+    })
+}
+
+async fn fetch_checkpoint_bundle_with_limit(
+    url: &str, timeout: Duration, max_bundle_bytes: usize,
 ) -> Result<EraCheckpointBundle, String> {
     let normalized_url = normalize_checkpoint_bundle_url(url)?;
-    let mut client_builder = reqwest::Client::builder().timeout(timeout);
+    let safe_origin = redact_url_for_log(&normalized_url);
+    let mut client_builder = reqwest::Client::builder()
+        .timeout(timeout)
+        .redirect(checkpoint_redirect_policy());
     if is_loopback_host(&normalized_url) {
         client_builder = client_builder.no_proxy();
     }
     let client = client_builder
         .build()
-        .map_err(|e| format!("failed to build HTTP client: {}", e))?;
+        .map_err(|e| format!("failed to build HTTP client: {}", e.without_url()))?;
 
-    let response = client
-        .get(&normalized_url)
-        .send()
-        .await
-        .map_err(|e| {
-            format!(
-                "failed to fetch checkpoint bundle from {}: {}",
-                normalized_url, e
-            )
-        })?;
+    let response = client.get(&normalized_url).send().await.map_err(|e| {
+        format!(
+            "failed to fetch checkpoint bundle from {}: {}",
+            safe_origin,
+            e.without_url()
+        )
+    })?;
 
     let status = response.status();
     if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
-        let snippet: String = body.chars().take(ERROR_BODY_SNIPPET_LEN).collect();
+        let err_bytes =
+            read_body_bounded(response, MAX_ERROR_BODY_BYTES, false)
+                .await
+                .unwrap_or_default();
+        let snippet = String::from_utf8_lossy(&err_bytes);
         return Err(format!(
             "checkpoint sync server {} returned HTTP {}: {}",
-            normalized_url, status, snippet
+            safe_origin, status, snippet
         ));
     }
 
-    let body = response.bytes().await.map_err(|e| {
-        format!(
-            "failed to read checkpoint bundle body from {}: {}",
-            normalized_url, e
-        )
-    })?;
+    let body = read_body_bounded(response, max_bundle_bytes, true)
+        .await
+        .map_err(|e| {
+            format!(
+                "failed to read checkpoint bundle body from {}: {}",
+                safe_origin, e
+            )
+        })?;
     serde_json::from_slice::<EraCheckpointBundle>(&body).map_err(|e| {
         format!(
             "failed to decode checkpoint bundle JSON from {}: {}",
-            normalized_url, e
+            safe_origin, e
         )
     })
+}
+
+/// Fetch and deserialize an [`EraCheckpointBundle`] from an HTTP(S) endpoint.
+pub async fn fetch_checkpoint_bundle(
+    url: &str, timeout: Duration,
+) -> Result<EraCheckpointBundle, String> {
+    fetch_checkpoint_bundle_with_limit(url, timeout, MAX_CHECKPOINT_BUNDLE_BYTES)
+        .await
 }
 
 /// Bootstrap a fresh database from `conf.raw_conf.checkpoint_sync_url` before
@@ -149,22 +275,25 @@ pub fn bootstrap_from_checkpoint_sync_url(
         );
     }
     let trusted_hash = conf.checkpoint_sync_trusted_hash()?;
+    let safe_origin = redact_url_for_log(raw_url);
 
     if !is_fresh_for_checkpoint_sync(data_man) {
         info!(
             "Skipping checkpoint sync from {}: database is already anchored or contains terminals",
-            raw_url
+            safe_origin
         );
         return Ok(false);
     }
 
     let normalized_url = normalize_checkpoint_bundle_url(raw_url)?;
     info!(
-        "Bootstrapping fresh database from checkpoint sync URL: {}",
-        normalized_url
+        "Bootstrapping fresh database from checkpoint sync origin: {}",
+        safe_origin
     );
-    let bundle = tokio_runtime
-        .block_on(fetch_checkpoint_bundle(&normalized_url, DEFAULT_FETCH_TIMEOUT))?;
+    let bundle = tokio_runtime.block_on(fetch_checkpoint_bundle(
+        &normalized_url,
+        DEFAULT_FETCH_TIMEOUT,
+    ))?;
 
     let applied = bundle.apply_to_fresh_db(
         data_man,
@@ -173,10 +302,10 @@ pub fn bootstrap_from_checkpoint_sync_url(
     )?;
     if applied {
         info!(
-            "Checkpoint sync bootstrap complete! url={} era_epoch={} era_pivot_hash={:?} \
-             stable_epoch={} stable_hash={:?} stable_state_root={:?} \
+            "Checkpoint sync bootstrap complete! origin={} era_epoch={} era_pivot_hash={:?} \
+             advertised_stable_epoch={} advertised_stable_hash={:?} stable_state_root={:?} \
              boundary_headers={} executed_epoch_sets={}",
-            normalized_url,
+            safe_origin,
             bundle.era_epoch,
             bundle.era_pivot_hash,
             bundle.stable_epoch,
@@ -197,11 +326,14 @@ pub fn bootstrap_from_checkpoint_sync_url(
 }
 
 pub fn build_checkpoint_sync_router(
-    data_man: Arc<BlockDataManager>, era_epoch_count: u64,
+    data_man: Arc<BlockDataManager>,
+    pos_verifier: Option<Arc<PosVerifier>>, era_epoch_count: u64,
 ) -> Router {
     let state = CheckpointServerState {
         data_man,
+        pos_verifier,
         era_epoch_count,
+        bundle_cache: Arc::new(tokio::sync::Mutex::new(None)),
     };
     Router::new()
         .route(CHECKPOINT_LATEST_PATH, get(handle_latest))
@@ -209,18 +341,118 @@ pub fn build_checkpoint_sync_router(
         .with_state(state)
 }
 
+fn build_latest_bundle_bytes(
+    data_man: &BlockDataManager, pos_verifier: Option<&PosVerifier>,
+    era_epoch_count: u64,
+) -> Result<(H256, H256, Bytes), String> {
+    let true_genesis_hash = data_man.true_genesis.hash();
+    let era_pivot_hash = data_man.get_cur_consensus_era_genesis_hash();
+    if era_pivot_hash == true_genesis_hash {
+        return Err("No non-zero era checkpoint is available yet".into());
+    }
+    let min_pivot_epoch = match pos_verifier {
+        Some(pos) => {
+            let era_header = data_man
+                .block_header_by_hash(&era_pivot_hash)
+                .ok_or_else(|| {
+                    format!(
+                        "missing era genesis block header {:?}",
+                        era_pivot_hash
+                    )
+                })?;
+            match era_header.pos_reference() {
+                Some(pos_ref) => {
+                    let pivot_decision = pos
+                        .get_pivot_decision(pos_ref)
+                        .ok_or_else(|| {
+                            "PoS pivot decision for era genesis is not committed yet"
+                                .to_string()
+                        })?;
+                    let height = data_man
+                        .block_height_by_hash(&pivot_decision)
+                        .ok_or_else(|| {
+                            format!(
+                                "missing PoW header for era genesis PoS pivot decision {:?}",
+                                pivot_decision
+                            )
+                        })?;
+                    Some(height)
+                }
+                None => None,
+            }
+        }
+        None => None,
+    };
+
+    let bundle = EraCheckpointBundle::extract_from_data_manager(
+        data_man,
+        era_epoch_count,
+        None,
+        min_pivot_epoch,
+    )?;
+    let bytes = serde_json::to_vec(&bundle)
+        .map_err(|e| format!("failed to serialize checkpoint bundle: {}", e))?;
+    Ok((bundle.era_pivot_hash, bundle.stable_hash, Bytes::from(bytes)))
+}
+
 async fn handle_latest(
     State(state): State<CheckpointServerState>,
 ) -> impl IntoResponse {
-    match EraCheckpointBundle::extract_from_data_manager(
-        &state.data_man,
-        state.era_epoch_count,
-        None,
-    ) {
-        Ok(bundle) => (StatusCode::OK, Json(bundle)).into_response(),
-        Err(err) => (
+    // Serialize concurrent builds for the same checkpoint so only one blocking
+    // DB extraction runs at a time, and reuse the serialized payload while the
+    // checkpoint hashes remain unchanged.
+    let mut cache = state.bundle_cache.lock().await;
+    let cur_era = state.data_man.get_cur_consensus_era_genesis_hash();
+    let cur_stable = state.data_man.get_cur_consensus_era_stable_hash();
+    if let Some(cached) = cache.as_ref() {
+        if cached.era_pivot_hash == cur_era
+            && cached.stable_hash == cur_stable
+        {
+            return (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "application/json")],
+                cached.payload.clone(),
+            )
+                .into_response();
+        }
+    }
+
+    let data_man = state.data_man.clone();
+    let pos_verifier = state.pos_verifier.clone();
+    let era_epoch_count = state.era_epoch_count;
+    let build_res = tokio::task::spawn_blocking(move || {
+        build_latest_bundle_bytes(
+            &data_man,
+            pos_verifier.as_deref(),
+            era_epoch_count,
+        )
+    })
+    .await;
+
+    match build_res {
+        Ok(Ok((era_pivot_hash, stable_hash, payload))) => {
+            *cache = Some(CachedBundle {
+                era_pivot_hash,
+                stable_hash,
+                payload: payload.clone(),
+            });
+            (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "application/json")],
+                payload,
+            )
+                .into_response()
+        }
+        Ok(Err(err)) => (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": err })),
+        )
+            .into_response(),
+        Err(join_err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "error": format!("checkpoint extraction task failed: {}", join_err)
+            })),
         )
             .into_response(),
     }
@@ -229,17 +461,30 @@ async fn handle_latest(
 async fn handle_status(
     State(state): State<CheckpointServerState>,
 ) -> impl IntoResponse {
-    let status = CheckpointStatus::from_data_manager(
-        &state.data_man,
-        state.era_epoch_count,
-    );
-    (StatusCode::OK, Json(status))
+    let data_man = state.data_man.clone();
+    let era_epoch_count = state.era_epoch_count;
+    match tokio::task::spawn_blocking(move || {
+        CheckpointStatus::from_data_manager(&data_man, era_epoch_count)
+    })
+    .await
+    {
+        Ok(status) => (StatusCode::OK, Json(status)).into_response(),
+        Err(join_err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "error": format!("checkpoint status task failed: {}", join_err)
+            })),
+        )
+            .into_response(),
+    }
 }
 
 pub async fn start_checkpoint_sync_server(
-    addr: &str, data_man: Arc<BlockDataManager>, era_epoch_count: u64,
+    addr: &str, data_man: Arc<BlockDataManager>,
+    pos_verifier: Option<Arc<PosVerifier>>, era_epoch_count: u64,
 ) -> Result<(SocketAddr, tokio::task::JoinHandle<()>), String> {
-    let router = build_checkpoint_sync_router(data_man, era_epoch_count);
+    let router =
+        build_checkpoint_sync_router(data_man, pos_verifier, era_epoch_count);
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .map_err(|e| format!("failed to bind checkpoint sync server {}: {}", addr, e))?;
@@ -306,38 +551,39 @@ mod tests {
         data_man: &BlockDataManager, era_epoch_count: u64,
     ) -> (H256, H256) {
         let genesis_hash = data_man.true_genesis.hash();
-        let (boundary_hash, boundary_block) = create_simple_block_impl(
-            genesis_hash,
-            vec![],
-            era_epoch_count - 1,
-            U256::from(1),
-            U256::from(10),
-            1,
-            false,
-        );
-        data_man.insert_block_header(
-            boundary_hash,
-            Arc::new(boundary_block.block_header.clone()),
-            true,
-        );
-        data_man.insert_local_block_info(
-            &boundary_hash,
-            LocalBlockInfo::new(
-                BlockStatus::Valid,
-                10,
-                data_man.get_instance_id(),
-            ),
-        );
-        data_man.insert_executed_epoch_set_hashes_to_db(
-            era_epoch_count - 1,
-            &vec![boundary_hash],
-        );
+        let mut parent = genesis_hash;
+        for height in 1..era_epoch_count {
+            let (hash, block) = create_simple_block_impl(
+                parent,
+                vec![],
+                height,
+                U256::from(height),
+                U256::from(10),
+                1,
+                false,
+            );
+            data_man.insert_block_header(
+                hash,
+                Arc::new(block.block_header.clone()),
+                true,
+            );
+            data_man.insert_local_block_info(
+                &hash,
+                LocalBlockInfo::new(
+                    BlockStatus::Valid,
+                    height,
+                    data_man.get_instance_id(),
+                ),
+            );
+            data_man.insert_executed_epoch_set_hashes_to_db(height, &vec![hash]);
+            parent = hash;
+        }
 
         let (era_hash, era_block) = create_simple_block_impl(
-            boundary_hash,
+            parent,
             vec![],
             era_epoch_count,
-            U256::from(2),
+            U256::from(era_epoch_count),
             U256::from(10),
             1,
             false,
@@ -351,7 +597,7 @@ mod tests {
             &era_hash,
             LocalBlockInfo::new(
                 BlockStatus::Valid,
-                11,
+                era_epoch_count,
                 data_man.get_instance_id(),
             ),
         );
@@ -372,7 +618,7 @@ mod tests {
             era_hash,
             vec![],
             stable_epoch,
-            U256::from(3),
+            U256::from(stable_epoch),
             U256::from(10),
             1,
             false,
@@ -386,7 +632,7 @@ mod tests {
             &stable_hash,
             LocalBlockInfo::new(
                 BlockStatus::Valid,
-                20,
+                stable_epoch,
                 data_man.get_instance_id(),
             ),
         );
@@ -400,10 +646,18 @@ mod tests {
     }
 
     #[test]
-    fn test_normalize_checkpoint_bundle_url() {
+    fn test_normalize_and_redact_checkpoint_url() {
         assert_eq!(
             normalize_checkpoint_bundle_url("http://127.0.0.1:12540").unwrap(),
             "http://127.0.0.1:12540/v1/checkpoint/latest"
+        );
+        assert_eq!(
+            normalize_checkpoint_bundle_url("http://localhost:12540").unwrap(),
+            "http://localhost:12540/v1/checkpoint/latest"
+        );
+        assert_eq!(
+            normalize_checkpoint_bundle_url("http://[::1]:12540").unwrap(),
+            "http://[::1]:12540/v1/checkpoint/latest"
         );
         assert_eq!(
             normalize_checkpoint_bundle_url("https://ckpt.example.com/")
@@ -417,9 +671,95 @@ mod tests {
             .unwrap(),
             "https://ckpt.example.com/custom/bundle.json"
         );
+        // Remote plaintext HTTP must be rejected.
+        assert!(
+            normalize_checkpoint_bundle_url("http://ckpt.example.com:12540")
+                .is_err()
+        );
         assert!(normalize_checkpoint_bundle_url("ftp://example.com").is_err());
         assert!(normalize_checkpoint_bundle_url("").is_err());
-        assert!(normalize_checkpoint_bundle_url("not a url").is_err());
+        let parse_err = normalize_checkpoint_bundle_url(
+            "https://user:supersecret@not valid url?token=abc",
+        )
+        .unwrap_err();
+        assert!(!parse_err.contains("supersecret"));
+        assert!(!parse_err.contains("token=abc"));
+
+        assert_eq!(
+            redact_url_for_log(
+                "https://user:pass@ckpt.example.com:8443/v1/checkpoint/latest?sig=secret#frag"
+            ),
+            "https://ckpt.example.com:8443"
+        );
+        assert_eq!(
+            redact_url_for_log("http://[::1]:12540/?token=secret"),
+            "http://[::1]:12540"
+        );
+        assert_eq!(redact_url_for_log("not a url"), "<invalid-url>");
+    }
+
+    #[test]
+    fn test_fetch_checkpoint_bundle_rejects_oversized_body() {
+        let runtime = TokioRuntime::new().expect("tokio runtime");
+        let router = Router::new().route(
+            CHECKPOINT_LATEST_PATH,
+            get(|| async { vec![b'a'; 4096] }),
+        );
+        let (addr, server_handle) = runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let handle = tokio::spawn(async move {
+                let _ = axum::serve(listener, router).await;
+            });
+            (addr, handle)
+        });
+        let url = format!("http://{}", addr);
+        let err = runtime
+            .block_on(fetch_checkpoint_bundle_with_limit(
+                &url,
+                Duration::from_secs(5),
+                1024,
+            ))
+            .unwrap_err();
+        assert!(err.contains("exceeds maximum allowed"), "got: {}", err);
+        server_handle.abort();
+    }
+
+    #[test]
+    fn test_fetch_checkpoint_bundle_rejects_insecure_redirect() {
+        let runtime = TokioRuntime::new().expect("tokio runtime");
+        let router = Router::new().route(
+            CHECKPOINT_LATEST_PATH,
+            get(|| async {
+                (
+                    StatusCode::FOUND,
+                    [(header::LOCATION, "http://example.com/v1/checkpoint/latest")],
+                    "",
+                )
+            }),
+        );
+        let (addr, server_handle) = runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let handle = tokio::spawn(async move {
+                let _ = axum::serve(listener, router).await;
+            });
+            (addr, handle)
+        });
+        let url = format!("http://{}", addr);
+        let err = runtime
+            .block_on(fetch_checkpoint_bundle(&url, Duration::from_secs(5)))
+            .unwrap_err();
+        assert!(
+            err.contains("redirect"),
+            "expected redirect policy rejection, got: {}",
+            err
+        );
+        server_handle.abort();
     }
 
     #[test]
@@ -436,6 +776,7 @@ mod tests {
             .block_on(start_checkpoint_sync_server(
                 "127.0.0.1:0",
                 src_dm.clone(),
+                None,
                 era_epoch_count,
             ))
             .expect("start server");
@@ -513,9 +854,11 @@ mod tests {
         )
         .expect("bootstrap"));
         assert_eq!(dst_dm.get_cur_consensus_era_genesis_hash(), era_hash);
-        assert_eq!(dst_dm.get_cur_consensus_era_stable_hash(), stable_hash);
+        // Distinct stable block adoption must be deferred until local consensus
+        // confirms its ancestry.
+        assert_eq!(dst_dm.get_cur_consensus_era_stable_hash(), era_hash);
         assert!(dst_dm.block_header_by_hash(&era_hash).is_some());
-        assert!(dst_dm.block_header_by_hash(&stable_hash).is_some());
+        assert!(dst_dm.local_block_info_by_hash(&stable_hash).is_none());
         assert_eq!(
             dst_dm
                 .get_epoch_execution_context(&era_hash)
@@ -552,6 +895,7 @@ mod tests {
             .block_on(start_checkpoint_sync_server(
                 "127.0.0.1:0",
                 genesis_dm,
+                None,
                 era_epoch_count,
             ))
             .expect("start server");

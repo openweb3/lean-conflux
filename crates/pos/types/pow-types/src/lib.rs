@@ -23,7 +23,9 @@ pub trait PowInterface: Send + Sync {
         me_decision: H256,
     ) -> Result<Vec<StakingEvent>>;
 
-    async fn wait_for_initialization(&self, last_decision: H256);
+    async fn wait_for_initialization(
+        &self, last_decision_height: u64, last_decision: H256,
+    );
 
     fn is_normal_phase(&self) -> bool;
 }
@@ -63,7 +65,11 @@ impl PowInterface for FakePowHandler {
         todo!()
     }
 
-    async fn wait_for_initialization(&self, _last_decision: H256) { todo!() }
+    async fn wait_for_initialization(
+        &self, _last_decision_height: u64, _last_decision: H256,
+    ) {
+        todo!()
+    }
 
     fn is_normal_phase(&self) -> bool { todo!() }
 }

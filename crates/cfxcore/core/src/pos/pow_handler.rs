@@ -234,8 +234,13 @@ impl PowInterface for PowHandler {
         )
     }
 
-    async fn wait_for_initialization(&self, last_decision: H256) {
-        debug!("wait_for_initialization: {:?}", last_decision);
+    async fn wait_for_initialization(
+        &self, last_decision_height: u64, last_decision: H256,
+    ) {
+        debug!(
+            "wait_for_initialization: height={} hash={:?}",
+            last_decision_height, last_decision
+        );
         while self.pow_consensus.read().is_none() {
             tokio::time::sleep(Duration::from_millis(200)).await
         }
@@ -254,11 +259,26 @@ impl PowInterface for PowHandler {
                     .unwrap()
                     .upgrade()
                     .unwrap();
-                if pow_consensus
-                    .inner
-                    .read()
-                    .pivot_block_processed(&last_decision)
+                let inner = pow_consensus.inner.read();
+                let cur_era_genesis_height = inner.get_cur_era_genesis_height();
+                if cur_era_genesis_height > 0
+                    && ((last_decision_height > 0
+                        && last_decision_height < cur_era_genesis_height)
+                        || (last_decision_height == 0
+                            && inner
+                                .pos_verifier
+                                .is_enabled_at_height(cur_era_genesis_height)))
                 {
+                    debug!(
+                        "PoS catch-up: skipping wait for pre-checkpoint pivot decision {:?} \
+                         (height {}, cur_era_genesis_height {})",
+                        last_decision,
+                        last_decision_height,
+                        cur_era_genesis_height
+                    );
+                    return;
+                }
+                if inner.pivot_block_processed(&last_decision) {
                     let waited = wait_start.elapsed();
                     if waited >= WAIT_POW_PROGRESS_LOG_INTERVAL {
                         info!(
@@ -433,6 +453,89 @@ mod tests {
         assert_eq!(stored.0, shared);
         data.insert_executed_epoch_set_hashes_to_db(2, &vec![shared]);
         assert!(read().is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wait_for_initialization_skips_pre_checkpoint_decision(
+    ) -> Result<()> {
+        use crate::{
+            block_data_manager::{
+                BlockStatus, EpochExecutionContext, LocalBlockInfo,
+            },
+            pow::PowComputer,
+            sync::utils::{
+                initialize_data_manager,
+                initialize_synchronization_graph_with_data_manager,
+            },
+        };
+        use cfx_executor::machine::VmFactory;
+
+        let dir = TempDir::new()?;
+        let era_epoch = 20u64;
+        let data_man = initialize_data_manager(
+            dir.path().to_str().unwrap(),
+            DbType::Rocksdb,
+            Arc::new(PowComputer::new(true)),
+            VmFactory::new(1024 * 32),
+        )
+        .0;
+        let (era_hash, era_block) = make_block(
+            data_man.true_genesis.hash(),
+            vec![],
+            era_epoch,
+            1.into(),
+            10.into(),
+            1,
+            false,
+        );
+        data_man.insert_block_header(
+            era_hash,
+            Arc::new(era_block.block_header.clone()),
+            true,
+        );
+        data_man.insert_local_block_info(
+            &era_hash,
+            LocalBlockInfo::new(
+                BlockStatus::Valid,
+                era_epoch,
+                data_man.get_instance_id(),
+            ),
+        );
+        data_man.insert_epoch_execution_context(
+            era_hash,
+            EpochExecutionContext {
+                start_block_number: era_epoch,
+            },
+            true,
+        );
+        data_man.insert_executed_epoch_set_hashes_to_db(
+            era_epoch,
+            &vec![era_hash],
+        );
+        data_man.set_cur_consensus_era_genesis_hash(&era_hash, &era_hash);
+
+        let (_sync, pow) = initialize_synchronization_graph_with_data_manager(
+            data_man,
+            50,
+            20000,
+            500,
+            50,
+            era_epoch,
+            Arc::new(PowComputer::new(true)),
+            VmFactory::new(1024 * 32),
+        );
+        let db = Arc::new(ConsensusDB::new(dir.path()));
+        let handler = PowHandler::new(Handle::current(), db);
+        handler.initialize(pow);
+
+        let unknown_pre_checkpoint = H256::repeat_byte(0xaa);
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            handler.wait_for_initialization(5, unknown_pre_checkpoint),
+        )
+        .await
+        .expect("pre-checkpoint wait must return immediately");
         Ok(())
     }
 }

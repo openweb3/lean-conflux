@@ -713,6 +713,7 @@ pub fn initialize_not_light_node_modules(
             crate::checkpoint_sync::start_checkpoint_sync_server(
                 addr,
                 data_man.clone(),
+                Some(pos_verifier.clone()),
                 conf.raw_conf.era_epoch_count,
             ),
         )?;
