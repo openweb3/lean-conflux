@@ -777,15 +777,65 @@ impl DBManager {
         );
     }
 
-    pub fn checkpoint_bootstrap_range_from_db(&self) -> Option<(u64, u64)> {
-        let bytes = self.load_from_db(
-            DBTable::Misc,
-            CHECKPOINT_BOOTSTRAP_RANGE_KEY,
-        )?;
+    pub fn checkpoint_bootstrap_range_from_db(
+        &self,
+    ) -> Result<Option<(u64, u64)>, String> {
+        let maybe_bytes = self
+            .table_db
+            .get(&DBTable::Misc)
+            .ok_or_else(|| "missing Misc table in DBManager".to_string())?
+            .get(CHECKPOINT_BOOTSTRAP_RANGE_KEY)
+            .map_err(|e| {
+                format!(
+                    "failed to read checkpoint_bootstrap_range from DB: {:?}",
+                    e
+                )
+            })?;
+        let Some(bytes) = maybe_bytes else {
+            return Ok(None);
+        };
         let rlp = rlp::Rlp::new(&bytes);
-        let start_epoch: u64 = rlp.val_at(0).ok()?;
-        let end_epoch: u64 = rlp.val_at(1).ok()?;
-        Some((start_epoch, end_epoch))
+        if !rlp.is_list() {
+            return Err(
+                "malformed checkpoint_bootstrap_range in DB: expected RLP list"
+                    .into(),
+            );
+        }
+        let item_count = rlp.item_count().map_err(|e| {
+            format!("malformed checkpoint_bootstrap_range RLP count: {}", e)
+        })?;
+        if item_count != 2 {
+            return Err(format!(
+                "malformed checkpoint_bootstrap_range in DB: expected 2 items, got {}",
+                item_count
+            ));
+        }
+        let start_epoch: u64 = rlp.val_at(0).map_err(|e| {
+            format!(
+                "malformed checkpoint_bootstrap_range start_epoch in DB: {}",
+                e
+            )
+        })?;
+        let end_epoch: u64 = rlp.val_at(1).map_err(|e| {
+            format!(
+                "malformed checkpoint_bootstrap_range end_epoch in DB: {}",
+                e
+            )
+        })?;
+        if start_epoch == 0 || start_epoch > end_epoch {
+            return Err(format!(
+                "invalid checkpoint_bootstrap_range in DB: start_epoch={} end_epoch={}",
+                start_epoch, end_epoch
+            ));
+        }
+        Ok(Some((start_epoch, end_epoch)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_raw_checkpoint_bootstrap_range_for_test(
+        &self, raw: Vec<u8>,
+    ) {
+        self.insert_to_db(DBTable::Misc, CHECKPOINT_BOOTSTRAP_RANGE_KEY, raw);
     }
 
     pub fn insert_pos_reward(

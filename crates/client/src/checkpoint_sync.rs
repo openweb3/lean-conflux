@@ -74,6 +74,7 @@ enum CachedSnapshotEntry {
 enum BundleBuildError {
     Oversized(String),
     Transient(String),
+    Cancelled,
 }
 
 #[derive(Clone)]
@@ -743,6 +744,7 @@ struct LimitedVecWriter<'a> {
     buf: Vec<u8>,
     limit: usize,
     cancel: Option<&'a AtomicBool>,
+    cancelled: bool,
 }
 
 impl<'a> LimitedVecWriter<'a> {
@@ -751,6 +753,7 @@ impl<'a> LimitedVecWriter<'a> {
             buf: Vec::new(),
             limit,
             cancel,
+            cancelled: false,
         }
     }
 }
@@ -758,8 +761,9 @@ impl<'a> LimitedVecWriter<'a> {
 impl std::io::Write for LimitedVecWriter<'_> {
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
         if self.cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            self.cancelled = true;
             return Err(std::io::Error::new(
-                std::io::ErrorKind::Interrupted,
+                std::io::ErrorKind::Other,
                 "checkpoint serialization cancelled",
             ));
         }
@@ -806,9 +810,7 @@ fn extract_and_serialize_latest_bundle_with_cancel(
     let true_genesis_hash = data_man.true_genesis.hash();
     for _ in 0..MAX_ERA_CHANGE_RETRIES {
         if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-            return Err(BundleBuildError::Transient(
-                "checkpoint server is shutting down".into(),
-            ));
+            return Err(BundleBuildError::Cancelled);
         }
         let era_pivot_hash = data_man.get_cur_consensus_era_genesis_hash();
         let stable_hash = data_man.get_cur_consensus_era_stable_hash();
@@ -868,12 +870,8 @@ fn extract_and_serialize_latest_bundle_with_cancel(
                 let mut writer =
                     LimitedVecWriter::new_with_cancel(max_bundle_bytes, cancel);
                 if let Err(err) = serde_json::to_writer(&mut writer, &bundle) {
-                    if err.io_error_kind()
-                        == Some(std::io::ErrorKind::Interrupted)
-                    {
-                        return Err(BundleBuildError::Transient(
-                            "checkpoint server is shutting down".into(),
-                        ));
+                    if writer.cancelled {
+                        return Err(BundleBuildError::Cancelled);
                     }
                     if err.io_error_kind()
                         == Some(std::io::ErrorKind::InvalidData)
@@ -892,9 +890,7 @@ fn extract_and_serialize_latest_bundle_with_cancel(
             }
             Err(ExtractCheckpointError::EraChanged) => continue,
             Err(ExtractCheckpointError::Cancelled) => {
-                return Err(BundleBuildError::Transient(
-                    "checkpoint server is shutting down".into(),
-                ));
+                return Err(BundleBuildError::Cancelled);
             }
             Err(ExtractCheckpointError::Failed(err)) => {
                 return Err(BundleBuildError::Transient(err));
@@ -971,6 +967,7 @@ fn permit_json_response(
 
 enum SnapshotFetchError {
     Unavailable(CheckpointStatus, String),
+    ShuttingDown,
     JoinError(String),
 }
 
@@ -1035,6 +1032,9 @@ fn try_get_cached_snapshot(
 async fn get_or_build_snapshot(
     state: &CheckpointServerState,
 ) -> Result<(CheckpointStatus, Bytes), SnapshotFetchError> {
+    if state.shutdown_cancel.load(Ordering::Acquire) {
+        return Err(SnapshotFetchError::ShuttingDown);
+    }
     // Fast path: serve cache hits (including deterministic oversized failures)
     // without waiting for any in-flight build or blocking permit.
     let cur_era = state.data_man.get_cur_consensus_era_genesis_hash();
@@ -1050,6 +1050,9 @@ async fn get_or_build_snapshot(
     // lock guard into `spawn_blocking` so disconnecting clients cannot drop
     // the guard while extraction is still running.
     let single_flight = state.snapshot_build_lock.clone().lock_owned().await;
+    if state.shutdown_cancel.load(Ordering::Acquire) {
+        return Err(SnapshotFetchError::ShuttingDown);
+    }
     let cur_era = state.data_man.get_cur_consensus_era_genesis_hash();
     let cur_stable = state.data_man.get_cur_consensus_era_stable_hash();
     if let Some(cached) =
@@ -1062,14 +1065,11 @@ async fn get_or_build_snapshot(
     let Ok(blocking_permit) =
         state.blocking_permits.clone().acquire_owned().await
     else {
-        return Err(SnapshotFetchError::Unavailable(
-            CheckpointStatus::unavailable(
-                &state.data_man,
-                state.era_epoch_count,
-            ),
-            "checkpoint server is shutting down".into(),
-        ));
+        return Err(SnapshotFetchError::ShuttingDown);
     };
+    if state.shutdown_cancel.load(Ordering::Acquire) {
+        return Err(SnapshotFetchError::ShuttingDown);
+    }
 
     let data_man = state.data_man.clone();
     let pos_verifier = state.pos_verifier.clone();
@@ -1078,7 +1078,8 @@ async fn get_or_build_snapshot(
     let max_bundle_bytes = state.max_bundle_bytes;
     let snapshot_cache = state.snapshot_cache.clone();
     let shutdown_cancel = state.shutdown_cancel.clone();
-    let (res_tx, res_rx) = tokio::sync::oneshot::channel();
+    let (res_tx, res_rx) =
+        tokio::sync::oneshot::channel::<Result<(CheckpointStatus, Bytes), SnapshotFetchError>>();
     let handle = tokio::task::spawn_blocking(move || {
         let _single_flight = single_flight;
         let _blocking_permit = blocking_permit;
@@ -1112,12 +1113,17 @@ async fn get_or_build_snapshot(
                         status: status.clone(),
                         err: err.clone(),
                     });
-                Err((status, err))
+                Err(SnapshotFetchError::Unavailable(status, err))
             }
-            Err(BundleBuildError::Transient(err)) => Err((
-                CheckpointStatus::unavailable(&data_man, era_epoch_count),
-                err,
-            )),
+            Err(BundleBuildError::Transient(err)) => {
+                Err(SnapshotFetchError::Unavailable(
+                    CheckpointStatus::unavailable(&data_man, era_epoch_count),
+                    err,
+                ))
+            }
+            Err(BundleBuildError::Cancelled) => {
+                Err(SnapshotFetchError::ShuttingDown)
+            }
         };
         let _ = res_tx.send(result);
     });
@@ -1128,10 +1134,7 @@ async fn get_or_build_snapshot(
     }
 
     match res_rx.await {
-        Ok(Ok(snapshot)) => Ok(snapshot),
-        Ok(Err((status, err))) => {
-            Err(SnapshotFetchError::Unavailable(status, err))
-        }
+        Ok(res) => res,
         Err(recv_err) => Err(SnapshotFetchError::JoinError(format!(
             "checkpoint extraction task failed: {}",
             recv_err
@@ -1163,6 +1166,10 @@ async fn handle_latest(
         Err(SnapshotFetchError::Unavailable(_, err)) => {
             json_error_response(StatusCode::SERVICE_UNAVAILABLE, err)
         }
+        Err(SnapshotFetchError::ShuttingDown) => json_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "checkpoint server is shutting down",
+        ),
         Err(SnapshotFetchError::JoinError(err)) => {
             json_error_response(StatusCode::INTERNAL_SERVER_ERROR, err)
         }
@@ -1189,6 +1196,12 @@ async fn handle_status(
     let status = match get_or_build_snapshot(&state).await {
         Ok((status, _)) => status,
         Err(SnapshotFetchError::Unavailable(status, _)) => status,
+        Err(SnapshotFetchError::ShuttingDown) => {
+            return json_error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "checkpoint server is shutting down",
+            );
+        }
         Err(SnapshotFetchError::JoinError(err)) => {
             return json_error_response(StatusCode::INTERNAL_SERVER_ERROR, err);
         }
@@ -2577,6 +2590,9 @@ mod tests {
             Err(BundleBuildError::Oversized(msg)) => {
                 panic!("expected Transient error, got Oversized: {}", msg)
             }
+            Err(BundleBuildError::Cancelled) => {
+                panic!("expected Transient error, got Cancelled")
+            }
         }
 
         let (status, cacheable) = build_checkpoint_status_with_limit(
@@ -3417,11 +3433,14 @@ mod tests {
             Err(BundleBuildError::Oversized(msg)) => {
                 panic!("expected Transient error, got Oversized: {}", msg)
             }
+            Err(BundleBuildError::Cancelled) => {
+                panic!("expected Transient error, got Cancelled")
+            }
         }
     }
 
     #[test]
-    fn test_cancellation_aborts_extraction_and_writer_as_transient() {
+    fn test_cancellation_aborts_extraction_and_serde_writer_as_cancelled() {
         use std::io::Write;
         let era_epoch_count = 20;
         let dir = TempDir::new();
@@ -3431,8 +3450,11 @@ mod tests {
 
         let mut writer =
             LimitedVecWriter::new_with_cancel(1024, Some(&cancel));
-        let write_err = writer.write(b"hello").unwrap_err();
-        assert_eq!(write_err.kind(), std::io::ErrorKind::Interrupted);
+        let write_err =
+            serde_json::to_writer(&mut writer, &serde_json::json!({"key": "value"}))
+                .unwrap_err();
+        assert_eq!(write_err.io_error_kind(), Some(std::io::ErrorKind::Other));
+        assert!(writer.cancelled);
 
         match extract_and_serialize_latest_bundle_with_cancel(
             &dm,
@@ -3442,13 +3464,81 @@ mod tests {
             MAX_CHECKPOINT_BUNDLE_BYTES,
             Some(&cancel),
         ) {
+            Err(BundleBuildError::Cancelled) => {}
+            Ok(_) => panic!("expected Cancelled error"),
             Err(BundleBuildError::Transient(msg)) => {
-                assert!(msg.contains("shutting down"), "unexpected: {}", msg);
+                panic!("expected Cancelled error, got Transient: {}", msg)
             }
-            Ok(_) => panic!("expected Transient cancellation error"),
             Err(BundleBuildError::Oversized(msg)) => {
-                panic!("expected Transient error, got Oversized: {}", msg)
+                panic!("expected Cancelled error, got Oversized: {}", msg)
             }
+        }
+    }
+
+    #[test]
+    fn test_shutdown_returns_503_on_latest_and_status_without_db_fallback() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let era_epoch_count = 20;
+        let dir = TempDir::new();
+        let dm = make_data_man(dir.path());
+        let pow_cfg = make_test_pow_config();
+
+        for (shutdown_flag, close_permits) in [(true, false), (false, true)] {
+            let blocking_permits = Arc::new(tokio::sync::Semaphore::new(1));
+            if close_permits {
+                blocking_permits.close();
+            }
+            let state = CheckpointServerState {
+                data_man: dm.clone(),
+                pos_verifier: None,
+                era_epoch_count,
+                pow_config: pow_cfg.clone(),
+                max_bundle_bytes: MAX_CHECKPOINT_BUNDLE_BYTES,
+                auth_token: None,
+                snapshot_cache: Arc::new(parking_lot::RwLock::new(None)),
+                snapshot_build_lock: Arc::new(tokio::sync::Mutex::new(())),
+                in_flight_requests: Arc::new(tokio::sync::Semaphore::new(4)),
+                blocking_permits,
+                active_builds: Arc::new(parking_lot::Mutex::new(Vec::new())),
+                shutdown_cancel: Arc::new(AtomicBool::new(shutdown_flag)),
+            };
+
+            runtime.block_on(async {
+                let latest_resp =
+                    handle_latest(State(state.clone()), HeaderMap::new()).await;
+                assert_eq!(latest_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+                let latest_body = axum::body::to_bytes(
+                    latest_resp.into_body(),
+                    1024,
+                )
+                .await
+                .unwrap();
+                let latest_json: serde_json::Value =
+                    serde_json::from_slice(&latest_body).unwrap();
+                assert_eq!(
+                    latest_json["error"].as_str(),
+                    Some("checkpoint server is shutting down")
+                );
+
+                let status_resp =
+                    handle_status(State(state), HeaderMap::new()).await;
+                assert_eq!(status_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+                let status_body = axum::body::to_bytes(
+                    status_resp.into_body(),
+                    1024,
+                )
+                .await
+                .unwrap();
+                let status_json: serde_json::Value =
+                    serde_json::from_slice(&status_body).unwrap();
+                assert_eq!(
+                    status_json["error"].as_str(),
+                    Some("checkpoint server is shutting down")
+                );
+            });
         }
     }
 }

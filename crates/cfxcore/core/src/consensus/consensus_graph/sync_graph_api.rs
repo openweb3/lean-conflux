@@ -221,7 +221,12 @@ impl ConsensusGraph {
     pub fn update_total_weight_delta_heartbeat(&self) {
         self.confirmation_meter
             .update_total_weight_delta_heartbeat();
-        if self.inner.read().has_deferred_preactivations() {
+        let should_retry = {
+            let inner = self.inner.read();
+            inner.has_deferred_preactivations()
+                || inner.has_deferred_difficulty()
+        };
+        if should_retry {
             self.retry_deferred_preactivations();
         }
     }
@@ -260,7 +265,7 @@ impl ConsensusGraph {
                 self.ready_for_mining.load(Ordering::SeqCst);
             self.update_best_info(ready_for_mining);
             if ready_for_mining {
-                let best_info = self.best_info.read().clone();
+                let best_info = self.best_info.read();
                 if let Err(err) =
                     self.txpool.notify_new_best_info(best_info.clone())
                 {

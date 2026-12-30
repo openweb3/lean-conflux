@@ -1375,6 +1375,9 @@ impl EraCheckpointBundle {
         let bundle = inner_res.map_err(ExtractCheckpointError::Failed)?;
         // Re-verify all mutable markers read across independent DB lookups so
         // concurrent updates cannot produce an inconsistent bundle.
+        if is_cancelled(cancel) {
+            return Err(ExtractCheckpointError::Cancelled);
+        }
         if data_man.get_cur_consensus_era_genesis_hash()
             != bundle.era_pivot_hash
             || data_man.get_cur_consensus_era_stable_hash()
@@ -1401,12 +1404,18 @@ impl EraCheckpointBundle {
                         .compute_state_root_hash()
                 })
                 != bundle.stable_state_root
-            || bundle.executed_epoch_sets.iter().any(|(ep, hashes)| {
-                data_man.executed_epoch_set_hashes_from_db(*ep).as_ref()
-                    != Some(hashes)
-            })
         {
             return Err(ExtractCheckpointError::EraChanged);
+        }
+        for (ep, hashes) in &bundle.executed_epoch_sets {
+            if is_cancelled(cancel) {
+                return Err(ExtractCheckpointError::Cancelled);
+            }
+            if data_man.executed_epoch_set_hashes_from_db(*ep).as_ref()
+                != Some(hashes)
+            {
+                return Err(ExtractCheckpointError::EraChanged);
+            }
         }
         Ok(bundle)
     }
@@ -4551,7 +4560,7 @@ mod tests {
         dm.set_cur_consensus_era_genesis_hash(&era_hash, &era_hash);
 
         let pos_verifier = make_dummy_pos_verifier();
-        let err = match crate::consensus::ConsensusGraphInner::try_with_era_genesis(
+        let inner = crate::consensus::ConsensusGraphInner::try_with_era_genesis(
             make_pow_config(),
             pow,
             pos_verifier,
@@ -4575,15 +4584,10 @@ mod tests {
             },
             &era_hash,
             &era_hash,
-        ) {
-            Ok(_) => panic!("expected Err when difficulty history missing"),
-            Err(e) => e,
-        };
-        assert!(
-            err.contains("missing difficulty adjustment history window"),
-            "unexpected error: {}",
-            err
-        );
+        )
+        .expect("should initialize with deferred difficulty when history missing");
+        assert!(inner.has_deferred_difficulty());
+        assert_eq!(inner.current_difficulty, *era_block.block_header.difficulty());
     }
 
     #[test]
@@ -5374,7 +5378,7 @@ mod tests {
         assert_ne!(era_hash, stable_hash);
 
         let pos_verifier = make_dummy_pos_verifier();
-        let err = match crate::consensus::ConsensusGraphInner::try_with_era_genesis(
+        let inner = crate::consensus::ConsensusGraphInner::try_with_era_genesis(
             make_pow_config(),
             pow,
             pos_verifier,
@@ -5398,15 +5402,10 @@ mod tests {
             },
             &era_hash,
             &stable_hash,
-        ) {
-            Ok(_) => panic!("expected Err when difficulty history missing"),
-            Err(e) => e,
-        };
-        assert!(
-            err.contains("missing difficulty adjustment history window"),
-            "unexpected error: {}",
-            err
-        );
+        )
+        .expect("should initialize with deferred difficulty when history missing");
+        assert!(inner.has_deferred_difficulty());
+        assert_eq!(inner.current_difficulty, *era_block.block_header.difficulty());
     }
 
     #[test]
@@ -6000,7 +5999,8 @@ mod tests {
             },
             true,
         );
-        dm.insert_executed_epoch_set_hashes_to_db(era_epoch, &vec![era_hash]);
+        // Intentionally omit executed_epoch_set_hashes_from_db(era_epoch) so
+        // reset() fails loudly and retains the previous consensus inner state.
         dm.set_cur_consensus_era_genesis_hash(&era_hash, &era_hash);
 
         // Must fail loudly, not panic, and retain the previous consensus inner state.
@@ -6008,6 +6008,110 @@ mod tests {
         assert_eq!(
             consensus.inner.read().cur_era_genesis_height(),
             original_genesis_height
+        );
+    }
+
+    #[test]
+    fn test_nonzero_era_genesis_recovers_deferred_difficulty_when_history_arrives()
+    {
+        let pow = make_pow();
+        let pow_cfg = make_pow_config();
+        let vc = make_verification_config();
+        let era_epoch = 20u64;
+        let dir = TempDir::new();
+        let dm = make_data_man(dir.path());
+        let genesis_hash = dm.true_genesis.hash();
+
+        let mut chain = Vec::new();
+        let mut parent = genesis_hash;
+        for h in 1..=era_epoch {
+            let (hash, block) = mine_simple_block(
+                &pow,
+                &vc,
+                parent,
+                vec![],
+                h,
+                1000 + h * 100,
+                U256::from(10),
+            );
+            chain.push((h, hash, block));
+            parent = hash;
+        }
+        let (_, era_hash, era_block) = chain.pop().unwrap();
+        dm.insert_block_header(
+            era_hash,
+            Arc::new(era_block.block_header.clone()),
+            true,
+        );
+        dm.insert_local_block_info(
+            &era_hash,
+            LocalBlockInfo::new(
+                BlockStatus::Valid,
+                era_epoch,
+                dm.get_instance_id(),
+            ),
+        );
+        dm.insert_epoch_execution_context(
+            era_hash,
+            EpochExecutionContext {
+                start_block_number: era_epoch,
+            },
+            true,
+        );
+        dm.insert_executed_epoch_set_hashes_to_db(era_epoch, &vec![era_hash]);
+        dm.set_cur_consensus_era_genesis_hash(&era_hash, &era_hash);
+
+        let pos_verifier = make_dummy_pos_verifier();
+        let mut inner =
+            crate::consensus::ConsensusGraphInner::try_with_era_genesis(
+                pow_cfg,
+                pow,
+                pos_verifier,
+                dm.clone(),
+                crate::consensus::ConsensusInnerConfig {
+                    adaptive_weight_beta: 1,
+                    heavy_block_difficulty_ratio: 1000,
+                    timer_chain_block_difficulty_ratio: 20,
+                    timer_chain_beta: 180,
+                    era_epoch_count: era_epoch,
+                    enable_optimistic_execution: false,
+                    enable_state_expose: false,
+                    pos_pivot_decision_defer_epoch_count: 50,
+                    cip113_pivot_decision_defer_epoch_count: 50,
+                    cip113_transition_height: u64::MAX,
+                    debug_dump_dir_invalid_state_root: None,
+                    debug_invalid_state_root_epoch: None,
+                    force_recompute_height_during_construct_pivot: None,
+                    recovery_latest_mpt_snapshot: false,
+                    use_isolated_db_for_mpt_table: false,
+                },
+                &era_hash,
+                &era_hash,
+            )
+            .expect("should initialize with deferred difficulty");
+        assert!(inner.has_deferred_difficulty());
+        assert_eq!(
+            inner.current_difficulty,
+            *era_block.block_header.difficulty()
+        );
+        assert!(!inner.try_refresh_deferred_difficulty());
+        assert!(inner.has_deferred_difficulty());
+
+        // Populate the missing difficulty adjustment history window in DB.
+        for (h, hash, block) in chain {
+            dm.insert_block_header(
+                hash,
+                Arc::new(block.block_header),
+                true,
+            );
+            dm.insert_executed_epoch_set_hashes_to_db(h, &vec![hash]);
+        }
+
+        assert!(inner.try_refresh_deferred_difficulty());
+        assert!(!inner.has_deferred_difficulty());
+        assert_eq!(
+            inner.current_difficulty,
+            inner.try_expected_difficulty(&era_hash).unwrap()
         );
     }
 

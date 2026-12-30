@@ -1911,10 +1911,11 @@ impl ConsensusNewBlockHandler {
         inner.deferred_retry_last_stable_height = inner.cur_era_stable_height;
         inner.deferred_retry_last_probe = Instant::now();
 
+        let difficulty_refreshed = inner.try_refresh_deferred_difficulty();
         let deferred =
             std::mem::take(&mut inner.deferred_preactivation_by_parent);
         let mut failed_difficulty_parents = skip_parents.clone();
-        let mut ready_queue = VecDeque::new();
+        let mut ready_nodes = Vec::new();
         for (parent, mut children) in deferred {
             children.retain(|&idx| {
                 !inner.arena[idx].data.activated
@@ -1930,9 +1931,13 @@ impl ConsensusNewBlockHandler {
                     .insert(parent, children);
                 continue;
             }
-            ready_queue.extend(children);
+            ready_nodes.extend(children);
         }
-        if !ready_queue.is_empty() {
+        ready_nodes.sort_by_key(|&idx| {
+            (inner.arena[idx].height, inner.arena[idx].data.sequence_number)
+        });
+        let activated_any = if !ready_nodes.is_empty() {
+            let mut ready_queue = VecDeque::from(ready_nodes);
             self.process_activation_queue(
                 inner,
                 meter,
@@ -1942,7 +1947,8 @@ impl ConsensusNewBlockHandler {
             )
         } else {
             false
-        }
+        };
+        activated_any || difficulty_refreshed
     }
 
     fn process_activation_queue(
@@ -1974,6 +1980,7 @@ impl ConsensusNewBlockHandler {
 
             activated_any = true;
             if block_status == BlockStatus::PartialInvalid {
+                inner.deferred_preactivation_by_parent.remove(&me);
                 inner.arena[me].data.partial_invalid = true;
                 let timer =
                     self.compute_invalid_block_start_timer(inner, me);
@@ -2003,6 +2010,38 @@ impl ConsensusNewBlockHandler {
                     );
                 }
                 self.activate_block(inner, me, meter, queue);
+                if let Some(mut deferred_children) =
+                    inner.deferred_preactivation_by_parent.remove(&me)
+                {
+                    let mut still_deferred = HashSet::new();
+                    let mut unblocked = Vec::new();
+                    for idx in deferred_children.drain() {
+                        if inner.arena[idx].data.activated
+                            || inner.arena[idx].data.partial_invalid
+                        {
+                            continue;
+                        }
+                        if inner.arena[idx].data.inactive_dependency_cnt == 0 {
+                            if !queue.contains(&idx) {
+                                unblocked.push(idx);
+                            }
+                        } else {
+                            still_deferred.insert(idx);
+                        }
+                    }
+                    if !still_deferred.is_empty() {
+                        inner
+                            .deferred_preactivation_by_parent
+                            .insert(me, still_deferred);
+                    }
+                    unblocked.sort_by_key(|&idx| {
+                        (
+                            inner.arena[idx].height,
+                            inner.arena[idx].data.sequence_number,
+                        )
+                    });
+                    queue.extend(unblocked);
+                }
             }
             // Now we are going to check all invalid blocks in the delay
             // queue Activate them if the timer is up

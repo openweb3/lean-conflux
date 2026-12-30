@@ -246,17 +246,17 @@ impl BlockDataManager {
                     db_manager.set_static_files(Arc::new(store));
                 }
                 Err(e) => {
-                    error!(
+                    return Err(format!(
                         "Failed to open static files store at {:?}: {:?}",
                         sf_dir, e
-                    );
+                    ));
                 }
             }
         }
         let previous_db_progress =
             db_manager.gc_progress_from_db().unwrap_or(0);
         let checkpoint_bootstrap_range =
-            db_manager.checkpoint_bootstrap_range_from_db();
+            db_manager.checkpoint_bootstrap_range_from_db()?;
 
         let data_man = Self {
             block_headers: RwLock::new(HashMap::new()),
@@ -2206,27 +2206,52 @@ impl BlockDataManager {
         }
     }
 
+    fn checkpoint_bootstrap_data_floor(&self) -> u64 {
+        self.checkpoint_bootstrap_range
+            .read()
+            .map(|(_, era_epoch)| era_epoch.saturating_add(1))
+            .unwrap_or(0)
+    }
+
     pub fn earliest_epoch_with_block_body(&self) -> u64 {
+        let floor = self.checkpoint_bootstrap_data_floor();
         match self.config.additional_maintained_block_body_epoch_count {
-            Some(defer) => self.gc_progress.lock().gc_end - defer as u64,
-            None => 0,
+            Some(defer) => self
+                .gc_progress
+                .lock()
+                .gc_end
+                .saturating_sub(defer as u64)
+                .max(floor),
+            None => floor,
         }
     }
 
     pub fn earliest_epoch_with_execution_result(&self) -> u64 {
+        let floor = self.checkpoint_bootstrap_data_floor();
         match self
             .config
             .additional_maintained_execution_result_epoch_count
         {
-            Some(defer) => self.gc_progress.lock().gc_end - defer as u64,
-            None => 0,
+            Some(defer) => self
+                .gc_progress
+                .lock()
+                .gc_end
+                .saturating_sub(defer as u64)
+                .max(floor),
+            None => floor,
         }
     }
 
     pub fn earliest_epoch_with_trace(&self) -> u64 {
+        let floor = self.checkpoint_bootstrap_data_floor();
         match self.config.additional_maintained_trace_epoch_count {
-            Some(defer) => self.gc_progress.lock().gc_end - defer as u64,
-            None => 0,
+            Some(defer) => self
+                .gc_progress
+                .lock()
+                .gc_end
+                .saturating_sub(defer as u64)
+                .max(floor),
+            None => floor,
         }
     }
 
@@ -2946,7 +2971,7 @@ mod tests {
         assert_eq!(dm.db_manager.gc_progress_from_db(), Some(21));
         assert_eq!(
             dm.db_manager.checkpoint_bootstrap_range_from_db(),
-            Some((21, 40))
+            Ok(Some((21, 40)))
         );
 
         // Insert a dummy body on imported epoch 21 to verify body GC works
@@ -3673,5 +3698,341 @@ mod tests {
             .db_manager
             .transaction_index_from_db(&dummy_tx_hash)
             .is_none());
+    }
+
+    #[test]
+    fn test_try_new_fails_when_static_files_store_cannot_open() {
+        let dir = TempDir::new("cfx_sf_open_fail");
+        let db_dir = dir.0.join("block_db");
+        let storage_dir = dir.0.join("storage");
+        let bad_static_path = dir.0.join("not_a_dir");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        std::fs::create_dir_all(&storage_dir).unwrap();
+        std::fs::write(&bad_static_path, b"regular file").unwrap();
+
+        let ledger_db = db::open_database(
+            db_dir.to_str().unwrap(),
+            &db::db_config(
+                &db_dir,
+                Some(32),
+                db::DatabaseCompactionProfile::default(),
+                crate::db::NUM_COLUMNS,
+                false,
+            ),
+        )
+        .unwrap();
+        let storage_manager = Arc::new(
+            StorageManager::new(StorageConfiguration::new_default(
+                storage_dir.to_str().unwrap(),
+                10,
+                4,
+            ))
+            .unwrap(),
+        );
+        let worker_pool = Arc::new(Mutex::new(ThreadPool::with_name(
+            "test_sf_fail".into(),
+            1,
+        )));
+        let machine =
+            Arc::new(cfx_executor::machine::Machine::new_with_builtin(
+                Default::default(),
+                cfx_executor::machine::VmFactory::default(),
+            ));
+        let genesis = Arc::new(crate::genesis_block::genesis_block(
+            &storage_manager,
+            Default::default(),
+            cfx_types::Address::zero(),
+            cfx_types::U256::from(10),
+            machine,
+            false,
+            None,
+            &Some(crate::genesis_block::GenesisPosState {
+                initial_nodes: vec![],
+                initial_committee: vec![],
+                initial_seed: Default::default(),
+            }),
+        ));
+        let mut config = DataManagerConfiguration::new(
+            false,
+            false,
+            Duration::from_secs(60),
+            DbType::Rocksdb,
+        );
+        config.enable_static_files = true;
+        config.static_files_dir = Some(bad_static_path);
+
+        let err = match BlockDataManager::try_new(
+            CacheConfig::default(),
+            genesis,
+            ledger_db,
+            storage_manager,
+            worker_pool,
+            config,
+            Arc::new(PowComputer::new(true)),
+        ) {
+            Ok(_) => panic!("expected try_new to fail on unreadable static files path"),
+            Err(e) => e,
+        };
+        assert!(
+            err.contains("Failed to open static files store"),
+            "unexpected error: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_malformed_checkpoint_bootstrap_range_returns_err() {
+        let dir = TempDir::new("cfx_bad_boot_range");
+        let db_dir = dir.0.join("block_db");
+        let storage_dir = dir.0.join("storage");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        std::fs::create_dir_all(&storage_dir).unwrap();
+
+        let ledger_db = db::open_database(
+            db_dir.to_str().unwrap(),
+            &db::db_config(
+                &db_dir,
+                Some(32),
+                db::DatabaseCompactionProfile::default(),
+                crate::db::NUM_COLUMNS,
+                false,
+            ),
+        )
+        .unwrap();
+        let storage_manager = Arc::new(
+            StorageManager::new(StorageConfiguration::new_default(
+                storage_dir.to_str().unwrap(),
+                10,
+                4,
+            ))
+            .unwrap(),
+        );
+        let worker_pool = Arc::new(Mutex::new(ThreadPool::with_name(
+            "test_bad_boot".into(),
+            1,
+        )));
+        let machine =
+            Arc::new(cfx_executor::machine::Machine::new_with_builtin(
+                Default::default(),
+                cfx_executor::machine::VmFactory::default(),
+            ));
+        let genesis = Arc::new(crate::genesis_block::genesis_block(
+            &storage_manager,
+            Default::default(),
+            cfx_types::Address::zero(),
+            cfx_types::U256::from(10),
+            machine,
+            false,
+            None,
+            &Some(crate::genesis_block::GenesisPosState {
+                initial_nodes: vec![],
+                initial_committee: vec![],
+                initial_seed: Default::default(),
+            }),
+        ));
+        let make_cfg = || {
+            DataManagerConfiguration::new(
+                false,
+                false,
+                Duration::from_secs(60),
+                DbType::Rocksdb,
+            )
+        };
+        let dm = BlockDataManager::new(
+            CacheConfig::default(),
+            genesis.clone(),
+            ledger_db.clone(),
+            storage_manager.clone(),
+            worker_pool.clone(),
+            make_cfg(),
+            Arc::new(PowComputer::new(true)),
+        );
+        assert_eq!(dm.db_manager.checkpoint_bootstrap_range_from_db(), Ok(None));
+
+        let mut list_1 = rlp::RlpStream::new_list(1);
+        list_1.append(&10u64);
+        let mut list_3 = rlp::RlpStream::new_list(3);
+        list_3.append(&10u64).append(&20u64).append(&30u64);
+        let mut zero_start = rlp::RlpStream::new_list(2);
+        zero_start.append(&0u64).append(&20u64);
+        let mut inverted = rlp::RlpStream::new_list(2);
+        inverted.append(&30u64).append(&20u64);
+
+        for bad in [
+            b"\x01".to_vec(),
+            list_1.out().to_vec(),
+            list_3.out().to_vec(),
+            zero_start.out().to_vec(),
+            inverted.out().to_vec(),
+        ] {
+            dm.db_manager
+                .insert_raw_checkpoint_bootstrap_range_for_test(bad);
+            assert!(dm.db_manager.checkpoint_bootstrap_range_from_db().is_err());
+        }
+
+        // Reopening with persisted invalid range must fail try_new.
+        let err = match BlockDataManager::try_new(
+            CacheConfig::default(),
+            genesis,
+            ledger_db,
+            storage_manager,
+            worker_pool,
+            make_cfg(),
+            Arc::new(PowComputer::new(true)),
+        ) {
+            Ok(_) => panic!("expected try_new to fail on inverted range"),
+            Err(e) => e,
+        };
+        assert!(
+            err.contains("invalid checkpoint_bootstrap_range"),
+            "unexpected error: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_earliest_epoch_respects_checkpoint_bootstrap_floor() {
+        let dir = TempDir::new("cfx_boot_data_floor");
+        let db_dir = dir.0.join("block_db");
+        let storage_dir = dir.0.join("storage");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        std::fs::create_dir_all(&storage_dir).unwrap();
+
+        let ledger_db = db::open_database(
+            db_dir.to_str().unwrap(),
+            &db::db_config(
+                &db_dir,
+                Some(32),
+                db::DatabaseCompactionProfile::default(),
+                crate::db::NUM_COLUMNS,
+                false,
+            ),
+        )
+        .unwrap();
+        let storage_manager = Arc::new(
+            StorageManager::new(StorageConfiguration::new_default(
+                storage_dir.to_str().unwrap(),
+                10,
+                4,
+            ))
+            .unwrap(),
+        );
+        let worker_pool = Arc::new(Mutex::new(ThreadPool::with_name(
+            "test_boot_floor".into(),
+            1,
+        )));
+        let machine =
+            Arc::new(cfx_executor::machine::Machine::new_with_builtin(
+                Default::default(),
+                cfx_executor::machine::VmFactory::default(),
+            ));
+        let genesis = Arc::new(crate::genesis_block::genesis_block(
+            &storage_manager,
+            Default::default(),
+            cfx_types::Address::zero(),
+            cfx_types::U256::from(10),
+            machine,
+            false,
+            None,
+            &Some(crate::genesis_block::GenesisPosState {
+                initial_nodes: vec![],
+                initial_committee: vec![],
+                initial_seed: Default::default(),
+            }),
+        ));
+        let make_cfg = || {
+            let mut config = DataManagerConfiguration::new(
+                false,
+                false,
+                Duration::from_secs(60),
+                DbType::Rocksdb,
+            );
+            config.additional_maintained_block_body_epoch_count = Some(5);
+            config.additional_maintained_execution_result_epoch_count = Some(5);
+            config.additional_maintained_trace_epoch_count = Some(5);
+            config
+        };
+
+        let dm = BlockDataManager::new(
+            CacheConfig::default(),
+            genesis.clone(),
+            ledger_db.clone(),
+            storage_manager.clone(),
+            worker_pool.clone(),
+            make_cfg(),
+            Arc::new(PowComputer::new(true)),
+        );
+        let era_epoch = 40u64;
+        let era_header = BlockHeaderBuilder::new()
+            .with_parent_hash(dm.true_genesis.hash())
+            .with_height(era_epoch)
+            .build();
+        let era_hash = era_header.hash();
+        let mut executed = std::collections::BTreeMap::new();
+        executed.insert(era_epoch, vec![era_hash]);
+        dm.commit_checkpoint_bootstrap(
+            &[],
+            era_hash,
+            era_header,
+            LocalBlockInfo::new(
+                BlockStatus::Valid,
+                era_epoch,
+                dm.get_instance_id(),
+            ),
+            EpochExecutionContext {
+                start_block_number: 100,
+            },
+            &executed,
+        )
+        .unwrap();
+
+        assert_eq!(dm.earliest_epoch_with_block_body(), era_epoch + 1);
+        assert_eq!(dm.earliest_epoch_with_execution_result(), era_epoch + 1);
+        assert_eq!(dm.earliest_epoch_with_trace(), era_epoch + 1);
+
+        // Reopen with gc_end == 0: must still clamp to era_epoch + 1 without underflow.
+        let reopened = BlockDataManager::try_new(
+            CacheConfig::default(),
+            genesis.clone(),
+            ledger_db.clone(),
+            storage_manager.clone(),
+            worker_pool.clone(),
+            make_cfg(),
+            Arc::new(PowComputer::new(true)),
+        )
+        .unwrap();
+        assert_eq!(reopened.earliest_epoch_with_block_body(), era_epoch + 1);
+        assert_eq!(
+            reopened.earliest_epoch_with_execution_result(),
+            era_epoch + 1
+        );
+        assert_eq!(reopened.earliest_epoch_with_trace(), era_epoch + 1);
+
+        // Even with None maintenance limits (archive mode), floor stays era_epoch + 1.
+        let archive_cfg = DataManagerConfiguration::new(
+            false,
+            false,
+            Duration::from_secs(60),
+            DbType::Rocksdb,
+        );
+        let reopened_archive = BlockDataManager::try_new(
+            CacheConfig::default(),
+            genesis,
+            ledger_db,
+            storage_manager,
+            worker_pool,
+            archive_cfg,
+            Arc::new(PowComputer::new(true)),
+        )
+        .unwrap();
+        assert_eq!(
+            reopened_archive.earliest_epoch_with_block_body(),
+            era_epoch + 1
+        );
+        assert_eq!(
+            reopened_archive.earliest_epoch_with_execution_result(),
+            era_epoch + 1
+        );
+        assert_eq!(reopened_archive.earliest_epoch_with_trace(), era_epoch + 1);
     }
 }
