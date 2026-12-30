@@ -447,27 +447,23 @@ impl<ValueType: ValueRead + ValueReadImpl<<ValueType as ValueRead>::Kind>>
     /// matching `pred`.
     pub fn any_key_matching<F>(&self, mut pred: F) -> Result<bool>
     where F: FnMut(&[u8]) -> bool {
-        use fallible_iterator::FallibleIterator;
         let Some(conn) = self.connection.as_ref() else {
             return Ok(false);
         };
-        let mut db = conn.lock_db();
-        let mut statement_cache = conn.lock_statement_cache();
-        let statement = SqliteConnection::prepare(
-            &mut db,
-            &mut statement_cache,
+        let db = conn.lock_db();
+        // Use a dedicated non-cached statement so returning early on a match
+        // finalizes it immediately instead of leaving a cached statement active
+        // (which would pin a SQLite WAL snapshot).
+        let mut stmt = db.prepare(
             &self
                 .statements
                 .stmts_bytes_key_table
                 .range_select_till_end_statement,
         )?;
         let empty: &[u8] = &[];
-        let mut rows = SqliteConnection::execute_locked(
-            statement,
-            &[&&empty as SqlBindableRef],
-        )?
-        .map(|row| Vec::<u8>::from_column(row, 0));
-        while let Some(key) = rows.next()? {
+        stmt.bind(1, empty)?;
+        while let sqlite::State::Row = stmt.next()? {
+            let key = stmt.read::<Vec<u8>>(0)?;
             if pred(&key) {
                 return Ok(true);
             }

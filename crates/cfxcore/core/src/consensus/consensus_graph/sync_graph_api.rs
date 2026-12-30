@@ -27,7 +27,7 @@ impl ConsensusGraph {
             self.data_man.get_cur_consensus_era_genesis_hash();
         let cur_era_stable_hash =
             self.data_man.get_cur_consensus_era_stable_hash();
-        let new_consensus_inner = ConsensusGraphInner::with_era_genesis(
+        let new_consensus_inner = match ConsensusGraphInner::try_with_era_genesis(
             old_consensus_inner.pow_config.clone(),
             old_consensus_inner.pow.clone(),
             old_consensus_inner.pos_verifier.clone(),
@@ -35,7 +35,16 @@ impl ConsensusGraph {
             old_consensus_inner.inner_conf.clone(),
             &cur_era_genesis_hash,
             &cur_era_stable_hash,
-        );
+        ) {
+            Ok(inner) => inner,
+            Err(err) => {
+                error!(
+                    "Failed to reset ConsensusGraph to era genesis {:?}: {}; retaining previous consensus graph state",
+                    cur_era_genesis_hash, err
+                );
+                return;
+            }
+        };
         *old_consensus_inner = new_consensus_inner;
         debug!("Build new consensus graph for sync-recovery with identified genesis {} stable block {}", cur_era_genesis_hash, cur_era_stable_hash);
 
@@ -230,5 +239,24 @@ impl ConsensusGraph {
     pub fn expected_difficulty(&self, parent_hash: &H256) -> U256 {
         let inner = self.inner.read();
         inner.expected_difficulty(parent_hash)
+    }
+
+    /// Retry activating any blocks whose preactivation was previously deferred
+    /// due to missing difficulty adjustment history.
+    pub fn retry_deferred_preactivations(&self) {
+        let mut inner = self.inner.write();
+        self.new_block_handler
+            .retry_deferred_preactivations(&mut *inner, &self.confirmation_meter);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_enqueue_deferred_preactivation(
+        &self, block_header: &primitives::BlockHeader,
+    ) -> usize {
+        let mut inner = self.inner.write();
+        let handler = &self.new_block_handler;
+        inner.test_enqueue_deferred_preactivation(block_header, |inner, idx| {
+            handler.update_lcts_initial(inner, idx);
+        })
     }
 }

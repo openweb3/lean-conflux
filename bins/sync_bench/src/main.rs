@@ -711,7 +711,8 @@ fn run_replay(
     let statistics = Arc::new(Statistics::new());
     let notifications = Notifications::init();
 
-    let consensus = Arc::new(ConsensusGraph::new(
+    let consensus = Arc::new(
+        ConsensusGraph::try_new(
         ConsensusConfig {
             chain_id: ChainIdParamsInner::new_simple(AllChainID::new(1, 1)),
             inner_conf: ConsensusInnerConfig {
@@ -756,7 +757,9 @@ fn run_replay(
         pos_verifier.clone(),
         None,
         params.clone(),
-    ));
+    )
+    .expect("ConsensusGraph::try_new failed in sync_bench"),
+    );
 
     let sync = Arc::new(SynchronizationGraph::new(
         consensus.clone(),

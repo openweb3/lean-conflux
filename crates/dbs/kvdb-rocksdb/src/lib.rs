@@ -580,6 +580,21 @@ impl Database {
 
     /// Commit transaction to database.
     pub fn write(&self, tr: DBTransaction) -> io::Result<()> {
+        self.write_with_opts(tr, &self.write_opts)
+    }
+
+    /// Commit transaction atomically with WAL enabled and fsynced, even if the
+    /// database was opened with `disable_wal = true`.
+    pub fn write_durable(&self, tr: DBTransaction) -> io::Result<()> {
+        let mut opts = WriteOptions::default();
+        opts.disable_wal(false);
+        opts.set_sync(true);
+        self.write_with_opts(tr, &opts)
+    }
+
+    fn write_with_opts(
+        &self, tr: DBTransaction, write_opts: &WriteOptions,
+    ) -> io::Result<()> {
         match *self.db.read() {
             Some(ref cfs) => {
                 let batch = WriteBatch::default();
@@ -619,7 +634,7 @@ impl Database {
 
                 check_for_corruption(
                     &self.path,
-                    cfs.db.write_opt(&batch, &self.write_opts),
+                    cfs.db.write_opt(&batch, write_opts),
                 )
             }
             None => Err(other_io_err("Database is closed")),

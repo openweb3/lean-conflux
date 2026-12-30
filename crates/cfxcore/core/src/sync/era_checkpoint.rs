@@ -428,25 +428,32 @@ impl CheckpointStatus {
             });
         let has_non_genesis_era =
             era_pivot_hash != true_genesis_hash && era_epoch > 0;
-        let checkpoint_commitment = if has_non_genesis_era {
-            match EraCheckpointBundle::extract_from_data_manager_for_era(
+        if has_non_genesis_era {
+            let bundle = EraCheckpointBundle::extract_from_data_manager_for_era(
                 data_man,
                 era_epoch_count,
                 pow_config,
                 None,
                 min_pivot_epoch,
                 Some(era_pivot_hash),
-            ) {
-                Ok(bundle) => Some(bundle.checkpoint_commitment),
+            );
+            match bundle {
+                Ok(bundle) => {
+                    if let Some(expected) = expected_era_pivot_hash {
+                        if data_man.get_cur_consensus_era_genesis_hash()
+                            != expected
+                        {
+                            return Err(ExtractCheckpointError::EraChanged);
+                        }
+                    }
+                    return Ok(Self::from_bundle(&bundle));
+                }
                 Err(ExtractCheckpointError::EraChanged) => {
                     return Err(ExtractCheckpointError::EraChanged);
                 }
-                Err(ExtractCheckpointError::Failed(_)) => None,
+                Err(ExtractCheckpointError::Failed(_)) => {}
             }
-        } else {
-            None
-        };
-        let ready = checkpoint_commitment.is_some();
+        }
         if let Some(expected) = expected_era_pivot_hash {
             if data_man.get_cur_consensus_era_genesis_hash() != expected {
                 return Err(ExtractCheckpointError::EraChanged);
@@ -454,7 +461,7 @@ impl CheckpointStatus {
         }
         Ok(Self {
             version: CHECKPOINT_BUNDLE_VERSION,
-            ready,
+            ready: false,
             true_genesis_hash,
             era_epoch_count,
             era_epoch,
@@ -462,7 +469,7 @@ impl CheckpointStatus {
             stable_epoch,
             stable_hash,
             stable_state_root,
-            checkpoint_commitment,
+            checkpoint_commitment: None,
         })
     }
 }
@@ -711,57 +718,41 @@ impl EraCheckpointBundle {
             let mut expected_height = era_epoch - 1;
             while expected_height >= pivot_floor && cur_hash != true_genesis_hash
             {
-                let is_required =
-                    expected_height >= required_pivot_header_start;
-                let Some(header) = data_man.block_header_by_hash(&cur_hash)
-                else {
-                    if is_required {
-                        return Err(format!(
+                let header = data_man
+                    .block_header_by_hash(&cur_hash)
+                    .ok_or_else(|| {
+                        format!(
                             "missing required pre-checkpoint pivot header {:?} at height {}",
                             cur_hash, expected_height
-                        ));
-                    }
-                    break;
-                };
+                        )
+                    })?;
                 if header.height() != expected_height {
-                    if is_required {
-                        return Err(format!(
-                            "pre-checkpoint pivot header {:?} height mismatch: expected {}, got {}",
-                            cur_hash, expected_height, header.height()
-                        ));
-                    }
-                    break;
+                    return Err(format!(
+                        "pre-checkpoint pivot header {:?} height mismatch: expected {}, got {}",
+                        cur_hash, expected_height, header.height()
+                    ));
                 }
-                let Some(local_info) =
-                    data_man.local_block_info_by_hash(&cur_hash)
-                else {
-                    if is_required {
-                        return Err(format!(
+                let local_info = data_man
+                    .local_block_info_by_hash(&cur_hash)
+                    .ok_or_else(|| {
+                        format!(
                             "missing required pre-checkpoint pivot local_block_info {:?} at height {}",
                             cur_hash, expected_height
-                        ));
-                    }
-                    break;
-                };
+                        )
+                    })?;
                 if local_info.get_status() != BlockStatus::Valid {
-                    if is_required {
-                        return Err(format!(
-                            "pre-checkpoint pivot header {:?} at height {} must be Valid (got status {})",
-                            cur_hash,
-                            expected_height,
-                            local_info.get_status().to_db_status()
-                        ));
-                    }
-                    break;
+                    return Err(format!(
+                        "pre-checkpoint pivot header {:?} at height {} must be Valid (got status {})",
+                        cur_hash,
+                        expected_height,
+                        local_info.get_status().to_db_status()
+                    ));
                 }
                 if local_info.get_seq_num() >= era_seq_num {
-                    if is_required {
-                        return Err(format!(
-                            "pre-checkpoint pivot header {:?} at height {} has seq_num {} >= era_genesis seq_num {}",
-                            cur_hash, expected_height, local_info.get_seq_num(), era_seq_num
-                        ));
-                    }
-                    break;
+                    return Err(format!(
+                        "pre-checkpoint pivot header {:?} at height {} has seq_num {} >= era_genesis seq_num {}",
+                        cur_hash, expected_height, local_info.get_seq_num(), era_seq_num
+                    ));
                 }
 
                 parent_pivot_chain.insert(expected_height, cur_hash);
@@ -780,6 +771,12 @@ impl EraCheckpointBundle {
                 }
                 cur_hash = *header.parent_hash();
                 expected_height -= 1;
+            }
+            if expected_height >= pivot_floor && cur_hash == true_genesis_hash {
+                return Err(format!(
+                    "pre-checkpoint pivot chain terminated at genesis prematurely before height {}",
+                    pivot_floor
+                ));
             }
         }
 
@@ -4157,9 +4154,36 @@ mod tests {
         assert_eq!(marker.as_deref(), Some(&b"{not-valid-json"[..]));
     }
 
+    fn make_dummy_pos_verifier() -> Arc<crate::consensus::pos_handler::PosVerifier>
+    {
+        use diem_crypto::Uniform;
+        use rand_08::SeedableRng;
+        let mut rng = rand_08::rngs::StdRng::from_seed([0u8; 32]);
+        Arc::new(crate::consensus::pos_handler::PosVerifier::new(
+            None,
+            crate::consensus::pos_handler::PosConfiguration {
+                bls_key: diem_config::keys::ConfigKey::new(
+                    diem_types::validator_config::ConsensusPrivateKey::generate(
+                        &mut rng,
+                    ),
+                ),
+                vrf_key: diem_config::keys::ConfigKey::new(
+                    diem_types::validator_config::ConsensusVRFPrivateKey::generate(
+                        &mut rng,
+                    ),
+                ),
+                diem_conf_path: Default::default(),
+                protocol_conf: Default::default(),
+                pos_initial_nodes_path: String::new(),
+                vrf_proposal_threshold: Default::default(),
+                pos_state_config: Default::default(),
+            },
+            u64::MAX,
+        ))
+    }
+
     #[test]
-    #[should_panic(expected = "missing difficulty adjustment history window")]
-    fn test_with_era_genesis_panics_when_difficulty_history_missing() {
+    fn test_with_era_genesis_errors_when_difficulty_history_missing() {
         let pow = make_pow();
         let vc = make_verification_config();
         let era_epoch = 20u64;
@@ -4197,15 +4221,39 @@ mod tests {
         dm.insert_executed_epoch_set_hashes_to_db(era_epoch, &vec![era_hash]);
         dm.set_cur_consensus_era_genesis_hash(&era_hash, &era_hash);
 
-        let _ = initialize_synchronization_graph_with_data_manager(
-            dm,
-            50,
-            20000,
-            500,
-            50,
-            era_epoch,
+        let pos_verifier = make_dummy_pos_verifier();
+        let err = match crate::consensus::ConsensusGraphInner::try_with_era_genesis(
+            make_pow_config(),
             pow,
-            VmFactory::new(1024 * 32),
+            pos_verifier,
+            dm,
+            crate::consensus::ConsensusInnerConfig {
+                adaptive_weight_beta: 1,
+                heavy_block_difficulty_ratio: 1000,
+                timer_chain_block_difficulty_ratio: 20,
+                timer_chain_beta: 180,
+                era_epoch_count: era_epoch,
+                enable_optimistic_execution: false,
+                enable_state_expose: false,
+                pos_pivot_decision_defer_epoch_count: 50,
+                cip113_pivot_decision_defer_epoch_count: 50,
+                cip113_transition_height: u64::MAX,
+                debug_dump_dir_invalid_state_root: None,
+                debug_invalid_state_root_epoch: None,
+                force_recompute_height_during_construct_pivot: None,
+                recovery_latest_mpt_snapshot: false,
+                use_isolated_db_for_mpt_table: false,
+            },
+            &era_hash,
+            &era_hash,
+        ) {
+            Ok(_) => panic!("expected Err when difficulty history missing"),
+            Err(e) => e,
+        };
+        assert!(
+            err.contains("missing difficulty adjustment history window"),
+            "unexpected error: {}",
+            err
         );
     }
 
@@ -4941,8 +4989,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "missing difficulty adjustment history window")]
-    fn test_with_era_genesis_panics_when_distinct_stable_missing_difficulty_history(
+    fn test_with_era_genesis_errors_when_distinct_stable_missing_difficulty_history(
     ) {
         let pow = make_pow();
         let vc = make_verification_config();
@@ -4997,15 +5044,39 @@ mod tests {
         dm.set_cur_consensus_era_genesis_hash(&era_hash, &stable_hash);
         assert_ne!(era_hash, stable_hash);
 
-        let _ = initialize_synchronization_graph_with_data_manager(
-            dm,
-            50,
-            20000,
-            500,
-            50,
-            era_epoch,
+        let pos_verifier = make_dummy_pos_verifier();
+        let err = match crate::consensus::ConsensusGraphInner::try_with_era_genesis(
+            make_pow_config(),
             pow,
-            VmFactory::new(1024 * 32),
+            pos_verifier,
+            dm,
+            crate::consensus::ConsensusInnerConfig {
+                adaptive_weight_beta: 1,
+                heavy_block_difficulty_ratio: 1000,
+                timer_chain_block_difficulty_ratio: 20,
+                timer_chain_beta: 180,
+                era_epoch_count: era_epoch,
+                enable_optimistic_execution: false,
+                enable_state_expose: false,
+                pos_pivot_decision_defer_epoch_count: 50,
+                cip113_pivot_decision_defer_epoch_count: 50,
+                cip113_transition_height: u64::MAX,
+                debug_dump_dir_invalid_state_root: None,
+                debug_invalid_state_root_epoch: None,
+                force_recompute_height_during_construct_pivot: None,
+                recovery_latest_mpt_snapshot: false,
+                use_isolated_db_for_mpt_table: false,
+            },
+            &era_hash,
+            &stable_hash,
+        ) {
+            Ok(_) => panic!("expected Err when difficulty history missing"),
+            Err(e) => e,
+        };
+        assert!(
+            err.contains("missing difficulty adjustment history window"),
+            "unexpected error: {}",
+            err
         );
     }
 
@@ -5445,5 +5516,239 @@ mod tests {
                 false,
             )
             .expect("returns Ok(false) on non-fresh DB"));
+    }
+
+    #[test]
+    fn test_extraction_fails_for_missing_pivot_in_boundary_window() {
+        let pow = make_pow();
+        let pow_cfg = make_pow_config();
+        let vc = make_verification_config();
+        let era_epoch_count = 20u64;
+        let era_epoch = 80u64;
+        // boundary_start = 80 - 64 = 16, whereas required_pivot_header_start
+        // for a small pow_cfg difficulty period is > 16. Deleting height 20
+        // ensures pivot walk fails loudly instead of silently breaking.
+        let src_dir = TempDir::new();
+        let src_dm = make_data_man(src_dir.path());
+        let mut parent = src_dm.true_genesis.hash();
+        let mut seq = 1u64;
+        let mut pivot_at_20 = H256::zero();
+        for height in 1..era_epoch {
+            let (hash, block) = mine_simple_block(
+                &pow,
+                &vc,
+                parent,
+                vec![],
+                height,
+                height * 1000,
+                U256::from(10),
+            );
+            src_dm.insert_block_header(
+                hash,
+                Arc::new(block.block_header.clone()),
+                true,
+            );
+            src_dm.insert_local_block_info(
+                &hash,
+                LocalBlockInfo::new(
+                    BlockStatus::Valid,
+                    seq,
+                    src_dm.get_instance_id(),
+                ),
+            );
+            src_dm.insert_executed_epoch_set_hashes_to_db(height, &vec![hash]);
+            if height == 20 {
+                pivot_at_20 = hash;
+            }
+            parent = hash;
+            seq += 1;
+        }
+        let (era_hash, era_block) = mine_simple_block(
+            &pow,
+            &vc,
+            parent,
+            vec![],
+            era_epoch,
+            era_epoch * 1000,
+            U256::from(10),
+        );
+        src_dm.insert_block_header(
+            era_hash,
+            Arc::new(era_block.block_header.clone()),
+            true,
+        );
+        src_dm.insert_local_block_info(
+            &era_hash,
+            LocalBlockInfo::new(
+                BlockStatus::Valid,
+                seq,
+                src_dm.get_instance_id(),
+            ),
+        );
+        src_dm.insert_epoch_execution_context(
+            era_hash,
+            EpochExecutionContext {
+                start_block_number: era_epoch,
+            },
+            true,
+        );
+        src_dm.insert_executed_epoch_set_hashes_to_db(era_epoch, &vec![era_hash]);
+        src_dm.set_cur_consensus_era_genesis_hash(&era_hash, &era_hash);
+
+        src_dm.remove_block_header(&pivot_at_20, true);
+
+        let err = EraCheckpointBundle::extract_from_data_manager(
+            &src_dm,
+            era_epoch_count,
+            &pow_cfg,
+            None,
+            None,
+        )
+        .expect_err("missing pivot inside pivot_floor must fail extraction");
+        assert!(
+            err.contains("missing required pre-checkpoint pivot header"),
+            "unexpected error: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_consensus_reset_retains_state_when_difficulty_history_missing() {
+        let pow = make_pow();
+        let vc = make_verification_config();
+        let era_epoch = 20u64;
+        let dir = TempDir::new();
+        let dm = make_data_man(dir.path());
+        let genesis_hash = dm.true_genesis.hash();
+        dm.insert_executed_epoch_set_hashes_to_db(0, &vec![genesis_hash]);
+        dm.insert_epoch_execution_context(
+            genesis_hash,
+            EpochExecutionContext {
+                start_block_number: 0,
+            },
+            true,
+        );
+        let (_sync, consensus) = initialize_synchronization_graph_with_data_manager(
+            dm.clone(),
+            50,
+            20000,
+            500,
+            50,
+            era_epoch,
+            pow.clone(),
+            VmFactory::new(1024 * 32),
+        );
+        let original_genesis_height =
+            consensus.inner.read().cur_era_genesis_height();
+        assert_eq!(original_genesis_height, 0);
+
+        let (era_hash, era_block) = mine_simple_block(
+            &pow,
+            &vc,
+            genesis_hash,
+            vec![],
+            era_epoch,
+            1000,
+            U256::from(10),
+        );
+        dm.insert_block_header(
+            era_hash,
+            Arc::new(era_block.block_header.clone()),
+            true,
+        );
+        dm.insert_local_block_info(
+            &era_hash,
+            LocalBlockInfo::new(
+                BlockStatus::Valid,
+                era_epoch,
+                dm.get_instance_id(),
+            ),
+        );
+        dm.insert_epoch_execution_context(
+            era_hash,
+            EpochExecutionContext {
+                start_block_number: era_epoch,
+            },
+            true,
+        );
+        dm.insert_executed_epoch_set_hashes_to_db(era_epoch, &vec![era_hash]);
+        dm.set_cur_consensus_era_genesis_hash(&era_hash, &era_hash);
+
+        // Must not panic and must retain the previous consensus inner state.
+        consensus.reset();
+        assert_eq!(
+            consensus.inner.read().cur_era_genesis_height(),
+            original_genesis_height
+        );
+    }
+
+    #[test]
+    fn test_deferred_preactivation_retries_and_activates_descendant() {
+        let pow = make_pow();
+        let vc = make_verification_config();
+        let era_epoch = 20u64;
+        let dir = TempDir::new();
+        let dm = make_data_man(dir.path());
+        let genesis_hash = dm.true_genesis.hash();
+        dm.insert_executed_epoch_set_hashes_to_db(0, &vec![genesis_hash]);
+        dm.insert_epoch_execution_context(
+            genesis_hash,
+            EpochExecutionContext {
+                start_block_number: 0,
+            },
+            true,
+        );
+
+        let (sync, consensus) = initialize_synchronization_graph_with_data_manager(
+            dm.clone(),
+            50,
+            20000,
+            500,
+            50,
+            era_epoch,
+            pow.clone(),
+            VmFactory::new(1024 * 32),
+        );
+
+        let (b1_hash, b1) = mine_simple_block(
+            &pow,
+            &vc,
+            genesis_hash,
+            vec![],
+            1,
+            1000,
+            U256::from(10),
+        );
+        let (b2_hash, b2) = mine_simple_block(
+            &pow,
+            &vc,
+            b1_hash,
+            vec![],
+            2,
+            2000,
+            U256::from(10),
+        );
+        let (b3_hash, b3) = mine_simple_block(
+            &pow,
+            &vc,
+            b2_hash,
+            vec![],
+            3,
+            3000,
+            U256::from(10),
+        );
+        dm.insert_block(Arc::new(b1.clone()), true);
+        dm.insert_block(Arc::new(b2.clone()), true);
+        dm.insert_block(Arc::new(b3.clone()), true);
+        let _ = (sync, b3_hash);
+
+        consensus.on_new_block(&b1_hash);
+        consensus.on_new_block(&b2_hash);
+        let idx_b3 = consensus.test_enqueue_deferred_preactivation(&b3.block_header);
+        assert!(!consensus.inner.read().test_is_activated(idx_b3));
+        consensus.retry_deferred_preactivations();
+        let inner = consensus.inner.read();
+        assert!(inner.test_is_activated(idx_b3));
+        assert_eq!(inner.test_deferred_preactivation_len(), 0);
     }
 }

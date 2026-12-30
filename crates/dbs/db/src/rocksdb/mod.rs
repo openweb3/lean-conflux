@@ -47,6 +47,22 @@ impl SystemDB {
         self.key_value.write(tx)
     }
 
+    /// Write a batch of `(col, key, value)` puts in a single WAL-enabled,
+    /// synced RocksDB `WriteBatch`, even when the DB was opened with
+    /// `disable_wal = true`.
+    pub fn write_puts_durable(
+        &self, ops: Vec<(u32, Vec<u8>, Vec<u8>)>,
+    ) -> io::Result<()> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.key_value.transaction();
+        for (col, key, value) in ops {
+            tx.put(col, &key, &value);
+        }
+        self.key_value.write_durable(tx)
+    }
+
     /// Trigger range compaction on the given column families to reclaim
     /// deleted keys and tombstones.
     pub fn compact_columns(&self, cols: &[u32]) -> io::Result<()> {

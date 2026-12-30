@@ -92,7 +92,7 @@ impl ConsensusGraph {
     /// Build the ConsensusGraph with a specific era genesis block and various
     /// other components. The execution will be skipped if bench_mode sets
     /// to true.
-    pub fn with_era_genesis(
+    pub fn try_with_era_genesis(
         conf: ConsensusConfig, txpool: SharedTransactionPool,
         statistics: SharedStatistics, data_man: Arc<BlockDataManager>,
         pow_config: ProofOfWorkConfig, pow: Arc<PowComputer>,
@@ -102,9 +102,9 @@ impl ConsensusGraph {
         verification_config: VerificationConfig, node_type: NodeType,
         pos_verifier: Arc<PosVerifier>, pivot_hint: Option<Arc<PivotHint>>,
         params: CommonParams,
-    ) -> Self {
-        let inner =
-            Arc::new(RwLock::new(ConsensusGraphInner::with_era_genesis(
+    ) -> Result<Self, String> {
+        let inner = Arc::new(RwLock::new(
+            ConsensusGraphInner::try_with_era_genesis(
                 pow_config,
                 pow.clone(),
                 pos_verifier.clone(),
@@ -112,7 +112,8 @@ impl ConsensusGraph {
                 conf.inner_conf.clone(),
                 era_genesis_block_hash,
                 era_stable_block_hash,
-            )));
+            )?,
+        ));
         let executor = ConsensusExecutor::start(
             txpool.clone(),
             data_man.clone(),
@@ -154,13 +155,13 @@ impl ConsensusGraph {
             .notify_new_best_info(graph.best_info.read_recursive().clone())
             // FIXME: propogate error.
             .expect(&concat!(file!(), ":", line!(), ":", column!()));
-        graph
+        Ok(graph)
     }
 
     /// Build the ConsensusGraph with the initial (checkpointed) genesis block
     /// in the data manager and various other components. The execution will
     /// be skipped if bench_mode sets to true.
-    pub fn new(
+    pub fn try_new(
         conf: ConsensusConfig, txpool: SharedTransactionPool,
         statistics: SharedStatistics, data_man: Arc<BlockDataManager>,
         pow_config: ProofOfWorkConfig, pow: Arc<PowComputer>,
@@ -169,10 +170,10 @@ impl ConsensusGraph {
         verification_conf: VerificationConfig, node_type: NodeType,
         pos_verifier: Arc<PosVerifier>, pivot_hint: Option<Arc<PivotHint>>,
         params: CommonParams,
-    ) -> Self {
+    ) -> Result<Self, String> {
         let genesis_hash = data_man.get_cur_consensus_era_genesis_hash();
         let stable_hash = data_man.get_cur_consensus_era_stable_hash();
-        ConsensusGraph::with_era_genesis(
+        ConsensusGraph::try_with_era_genesis(
             conf,
             txpool,
             statistics,

@@ -510,6 +510,10 @@ pub struct ConsensusGraphInner {
     /// A priority that holds for every non-active partial invalid block, the
     /// timer chain stamp that will become valid
     invalid_block_queue: BinaryHeap<(i128, usize)>,
+    /// Blocks whose preactivation was deferred because difficulty adjustment
+    /// history was not yet available in the database. Retried as new blocks
+    /// arrive so they and their descendants do not stall permanently.
+    deferred_preactivation_blocks: VecDeque<usize>,
     /// It maintains the expected difficulty of the next local mined block.
     pub current_difficulty: U256,
     /// The cache to store Anticone information of each node. This could be
@@ -548,6 +552,7 @@ impl MallocSizeOf for ConsensusGraphInner {
             + self.weight_tree.size_of(ops)
             + self.adaptive_tree.size_of(ops)
             + self.invalid_block_queue.size_of(ops)
+            + self.deferred_preactivation_blocks.size_of(ops)
             + self.pow_config.size_of(ops)
             + self.data_man.size_of(ops)
             + self.anticone_cache.size_of(ops)
@@ -596,19 +601,29 @@ impl ConsensusGraphNode {
 }
 
 impl ConsensusGraphInner {
-    pub fn with_era_genesis(
+    pub fn try_with_era_genesis(
         pow_config: ProofOfWorkConfig, pow: Arc<PowComputer>,
         pos_verifier: Arc<PosVerifier>, data_man: Arc<BlockDataManager>,
         inner_conf: ConsensusInnerConfig, cur_era_genesis_block_hash: &H256,
         cur_era_stable_block_hash: &H256,
-    ) -> Self {
+    ) -> Result<Self, String> {
         let genesis_block_header = data_man
             .block_header_by_hash(cur_era_genesis_block_hash)
-            .expect("genesis block header should exist here");
+            .ok_or_else(|| {
+                format!(
+                    "Cannot initialize ConsensusGraphInner at era genesis {:?}: missing era genesis block header in DB",
+                    cur_era_genesis_block_hash
+                )
+            })?;
         let cur_era_genesis_height = genesis_block_header.height();
         let stable_block_header = data_man
             .block_header_by_hash(cur_era_stable_block_hash)
-            .expect("stable genesis block header should exist here");
+            .ok_or_else(|| {
+                format!(
+                    "Cannot initialize ConsensusGraphInner at era genesis {:?}: missing stable block header {:?} in DB",
+                    cur_era_genesis_block_hash, cur_era_stable_block_hash
+                )
+            })?;
         let cur_era_stable_height = stable_block_header.height();
         let initial_difficulty = pow_config.initial_difficulty;
         let mut inner = ConsensusGraphInner {
@@ -636,6 +651,7 @@ impl ConsensusGraphInner {
             weight_tree: SizeMinLinkCutTree::new(),
             adaptive_tree: CaterpillarMinLinkCutTree::new(),
             invalid_block_queue: BinaryHeap::new(),
+            deferred_preactivation_blocks: VecDeque::new(),
             pow_config,
             pow,
             current_difficulty: initial_difficulty.into(),
@@ -732,17 +748,17 @@ impl ConsensusGraphInner {
         if cur_era_genesis_height > 0 {
             inner.current_difficulty = inner
                 .try_expected_difficulty(cur_era_genesis_block_hash)
-                .unwrap_or_else(|| {
-                    panic!(
+                .ok_or_else(|| {
+                    format!(
                         "Cannot initialize ConsensusGraphInner at era genesis {:?} (height {}): \
                          missing difficulty adjustment history window in DB",
                         cur_era_genesis_block_hash,
                         cur_era_genesis_height
                     )
-                });
+                })?;
         }
 
-        inner
+        Ok(inner)
     }
 
     fn persist_epoch_set_hashes(&mut self, pivot_index: usize) {
@@ -766,6 +782,32 @@ impl ConsensusGraphInner {
             .insert_executed_epoch_set_hashes_to_db(height, &epoch_set_hashes);
         self.data_man
             .insert_skipped_epoch_set_hashes_to_db(height, &skipped_set_hashes);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cur_era_genesis_height(&self) -> u64 {
+        self.cur_era_genesis_height
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_enqueue_deferred_preactivation(
+        &mut self, block_header: &BlockHeader,
+        init_lct: impl FnOnce(&mut Self, usize),
+    ) -> usize {
+        let (idx, _) = self.insert(block_header);
+        init_lct(self, idx);
+        self.deferred_preactivation_blocks.push_back(idx);
+        idx
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_deferred_preactivation_len(&self) -> usize {
+        self.deferred_preactivation_blocks.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_is_activated(&self, idx: usize) -> bool {
+        self.arena[idx].data.activated
     }
 
     #[inline]

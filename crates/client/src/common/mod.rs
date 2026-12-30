@@ -417,7 +417,7 @@ pub fn initialize_common_modules(
         None
     };
 
-    let consensus = Arc::new(ConsensusGraph::new(
+    let consensus = Arc::new(ConsensusGraph::try_new(
         consensus_conf,
         txpool.clone(),
         statistics.clone(),
@@ -431,7 +431,7 @@ pub fn initialize_common_modules(
         pos_verifier.clone(),
         pivot_hint,
         conf.common_params(),
-    ));
+    )?);
 
     for terminal in data_man
         .terminals_from_db()
@@ -718,6 +718,7 @@ pub fn initialize_not_light_node_modules(
                 crate::checkpoint_sync::start_checkpoint_sync_server(
                     addr,
                     conf.raw_conf.checkpoint_sync_allow_public_listen,
+                    conf.raw_conf.checkpoint_sync_auth_token.clone(),
                     data_man.clone(),
                     Some(pos_verifier.clone()),
                     conf.raw_conf.era_epoch_count,

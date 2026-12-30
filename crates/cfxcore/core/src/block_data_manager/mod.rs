@@ -1961,7 +1961,7 @@ impl BlockDataManager {
                 .insert_checkpoint_sync_in_progress_to_db(encoded)?;
         }
 
-        if let Err(err) = self.db_manager.try_flush_epoch_batch(batch) {
+        if let Err(err) = self.db_manager.try_flush_epoch_batch_durable(batch) {
             if !has_atomic {
                 if let Err(cleanup_err) =
                     self.recover_incomplete_checkpoint_bootstrap()
@@ -2322,7 +2322,16 @@ impl BlockDataManager {
         let Some(store) = self.db_manager.static_files() else {
             return;
         };
-        let next_era = store.next_era_to_freeze();
+        let era_len = self.config.static_files_era_epoch_count;
+        if era_len == 0 {
+            return;
+        }
+        let bootstrap_first_epoch = self
+            .checkpoint_bootstrap_range()
+            .map(|(first, _)| first)
+            .unwrap_or(0);
+        let bootstrap_start_era = bootstrap_first_epoch / era_len;
+        let next_era = store.next_era_to_freeze().max(bootstrap_start_era);
         if next_era > target_era {
             return;
         }
@@ -2333,11 +2342,10 @@ impl BlockDataManager {
         {
             return;
         }
-        let era_len = self.config.static_files_era_epoch_count;
         let mut froze_any = false;
         for era_id in next_era..=target_era {
-            let start_epoch = era_id * era_len;
-            let end_epoch = start_epoch + era_len;
+            let start_epoch = (era_id * era_len).max(bootstrap_first_epoch);
+            let end_epoch = (era_id + 1) * era_len;
             match self.freeze_epoch_range(era_id, start_epoch, end_epoch, true) {
                 Ok(stats) => {
                     froze_any = true;
@@ -3169,5 +3177,262 @@ mod tests {
             dm.insert_block_header(extra_hash, Arc::new(extra_hdr), true);
             assert!(dm.has_any_non_genesis_bootstrap_state().unwrap());
         }
+    }
+
+    #[test]
+    fn test_try_flush_epoch_batch_durable_persists_with_disable_wal() {
+        let dir = TempDir::new("cfx_durable_batch_test");
+        let db_dir = dir.0.join("db");
+        let storage_dir = dir.0.join("storage");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        std::fs::create_dir_all(&storage_dir).unwrap();
+
+        let hdr = BlockHeaderBuilder::new().with_height(10).build();
+        let hdr_hash = hdr.hash();
+        let cp_hash = hdr_hash;
+
+        {
+            let ledger_db = db::open_database(
+                db_dir.to_str().unwrap(),
+                &db::db_config(
+                    &db_dir,
+                    Some(32),
+                    db::DatabaseCompactionProfile::default(),
+                    crate::db::NUM_COLUMNS,
+                    true, /* disable_wal */
+                ),
+            )
+            .unwrap();
+            let storage_manager = Arc::new(
+                StorageManager::new(StorageConfiguration::new_default(
+                    storage_dir.to_str().unwrap(),
+                    10,
+                    4,
+                ))
+                .unwrap(),
+            );
+            let worker_pool = Arc::new(Mutex::new(ThreadPool::with_name(
+                "test_durable_batch".into(),
+                1,
+            )));
+            let machine =
+                Arc::new(cfx_executor::machine::Machine::new_with_builtin(
+                    Default::default(),
+                    cfx_executor::machine::VmFactory::default(),
+                ));
+            let genesis = Arc::new(crate::genesis_block::genesis_block(
+                &storage_manager,
+                Default::default(),
+                cfx_types::Address::zero(),
+                cfx_types::U256::from(10),
+                machine,
+                false,
+                None,
+                &Some(crate::genesis_block::GenesisPosState {
+                    initial_nodes: vec![],
+                    initial_committee: vec![],
+                    initial_seed: Default::default(),
+                }),
+            ));
+            let config = DataManagerConfiguration::new(
+                false,
+                false,
+                Duration::from_secs(60),
+                DbType::Rocksdb,
+            );
+            let dm = BlockDataManager::new(
+                CacheConfig::default(),
+                genesis,
+                ledger_db,
+                storage_manager,
+                worker_pool,
+                config,
+                Arc::new(PowComputer::new(true)),
+            );
+
+            let mut batch = db_manager::EpochDbBatch::new();
+            dm.db_manager.batch_insert_block_header(&mut batch, &hdr);
+            dm.db_manager.batch_insert_execution_context(
+                &mut batch,
+                &cp_hash,
+                &EpochExecutionContext {
+                    start_block_number: 10,
+                },
+            );
+            dm.db_manager
+                .batch_insert_checkpoint_hashes(&mut batch, &cp_hash, &cp_hash);
+            dm.db_manager.try_flush_epoch_batch_durable(batch).unwrap();
+        }
+
+        // Reopen with WAL enabled and verify both column families persisted.
+        let ledger_db = db::open_database(
+            db_dir.to_str().unwrap(),
+            &db::db_config(
+                &db_dir,
+                Some(32),
+                db::DatabaseCompactionProfile::default(),
+                crate::db::NUM_COLUMNS,
+                false,
+            ),
+        )
+        .unwrap();
+        let storage_manager = Arc::new(
+            StorageManager::new(StorageConfiguration::new_default(
+                storage_dir.to_str().unwrap(),
+                10,
+                4,
+            ))
+            .unwrap(),
+        );
+        let worker_pool = Arc::new(Mutex::new(ThreadPool::with_name(
+            "test_durable_batch_reopen".into(),
+            1,
+        )));
+        let machine =
+            Arc::new(cfx_executor::machine::Machine::new_with_builtin(
+                Default::default(),
+                cfx_executor::machine::VmFactory::default(),
+            ));
+        let genesis = Arc::new(crate::genesis_block::genesis_block(
+            &storage_manager,
+            Default::default(),
+            cfx_types::Address::zero(),
+            cfx_types::U256::from(10),
+            machine,
+            false,
+            None,
+            &Some(crate::genesis_block::GenesisPosState {
+                initial_nodes: vec![],
+                initial_committee: vec![],
+                initial_seed: Default::default(),
+            }),
+        ));
+        let config = DataManagerConfiguration::new(
+            false,
+            false,
+            Duration::from_secs(60),
+            DbType::Rocksdb,
+        );
+        let dm = BlockDataManager::new(
+            CacheConfig::default(),
+            genesis,
+            ledger_db,
+            storage_manager,
+            worker_pool,
+            config,
+            Arc::new(PowComputer::new(true)),
+        );
+        assert_eq!(
+            dm.db_manager.block_header_from_db(&hdr_hash).map(|h| h.hash()),
+            Some(hdr_hash)
+        );
+        let hashes = dm.db_manager.checkpoint_hashes_from_db().unwrap();
+        assert_eq!(hashes.0, cp_hash);
+        assert_eq!(hashes.1, cp_hash);
+    }
+
+    #[test]
+    fn test_freeze_completed_eras_skips_pre_bootstrap_eras() {
+        let dir = TempDir::new("cfx_freeze_skip_test");
+        let db_dir = dir.0.join("db");
+        let storage_dir = dir.0.join("storage");
+        let static_dir = dir.0.join("static_files");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        std::fs::create_dir_all(&storage_dir).unwrap();
+        std::fs::create_dir_all(&static_dir).unwrap();
+
+        let ledger_db = db::open_database(
+            db_dir.to_str().unwrap(),
+            &db::db_config(
+                &db_dir,
+                Some(32),
+                db::DatabaseCompactionProfile::default(),
+                crate::db::NUM_COLUMNS,
+                false,
+            ),
+        )
+        .unwrap();
+        let storage_manager = Arc::new(
+            StorageManager::new(StorageConfiguration::new_default(
+                storage_dir.to_str().unwrap(),
+                10,
+                4,
+            ))
+            .unwrap(),
+        );
+        let worker_pool = Arc::new(Mutex::new(ThreadPool::with_name(
+            "test_freeze_skip".into(),
+            1,
+        )));
+        let machine =
+            Arc::new(cfx_executor::machine::Machine::new_with_builtin(
+                Default::default(),
+                cfx_executor::machine::VmFactory::default(),
+            ));
+        let genesis = Arc::new(crate::genesis_block::genesis_block(
+            &storage_manager,
+            Default::default(),
+            cfx_types::Address::zero(),
+            cfx_types::U256::from(10),
+            machine,
+            false,
+            None,
+            &Some(crate::genesis_block::GenesisPosState {
+                initial_nodes: vec![],
+                initial_committee: vec![],
+                initial_seed: Default::default(),
+            }),
+        ));
+        let mut config = DataManagerConfiguration::new(
+            false,
+            false,
+            Duration::from_secs(60),
+            DbType::Rocksdb,
+        );
+        config.enable_static_files = true;
+        config.static_files_dir = Some(static_dir.clone());
+        config.static_files_era_epoch_count = 10;
+        let dm = BlockDataManager::new(
+            CacheConfig::default(),
+            genesis,
+            ledger_db,
+            storage_manager,
+            worker_pool,
+            config,
+            Arc::new(PowComputer::new(true)),
+        );
+
+        let store = dm.db_manager.static_files().expect("static files enabled");
+        assert_eq!(store.next_era_to_freeze(), 0);
+
+        // Simulate checkpoint bootstrap importing [105, 120].
+        *dm.checkpoint_bootstrap_range.write() = Some((105, 120));
+        let hdr_106 = BlockHeaderBuilder::new().with_height(106).build();
+        let hash_106 = hdr_106.hash();
+        dm.insert_block_header(hash_106, Arc::new(hdr_106), true);
+        dm.insert_executed_epoch_set_hashes_to_db(106, &vec![hash_106]);
+        dm.db_manager
+            .insert_skipped_epoch_set_hashes_to_db(106, &vec![]);
+        let hdr_100 = BlockHeaderBuilder::new().with_height(100).build();
+        let hash_100 = hdr_100.hash();
+        dm.insert_block_header(hash_100, Arc::new(hdr_100), true);
+        dm.insert_executed_epoch_set_hashes_to_db(100, &vec![hash_100]);
+        dm.db_manager
+            .insert_skipped_epoch_set_hashes_to_db(100, &vec![]);
+
+        // target_era = 130/10 - 2 = 11 => should freeze eras 10 and 11 only.
+        dm.new_checkpoint(130, 140);
+        assert_eq!(store.next_era_to_freeze(), 12);
+        // Era 10 started at bootstrap_first_epoch = 105, so epoch 100 was not
+        // frozen into static files while epoch 106 was.
+        assert!(store.get(StaticFileKind::Headers, &hash_100).is_none());
+        assert!(store.get(StaticFileKind::Headers, &hash_106).is_some());
+        // Calling freeze again after cursor moved is a no-op.
+        dm.new_checkpoint(130, 140);
+        assert_eq!(store.next_era_to_freeze(), 12);
+
+        // Reopen static file store and confirm cursor persists at 12.
+        let reopened = static_files::StaticFileStore::open(&static_dir).unwrap();
+        assert_eq!(reopened.next_era_to_freeze(), 12);
     }
 }

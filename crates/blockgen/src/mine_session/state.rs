@@ -1,3 +1,4 @@
+use cfx_types::H256;
 use cfxcore::pow::{ProofOfWorkProblem, ProofOfWorkSolution};
 use primitives::Block;
 use std::{
@@ -17,6 +18,7 @@ pub(crate) struct MineState {
     mining_job: Option<MineJob>,
     last_notify_at: Instant,
     last_assemble_at: Instant,
+    last_failed_assemble: Option<(H256, Instant)>,
     history_capacity: usize,
 }
 
@@ -28,6 +30,7 @@ impl MineState {
             mining_job: None,
             last_notify_at: Instant::now(),
             last_assemble_at: Instant::now(),
+            last_failed_assemble: None,
             history_capacity: capacity,
         }
     }
@@ -38,6 +41,22 @@ impl MineState {
 
     pub fn last_assemble_elapsed(&self) -> Duration {
         self.last_assemble_at.elapsed()
+    }
+
+    pub fn last_failed_assemble(&self) -> Option<(H256, Instant)> {
+        self.last_failed_assemble
+    }
+
+    pub fn record_failed_assemble(&mut self, best_block_hash: H256) {
+        self.last_failed_assemble = Some((best_block_hash, Instant::now()));
+        self.last_assemble_at = Instant::now();
+    }
+
+    #[cfg(test)]
+    pub fn record_failed_assemble_at(
+        &mut self, best_block_hash: H256, at: Instant,
+    ) {
+        self.last_failed_assemble = Some((best_block_hash, at));
     }
 
     pub fn touch_last_assemble(&mut self) {
@@ -58,6 +77,7 @@ impl MineState {
         let new_job = MineJob { block, problem };
         self.job_history.push_back(new_job.clone());
         self.mining_job = Some(new_job);
+        self.last_failed_assemble = None;
         self.last_assemble_at = Instant::now();
     }
 

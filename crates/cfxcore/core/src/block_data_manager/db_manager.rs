@@ -1227,6 +1227,20 @@ impl DBManager {
     pub fn try_flush_epoch_batch(
         &self, batch: EpochDbBatch,
     ) -> Result<(), String> {
+        self.try_flush_epoch_batch_impl(batch, false)
+    }
+
+    /// Flush an epoch DB batch using a WAL-enabled, fsynced atomic RocksDB
+    /// `WriteBatch` when backed by RocksDB (even if `rocksdb_disable_wal=true`).
+    pub fn try_flush_epoch_batch_durable(
+        &self, batch: EpochDbBatch,
+    ) -> Result<(), String> {
+        self.try_flush_epoch_batch_impl(batch, true)
+    }
+
+    fn try_flush_epoch_batch_impl(
+        &self, batch: EpochDbBatch, durable: bool,
+    ) -> Result<(), String> {
         if batch.ops.is_empty() {
             return Ok(());
         }
@@ -1236,7 +1250,12 @@ impl DBManager {
                 .into_iter()
                 .map(|(table, key, value)| (rocks_db_col(table), key, value))
                 .collect();
-            db.write_puts(col_ops).map_err(|e| {
+            let res = if durable {
+                db.write_puts_durable(col_ops)
+            } else {
+                db.write_puts(col_ops)
+            };
+            res.map_err(|e| {
                 format!("failed to commit atomic DB batch: {}", e)
             })
         } else {

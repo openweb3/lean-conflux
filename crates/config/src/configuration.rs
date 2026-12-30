@@ -383,6 +383,7 @@ build_config! {
         (checkpoint_sync_trusted_hash, (Option<String>), None)
         (checkpoint_sync_listen_addr, (Option<String>), None)
         (checkpoint_sync_allow_public_listen, (bool), false)
+        (checkpoint_sync_auth_token, (Option<String>), None)
         (target_difficulties_cache_size_in_count, (usize), DEFAULT_TARGET_DIFFICULTIES_CACHE_SIZE_IN_COUNT)
 
         // General/Unclassified section.

@@ -305,6 +305,9 @@ impl ConsensusNewBlockHandler {
         for (_, x) in &inner.invalid_block_queue {
             assert!(new_era_block_arena_index_set.contains(x))
         }
+        inner
+            .deferred_preactivation_blocks
+            .retain(|x| new_era_block_arena_index_set.contains(x));
 
         inner.data_man.set_cur_consensus_era_genesis_hash(
             &cur_era_hash,
@@ -726,7 +729,9 @@ impl ConsensusNewBlockHandler {
 
     #[inline]
     /// Subroutine called by on_new_block()
-    fn update_lcts_initial(&self, inner: &mut ConsensusGraphInner, me: usize) {
+    pub(crate) fn update_lcts_initial(
+        &self, inner: &mut ConsensusGraphInner, me: usize,
+    ) {
         let parent = inner.arena[me].parent;
 
         inner.weight_tree.make_tree(me);
@@ -1841,74 +1846,7 @@ impl ConsensusNewBlockHandler {
         if inner.arena[me].data.inactive_dependency_cnt == 0 {
             let mut queue: VecDeque<usize> = VecDeque::new();
             queue.push_back(me);
-            while let Some(me) = queue.pop_front() {
-                // For out-of-era blocks, we just fetch the results from the
-                // already filled field. We do not run
-                // preactivate_block() on them.
-                let Some(block_status) = (if inner.arena[me].era_block != NULL {
-                    self.preactivate_block(inner, me)
-                } else if inner.arena[me].data.partial_invalid {
-                    Some(BlockStatus::PartialInvalid)
-                } else {
-                    Some(BlockStatus::Pending)
-                }) else {
-                    continue;
-                };
-
-                if block_status == BlockStatus::PartialInvalid {
-                    inner.arena[me].data.partial_invalid = true;
-                    let timer =
-                        self.compute_invalid_block_start_timer(inner, me);
-                    // We are not going to delay partial invalid blocks in the
-                    // bench mode
-                    if self.conf.bench_mode {
-                        inner.invalid_block_queue.push((0, me));
-                    } else {
-                        inner.invalid_block_queue.push((-(timer as i128), me));
-                    }
-                    inner.arena[me].data.inactive_dependency_cnt = NULL;
-                    debug!(
-                        "Block {} (hash = {}) is partially invalid, all of its future will be non-active till timer height {}",
-                        me, inner.arena[me].hash, timer
-                    );
-                } else {
-                    if block_status == BlockStatus::Pending {
-                        inner.arena[me].data.pending = true;
-                        debug!(
-                            "Block {} (hash = {}) is pending but processed",
-                            me, inner.arena[me].hash
-                        );
-                    } else {
-                        debug!(
-                            "Block {} (hash = {}) is fully valid",
-                            me, inner.arena[me].hash
-                        );
-                    }
-                    self.activate_block(inner, me, meter, &mut queue);
-                }
-                // Now we are going to check all invalid blocks in the delay
-                // queue Activate them if the timer is up
-                let timer = if let Some(x) = inner.timer_chain.last() {
-                    inner.arena[*x].data.ledger_view_timer_chain_height + 1
-                } else {
-                    inner.cur_era_genesis_timer_chain_height
-                };
-                loop {
-                    if let Some((t, _)) = inner.invalid_block_queue.peek() {
-                        if timer < (-*t) as u64 {
-                            break;
-                        }
-                    } else {
-                        break;
-                    }
-                    let (_, x) = inner.invalid_block_queue.pop().unwrap();
-                    assert!(
-                        inner.arena[x].data.inactive_dependency_cnt == NULL
-                    );
-                    inner.arena[x].data.inactive_dependency_cnt = 0;
-                    self.activate_block(inner, x, meter, &mut queue);
-                }
-            }
+            self.process_activation_queue(inner, meter, &mut queue);
         } else {
             debug!(
                 "Block {} (hash = {}) is non-active with active counter {}",
@@ -1916,6 +1854,120 @@ impl ConsensusNewBlockHandler {
                 inner.arena[me].hash,
                 inner.arena[me].data.inactive_dependency_cnt
             );
+        }
+        if !inner.deferred_preactivation_blocks.is_empty() {
+            self.retry_deferred_preactivations(inner, meter);
+        }
+    }
+
+    pub(crate) fn retry_deferred_preactivations(
+        &self, inner: &mut ConsensusGraphInner, meter: &ConfirmationMeter,
+    ) {
+        let count = inner.deferred_preactivation_blocks.len();
+        let mut ready_queue = VecDeque::new();
+        for _ in 0..count {
+            let Some(idx) = inner.deferred_preactivation_blocks.pop_front()
+            else {
+                break;
+            };
+            if inner.arena[idx].data.activated
+                || inner.arena[idx].data.partial_invalid
+                || inner.arena[idx].data.inactive_dependency_cnt != 0
+            {
+                continue;
+            }
+            if inner.arena[idx].era_block != NULL {
+                let parent = inner.arena[idx].parent;
+                if parent != NULL
+                    && inner
+                        .try_expected_difficulty(&inner.arena[parent].hash)
+                        .is_none()
+                {
+                    inner.deferred_preactivation_blocks.push_back(idx);
+                    continue;
+                }
+            }
+            ready_queue.push_back(idx);
+        }
+        if !ready_queue.is_empty() {
+            self.process_activation_queue(inner, meter, &mut ready_queue);
+        }
+    }
+
+    fn process_activation_queue(
+        &self, inner: &mut ConsensusGraphInner, meter: &ConfirmationMeter,
+        queue: &mut VecDeque<usize>,
+    ) {
+        while let Some(me) = queue.pop_front() {
+            // For out-of-era blocks, we just fetch the results from the
+            // already filled field. We do not run
+            // preactivate_block() on them.
+            let Some(block_status) = (if inner.arena[me].era_block != NULL {
+                self.preactivate_block(inner, me)
+            } else if inner.arena[me].data.partial_invalid {
+                Some(BlockStatus::PartialInvalid)
+            } else {
+                Some(BlockStatus::Pending)
+            }) else {
+                if !inner.deferred_preactivation_blocks.contains(&me) {
+                    inner.deferred_preactivation_blocks.push_back(me);
+                }
+                continue;
+            };
+
+            if block_status == BlockStatus::PartialInvalid {
+                inner.arena[me].data.partial_invalid = true;
+                let timer =
+                    self.compute_invalid_block_start_timer(inner, me);
+                // We are not going to delay partial invalid blocks in the
+                // bench mode
+                if self.conf.bench_mode {
+                    inner.invalid_block_queue.push((0, me));
+                } else {
+                    inner.invalid_block_queue.push((-(timer as i128), me));
+                }
+                inner.arena[me].data.inactive_dependency_cnt = NULL;
+                debug!(
+                    "Block {} (hash = {}) is partially invalid, all of its future will be non-active till timer height {}",
+                    me, inner.arena[me].hash, timer
+                );
+            } else {
+                if block_status == BlockStatus::Pending {
+                    inner.arena[me].data.pending = true;
+                    debug!(
+                        "Block {} (hash = {}) is pending but processed",
+                        me, inner.arena[me].hash
+                    );
+                } else {
+                    debug!(
+                        "Block {} (hash = {}) is fully valid",
+                        me, inner.arena[me].hash
+                    );
+                }
+                self.activate_block(inner, me, meter, queue);
+            }
+            // Now we are going to check all invalid blocks in the delay
+            // queue Activate them if the timer is up
+            let timer = if let Some(x) = inner.timer_chain.last() {
+                inner.arena[*x].data.ledger_view_timer_chain_height + 1
+            } else {
+                inner.cur_era_genesis_timer_chain_height
+            };
+            loop {
+                if let Some((t, _)) = inner.invalid_block_queue.peek() {
+                    if timer < (-*t) as u64 {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+                let (_, x) = inner.invalid_block_queue.pop().unwrap();
+                assert!(
+                    inner.arena[x].data.inactive_dependency_cnt == NULL
+                );
+                inner.arena[x].data.inactive_dependency_cnt = 0;
+                self.activate_block(inner, x, meter, queue);
+            }
         }
     }
 

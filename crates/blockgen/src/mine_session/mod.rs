@@ -66,12 +66,16 @@ impl<'a> MiningSession<'a> {
     fn is_mining_block_outdated(&self) -> bool {
         // TODO: update the logic here.
 
+        let best_block_hash = self.consensus.best_block_hash();
+        if Self::should_backoff_failed_assemble(&self.state, best_block_hash) {
+            return false;
+        }
+
         let Some(block) = self.state.mining_block() else {
             return true;
         };
 
         // 1st Check: if the parent block changed
-        let best_block_hash = self.consensus.best_block_hash();
         if best_block_hash != *block.block_header.parent_hash() {
             return true;
         }
@@ -84,7 +88,21 @@ impl<'a> MiningSession<'a> {
         self.state.last_assemble_elapsed() > BLOCK_FORCE_UPDATE_INTERVAL
     }
 
+    fn should_backoff_failed_assemble(
+        state: &MineState, best_block_hash: cfx_types::H256,
+    ) -> bool {
+        if let Some((failed_hash, failed_at)) = state.last_failed_assemble() {
+            if failed_hash == best_block_hash
+                && failed_at.elapsed() < BLOCK_FORCE_UPDATE_INTERVAL
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     fn update_mining_task(&mut self) {
+        let best_block_hash = self.consensus.best_block_hash();
         let next_mining_block = match self
             .assembler
             .try_assemble_new_mining_block(None)
@@ -92,7 +110,7 @@ impl<'a> MiningSession<'a> {
             Ok(block) => block,
             Err(e) => {
                 warn!("Deferring mining task assembly: {}", e);
-                self.state.touch_last_assemble();
+                self.state.record_failed_assemble(best_block_hash);
                 return;
             }
         };
@@ -161,4 +179,31 @@ impl<'a> Deref for MiningSession<'a> {
     type Target = BlockGenerator;
 
     fn deref(&self) -> &Self::Target { self.bg }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cfx_types::H256;
+    use std::time::Instant;
+
+    #[test]
+    fn test_failed_assemble_backoff_respects_tip_and_interval() {
+        let mut state = MineState::with_capacity(4);
+        let tip_a = H256::from_low_u64_be(1);
+        let tip_b = H256::from_low_u64_be(2);
+
+        assert!(!MiningSession::should_backoff_failed_assemble(&state, tip_a));
+
+        state.record_failed_assemble(tip_a);
+        assert!(MiningSession::should_backoff_failed_assemble(&state, tip_a));
+        assert!(!MiningSession::should_backoff_failed_assemble(&state, tip_b));
+
+        // After backoff interval elapses, retry is allowed on the same tip.
+        state.record_failed_assemble_at(
+            tip_a,
+            Instant::now() - BLOCK_FORCE_UPDATE_INTERVAL - Duration::from_secs(1),
+        );
+        assert!(!MiningSession::should_backoff_failed_assemble(&state, tip_a));
+    }
 }

@@ -271,6 +271,15 @@ pub struct Cli {
     )]
     pub checkpoint_sync_allow_public_listen: Option<String>,
 
+    /// Bearer token for authenticating checkpoint sync HTTP requests.
+    /// Required when binding to a non-loopback address.
+    #[arg(
+        id = "checkpoint-sync-auth-token",
+        long = "checkpoint-sync-auth-token",
+        value_name = "TOKEN"
+    )]
+    pub checkpoint_sync_auth_token: Option<String>,
+
     #[arg(long)]
     pub light: bool,
     #[arg(long)]
@@ -1519,6 +1528,8 @@ mod tests {
                 "--checkpoint-sync-listen-addr",
                 "127.0.0.1:12540",
                 "--checkpoint-sync-allow-public-listen=true",
+                "--checkpoint-sync-auth-token",
+                "super-secret-token-1234",
             ])
             .expect("checkpoint sync flags should parse");
         let raw = RawConfiguration::parse(&matches).expect("config parses");
@@ -1532,6 +1543,10 @@ mod tests {
             Some("127.0.0.1:12540".to_string())
         );
         assert!(raw.checkpoint_sync_allow_public_listen);
+        assert_eq!(
+            raw.checkpoint_sync_auth_token,
+            Some("super-secret-token-1234".to_string())
+        );
     }
 
     // Guards against the id/field mismatch class: a declared option whose clap

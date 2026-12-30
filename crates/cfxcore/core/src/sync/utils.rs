@@ -244,7 +244,8 @@ pub fn initialize_synchronization_graph_with_data_manager(
         is_consortium: false,
     };
     let notifications = Notifications::init();
-    let consensus = Arc::new(ConsensusGraph::new(
+    let consensus = Arc::new(
+        ConsensusGraph::try_new(
         ConsensusConfig {
             chain_id: ChainIdParamsInner::new_simple(AllChainID::new(1, 1)),
             inner_conf: ConsensusInnerConfig {
@@ -290,7 +291,9 @@ pub fn initialize_synchronization_graph_with_data_manager(
         pos_verifier.clone(),
         /* pivot_hint */ None,
         params,
-    ));
+    )
+    .expect("ConsensusGraph::try_new failed in test helper"),
+    );
 
     let sync = Arc::new(SynchronizationGraph::new(
         consensus.clone(),
