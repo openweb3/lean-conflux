@@ -382,6 +382,7 @@ build_config! {
         (checkpoint_sync_url, (Option<String>), None)
         (checkpoint_sync_trusted_hash, (Option<String>), None)
         (checkpoint_sync_listen_addr, (Option<String>), None)
+        (checkpoint_sync_allow_public_listen, (bool), false)
         (target_difficulties_cache_size_in_count, (usize), DEFAULT_TARGET_DIFFICULTIES_CACHE_SIZE_IN_COUNT)
 
         // General/Unclassified section.
@@ -1001,12 +1002,18 @@ impl Configuration {
                 raw
             ));
         }
-        parse_hex_string(hex_str).map(Some).map_err(|e| {
+        let hash: H256 = parse_hex_string(hex_str).map_err(|e| {
             format!(
                 "invalid checkpoint_sync_trusted_hash {:?}: {}",
                 raw, e
             )
-        })
+        })?;
+        if hash.is_zero() {
+            return Err(
+                "checkpoint_sync_trusted_hash must be non-zero".into(),
+            );
+        }
+        Ok(Some(hash))
     }
 
     pub fn protocol_config(&self) -> ProtocolConfiguration {
@@ -1996,6 +2003,12 @@ mod tests {
 
         conf.raw_conf.checkpoint_sync_trusted_hash = Some(
             "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+                .into(),
+        );
+        assert!(conf.checkpoint_sync_trusted_hash().is_err());
+
+        conf.raw_conf.checkpoint_sync_trusted_hash = Some(
+            "0x0000000000000000000000000000000000000000000000000000000000000000"
                 .into(),
         );
         assert!(conf.checkpoint_sync_trusted_hash().is_err());

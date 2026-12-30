@@ -267,6 +267,8 @@ impl VerificationConfig {
         }
     }
 
+    pub fn machine(&self) -> &Arc<Machine> { &self.machine }
+
     #[inline]
     /// Note that this function returns *pow_hash* of the block, not its quality
     pub fn get_or_fill_header_pow_hash(

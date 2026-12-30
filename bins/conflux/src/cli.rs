@@ -241,8 +241,9 @@ pub struct Cli {
     )]
     pub checkpoint_sync_url: Option<String>,
 
-    /// Optional expected era pivot block hash (64 hex chars, optional 0x
-    /// prefix) verified against the fetched checkpoint bundle.
+    /// Expected era pivot block hash (64 hex chars, optional 0x prefix)
+    /// verified against the fetched checkpoint bundle. Required when
+    /// `--checkpoint-sync-url` is configured.
     #[arg(
         id = "checkpoint-sync-trusted-hash",
         long = "checkpoint-sync-trusted-hash",
@@ -250,14 +251,23 @@ pub struct Cli {
     )]
     pub checkpoint_sync_trusted_hash: Option<String>,
 
-    /// Listen address (e.g. 0.0.0.0:12540) to serve era checkpoint bundles over
-    /// HTTP.
+    /// Listen address (e.g. 127.0.0.1:12540) to serve era checkpoint bundles
+    /// over HTTP. Non-loopback addresses require
+    /// `--checkpoint-sync-allow-public-listen`.
     #[arg(
         id = "checkpoint-sync-listen-addr",
         long = "checkpoint-sync-listen-addr",
         value_name = "ADDR"
     )]
     pub checkpoint_sync_listen_addr: Option<String>,
+
+    /// Allow `--checkpoint-sync-listen-addr` to bind to a non-loopback address.
+    #[arg(
+        id = "checkpoint-sync-allow-public-listen",
+        long = "checkpoint-sync-allow-public-listen",
+        value_name = "BOOL"
+    )]
+    pub checkpoint_sync_allow_public_listen: Option<String>,
 
     #[arg(long)]
     pub light: bool,
@@ -1506,6 +1516,7 @@ mod tests {
                 hash,
                 "--checkpoint-sync-listen-addr",
                 "127.0.0.1:12540",
+                "--checkpoint-sync-allow-public-listen=true",
             ])
             .expect("checkpoint sync flags should parse");
         let raw = RawConfiguration::parse(&matches).expect("config parses");
@@ -1518,6 +1529,7 @@ mod tests {
             raw.checkpoint_sync_listen_addr,
             Some("127.0.0.1:12540".to_string())
         );
+        assert!(raw.checkpoint_sync_allow_public_listen);
     }
 
     // Guards against the id/field mismatch class: a declared option whose clap

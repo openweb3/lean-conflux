@@ -261,14 +261,32 @@ impl PowInterface for PowHandler {
                     .unwrap();
                 let inner = pow_consensus.inner.read();
                 let cur_era_genesis_height = inner.get_cur_era_genesis_height();
-                if cur_era_genesis_height > 0
-                    && ((last_decision_height > 0
-                        && last_decision_height < cur_era_genesis_height)
-                        || (last_decision_height == 0
-                            && inner
-                                .pos_verifier
-                                .is_enabled_at_height(cur_era_genesis_height)))
-                {
+                let is_pre_checkpoint = if cur_era_genesis_height > 0 {
+                    if last_decision_height > 0 {
+                        last_decision_height < cur_era_genesis_height
+                    } else if inner
+                        .pos_verifier
+                        .is_enabled_at_height(cur_era_genesis_height)
+                    {
+                        let known_pos_genesis = inner
+                            .pos_verifier
+                            .conf
+                            .protocol_conf
+                            .pos_genesis_pivot_decision;
+                        let expected_genesis_decision =
+                            if known_pos_genesis.is_zero() {
+                                inner.data_man.true_genesis.hash()
+                            } else {
+                                known_pos_genesis
+                            };
+                        last_decision == expected_genesis_decision
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if is_pre_checkpoint {
                     debug!(
                         "PoS catch-up: skipping wait for pre-checkpoint pivot decision {:?} \
                          (height {}, cur_era_genesis_height {})",
@@ -525,6 +543,37 @@ mod tests {
             Arc::new(PowComputer::new(true)),
             VmFactory::new(1024 * 32),
         );
+        let true_genesis_hash = pow.data_man.true_genesis.hash();
+        // Enable PoS at `era_epoch` so the height-0 genesis-decision branch is
+        // exercised.
+        {
+            use diem_config::keys::ConfigKey;
+            use diem_crypto::Uniform;
+            use diem_types::validator_config::{
+                ConsensusPrivateKey, ConsensusVRFPrivateKey,
+            };
+            use rand_08::{prelude::StdRng, SeedableRng};
+            let mut rng = StdRng::from_seed([0u8; 32]);
+            pow.inner.write().pos_verifier = Arc::new(
+                crate::consensus::pos_handler::PosVerifier::new(
+                    None,
+                    crate::consensus::pos_handler::PosConfiguration {
+                        bls_key: ConfigKey::new(ConsensusPrivateKey::generate(
+                            &mut rng,
+                        )),
+                        vrf_key: ConfigKey::new(
+                            ConsensusVRFPrivateKey::generate(&mut rng),
+                        ),
+                        diem_conf_path: Default::default(),
+                        protocol_conf: Default::default(),
+                        pos_initial_nodes_path: String::new(),
+                        vrf_proposal_threshold: Default::default(),
+                        pos_state_config: Default::default(),
+                    },
+                    era_epoch,
+                ),
+            );
+        }
         let db = Arc::new(ConsensusDB::new(dir.path()));
         let handler = PowHandler::new(Handle::current(), db);
         handler.initialize(pow);
@@ -536,6 +585,26 @@ mod tests {
         )
         .await
         .expect("pre-checkpoint wait must return immediately");
+
+        // Known height-0 genesis decision skips wait when PoS is enabled.
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            handler.wait_for_initialization(0, true_genesis_hash),
+        )
+        .await
+        .expect("height-0 genesis decision wait must return immediately");
+
+        // Unknown/malformed height-0 decision hash must NOT skip wait.
+        let unknown_genesis = H256::repeat_byte(0xbb);
+        let res = tokio::time::timeout(
+            Duration::from_millis(400),
+            handler.wait_for_initialization(0, unknown_genesis),
+        )
+        .await;
+        assert!(
+            res.is_err(),
+            "unknown height-0 decision hash must not bypass wait_for_initialization"
+        );
         Ok(())
     }
 }

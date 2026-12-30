@@ -40,6 +40,7 @@ const EPOCH_SKIPPED_BLOCK_SET_SUFFIX_BYTE: u8 = 7;
 const BLOCK_REWARD_RESULT_SUFFIX_BYTE: u8 = 8;
 const BLOCK_TERMINAL_KEY: &[u8] = b"block_terminals";
 const GC_PROGRESS_KEY: &[u8] = b"gc_progress";
+const CHECKPOINT_SYNC_IN_PROGRESS_KEY: &[u8] = b"checkpoint_sync_in_progress";
 
 #[derive(Clone, Copy, Hash, Ord, PartialOrd, Eq, PartialEq, EnumIter)]
 enum DBTable {
@@ -727,6 +728,113 @@ impl DBManager {
             epoch_consensus_epoch_execution_commitment_key(hash),
             ctx,
         );
+    }
+
+    pub fn has_atomic_batch(&self) -> bool { self.system_db.is_some() }
+
+    pub fn checkpoint_sync_in_progress_from_db(&self) -> Option<Box<[u8]>> {
+        self.load_from_db(DBTable::Misc, CHECKPOINT_SYNC_IN_PROGRESS_KEY)
+    }
+
+    pub fn insert_checkpoint_sync_in_progress_to_db(
+        &self, data: Vec<u8>,
+    ) -> Result<(), String> {
+        self.table_db
+            .get(&DBTable::Misc)
+            .unwrap()
+            .put(CHECKPOINT_SYNC_IN_PROGRESS_KEY, &data)
+            .map(|_| ())
+            .map_err(|e| {
+                format!(
+                    "failed to persist checkpoint sync in-progress marker: {}",
+                    e
+                )
+            })
+    }
+
+    pub fn remove_checkpoint_sync_in_progress_from_db(&self) {
+        self.remove_from_db(DBTable::Misc, CHECKPOINT_SYNC_IN_PROGRESS_KEY);
+    }
+
+    pub fn batch_insert_block_header(
+        &self, batch: &mut EpochDbBatch, header: &BlockHeader,
+    ) {
+        batch.push_encodable(
+            DBTable::Blocks,
+            header.hash().as_bytes().to_vec(),
+            header,
+        );
+    }
+
+    pub fn batch_insert_local_block_info(
+        &self, batch: &mut EpochDbBatch, block_hash: &H256,
+        value: &LocalBlockInfo,
+    ) {
+        batch.push_encodable(
+            DBTable::Blocks,
+            local_block_info_key(block_hash),
+            value,
+        );
+    }
+
+    pub fn batch_insert_execution_context(
+        &self, batch: &mut EpochDbBatch, hash: &H256,
+        ctx: &EpochExecutionContext,
+    ) {
+        batch.push_encodable(
+            DBTable::Blocks,
+            epoch_execution_context_key(hash),
+            ctx,
+        );
+    }
+
+    pub fn batch_insert_executed_epoch_set_hashes(
+        &self, batch: &mut EpochDbBatch, epoch: u64,
+        executed_hashes: &Vec<H256>,
+    ) {
+        batch.push_raw(
+            DBTable::EpochNumbers,
+            executed_epoch_set_key(epoch)[0..9].to_vec(),
+            db_encode_list(executed_hashes),
+        );
+    }
+
+    pub fn batch_insert_checkpoint_hashes(
+        &self, batch: &mut EpochDbBatch, checkpoint_prev: &H256,
+        checkpoint_cur: &H256,
+    ) {
+        batch.push_encodable(
+            DBTable::Misc,
+            b"checkpoint".to_vec(),
+            &CheckpointHashes::new(*checkpoint_prev, *checkpoint_cur),
+        );
+    }
+
+    pub fn try_flush_epoch_batch(
+        &self, batch: EpochDbBatch,
+    ) -> Result<(), String> {
+        if batch.ops.is_empty() {
+            return Ok(());
+        }
+        if let Some(ref db) = self.system_db {
+            let col_ops = batch
+                .ops
+                .into_iter()
+                .map(|(table, key, value)| (rocks_db_col(table), key, value))
+                .collect();
+            db.write_puts(col_ops).map_err(|e| {
+                format!("failed to commit atomic DB batch: {}", e)
+            })
+        } else {
+            for (table, key, value) in batch.ops {
+                self.table_db
+                    .get(&table)
+                    .unwrap()
+                    .put(&key, &value)
+                    .map_err(|e| format!("db batch insertion failure: {}", e))?;
+            }
+            Ok(())
+        }
     }
 
     pub fn flush_epoch_batch(&self, batch: EpochDbBatch) {

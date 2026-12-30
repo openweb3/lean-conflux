@@ -33,6 +33,8 @@ pub struct FullClientExtraComponents {
     /// Debug handle for CFX RPC server with all APIs enabled when using the
     /// new core space RPC implementation.
     pub debug_cfx_rpc_server_handle: Option<RpcServerHandle>,
+    pub checkpoint_sync_server_handle:
+        Option<crate::checkpoint_sync::CheckpointSyncServerHandle>,
     pub tokio_runtime: Arc<TokioRuntime>,
     pub task_manager: TaskManager,
 }
@@ -63,6 +65,7 @@ impl FullClient {
             eth_rpc_server_handle,
             cfx_rpc_server_handle,
             debug_cfx_rpc_server_handle,
+            checkpoint_sync_server_handle,
             task_manager,
         ) = initialize_not_light_node_modules(&mut conf, exit, NodeType::Full)?;
         Ok(Box::new(ClientComponents {
@@ -77,6 +80,7 @@ impl FullClient {
                 eth_rpc_server_handle,
                 cfx_rpc_server_handle,
                 debug_cfx_rpc_server_handle,
+                checkpoint_sync_server_handle,
                 tokio_runtime,
                 task_manager,
             },

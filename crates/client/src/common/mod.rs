@@ -361,11 +361,14 @@ pub fn initialize_common_modules(
     let tokio_runtime =
         Arc::new(TokioRuntime::new().map_err(|e| e.to_string())?);
 
+    let verification_config = conf.verification_config(machine.clone());
     crate::checkpoint_sync::bootstrap_from_checkpoint_sync_url(
         &tokio_runtime,
         &data_man,
         conf,
         node_type,
+        &verification_config,
+        &pow,
     )?;
 
     let network = {
@@ -398,7 +401,6 @@ pub fn initialize_common_modules(
         },
         conf.raw_conf.pos_reference_enable_height,
     ));
-    let verification_config = conf.verification_config(machine.clone());
     let txpool = Arc::new(TransactionPool::new(
         conf.txpool_config(),
         verification_config.clone(),
@@ -501,6 +503,7 @@ pub fn initialize_not_light_node_modules(
         Option<RpcServerHandle>,
         Option<RpcServerHandle>,
         Option<RpcServerHandle>,
+        Option<crate::checkpoint_sync::CheckpointSyncServerHandle>,
         TaskManager,
     ),
     String,
@@ -708,16 +711,20 @@ pub fn initialize_not_light_node_modules(
         });
     }
 
-    if let Some(addr) = conf.raw_conf.checkpoint_sync_listen_addr.as_ref() {
-        let (_addr, _checkpoint_server_handle) = tokio_runtime.block_on(
-            crate::checkpoint_sync::start_checkpoint_sync_server(
-                addr,
-                data_man.clone(),
-                Some(pos_verifier.clone()),
-                conf.raw_conf.era_epoch_count,
-            ),
-        )?;
-    }
+    let checkpoint_sync_server_handle =
+        if let Some(addr) = conf.raw_conf.checkpoint_sync_listen_addr.as_ref() {
+            Some(tokio_runtime.block_on(
+                crate::checkpoint_sync::start_checkpoint_sync_server(
+                    addr,
+                    conf.raw_conf.checkpoint_sync_allow_public_listen,
+                    data_man.clone(),
+                    Some(pos_verifier.clone()),
+                    conf.raw_conf.era_epoch_count,
+                ),
+            )?)
+        } else {
+            None
+        };
 
     metrics::initialize(conf.metrics_config(), task_executor.clone());
 
@@ -735,6 +742,7 @@ pub fn initialize_not_light_node_modules(
         eth_rpc_server_handle,
         cfx_rpc_server_handle,
         debug_cfx_rpc_server_handle,
+        checkpoint_sync_server_handle,
         task_manager,
     ))
 }

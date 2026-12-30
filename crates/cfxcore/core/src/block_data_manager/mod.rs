@@ -26,8 +26,9 @@ use primitives::{
     TransactionWithSignature, NULL_EPOCH,
 };
 use rlp::DecoderError;
+use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
 };
 use threadpool::ThreadPool;
@@ -67,6 +68,13 @@ lazy_static! {
 }
 
 pub const NULLU64: u64 = !0;
+
+#[derive(Serialize, Deserialize)]
+struct CheckpointBootstrapJournal {
+    era_pivot_hash: H256,
+    boundary_hashes: Vec<H256>,
+    epochs: Vec<u64>,
+}
 
 #[derive(DeriveMallocSizeOf)]
 pub struct InvalidBlockSet {
@@ -1756,6 +1764,159 @@ impl BlockDataManager {
 
     pub fn get_cur_consensus_era_stable_hash(&self) -> H256 {
         self.cur_consensus_era_stable_hash.read().clone()
+    }
+
+    pub fn has_incomplete_checkpoint_bootstrap(&self) -> bool {
+        self.db_manager.checkpoint_sync_in_progress_from_db().is_some()
+    }
+
+    /// Recover a database left with a durable checkpoint-bootstrap in-progress
+    /// journal (e.g. after a crash on non-transactional SQLite storage).
+    ///
+    /// Returns `Ok(true)` if partial keys were cleaned up, or `Ok(false)` if
+    /// no recovery was needed (or only a stale marker remained after commit).
+    pub fn recover_incomplete_checkpoint_bootstrap(&self) -> Result<bool, String> {
+        let Some(raw) = self.db_manager.checkpoint_sync_in_progress_from_db()
+        else {
+            return Ok(false);
+        };
+        if self.db_manager.checkpoint_hashes_from_db().is_some() {
+            self.db_manager.remove_checkpoint_sync_in_progress_from_db();
+            return Ok(false);
+        }
+        let journal: CheckpointBootstrapJournal = serde_json::from_slice(&raw)
+            .map_err(|e| {
+                format!("failed to decode checkpoint bootstrap journal: {}", e)
+            })?;
+        let true_genesis_hash = self.true_genesis.hash();
+        for hash in journal.boundary_hashes {
+            if hash == true_genesis_hash {
+                continue;
+            }
+            self.remove_block_header(&hash, true);
+            self.remove_local_block_info(&hash, true);
+        }
+        if journal.era_pivot_hash != true_genesis_hash {
+            self.remove_block_header(&journal.era_pivot_hash, true);
+            self.remove_local_block_info(&journal.era_pivot_hash, true);
+            self.epoch_execution_contexts
+                .write()
+                .remove(&journal.era_pivot_hash);
+            self.db_manager
+                .remove_epoch_execution_context_from_db(&journal.era_pivot_hash);
+        }
+        for epoch in journal.epochs {
+            self.db_manager.remove_all_epoch_set_hashes_from_db(epoch);
+        }
+        self.db_manager.remove_checkpoint_sync_in_progress_from_db();
+        Ok(true)
+    }
+
+    /// Persist a validated checkpoint bootstrap atomically (single RocksDB
+    /// `WriteBatch` across all column families; durable recovery journal on
+    /// SQLite) and update in-memory caches only after the DB commit succeeds.
+    pub fn commit_checkpoint_bootstrap(
+        &self, boundary_headers: &[(H256, BlockHeader, LocalBlockInfo)],
+        era_pivot_hash: H256, era_genesis_header: BlockHeader,
+        era_local_info: LocalBlockInfo,
+        era_exec_ctx: EpochExecutionContext,
+        executed_epoch_sets: &BTreeMap<u64, Vec<H256>>,
+    ) -> Result<(), String> {
+        let true_genesis_hash = self.true_genesis.hash();
+        let mut batch = EpochDbBatch::new();
+        let mut boundary_hashes = Vec::with_capacity(boundary_headers.len());
+
+        for (hash, header, local_info) in boundary_headers {
+            if *hash == true_genesis_hash {
+                continue;
+            }
+            boundary_hashes.push(*hash);
+            self.db_manager.batch_insert_block_header(&mut batch, header);
+            self.db_manager
+                .batch_insert_local_block_info(&mut batch, hash, local_info);
+        }
+
+        self.db_manager
+            .batch_insert_block_header(&mut batch, &era_genesis_header);
+        self.db_manager.batch_insert_local_block_info(
+            &mut batch,
+            &era_pivot_hash,
+            &era_local_info,
+        );
+        self.db_manager.batch_insert_execution_context(
+            &mut batch,
+            &era_pivot_hash,
+            &era_exec_ctx,
+        );
+        for (epoch, hashes) in executed_epoch_sets {
+            self.db_manager.batch_insert_executed_epoch_set_hashes(
+                &mut batch, *epoch, hashes,
+            );
+        }
+        self.db_manager.batch_insert_checkpoint_hashes(
+            &mut batch,
+            &era_pivot_hash,
+            &era_pivot_hash,
+        );
+
+        let has_atomic = self.db_manager.has_atomic_batch();
+        if !has_atomic {
+            let journal = CheckpointBootstrapJournal {
+                era_pivot_hash,
+                boundary_hashes,
+                epochs: executed_epoch_sets.keys().copied().collect(),
+            };
+            let encoded = serde_json::to_vec(&journal).map_err(|e| {
+                format!("failed to encode checkpoint bootstrap journal: {}", e)
+            })?;
+            self.db_manager
+                .insert_checkpoint_sync_in_progress_to_db(encoded)?;
+        }
+
+        if let Err(err) = self.db_manager.try_flush_epoch_batch(batch) {
+            if !has_atomic {
+                let _ = self.recover_incomplete_checkpoint_bootstrap();
+            }
+            return Err(err);
+        }
+
+        if !has_atomic {
+            self.db_manager.remove_checkpoint_sync_in_progress_from_db();
+        }
+
+        // Only populate in-memory caches after the durable DB commit succeeds.
+        for (hash, header, local_info) in boundary_headers {
+            if *hash == true_genesis_hash {
+                continue;
+            }
+            self.insert_block_header(*hash, Arc::new(header.clone()), false);
+            self.local_block_info
+                .write()
+                .insert(*hash, local_info.clone());
+            self.cache_man
+                .lock()
+                .note_used(CacheId::LocalBlockInfo(*hash));
+        }
+        self.insert_block_header(
+            era_pivot_hash,
+            Arc::new(era_genesis_header),
+            false,
+        );
+        self.local_block_info
+            .write()
+            .insert(era_pivot_hash, era_local_info);
+        self.cache_man
+            .lock()
+            .note_used(CacheId::LocalBlockInfo(era_pivot_hash));
+        self.epoch_execution_contexts
+            .write()
+            .insert(era_pivot_hash, era_exec_ctx);
+
+        let mut era_hash = self.cur_consensus_era_genesis_hash.write();
+        let mut stable_hash = self.cur_consensus_era_stable_hash.write();
+        *era_hash = era_pivot_hash;
+        *stable_hash = era_pivot_hash;
+        Ok(())
     }
 
     pub fn recover_unsigned_tx(

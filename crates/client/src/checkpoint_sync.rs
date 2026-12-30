@@ -15,14 +15,20 @@ use cfx_types::H256;
 use cfxcore::{
     block_data_manager::BlockDataManager,
     consensus::pos_handler::PosVerifier,
+    pow::PowComputer,
     sync::{
         is_fresh_for_checkpoint_sync, CheckpointStatus, EraCheckpointBundle,
     },
+    verification::VerificationConfig,
     NodeType,
 };
 use log::{info, warn};
 use reqwest::{redirect, Url};
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    net::SocketAddr,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::runtime::Runtime as TokioRuntime;
 
 pub const CHECKPOINT_LATEST_PATH: &str = "/v1/checkpoint/latest";
@@ -32,11 +38,22 @@ const DEFAULT_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CHECKPOINT_BUNDLE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_ERROR_BODY_BYTES: usize = 1024;
 const MAX_REDIRECTS: usize = 5;
+const MAX_CONCURRENT_CHECKPOINT_REQUESTS: usize = 16;
+const MAX_CONCURRENT_BLOCKING_TASKS: usize = 2;
+const STATUS_CACHE_TTL: Duration = Duration::from_secs(2);
+const SERVER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct CachedBundle {
     era_pivot_hash: H256,
     stable_hash: H256,
     payload: Bytes,
+}
+
+struct CachedStatus {
+    era_pivot_hash: H256,
+    stable_hash: H256,
+    fetched_at: Instant,
+    status: CheckpointStatus,
 }
 
 #[derive(Clone)]
@@ -45,6 +62,88 @@ struct CheckpointServerState {
     pos_verifier: Option<Arc<PosVerifier>>,
     era_epoch_count: u64,
     bundle_cache: Arc<tokio::sync::Mutex<Option<CachedBundle>>>,
+    status_cache: Arc<tokio::sync::Mutex<Option<CachedStatus>>>,
+    in_flight_requests: Arc<tokio::sync::Semaphore>,
+    blocking_permits: Arc<tokio::sync::Semaphore>,
+}
+
+/// Owned handle to a running checkpoint sync HTTP server.
+///
+/// Dropping this handle triggers graceful shutdown (waiting briefly when
+/// dropped outside an active Tokio runtime) so the server never outlives the
+/// node or holds `Arc<BlockDataManager>` indefinitely.
+pub struct CheckpointSyncServerHandle {
+    local_addr: SocketAddr,
+    runtime_handle: tokio::runtime::Handle,
+    shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    join_handle: Option<tokio::task::JoinHandle<Result<(), String>>>,
+}
+
+impl CheckpointSyncServerHandle {
+    pub fn local_addr(&self) -> SocketAddr { self.local_addr }
+
+    pub fn is_finished(&self) -> bool {
+        self.join_handle
+            .as_ref()
+            .is_none_or(|handle| handle.is_finished())
+    }
+
+    pub async fn shutdown(mut self) -> Result<(), String> {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(handle) = self.join_handle.take() {
+            match handle.await {
+                Ok(res) => res,
+                Err(join_err) => Err(format!(
+                    "checkpoint sync HTTP server task failed: {}",
+                    join_err
+                )),
+            }
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl Drop for CheckpointSyncServerHandle {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(mut handle) = self.join_handle.take() {
+            if tokio::runtime::Handle::try_current().is_err() {
+                let res = self.runtime_handle.block_on(async {
+                    tokio::time::timeout(SERVER_SHUTDOWN_TIMEOUT, &mut handle)
+                        .await
+                });
+                match res {
+                    Ok(Ok(Ok(()))) => {}
+                    Ok(Ok(Err(err))) => {
+                        warn!(
+                            "Checkpoint sync HTTP server stopped with error: {}",
+                            err
+                        );
+                    }
+                    Ok(Err(join_err)) => {
+                        warn!(
+                            "Checkpoint sync HTTP server task join failed: {}",
+                            join_err
+                        );
+                    }
+                    Err(_) => {
+                        warn!(
+                            "Checkpoint sync HTTP server shutdown timed out after {:?}; aborting",
+                            SERVER_SHUTDOWN_TIMEOUT
+                        );
+                        handle.abort();
+                    }
+                }
+            } else {
+                handle.abort();
+            }
+        }
+    }
 }
 
 fn is_loopback_parsed(parsed: &Url) -> bool {
@@ -259,6 +358,7 @@ pub async fn fetch_checkpoint_bundle(
 pub fn bootstrap_from_checkpoint_sync_url(
     tokio_runtime: &TokioRuntime, data_man: &BlockDataManager,
     conf: &Configuration, node_type: NodeType,
+    verification_config: &VerificationConfig, pow: &PowComputer,
 ) -> Result<bool, String> {
     let Some(raw_url) = conf.raw_conf.checkpoint_sync_url.as_deref() else {
         return Ok(false);
@@ -274,9 +374,13 @@ pub fn bootstrap_from_checkpoint_sync_url(
                 .into(),
         );
     }
-    let trusted_hash = conf.checkpoint_sync_trusted_hash()?;
+    let trusted_hash = conf.checkpoint_sync_trusted_hash()?.ok_or_else(|| {
+        "checkpoint_sync_url requires checkpoint_sync_trusted_hash to be configured as an independent trust anchor"
+            .to_string()
+    })?;
     let safe_origin = redact_url_for_log(raw_url);
 
+    data_man.recover_incomplete_checkpoint_bootstrap()?;
     if !is_fresh_for_checkpoint_sync(data_man) {
         info!(
             "Skipping checkpoint sync from {}: database is already anchored or contains terminals",
@@ -299,6 +403,9 @@ pub fn bootstrap_from_checkpoint_sync_url(
         data_man,
         conf.raw_conf.era_epoch_count,
         trusted_hash,
+        verification_config,
+        pow,
+        conf.raw_conf.is_consortium,
     )?;
     if applied {
         info!(
@@ -314,13 +421,6 @@ pub fn bootstrap_from_checkpoint_sync_url(
             bundle.boundary_headers.len(),
             bundle.executed_epoch_sets.len(),
         );
-        if trusted_hash.is_none() {
-            warn!(
-                "No checkpoint_sync_trusted_hash was configured; verify era_pivot_hash={:?} \
-                 at era_epoch={} against an independent source",
-                bundle.era_pivot_hash, bundle.era_epoch
-            );
-        }
     }
     Ok(applied)
 }
@@ -334,6 +434,13 @@ pub fn build_checkpoint_sync_router(
         pos_verifier,
         era_epoch_count,
         bundle_cache: Arc::new(tokio::sync::Mutex::new(None)),
+        status_cache: Arc::new(tokio::sync::Mutex::new(None)),
+        in_flight_requests: Arc::new(tokio::sync::Semaphore::new(
+            MAX_CONCURRENT_CHECKPOINT_REQUESTS,
+        )),
+        blocking_permits: Arc::new(tokio::sync::Semaphore::new(
+            MAX_CONCURRENT_BLOCKING_TASKS,
+        )),
     };
     Router::new()
         .route(CHECKPOINT_LATEST_PATH, get(handle_latest))
@@ -398,6 +505,16 @@ fn build_latest_bundle_bytes(
 async fn handle_latest(
     State(state): State<CheckpointServerState>,
 ) -> impl IntoResponse {
+    let Ok(_req_permit) = state.in_flight_requests.try_acquire() else {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({
+                "error": "too many concurrent checkpoint requests"
+            })),
+        )
+            .into_response();
+    };
+
     // Serialize concurrent builds for the same checkpoint so only one blocking
     // DB extraction runs at a time, and reuse the serialized payload while the
     // checkpoint hashes remain unchanged.
@@ -416,6 +533,16 @@ async fn handle_latest(
                 .into_response();
         }
     }
+
+    let Ok(_blocking_permit) = state.blocking_permits.acquire().await else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "error": "checkpoint server is shutting down"
+            })),
+        )
+            .into_response();
+    };
 
     let data_man = state.data_man.clone();
     let pos_verifier = state.pos_verifier.clone();
@@ -461,6 +588,40 @@ async fn handle_latest(
 async fn handle_status(
     State(state): State<CheckpointServerState>,
 ) -> impl IntoResponse {
+    let Ok(_req_permit) = state.in_flight_requests.try_acquire() else {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({
+                "error": "too many concurrent checkpoint requests"
+            })),
+        )
+            .into_response();
+    };
+
+    let mut cache = state.status_cache.lock().await;
+    let cur_era = state.data_man.get_cur_consensus_era_genesis_hash();
+    let cur_stable = state.data_man.get_cur_consensus_era_stable_hash();
+    if let Some(cached) = cache.as_ref() {
+        if cached.era_pivot_hash == cur_era
+            && cached.stable_hash == cur_stable
+            && (cached.status.stable_state_root.is_some()
+                || cached.fetched_at.elapsed() < STATUS_CACHE_TTL)
+        {
+            return (StatusCode::OK, Json(cached.status.clone()))
+                .into_response();
+        }
+    }
+
+    let Ok(_blocking_permit) = state.blocking_permits.acquire().await else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "error": "checkpoint server is shutting down"
+            })),
+        )
+            .into_response();
+    };
+
     let data_man = state.data_man.clone();
     let era_epoch_count = state.era_epoch_count;
     match tokio::task::spawn_blocking(move || {
@@ -468,7 +629,15 @@ async fn handle_status(
     })
     .await
     {
-        Ok(status) => (StatusCode::OK, Json(status)).into_response(),
+        Ok(status) => {
+            *cache = Some(CachedStatus {
+                era_pivot_hash: cur_era,
+                stable_hash: cur_stable,
+                fetched_at: Instant::now(),
+                status: status.clone(),
+            });
+            (StatusCode::OK, Json(status)).into_response()
+        }
         Err(join_err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({
@@ -480,27 +649,74 @@ async fn handle_status(
 }
 
 pub async fn start_checkpoint_sync_server(
-    addr: &str, data_man: Arc<BlockDataManager>,
+    addr: &str, allow_public_listen: bool, data_man: Arc<BlockDataManager>,
     pos_verifier: Option<Arc<PosVerifier>>, era_epoch_count: u64,
-) -> Result<(SocketAddr, tokio::task::JoinHandle<()>), String> {
+) -> Result<CheckpointSyncServerHandle, String> {
+    let resolved: Vec<SocketAddr> = tokio::net::lookup_host(addr)
+        .await
+        .map_err(|e| {
+            format!("failed to resolve checkpoint sync server addr {}: {}", addr, e)
+        })?
+        .collect();
+    if resolved.is_empty() {
+        return Err(format!(
+            "checkpoint sync server addr {} resolved to no socket addresses",
+            addr
+        ));
+    }
+    if !allow_public_listen
+        && resolved.iter().any(|sock| !sock.ip().is_loopback())
+    {
+        return Err(format!(
+            "refusing to bind unauthenticated checkpoint sync HTTP server to non-loopback address {}; \
+             bind to a loopback address (e.g. 127.0.0.1:12540) or explicitly set checkpoint_sync_allow_public_listen=true",
+            addr
+        ));
+    }
+
     let router =
         build_checkpoint_sync_router(data_man, pos_verifier, era_epoch_count);
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .map_err(|e| format!("failed to bind checkpoint sync server {}: {}", addr, e))?;
-    let local_addr = listener
-        .local_addr()
-        .map_err(|e| format!("failed to query checkpoint sync server addr: {}", e))?;
-    info!(
-        "Checkpoint sync HTTP server listening on http://{}",
-        local_addr
-    );
-    let handle = tokio::spawn(async move {
-        if let Err(e) = axum::serve(listener, router).await {
-            warn!("Checkpoint sync HTTP server stopped with error: {}", e);
+    let listener = tokio::net::TcpListener::bind(addr).await.map_err(|e| {
+        format!("failed to bind checkpoint sync server {}: {}", addr, e)
+    })?;
+    let local_addr = listener.local_addr().map_err(|e| {
+        format!("failed to query checkpoint sync server addr: {}", e)
+    })?;
+    if !local_addr.ip().is_loopback() {
+        if !allow_public_listen {
+            return Err(format!(
+                "refusing to expose unauthenticated checkpoint sync HTTP server on non-loopback address {}",
+                local_addr
+            ));
         }
+        warn!(
+            "Checkpoint sync HTTP server is binding to non-loopback address http://{} without built-in authentication; ensure network-level access controls are in place",
+            local_addr
+        );
+    } else {
+        info!(
+            "Checkpoint sync HTTP server listening on http://{}",
+            local_addr
+        );
+    }
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let runtime_handle = tokio::runtime::Handle::current();
+    let join_handle = tokio::spawn(async move {
+        axum::serve(listener, router)
+            .with_graceful_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+            .map_err(|e| e.to_string())
     });
-    Ok((local_addr, handle))
+
+    Ok(CheckpointSyncServerHandle {
+        local_addr,
+        runtime_handle,
+        shutdown_tx: Some(shutdown_tx),
+        join_handle: Some(join_handle),
+    })
 }
 
 #[cfg(test)]
@@ -537,11 +753,70 @@ mod tests {
         fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
     }
 
+    fn make_test_pow() -> Arc<PowComputer> { Arc::new(PowComputer::new(false)) }
+
+    fn make_test_conf(era_epoch_count: u64) -> Configuration {
+        let mut conf = Configuration::default();
+        conf.raw_conf.mode = Some("test".into());
+        conf.raw_conf.initial_difficulty = Some(10);
+        conf.raw_conf.use_octopus_in_test_mode = false;
+        conf.raw_conf.era_epoch_count = era_epoch_count;
+        conf.raw_conf.cip1559_transition_height = Some(u64::MAX);
+        conf
+    }
+
+    fn make_test_verification_config(
+        conf: &Configuration,
+    ) -> VerificationConfig {
+        let mut params = cfx_executor::spec::CommonParams::default();
+        params.transition_heights.cip40 = u64::MAX;
+        params.transition_heights.cip94h = u64::MAX;
+        params.transition_heights.cip112 = u64::MAX;
+        params.transition_heights.cip1559 = u64::MAX;
+        let machine = Arc::new(cfx_executor::machine::Machine::new_with_builtin(
+            params,
+            VmFactory::new(1024 * 32),
+        ));
+        VerificationConfig::new(
+            conf.is_test_mode(),
+            conf.raw_conf.referee_bound,
+            conf.raw_conf.max_block_size_in_bytes,
+            conf.raw_conf.transaction_epoch_bound,
+            conf.raw_conf.tx_pool_nonce_bits,
+            conf.raw_conf.pos_reference_enable_height,
+            conf.raw_conf.initial_difficulty.unwrap_or(10),
+            machine,
+        )
+    }
+
+    fn mine_sample_block(
+        pow: &PowComputer, vc: &VerificationConfig, parent: H256, height: u64,
+        start_nonce: u64,
+    ) -> (H256, primitives::Block) {
+        let mut nonce = start_nonce;
+        loop {
+            let (hash, mut block) = create_simple_block_impl(
+                parent,
+                vec![],
+                height,
+                U256::from(nonce),
+                U256::from(10),
+                1,
+                false,
+            );
+            block.block_header.pow_hash = None;
+            if vc.verify_pow(pow, &mut block.block_header).is_ok() {
+                return (hash, block);
+            }
+            nonce += 1;
+        }
+    }
+
     fn make_data_man(dir: &std::path::Path) -> Arc<BlockDataManager> {
         initialize_data_manager(
             dir.to_str().unwrap(),
             DbType::Rocksdb,
-            Arc::new(PowComputer::new(true)),
+            make_test_pow(),
             VmFactory::new(1024 * 32),
         )
         .0
@@ -549,19 +824,13 @@ mod tests {
 
     fn anchor_sample_source(
         data_man: &BlockDataManager, era_epoch_count: u64,
+        vc: &VerificationConfig, pow: &PowComputer,
     ) -> (H256, H256) {
         let genesis_hash = data_man.true_genesis.hash();
         let mut parent = genesis_hash;
         for height in 1..era_epoch_count {
-            let (hash, block) = create_simple_block_impl(
-                parent,
-                vec![],
-                height,
-                U256::from(height),
-                U256::from(10),
-                1,
-                false,
-            );
+            let (hash, block) =
+                mine_sample_block(pow, vc, parent, height, height * 1000);
             data_man.insert_block_header(
                 hash,
                 Arc::new(block.block_header.clone()),
@@ -579,14 +848,12 @@ mod tests {
             parent = hash;
         }
 
-        let (era_hash, era_block) = create_simple_block_impl(
+        let (era_hash, era_block) = mine_sample_block(
+            pow,
+            vc,
             parent,
-            vec![],
             era_epoch_count,
-            U256::from(era_epoch_count),
-            U256::from(10),
-            1,
-            false,
+            era_epoch_count * 1000,
         );
         data_man.insert_block_header(
             era_hash,
@@ -614,14 +881,12 @@ mod tests {
         );
 
         let stable_epoch = era_epoch_count * 2;
-        let (stable_hash, stable_block) = create_simple_block_impl(
+        let (stable_hash, stable_block) = mine_sample_block(
+            pow,
+            vc,
             era_hash,
-            vec![],
             stable_epoch,
-            U256::from(stable_epoch),
-            U256::from(10),
-            1,
-            false,
+            stable_epoch * 1000,
         );
         data_man.insert_block_header(
             stable_hash,
@@ -766,21 +1031,37 @@ mod tests {
     fn test_checkpoint_sync_http_end_to_end() {
         let era_epoch_count = 20;
         let runtime = TokioRuntime::new().expect("tokio runtime");
+        let base_conf = make_test_conf(era_epoch_count);
+        let vc = make_test_verification_config(&base_conf);
+        let pow = make_test_pow();
 
         let src_dir = TempDir::new();
         let src_dm = make_data_man(src_dir.path());
+        let src_dm_weak = Arc::downgrade(&src_dm);
         let (era_hash, stable_hash) =
-            anchor_sample_source(&src_dm, era_epoch_count);
+            anchor_sample_source(&src_dm, era_epoch_count, &vc, &pow);
 
-        let (addr, server_handle) = runtime
+        // Non-loopback bind must be rejected unless explicitly allowed.
+        assert!(runtime
+            .block_on(start_checkpoint_sync_server(
+                "0.0.0.0:0",
+                false,
+                src_dm.clone(),
+                None,
+                era_epoch_count,
+            ))
+            .is_err());
+
+        let server_handle = runtime
             .block_on(start_checkpoint_sync_server(
                 "127.0.0.1:0",
+                false,
                 src_dm.clone(),
                 None,
                 era_epoch_count,
             ))
             .expect("start server");
-        let base_url = format!("http://{}", addr);
+        let base_url = format!("http://{}", server_handle.local_addr());
 
         // Status endpoint reports ready.
         let http_client = reqwest::Client::builder()
@@ -810,22 +1091,40 @@ mod tests {
         // Archive node rejected.
         let archive_dir = TempDir::new();
         let archive_dm = make_data_man(archive_dir.path());
-        let mut archive_conf = Configuration::default();
-        archive_conf.raw_conf.era_epoch_count = era_epoch_count;
+        let mut archive_conf = make_test_conf(era_epoch_count);
         archive_conf.raw_conf.checkpoint_sync_url = Some(base_url.clone());
+        archive_conf.raw_conf.checkpoint_sync_trusted_hash =
+            Some(format!("{:#x}", era_hash));
         assert!(bootstrap_from_checkpoint_sync_url(
             &runtime,
             &archive_dm,
             &archive_conf,
             NodeType::Archive,
+            &vc,
+            &pow,
         )
         .is_err());
+
+        // Omitting checkpoint_sync_trusted_hash must fail without touching DB.
+        let untrusted_dir = TempDir::new();
+        let untrusted_dm = make_data_man(untrusted_dir.path());
+        let mut untrusted_conf = make_test_conf(era_epoch_count);
+        untrusted_conf.raw_conf.checkpoint_sync_url = Some(base_url.clone());
+        assert!(bootstrap_from_checkpoint_sync_url(
+            &runtime,
+            &untrusted_dm,
+            &untrusted_conf,
+            NodeType::Full,
+            &vc,
+            &pow,
+        )
+        .is_err());
+        assert!(is_fresh_for_checkpoint_sync(&untrusted_dm));
 
         // Mismatched trusted hash fails and leaves DB untouched.
         let bad_dir = TempDir::new();
         let bad_dm = make_data_man(bad_dir.path());
-        let mut bad_conf = Configuration::default();
-        bad_conf.raw_conf.era_epoch_count = era_epoch_count;
+        let mut bad_conf = make_test_conf(era_epoch_count);
         bad_conf.raw_conf.checkpoint_sync_url = Some(base_url.clone());
         bad_conf.raw_conf.checkpoint_sync_trusted_hash =
             Some(format!("{:#x}", H256::from_low_u64_be(0xdead)));
@@ -834,6 +1133,8 @@ mod tests {
             &bad_dm,
             &bad_conf,
             NodeType::Full,
+            &vc,
+            &pow,
         )
         .is_err());
         assert!(is_fresh_for_checkpoint_sync(&bad_dm));
@@ -841,8 +1142,7 @@ mod tests {
         // Fresh Full node bootstraps cleanly from base URL.
         let dst_dir = TempDir::new();
         let dst_dm = make_data_man(dst_dir.path());
-        let mut dst_conf = Configuration::default();
-        dst_conf.raw_conf.era_epoch_count = era_epoch_count;
+        let mut dst_conf = make_test_conf(era_epoch_count);
         dst_conf.raw_conf.checkpoint_sync_url = Some(base_url);
         dst_conf.raw_conf.checkpoint_sync_trusted_hash =
             Some(format!("{:#x}", era_hash));
@@ -851,6 +1151,8 @@ mod tests {
             &dst_dm,
             &dst_conf,
             NodeType::Full,
+            &vc,
+            &pow,
         )
         .expect("bootstrap"));
         assert_eq!(dst_dm.get_cur_consensus_era_genesis_hash(), era_hash);
@@ -878,10 +1180,137 @@ mod tests {
             &dst_dm,
             &dst_conf,
             NodeType::Full,
+            &vc,
+            &pow,
         )
         .expect("idempotent restart"));
 
+        // Graceful shutdown stops the server and releases Arc<BlockDataManager>.
+        drop(src_dm);
+        assert!(src_dm_weak.upgrade().is_some());
+        runtime
+            .block_on(server_handle.shutdown())
+            .expect("graceful shutdown");
+        assert!(src_dm_weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn test_checkpoint_sync_server_status_cache_and_concurrency_limit() {
+        let era_epoch_count = 20;
+        let runtime = TokioRuntime::new().expect("tokio runtime");
+        let base_conf = make_test_conf(era_epoch_count);
+        let vc = make_test_verification_config(&base_conf);
+        let pow = make_test_pow();
+
+        let src_dir = TempDir::new();
+        let src_dm = make_data_man(src_dir.path());
+        let (era_hash, _) =
+            anchor_sample_source(&src_dm, era_epoch_count, &vc, &pow);
+
+        let exhausted_sem = Arc::new(tokio::sync::Semaphore::new(0));
+        let state = CheckpointServerState {
+            data_man: src_dm.clone(),
+            pos_verifier: None,
+            era_epoch_count,
+            bundle_cache: Arc::new(tokio::sync::Mutex::new(None)),
+            status_cache: Arc::new(tokio::sync::Mutex::new(None)),
+            in_flight_requests: exhausted_sem,
+            blocking_permits: Arc::new(tokio::sync::Semaphore::new(1)),
+        };
+        let router = Router::new()
+            .route(CHECKPOINT_STATUS_PATH, get(handle_status))
+            .route(CHECKPOINT_LATEST_PATH, get(handle_latest))
+            .with_state(state.clone());
+
+        let (addr, server_handle) = runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let handle = tokio::spawn(async move {
+                let _ = axum::serve(listener, router).await;
+            });
+            (addr, handle)
+        });
+        let http_client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("http client");
+
+        // When request permits are exhausted, both endpoints return 429.
+        let (s_code, l_code) = runtime.block_on(async {
+            let s = http_client
+                .get(format!("http://{}{}", addr, CHECKPOINT_STATUS_PATH))
+                .send()
+                .await
+                .expect("status");
+            let l = http_client
+                .get(format!("http://{}{}", addr, CHECKPOINT_LATEST_PATH))
+                .send()
+                .await
+                .expect("latest");
+            (s.status(), l.status())
+        });
+        assert_eq!(s_code, reqwest::StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(l_code, reqwest::StatusCode::TOO_MANY_REQUESTS);
         server_handle.abort();
+
+        // Status response is cached for subsequent requests.
+        let cached_state = CheckpointServerState {
+            data_man: src_dm,
+            pos_verifier: None,
+            era_epoch_count,
+            bundle_cache: Arc::new(tokio::sync::Mutex::new(None)),
+            status_cache: Arc::new(tokio::sync::Mutex::new(None)),
+            in_flight_requests: Arc::new(tokio::sync::Semaphore::new(4)),
+            blocking_permits: Arc::new(tokio::sync::Semaphore::new(1)),
+        };
+        let cached_router = Router::new()
+            .route(CHECKPOINT_STATUS_PATH, get(handle_status))
+            .with_state(cached_state.clone());
+        let (c_addr, c_handle) = runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let handle = tokio::spawn(async move {
+                let _ = axum::serve(listener, cached_router).await;
+            });
+            (addr, handle)
+        });
+        runtime.block_on(async {
+            let url = format!("http://{}{}", c_addr, CHECKPOINT_STATUS_PATH);
+            let r1 = http_client.get(&url).send().await.expect("r1");
+            assert_eq!(r1.status(), reqwest::StatusCode::OK);
+            let t1 = cached_state
+                .status_cache
+                .lock()
+                .await
+                .as_ref()
+                .expect("status cached")
+                .fetched_at;
+            assert_eq!(
+                cached_state
+                    .status_cache
+                    .lock()
+                    .await
+                    .as_ref()
+                    .unwrap()
+                    .era_pivot_hash,
+                era_hash
+            );
+            let r2 = http_client.get(&url).send().await.expect("r2");
+            assert_eq!(r2.status(), reqwest::StatusCode::OK);
+            let t2 = cached_state
+                .status_cache
+                .lock()
+                .await
+                .as_ref()
+                .unwrap()
+                .fetched_at;
+            assert_eq!(t1, t2, "second status call should hit cache");
+        });
+        c_handle.abort();
     }
 
     #[test]
@@ -891,15 +1320,16 @@ mod tests {
 
         let genesis_dir = TempDir::new();
         let genesis_dm = make_data_man(genesis_dir.path());
-        let (addr, server_handle) = runtime
+        let server_handle = runtime
             .block_on(start_checkpoint_sync_server(
                 "127.0.0.1:0",
+                false,
                 genesis_dm,
                 None,
                 era_epoch_count,
             ))
             .expect("start server");
-        let base_url = format!("http://{}", addr);
+        let base_url = format!("http://{}", server_handle.local_addr());
 
         let http_client = reqwest::Client::builder()
             .no_proxy()
@@ -931,6 +1361,8 @@ mod tests {
         assert!(!status_json.ready);
         assert_eq!(status_code, reqwest::StatusCode::SERVICE_UNAVAILABLE);
 
-        server_handle.abort();
+        runtime
+            .block_on(server_handle.shutdown())
+            .expect("graceful shutdown");
     }
 }
