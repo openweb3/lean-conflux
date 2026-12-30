@@ -163,43 +163,19 @@ impl TableDb {
         }
     }
 
-    fn try_put_batch_tx(
-        &self, ops: &[(Vec<u8>, Vec<u8>)],
+    fn try_apply_batch_tx(
+        &self, puts: &[(Vec<u8>, Vec<u8>)], deletes: &[Vec<u8>],
     ) -> Result<(), String> {
-        if ops.is_empty() {
+        if puts.is_empty() && deletes.is_empty() {
             return Ok(());
         }
         match self {
             TableDb::Rocksdb(db) => {
-                for (key, value) in ops {
+                for (key, value) in puts {
                     KeyValueDbTrait::put(db, key, value)
                         .map_err(|e| format!("db batch insertion failure: {}", e))?;
                 }
-                Ok(())
-            }
-            TableDb::Sqlite(db) => {
-                let mut txn = db.start_transaction(true).map_err(|e| {
-                    format!("failed to start sqlite transaction: {}", e)
-                })?;
-                for (key, value) in ops {
-                    txn.put(key, value).map_err(|e| {
-                        format!("sqlite batch insertion failure: {}", e)
-                    })?;
-                }
-                txn.commit(db.as_any()).map_err(|e| {
-                    format!("sqlite batch commit failure: {}", e)
-                })
-            }
-        }
-    }
-
-    fn try_delete_batch_tx(&self, keys: &[Vec<u8>]) -> Result<(), String> {
-        if keys.is_empty() {
-            return Ok(());
-        }
-        match self {
-            TableDb::Rocksdb(db) => {
-                for key in keys {
+                for key in deletes {
                     KeyValueDbTrait::delete(db, key)
                         .map_err(|e| format!("db removal failure: {}", e))?;
                 }
@@ -209,16 +185,31 @@ impl TableDb {
                 let mut txn = db.start_transaction(true).map_err(|e| {
                     format!("failed to start sqlite transaction: {}", e)
                 })?;
-                for key in keys {
+                for (key, value) in puts {
+                    txn.put(key, value).map_err(|e| {
+                        format!("sqlite batch insertion failure: {}", e)
+                    })?;
+                }
+                for key in deletes {
                     txn.delete(key).map_err(|e| {
                         format!("sqlite batch removal failure: {}", e)
                     })?;
                 }
                 txn.commit(db.as_any()).map_err(|e| {
-                    format!("sqlite batch removal commit failure: {}", e)
+                    format!("sqlite batch commit failure: {}", e)
                 })
             }
         }
+    }
+
+    fn try_put_batch_tx(
+        &self, ops: &[(Vec<u8>, Vec<u8>)],
+    ) -> Result<(), String> {
+        self.try_apply_batch_tx(ops, &[])
+    }
+
+    fn try_delete_batch_tx(&self, keys: &[Vec<u8>]) -> Result<(), String> {
+        self.try_apply_batch_tx(&[], keys)
     }
 }
 
@@ -665,13 +656,16 @@ impl DBManager {
         self.remove_from_db(DBTable::Transactions, hash.as_bytes())
     }
 
+    /// Persist `(cur_era_genesis_hash, cur_era_stable_hash)` in the
+    /// `b"checkpoint"` record (`CheckpointHashes` uses legacy field names
+    /// `prev_hash`/`cur_hash` for those two values).
     pub fn insert_checkpoint_hashes_to_db(
-        &self, checkpoint_prev: &H256, checkpoint_cur: &H256,
+        &self, cur_era_genesis_hash: &H256, cur_era_stable_hash: &H256,
     ) {
         self.insert_encodable_val(
             DBTable::Misc,
             b"checkpoint",
-            &CheckpointHashes::new(*checkpoint_prev, *checkpoint_cur),
+            &CheckpointHashes::new(*cur_era_genesis_hash, *cur_era_stable_hash),
         );
     }
 
@@ -1019,6 +1013,15 @@ impl DBManager {
         self.try_checkpoint_hashes_locked()
     }
 
+    fn raw_gc_progress_locked(&self) -> Result<Option<Vec<u8>>, String> {
+        self.table_db
+            .get(&DBTable::Misc)
+            .unwrap()
+            .get(GC_PROGRESS_KEY)
+            .map(|opt| opt.map(|b| b.to_vec()))
+            .map_err(|e| format!("failed to read gc_progress: {}", e))
+    }
+
     fn try_checkpoint_hashes_locked(
         &self,
     ) -> Result<Option<(H256, H256)>, String> {
@@ -1164,12 +1167,18 @@ impl DBManager {
 
     /// Exclusively verify the destination database has no non-genesis state
     /// (and no genesis overlap), optionally persist the SQLite rollback
-    /// journal, and flush the checkpoint bootstrap batch durably.
-    pub fn commit_checkpoint_bootstrap_exclusive(
+    /// journal (including the prior `gc_progress` value), and flush the
+    /// checkpoint bootstrap batch durably. On non-atomic SQLite storage, the
+    /// final `Misc` transaction atomically commits all checkpoint metadata
+    /// keys and deletes `checkpoint_sync_in_progress`.
+    pub fn commit_checkpoint_bootstrap_exclusive<F>(
         &self, true_genesis: &Block, boundary_hashes: &[H256],
         era_pivot_hash: H256, epochs: &[u64], batch: EpochDbBatch,
-        journal_bytes: Option<Vec<u8>>,
-    ) -> Result<(), String> {
+        build_journal: Option<F>,
+    ) -> Result<(), String>
+    where
+        F: FnOnce(Option<Vec<u8>>) -> Result<Vec<u8>, String>,
+    {
         // Pre-check freshness under the shared lock so any full scan happens
         // without blocking normal DB writers; the write-locked re-check below
         // hits the generation cache in O(1) unless a concurrent write raced.
@@ -1209,24 +1218,30 @@ impl DBManager {
         }
 
         let has_atomic = self.has_atomic_batch();
-        if !has_atomic {
-            let encoded = journal_bytes.ok_or_else(|| {
-                "missing checkpoint bootstrap journal for non-atomic DB".to_string()
+        let prev_gc_progress = if !has_atomic {
+            let prev = self.raw_gc_progress_locked()?;
+            let builder = build_journal.ok_or_else(|| {
+                "missing checkpoint bootstrap journal builder for non-atomic DB"
+                    .to_string()
             })?;
+            let encoded = builder(prev.clone())?;
             self.insert_checkpoint_sync_in_progress_locked(encoded)?;
-        }
+            prev
+        } else {
+            None
+        };
 
-        if let Err(err) = self.try_flush_epoch_batch_locked(batch, true) {
+        if let Err(err) =
+            self.try_flush_epoch_batch_locked(batch, true, !has_atomic)
+        {
             if !has_atomic {
                 if let Err(cleanup_err) = self
                     .try_rollback_checkpoint_bootstrap_keys_locked(
                         boundary_hashes,
                         Some(era_pivot_hash),
                         epochs,
+                        prev_gc_progress.as_deref(),
                     )
-                    .and_then(|_| {
-                        self.try_remove_checkpoint_sync_in_progress_locked()
-                    })
                 {
                     return Err(format!(
                         "{}; rollback of incomplete checkpoint bootstrap also failed: {}",
@@ -1237,36 +1252,32 @@ impl DBManager {
             return Err(err);
         }
 
-        if !has_atomic {
-            if let Err(e) = self.try_remove_checkpoint_sync_in_progress_locked()
-            {
-                warn!(
-                    "Checkpoint bootstrap committed but failed to clear in-progress marker: {}",
-                    e
-                );
-            }
-        }
         Ok(())
     }
 
     /// Exclusively inspect and roll back an incomplete checkpoint bootstrap
     /// journal, returning `(filtered_boundary_hashes, era_pivot_opt)` if keys
     /// were deleted so the caller can evict matching in-memory caches.
+    ///
+    /// On SQLite, the commit transaction atomically writes all `Misc` metadata
+    /// keys and deletes `checkpoint_sync_in_progress`, so any surviving marker
+    /// always means the bootstrap did not commit and every bootstrap-owned key
+    /// (including `checkpoint`, `gc_progress`, and
+    /// `checkpoint_bootstrap_range`) must be rolled back.
     pub fn recover_incomplete_checkpoint_bootstrap_exclusive<F>(
         &self, true_genesis_hash: H256, decode_journal: F,
     ) -> Result<Option<(Vec<H256>, Option<H256>)>, String>
     where
-        F: FnOnce(&[u8]) -> Result<(H256, Vec<H256>, Vec<u64>), String>,
+        F: FnOnce(
+            &[u8],
+        ) -> Result<(H256, Vec<H256>, Vec<u64>, Option<Vec<u8>>), String>,
     {
         let _guard = self.bootstrap_write_lock.write();
         let Some(raw) = self.try_checkpoint_sync_in_progress_locked()? else {
             return Ok(None);
         };
-        if self.try_checkpoint_hashes_locked()?.is_some() {
-            self.try_remove_checkpoint_sync_in_progress_locked()?;
-            return Ok(None);
-        }
-        let (era_pivot_hash, boundary_hashes, epochs) = decode_journal(&raw)?;
+        let (era_pivot_hash, boundary_hashes, epochs, prev_gc_progress) =
+            decode_journal(&raw)?;
         let filtered_boundary: Vec<H256> = boundary_hashes
             .into_iter()
             .filter(|h| *h != true_genesis_hash)
@@ -1278,29 +1289,33 @@ impl DBManager {
             &filtered_boundary,
             era_opt,
             &epochs,
+            prev_gc_progress.as_deref(),
         )?;
-        self.try_remove_checkpoint_sync_in_progress_locked()?;
         Ok(Some((filtered_boundary, era_opt)))
     }
 
-    /// Delete only keys owned by a checkpoint bootstrap (`header`,
-    /// `local_block_info`, `epoch_execution_context`, and
-    /// `executed_epoch_set_hashes` — never `skipped_epoch_set_hashes`).
+    /// Delete keys owned by a checkpoint bootstrap (`header`,
+    /// `local_block_info`, `epoch_execution_context`,
+    /// `executed_epoch_set_hashes` — never `skipped_epoch_set_hashes` — and
+    /// `Misc` metadata keys `checkpoint`, `checkpoint_bootstrap_range`,
+    /// `checkpoint_sync_in_progress`, restoring `gc_progress` to its prior
+    /// value if one was recorded).
     pub fn try_rollback_checkpoint_bootstrap_keys(
         &self, boundary_hashes: &[H256], era_pivot_hash: Option<H256>,
-        epochs: &[u64],
+        epochs: &[u64], prev_gc_progress: Option<&[u8]>,
     ) -> Result<(), String> {
         let _guard = self.bootstrap_write_lock.read();
         self.try_rollback_checkpoint_bootstrap_keys_locked(
             boundary_hashes,
             era_pivot_hash,
             epochs,
+            prev_gc_progress,
         )
     }
 
     fn try_rollback_checkpoint_bootstrap_keys_locked(
         &self, boundary_hashes: &[H256], era_pivot_hash: Option<H256>,
-        epochs: &[u64],
+        epochs: &[u64], prev_gc_progress: Option<&[u8]>,
     ) -> Result<(), String> {
         let _mutation = DbMutationGuard::new(self);
         let mut block_keys = Vec::with_capacity(
@@ -1328,6 +1343,22 @@ impl DBManager {
             .get(&DBTable::EpochNumbers)
             .unwrap()
             .try_delete_batch_tx(&epoch_keys)?;
+
+        let mut misc_puts = Vec::new();
+        let mut misc_deletes = vec![
+            b"checkpoint".to_vec(),
+            CHECKPOINT_BOOTSTRAP_RANGE_KEY.to_vec(),
+            CHECKPOINT_SYNC_IN_PROGRESS_KEY.to_vec(),
+        ];
+        if let Some(prev) = prev_gc_progress {
+            misc_puts.push((GC_PROGRESS_KEY.to_vec(), prev.to_vec()));
+        } else {
+            misc_deletes.push(GC_PROGRESS_KEY.to_vec());
+        }
+        self.table_db
+            .get(&DBTable::Misc)
+            .unwrap()
+            .try_apply_batch_tx(&misc_puts, &misc_deletes)?;
         Ok(())
     }
 
@@ -1390,14 +1421,17 @@ impl DBManager {
         );
     }
 
+    /// Queue `(cur_era_genesis_hash, cur_era_stable_hash)` in the
+    /// `b"checkpoint"` record (`CheckpointHashes` uses legacy field names
+    /// `prev_hash`/`cur_hash` for those two values).
     pub fn batch_insert_checkpoint_hashes(
-        &self, batch: &mut EpochDbBatch, checkpoint_prev: &H256,
-        checkpoint_cur: &H256,
+        &self, batch: &mut EpochDbBatch, cur_era_genesis_hash: &H256,
+        cur_era_stable_hash: &H256,
     ) {
         batch.push_encodable(
             DBTable::Misc,
             b"checkpoint".to_vec(),
-            &CheckpointHashes::new(*checkpoint_prev, *checkpoint_cur),
+            &CheckpointHashes::new(*cur_era_genesis_hash, *cur_era_stable_hash),
         );
     }
 
@@ -1405,7 +1439,7 @@ impl DBManager {
         &self, batch: EpochDbBatch,
     ) -> Result<(), String> {
         let _guard = self.bootstrap_write_lock.read();
-        self.try_flush_epoch_batch_locked(batch, false)
+        self.try_flush_epoch_batch_locked(batch, false, false)
     }
 
     /// Flush an epoch DB batch using a WAL-enabled, fsynced atomic RocksDB
@@ -1414,13 +1448,14 @@ impl DBManager {
         &self, batch: EpochDbBatch,
     ) -> Result<(), String> {
         let _guard = self.bootstrap_write_lock.read();
-        self.try_flush_epoch_batch_locked(batch, true)
+        self.try_flush_epoch_batch_locked(batch, true, false)
     }
 
     fn try_flush_epoch_batch_locked(
         &self, batch: EpochDbBatch, durable: bool,
+        clear_in_progress_marker: bool,
     ) -> Result<(), String> {
-        if batch.ops.is_empty() {
+        if batch.ops.is_empty() && !clear_in_progress_marker {
             return Ok(());
         }
         let _mutation = DbMutationGuard::new(self);
@@ -1440,7 +1475,10 @@ impl DBManager {
             })
         } else {
             // Group writes into one SQLite transaction per DBTable, flushing
-            // `Misc` (which carries the `checkpoint` marker) strictly last.
+            // `Misc` (which carries `checkpoint`, `gc_progress`, and
+            // `checkpoint_bootstrap_range`) strictly last — and, when
+            // requested, deleting `checkpoint_sync_in_progress` inside that
+            // exact same SQLite transaction so commit is atomic.
             let mut by_table: HashMap<DBTable, Vec<(Vec<u8>, Vec<u8>)>> =
                 HashMap::new();
             for (table, key, value) in batch.ops {
@@ -1454,19 +1492,22 @@ impl DBManager {
                         .try_put_batch_tx(&ops)?;
                 }
             }
-            let misc_ops = by_table.remove(&DBTable::Misc);
+            let misc_ops = by_table.remove(&DBTable::Misc).unwrap_or_default();
             for (table, ops) in by_table {
                 self.table_db
                     .get(&table)
                     .unwrap()
                     .try_put_batch_tx(&ops)?;
             }
-            if let Some(ops) = misc_ops {
-                self.table_db
-                    .get(&DBTable::Misc)
-                    .unwrap()
-                    .try_put_batch_tx(&ops)?;
-            }
+            let misc_deletes: &[Vec<u8>] = if clear_in_progress_marker {
+                &[CHECKPOINT_SYNC_IN_PROGRESS_KEY.to_vec()]
+            } else {
+                &[]
+            };
+            self.table_db
+                .get(&DBTable::Misc)
+                .unwrap()
+                .try_apply_batch_tx(&misc_ops, misc_deletes)?;
             Ok(())
         }
     }

@@ -109,7 +109,7 @@ impl SynchronizationPhaseManager {
         sync_state: Arc<SynchronizationState>,
         sync_graph: SharedSynchronizationGraph,
         state_sync: Arc<SnapshotChunkSync>, consensus: Arc<ConsensusGraph>,
-        exit: Option<Arc<(Mutex<bool>, Condvar)>>,
+        exit: Arc<(Mutex<bool>, Condvar)>,
     ) -> Self {
         let sync_manager = SynchronizationPhaseManager {
             inner: RwLock::new(SynchronizationPhaseManagerInner::new(
@@ -396,14 +396,13 @@ impl SynchronizationPhaseTrait for CatchUpCheckpointPhase {
 
 pub struct CatchUpFillBlockBodyPhase {
     pub graph: SharedSynchronizationGraph,
-    exit: Option<Arc<(Mutex<bool>, Condvar)>>,
+    exit: Arc<(Mutex<bool>, Condvar)>,
     reset_failed: AtomicBool,
 }
 
 impl CatchUpFillBlockBodyPhase {
     pub fn new(
-        graph: SharedSynchronizationGraph,
-        exit: Option<Arc<(Mutex<bool>, Condvar)>>,
+        graph: SharedSynchronizationGraph, exit: Arc<(Mutex<bool>, Condvar)>,
     ) -> Self {
         CatchUpFillBlockBodyPhase {
             graph,
@@ -445,10 +444,8 @@ impl SynchronizationPhaseTrait for CatchUpFillBlockBodyPhase {
                          Restore missing data or resync from a complete checkpoint.",
                         err
                     );
-                    if let Some(exit) = &self.exit {
-                        *exit.0.lock() = true;
-                        exit.1.notify_all();
-                    }
+                    *self.exit.0.lock() = true;
+                    self.exit.1.notify_all();
                     return self.phase_type();
                 }
             }

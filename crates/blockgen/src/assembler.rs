@@ -312,21 +312,6 @@ impl BlockAssembler {
         })
     }
 
-    /// Assemble a new block without nonce
-    pub fn assemble_new_block(
-        &self, num_txs: usize, block_size_limit: usize,
-        additional_transactions: Vec<Arc<SignedTransaction>>,
-    ) -> Block {
-        self.try_assemble_new_block(
-            num_txs,
-            block_size_limit,
-            additional_transactions,
-        )
-        .expect(
-            "failed to assemble block: missing difficulty adjustment history",
-        )
-    }
-
     pub fn try_assemble_new_mining_block(
         &self, num_txs: Option<usize>,
     ) -> Result<Block, AssembleBlockError> {
@@ -334,12 +319,6 @@ impl BlockAssembler {
             num_txs.unwrap_or(MAX_TRANSACTION_COUNT_PER_BLOCK),
             self.max_consensus_block_size_in_bytes,
             vec![],
-        )
-    }
-
-    pub fn assemble_new_mining_block(&self, num_txs: Option<usize>) -> Block {
-        self.try_assemble_new_mining_block(num_txs).expect(
-            "failed to assemble block: missing difficulty adjustment history",
         )
     }
 
@@ -353,7 +332,7 @@ impl BlockAssembler {
         blame_override: Option<u32>, state_root_override: Option<H256>,
         receipt_root_override: Option<H256>,
         logs_bloom_hash_override: Option<H256>,
-    ) -> Block {
+    ) -> Result<Block, AssembleBlockError> {
         let consensus_graph = self.consensus_graph();
 
         let (best_info, block_gas_limit, transactions, maybe_base_price) =
@@ -397,15 +376,16 @@ impl BlockAssembler {
             self.get_pos_reference(&best_block_hash),
             maybe_base_price,
         )
-        .expect(
-            "failed to assemble block: missing difficulty adjustment history",
-        )
+        .map_err(|message| AssembleBlockError {
+            best_block_hash,
+            message,
+        })
     }
 
     pub fn assemble_custom_block(
         &self, transactions: Vec<Arc<SignedTransaction>>,
         adaptive: Option<bool>,
-    ) -> Block {
+    ) -> Result<Block, AssembleBlockError> {
         let consensus_graph = self.consensus_graph();
         // get the best block
         let (best_info, _, _, _) = self
@@ -449,9 +429,10 @@ impl BlockAssembler {
             self.get_pos_reference(&best_block_hash),
             maybe_base_price,
         )
-        .expect(
-            "failed to assemble block: missing difficulty adjustment history",
-        )
+        .map_err(|message| AssembleBlockError {
+            best_block_hash,
+            message,
+        })
     }
 
     pub fn assemble_custom_block_with_parent(

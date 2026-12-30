@@ -21,47 +21,89 @@ impl ConsensusGraph {
     /// Reset the information in consensus graph with only checkpoint
     /// information kept.
     pub fn reset(&self) -> Result<(), String> {
-        let old_consensus_inner = &mut *self.inner.write();
-
-        let cur_era_genesis_hash =
-            self.data_man.get_cur_consensus_era_genesis_hash();
-        let cur_era_stable_hash =
-            self.data_man.get_cur_consensus_era_stable_hash();
-        let genesis_seq_num = self
-            .data_man
-            .local_block_info_by_hash(&cur_era_genesis_hash)
-            .map(|info| info.get_seq_num())
-            .ok_or_else(|| {
-                format!(
-                    "Cannot reset ConsensusGraph to era genesis {:?}: missing local block info in DB",
-                    cur_era_genesis_hash
+        for _attempt in 0..3 {
+            let (
+                pow_config,
+                pow,
+                pos_verifier,
+                inner_conf,
+                cur_era_genesis_hash,
+                cur_era_stable_hash,
+            ) = {
+                let old_consensus_inner = self.inner.read();
+                let cur_era_genesis_hash =
+                    self.data_man.get_cur_consensus_era_genesis_hash();
+                let cur_era_stable_hash =
+                    self.data_man.get_cur_consensus_era_stable_hash();
+                (
+                    old_consensus_inner.pow_config.clone(),
+                    old_consensus_inner.pow.clone(),
+                    old_consensus_inner.pos_verifier.clone(),
+                    old_consensus_inner.inner_conf.clone(),
+                    cur_era_genesis_hash,
+                    cur_era_stable_hash,
                 )
-            })?;
-        let mut new_consensus_inner =
-            match ConsensusGraphInner::try_with_era_genesis(
-                old_consensus_inner.pow_config.clone(),
-                old_consensus_inner.pow.clone(),
-                old_consensus_inner.pos_verifier.clone(),
-                self.data_man.clone(),
-                old_consensus_inner.inner_conf.clone(),
-                &cur_era_genesis_hash,
-                &cur_era_stable_hash,
-            ) {
-                Ok(inner) => inner,
-                Err(err) => {
-                    error!(
-                        "Failed to reset ConsensusGraph to era genesis {:?}: {}; retaining previous consensus graph state",
-                        cur_era_genesis_hash, err
-                    );
-                    return Err(err);
-                }
             };
-        new_consensus_inner.set_initial_sequence_number(genesis_seq_num);
-        *old_consensus_inner = new_consensus_inner;
-        debug!("Build new consensus graph for sync-recovery with identified genesis {} stable block {}", cur_era_genesis_hash, cur_era_stable_hash);
 
-        self.confirmation_meter.clear();
-        Ok(())
+            let genesis_seq_num = self
+                .data_man
+                .local_block_info_by_hash(&cur_era_genesis_hash)
+                .map(|info| info.get_seq_num())
+                .ok_or_else(|| {
+                    format!(
+                        "Cannot reset ConsensusGraph to era genesis {:?}: missing local block info in DB",
+                        cur_era_genesis_hash
+                    )
+                })?;
+            let mut new_consensus_inner =
+                match ConsensusGraphInner::try_with_era_genesis(
+                    pow_config,
+                    pow,
+                    pos_verifier,
+                    self.data_man.clone(),
+                    inner_conf,
+                    &cur_era_genesis_hash,
+                    &cur_era_stable_hash,
+                ) {
+                    Ok(inner) => inner,
+                    Err(err) => {
+                        error!(
+                            "Failed to reset ConsensusGraph to era genesis {:?}: {}; retaining previous consensus graph state",
+                            cur_era_genesis_hash, err
+                        );
+                        return Err(err);
+                    }
+                };
+            new_consensus_inner.set_initial_sequence_number(genesis_seq_num);
+
+            let mut old_consensus_inner = self.inner.write();
+            let same_era = self.data_man.get_cur_consensus_era_genesis_hash()
+                == cur_era_genesis_hash
+                && self.data_man.get_cur_consensus_era_stable_hash()
+                    == cur_era_stable_hash
+                && self
+                    .data_man
+                    .local_block_info_by_hash(&cur_era_genesis_hash)
+                    .map(|info| info.get_seq_num())
+                    == Some(genesis_seq_num);
+            if same_era {
+                *old_consensus_inner = new_consensus_inner;
+                drop(old_consensus_inner);
+                debug!("Build new consensus graph for sync-recovery with identified genesis {} stable block {}", cur_era_genesis_hash, cur_era_stable_hash);
+                self.confirmation_meter.clear();
+                return Ok(());
+            }
+            drop(old_consensus_inner);
+            debug!(
+                "Era genesis/stable changed concurrently during ConsensusGraph::reset ({:?}, {:?}); retrying",
+                cur_era_genesis_hash, cur_era_stable_hash
+            );
+        }
+
+        Err(
+            "Failed to reset ConsensusGraph: era genesis/stable changed concurrently during reset"
+                .into(),
+        )
     }
 
     /// Return the blocks without bodies in the subtree of stable genesis and
@@ -256,10 +298,12 @@ impl ConsensusGraph {
         inner.finish_block_recovery();
     }
 
-    /// Compute the expected difficulty of a new block given its parent
-    pub fn expected_difficulty(&self, parent_hash: &H256) -> U256 {
+    /// Compute the expected difficulty of a new block given its parent, or
+    /// return `None` when the required difficulty adjustment history is not
+    /// currently available.
+    pub fn try_expected_difficulty(&self, parent_hash: &H256) -> Option<U256> {
         let inner = self.inner.read();
-        inner.expected_difficulty(parent_hash)
+        inner.try_expected_difficulty(parent_hash)
     }
 
     /// Retry activating any blocks whose preactivation was previously deferred

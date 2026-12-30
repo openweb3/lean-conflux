@@ -29,6 +29,8 @@ pub const CHECKPOINT_BUNDLE_VERSION: u32 = 1;
 pub const DEFAULT_BOUNDARY_HEADER_WINDOW: u64 = 64;
 pub const MAX_PRE_CHECKPOINT_PIVOT_DEPTH: u64 = 5120;
 pub const MAX_BOUNDARY_HEADERS: usize = 32_768;
+pub const MAX_CHECKPOINT_HEADER_RLP_BYTES: usize = 32 * 1024;
+pub const MAX_CHECKPOINT_BUNDLE_HEADER_BYTES: usize = 32 * 1024 * 1024;
 
 /// Error returned by [`EraCheckpointBundle::extract_from_data_manager_for_era`]
 /// so callers can distinguish a concurrent era advance (safe to retry) or
@@ -272,6 +274,15 @@ mod hex_bytes {
             .strip_prefix("0x")
             .or_else(|| raw.strip_prefix("0X"))
             .unwrap_or(&raw);
+        let max_hex_chars = super::MAX_CHECKPOINT_HEADER_RLP_BYTES * 2;
+        if stripped.len() > max_hex_chars {
+            return Err(D::Error::custom(format!(
+                "checkpoint header hex length ({}) exceeds maximum ({} chars / {} bytes)",
+                stripped.len(),
+                max_hex_chars,
+                super::MAX_CHECKPOINT_HEADER_RLP_BYTES
+            )));
+        }
         hex::decode(stripped).map_err(D::Error::custom)
     }
 }
@@ -1509,6 +1520,52 @@ impl EraCheckpointBundle {
                 MAX_BOUNDARY_HEADERS
             ));
         }
+        // Bound per-header encoded RLP sizes and total bundle header bytes
+        // before computing commitment hashes or calling `rlp::decode`.
+        let max_header_rlp_bytes = 2048usize
+            .saturating_add(verification_config.referee_bound.saturating_mul(36))
+            .saturating_add(
+                cfx_parameters::block::HEADER_CUSTOM_LENGTH_BOUND
+                    .saturating_mul(4),
+            )
+            .min(MAX_CHECKPOINT_HEADER_RLP_BYTES);
+        let mut total_header_bytes = 0usize;
+        for (label, bytes) in [
+            ("era_genesis_header_rlp", self.era_genesis_header_rlp.as_slice()),
+            ("stable_header_rlp", self.stable_header_rlp.as_slice()),
+        ] {
+            if bytes.len() > max_header_rlp_bytes {
+                return Err(format!(
+                    "{} exceeds maximum encoded header size: {} > {} bytes",
+                    label,
+                    bytes.len(),
+                    max_header_rlp_bytes
+                ));
+            }
+            total_header_bytes = total_header_bytes.saturating_add(bytes.len());
+        }
+        for (idx, entry) in self.boundary_headers.iter().enumerate() {
+            let len = entry.header_rlp.len();
+            if len > max_header_rlp_bytes {
+                return Err(format!(
+                    "boundary_headers[{}].header_rlp ({:?}) exceeds maximum encoded header size: {} > {} bytes",
+                    idx, entry.hash, len, max_header_rlp_bytes
+                ));
+            }
+            total_header_bytes = total_header_bytes.saturating_add(len);
+            if total_header_bytes > MAX_CHECKPOINT_BUNDLE_HEADER_BYTES {
+                return Err(format!(
+                    "checkpoint bundle total header bytes ({}) exceed maximum ({} bytes)",
+                    total_header_bytes, MAX_CHECKPOINT_BUNDLE_HEADER_BYTES
+                ));
+            }
+        }
+        if total_header_bytes > MAX_CHECKPOINT_BUNDLE_HEADER_BYTES {
+            return Err(format!(
+                "checkpoint bundle total header bytes ({}) exceed maximum ({} bytes)",
+                total_header_bytes, MAX_CHECKPOINT_BUNDLE_HEADER_BYTES
+            ));
+        }
         let computed_commitment = self.checkpoint_commitment_hash();
         if self.checkpoint_commitment != computed_commitment {
             return Err(format!(
@@ -1751,7 +1808,7 @@ impl EraCheckpointBundle {
         // Enforce graph-ready structural rules (height, parent timestamp,
         // gas limit bounds, and seq_num ordering) across era_genesis and all
         // boundary headers whose parent/referees are present.
-        let params = verification_config.machine().params();
+        let params = verification_config.common_params();
         let gas_limit_divisor = params.gas_limit_bound_divisor;
         let min_gas_limit = params.min_gas_limit;
         let validate_structural = |hash: H256,
@@ -2498,8 +2555,11 @@ impl EraCheckpointBundle {
             verified.era_genesis_local_info.get_seq_num(),
             data_man.get_instance_id(),
         );
+        // Initial stable hash starts at era_pivot_hash until ancestry is
+        // verified and consensus advances cur_era_stable_height.
         data_man.commit_checkpoint_bootstrap(
             &verified.boundary_headers,
+            self.era_pivot_hash,
             self.era_pivot_hash,
             verified.era_genesis_header,
             era_local_info,
@@ -2590,10 +2650,10 @@ mod tests {
         pow: &PowComputer, vc: &VerificationConfig, parent_hash: H256,
         ref_hashes: Vec<H256>, height: u64, start_nonce: u64, diff: U256,
     ) -> (H256, primitives::Block) {
-        let custom = vc.machine().params().custom_prefix(height).unwrap_or_default();
+        let custom = vc.common_params().custom_prefix(height).unwrap_or_default();
         if !custom.is_empty() {
             primitives::block_header::CIP112_TRANSITION_HEIGHT
-                .get_or_init(|| vc.machine().params().transition_heights.cip112);
+                .get_or_init(|| vc.common_params().transition_heights.cip112);
         }
         let mut author = cfx_types::Address::zero();
         author.set_user_account_type_bits();
@@ -2976,8 +3036,9 @@ mod tests {
             // Difficulty adjustment across the era boundary must succeed
             // without panicking on NULL arena parent, and the immediate child
             // must activate through consensus.
-            let expected_diff =
-                consensus.expected_difficulty(&bundle.era_pivot_hash);
+            let expected_diff = consensus
+                .try_expected_difficulty(&bundle.era_pivot_hash)
+                .expect("expected difficulty available");
             let initial_best_num = consensus.inner.read().best_block_number();
             let (child_hash, mut child_block) = mine_simple_block(
                 &pow,
@@ -4037,6 +4098,11 @@ mod tests {
             .0;
             let partial_hdr: BlockHeader =
                 rlp::decode(&bundle.boundary_headers[0].header_rlp).unwrap();
+            // Record pre-bootstrap gc_progress = 7 before simulating a partial
+            // crash that also wrote checkpoint, gc_progress = 20, and
+            // checkpoint_bootstrap_range.
+            crash_dm.db_manager.insert_gc_progress_to_db(7);
+            let prev_gc_progress = rlp::encode(&7u64).to_vec();
             crash_dm.insert_block_header(
                 partial_hash,
                 Arc::new(partial_hdr),
@@ -4054,10 +4120,23 @@ mod tests {
                 era_epoch_count,
                 &skipped_sentinel,
             );
+            crash_dm.set_cur_consensus_era_genesis_hash(
+                &bundle.era_pivot_hash,
+                &bundle.era_pivot_hash,
+            );
+            crash_dm.db_manager.insert_gc_progress_to_db(era_epoch_count);
+            let mut range_rlp = rlp::RlpStream::new_list(2);
+            range_rlp.append(&1u64).append(&era_epoch_count);
+            crash_dm
+                .db_manager
+                .insert_raw_checkpoint_bootstrap_range_for_test(
+                    range_rlp.out().to_vec(),
+                );
             let journal_json = serde_json::json!({
                 "era_pivot_hash": bundle.era_pivot_hash,
                 "boundary_hashes": [partial_hash],
                 "epochs": [era_epoch_count],
+                "prev_gc_progress": prev_gc_progress,
             });
             crash_dm
                 .db_manager
@@ -4075,6 +4154,13 @@ mod tests {
         )
         .0;
         assert!(!reopened_dm.has_incomplete_checkpoint_bootstrap().unwrap());
+        assert!(reopened_dm.db_manager.checkpoint_hashes_from_db().is_none());
+        assert_eq!(
+            reopened_dm.db_manager.checkpoint_bootstrap_range_from_db(),
+            Ok(None)
+        );
+        assert_eq!(reopened_dm.db_manager.gc_progress_from_db(), Some(7));
+        assert_eq!(reopened_dm.gc_next_to_process(), 7);
         assert!(reopened_dm.block_header_by_hash(&partial_hash).is_none());
         assert!(reopened_dm.local_block_info_by_hash(&partial_hash).is_none());
         assert!(reopened_dm
@@ -4970,6 +5056,7 @@ mod tests {
             .commit_checkpoint_bootstrap(
                 &verified.boundary_headers,
                 bundle.era_pivot_hash,
+                bundle.era_pivot_hash,
                 verified.era_genesis_header,
                 LocalBlockInfo::new(
                     verified.era_genesis_local_info.get_status(),
@@ -5556,7 +5643,9 @@ mod tests {
             let mut prev = era_hash;
             let mut child_hashes = Vec::new();
             for step in 1..=6u64 {
-                let expected_diff = consensus.expected_difficulty(&prev);
+                let expected_diff = consensus
+                    .try_expected_difficulty(&prev)
+                    .expect("expected difficulty available");
                 let (child_hash, mut child_block) = mine_simple_block(
                     &pow,
                     &_sync.verification_config,
@@ -5673,7 +5762,9 @@ mod tests {
                 make_pow(),
                 VmFactory::new(1024 * 32),
             );
-        let expected_diff = consensus.expected_difficulty(&era_hash);
+        let expected_diff = consensus
+            .try_expected_difficulty(&era_hash)
+            .expect("expected difficulty available");
         let (child_hash, mut child_block) = mine_simple_block(
             &pow,
             &vc,
@@ -6231,6 +6322,8 @@ mod tests {
         assert!(!inner.try_refresh_deferred_difficulty());
         assert!(inner.has_deferred_difficulty());
 
+        assert!(inner.try_expected_difficulty(&era_hash).is_none());
+
         // Populate the missing difficulty adjustment history window in DB.
         for (h, hash, block) in chain {
             dm.insert_block_header(
@@ -6467,6 +6560,81 @@ mod tests {
             err.contains("too many boundary_headers"),
             "unexpected error: {}",
             err
+        );
+
+        // Oversized per-header RLP fails before commitment or RLP decode.
+        for field in ["era_genesis_header_rlp", "stable_header_rlp", "boundary"]
+        {
+            let mut bad = bundle.clone();
+            let oversized = vec![0xaa; MAX_CHECKPOINT_HEADER_RLP_BYTES + 1];
+            match field {
+                "era_genesis_header_rlp" => {
+                    bad.era_genesis_header_rlp = oversized
+                }
+                "stable_header_rlp" => bad.stable_header_rlp = oversized,
+                _ => bad.boundary_headers[0].header_rlp = oversized,
+            }
+            let err = bad
+                .validate_and_verify(
+                    true_genesis,
+                    era_epoch,
+                    bundle.checkpoint_commitment,
+                    &vc,
+                    &pow_cfg,
+                    &pow,
+                    false,
+                )
+                .err()
+                .expect("expected oversized header error");
+            assert!(
+                err.contains("exceeds maximum encoded header size"),
+                "unexpected error for {}: {}",
+                field,
+                err
+            );
+        }
+
+        // Aggregate bundle header bytes exceeding MAX_CHECKPOINT_BUNDLE_HEADER_BYTES
+        // fail before commitment or RLP decode even when each header is within cap.
+        let mut bad = bundle.clone();
+        let entry_size = 8 * 1024;
+        let count = (MAX_CHECKPOINT_BUNDLE_HEADER_BYTES / entry_size) + 2;
+        let mut template = bad.boundary_headers[0].clone();
+        template.header_rlp = vec![0xbb; entry_size];
+        bad.boundary_headers = vec![template; count];
+        let err = bad
+            .validate_and_verify(
+                true_genesis,
+                era_epoch,
+                bundle.checkpoint_commitment,
+                &vc,
+                &pow_cfg,
+                &pow,
+                false,
+            )
+            .err()
+            .expect("expected total bundle header bytes error");
+        assert!(
+            err.contains("total header bytes"),
+            "unexpected error: {}",
+            err
+        );
+
+        // Oversized hex header is rejected during JSON deserialization before hex/RLP decode.
+        let mut json_val = serde_json::to_value(&bundle).unwrap();
+        let huge_hex = format!(
+            "0x{}",
+            "aa".repeat(MAX_CHECKPOINT_HEADER_RLP_BYTES + 1)
+        );
+        json_val["era_genesis_header_rlp"] = serde_json::Value::String(huge_hex);
+        let deser_err =
+            serde_json::from_value::<EraCheckpointBundle>(json_val)
+                .err()
+                .expect("expected hex size limit error");
+        assert!(
+            deser_err.to_string().contains("exceeds maximum"),
+            "unexpected deser error: {}",
+            deser_err
         );
     }
 

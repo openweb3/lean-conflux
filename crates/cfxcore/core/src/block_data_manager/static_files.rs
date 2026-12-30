@@ -344,12 +344,24 @@ impl SegmentReader {
     }
 }
 
-fn parse_idx_filename(name: &str) -> Option<(StaticFileKind, u64)> {
-    let stem = name.strip_suffix(".idx")?;
+fn parse_segment_filename(
+    name: &str, suffix: &str,
+) -> Option<(StaticFileKind, u64)> {
+    let stem = name.strip_suffix(suffix)?;
     let (prefix, era_str) = stem.rsplit_once('_')?;
     let kind = StaticFileKind::from_prefix(prefix)?;
     let era_id = era_str.parse::<u64>().ok()?;
     Some((kind, era_id))
+}
+
+fn parse_idx_filename(name: &str) -> Option<(StaticFileKind, u64)> {
+    parse_segment_filename(name, ".idx")
+}
+
+fn is_recognized_static_file(name: &str) -> bool {
+    name == FROZEN_META_FILE
+        || parse_segment_filename(name, ".idx").is_some()
+        || parse_segment_filename(name, ".seg").is_some()
 }
 
 fn segment_paths(
@@ -450,7 +462,7 @@ impl StaticFileStore {
     }
 
     /// Returns `true` if this static store contains any frozen metadata,
-    /// loaded segments, or non-temporary files on disk.
+    /// loaded segments, or recognized segment/metadata files on disk.
     pub fn has_any_state(&self) -> Result<bool, String> {
         if self.next_era_to_freeze() > 0 {
             return Ok(true);
@@ -471,14 +483,16 @@ impl StaticFileStore {
                 )
             })?;
             let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
             if path
                 .file_name()
                 .and_then(|s| s.to_str())
-                .is_some_and(|name| name.ends_with(".tmp"))
+                .is_some_and(is_recognized_static_file)
             {
-                continue;
+                return Ok(true);
             }
-            return Ok(true);
         }
         Ok(false)
     }
@@ -974,5 +988,27 @@ mod tests {
                 Some(expected)
             );
         }
+    }
+
+    #[test]
+    fn test_has_any_state_ignores_unrecognized_files() {
+        let dir = TempDir::new("has_any_state_unrecognized");
+        fs::write(dir.path().join("README.txt"), b"operator note").unwrap();
+        fs::write(dir.path().join("LOCK"), b"").unwrap();
+        fs::write(dir.path().join("headers_000000.seg.tmp"), b"partial")
+            .unwrap();
+        fs::create_dir(dir.path().join("subdir")).unwrap();
+
+        let store = StaticFileStore::open(dir.path()).unwrap();
+        assert!(!store.has_any_state().unwrap());
+
+        fs::write(dir.path().join("headers_000000.seg"), b"data").unwrap();
+        assert!(store.has_any_state().unwrap());
+        fs::remove_file(dir.path().join("headers_000000.seg")).unwrap();
+        assert!(!store.has_any_state().unwrap());
+
+        fs::write(dir.path().join(FROZEN_META_FILE), 0u64.to_be_bytes())
+            .unwrap();
+        assert!(store.has_any_state().unwrap());
     }
 }

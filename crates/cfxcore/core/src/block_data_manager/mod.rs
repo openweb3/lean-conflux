@@ -74,6 +74,8 @@ struct CheckpointBootstrapJournal {
     era_pivot_hash: H256,
     boundary_hashes: Vec<H256>,
     epochs: Vec<u64>,
+    #[serde(default)]
+    prev_gc_progress: Option<Vec<u8>>,
 }
 
 #[derive(DeriveMallocSizeOf)]
@@ -1836,6 +1838,7 @@ impl BlockDataManager {
                         journal.era_pivot_hash,
                         journal.boundary_hashes,
                         journal.epochs,
+                        journal.prev_gc_progress,
                     ))
                 },
             )?
@@ -1854,18 +1857,30 @@ impl BlockDataManager {
                 headers.remove(&era_hash);
                 local_infos.remove(&era_hash);
                 self.epoch_execution_contexts.write().remove(&era_hash);
+                let mut cur_era = self.cur_consensus_era_genesis_hash.write();
+                let mut cur_stable = self.cur_consensus_era_stable_hash.write();
+                if *cur_era == era_hash {
+                    *cur_era = true_genesis_hash;
+                }
+                if *cur_stable == era_hash {
+                    *cur_stable = true_genesis_hash;
+                }
             }
         }
+        *self.checkpoint_bootstrap_range.write() = None;
+        self.gc_progress.lock().next_to_process =
+            self.db_manager.gc_progress_from_db().unwrap_or(0);
         Ok(true)
     }
 
     /// Persist a validated checkpoint bootstrap atomically (single RocksDB
-    /// `WriteBatch` across all column families; durable recovery journal on
-    /// SQLite) and update in-memory caches only after the DB commit succeeds.
+    /// `WriteBatch` across all column families; durable recovery journal and
+    /// atomic `Misc` commit transaction on SQLite) and update in-memory caches
+    /// only after the DB commit succeeds.
     pub fn commit_checkpoint_bootstrap(
         &self, boundary_headers: &[(H256, BlockHeader, LocalBlockInfo)],
-        era_pivot_hash: H256, era_genesis_header: BlockHeader,
-        era_local_info: LocalBlockInfo,
+        era_pivot_hash: H256, cur_era_stable_hash: H256,
+        era_genesis_header: BlockHeader, era_local_info: LocalBlockInfo,
         era_exec_ctx: EpochExecutionContext,
         executed_epoch_sets: &BTreeMap<u64, Vec<H256>>,
     ) -> Result<(), String> {
@@ -1909,7 +1924,7 @@ impl BlockDataManager {
         self.db_manager.batch_insert_checkpoint_hashes(
             &mut batch,
             &era_pivot_hash,
-            &era_pivot_hash,
+            &cur_era_stable_hash,
         );
         self.db_manager
             .batch_insert_gc_progress(&mut batch, first_imported_epoch);
@@ -1977,18 +1992,21 @@ impl BlockDataManager {
         }
 
         let epochs: Vec<u64> = executed_epoch_sets.keys().copied().collect();
-        let journal_bytes = if !has_atomic {
-            let journal = CheckpointBootstrapJournal {
-                era_pivot_hash,
-                boundary_hashes: boundary_hashes.clone(),
-                epochs: epochs.clone(),
-            };
-            Some(serde_json::to_vec(&journal).map_err(|e| {
-                format!("failed to encode checkpoint bootstrap journal: {}", e)
-            })?)
-        } else {
-            None
-        };
+        let boundary_for_journal = boundary_hashes.clone();
+        let epochs_for_journal = epochs.clone();
+        let build_journal = (!has_atomic).then(move || {
+            move |prev_gc_progress: Option<Vec<u8>>| {
+                let journal = CheckpointBootstrapJournal {
+                    era_pivot_hash,
+                    boundary_hashes: boundary_for_journal,
+                    epochs: epochs_for_journal,
+                    prev_gc_progress,
+                };
+                serde_json::to_vec(&journal).map_err(|e| {
+                    format!("failed to encode checkpoint bootstrap journal: {}", e)
+                })
+            }
+        });
 
         self.db_manager.commit_checkpoint_bootstrap_exclusive(
             &self.true_genesis,
@@ -1996,7 +2014,7 @@ impl BlockDataManager {
             era_pivot_hash,
             &epochs,
             batch,
-            journal_bytes,
+            build_journal,
         )?;
 
         // Only populate in-memory caches after the durable DB commit succeeds.
@@ -2030,7 +2048,7 @@ impl BlockDataManager {
         let mut era_hash = self.cur_consensus_era_genesis_hash.write();
         let mut stable_hash = self.cur_consensus_era_stable_hash.write();
         *era_hash = era_pivot_hash;
-        *stable_hash = era_pivot_hash;
+        *stable_hash = cur_era_stable_hash;
         drop(stable_hash);
         drop(era_hash);
         self.gc_progress.lock().next_to_process = first_imported_epoch;
@@ -2955,6 +2973,7 @@ mod tests {
         dm.commit_checkpoint_bootstrap(
             &boundary_headers,
             era_hash,
+            era_hash,
             era_header,
             LocalBlockInfo::new(BlockStatus::Valid, 40, 0),
             EpochExecutionContext {
@@ -3296,6 +3315,7 @@ mod tests {
             dm.commit_checkpoint_bootstrap(
                 &[],
                 cp_hash,
+                cp_hash,
                 hdr.clone(),
                 LocalBlockInfo::new(BlockStatus::Valid, 1, dm.get_instance_id()),
                 EpochExecutionContext {
@@ -3573,7 +3593,7 @@ mod tests {
                 H256::from_low_u64_be(99),
                 &[1],
                 EpochDbBatch::new(),
-                None,
+                None::<fn(Option<Vec<u8>>) -> Result<Vec<u8>, String>>,
             )
             .unwrap_err();
         assert!(
@@ -3687,6 +3707,7 @@ mod tests {
         executed.insert(1, vec![era_hash]);
         dm.commit_checkpoint_bootstrap(
             &[],
+            era_hash,
             era_hash,
             era_header,
             LocalBlockInfo::new(BlockStatus::Valid, 1, dm.get_instance_id()),
@@ -3975,6 +3996,7 @@ mod tests {
         executed.insert(era_epoch, vec![era_hash]);
         dm.commit_checkpoint_bootstrap(
             &[],
+            era_hash,
             era_hash,
             era_header,
             LocalBlockInfo::new(

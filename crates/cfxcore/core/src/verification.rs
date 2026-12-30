@@ -13,7 +13,7 @@ use crate::{
 use cfx_executor::{
     executive::{eip7623_required_gas, gas_required_for},
     machine::Machine,
-    spec::TransitionsEpochHeight,
+    spec::{CommonParams, TransitionsEpochHeight},
 };
 use cfx_parameters::{block::*, consensus_internal::ELASTICITY_MULTIPLIER};
 use cfx_storage::{
@@ -267,7 +267,7 @@ impl VerificationConfig {
         }
     }
 
-    pub fn machine(&self) -> &Arc<Machine> { &self.machine }
+    pub fn common_params(&self) -> &CommonParams { self.machine.params() }
 
     #[inline]
     /// Note that this function returns *pow_hash* of the block, not its quality

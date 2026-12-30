@@ -37,8 +37,7 @@ impl SynchronizationService {
         protocol_config: ProtocolConfiguration,
         state_sync_config: StateSyncConfiguration,
         initial_sync_phase: SyncPhaseType, light_provider: Arc<LightProvider>,
-        consensus: Arc<ConsensusGraph>,
-        exit: Option<Arc<(Mutex<bool>, Condvar)>>,
+        consensus: Arc<ConsensusGraph>, exit: Arc<(Mutex<bool>, Condvar)>,
     ) -> Self {
         let sync_handler = Arc::new(SynchronizationProtocolHandler::new(
             node_type,

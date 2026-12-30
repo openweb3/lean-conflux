@@ -1222,10 +1222,11 @@ impl SynchronizationGraph {
             .get_genesis_hash_and_height_in_current_era()
     }
 
-    /// Compute the expected difficulty for a block given its
-    /// parent hash
-    pub fn expected_difficulty(&self, parent_hash: &H256) -> U256 {
-        self.consensus.expected_difficulty(parent_hash)
+    /// Compute the expected difficulty for a block given its parent hash, or
+    /// return `None` when the required difficulty adjustment history is not
+    /// currently available.
+    pub fn try_expected_difficulty(&self, parent_hash: &H256) -> Option<U256> {
+        self.consensus.try_expected_difficulty(parent_hash)
     }
 
     pub fn get_to_propagate_trans(
@@ -2131,7 +2132,7 @@ impl SynchronizationGraph {
     pub fn complete_filling_block_bodies(&self) -> Result<bool, String> {
         let start = Instant::now();
         {
-            let inner = &mut *self.inner.write();
+            let mut inner = self.inner.write();
 
             // Bodies received while locked skipped `propagate_graph_status`,
             // so they have not been checked against their parent headers.
@@ -2162,7 +2163,7 @@ impl SynchronizationGraph {
                 }
             }
             let invalid_set =
-                self.propagate_graph_status(inner, invalid_frontier);
+                self.propagate_graph_status(&mut *inner, invalid_frontier);
             inner.process_invalid_blocks(&invalid_set);
             info!(
                 "Finish verifying received block bodies in {:?}, {} invalid blocks",
@@ -2173,8 +2174,9 @@ impl SynchronizationGraph {
             // Iterating over `hash_to_arena_indices` might be more efficient
             // than iterating over `arena`.
             let to_remove = {
-                let arena = &mut inner.arena;
-                inner
+                let inner_ref = &mut *inner;
+                let arena = &mut inner_ref.arena;
+                inner_ref
                     .hash_to_arena_indices
                     .iter()
                     .filter_map(|(_, index)| {
@@ -2193,20 +2195,25 @@ impl SynchronizationGraph {
             };
             inner.remove_blocks(&to_remove);
 
-            // Check if we skip some block bodies. It's either because they are
-            // never retrieved after a long time, or they have invalid
-            // bodies. Blocks found invalid above have entered consensus with
-            // their bodies persisted, so they are not seen as missing.
-            let skipped_body_blocks =
-                self.consensus.get_blocks_needing_bodies();
-            if !skipped_body_blocks.is_empty() || !invalid_set.is_empty() {
-                warn!("Has invalid blocks after downloading block bodies!");
-                inner.needs_consensus_reset = true;
-            }
-            if inner.needs_consensus_reset {
-                // Some headers should not enter consensus, so we just
-                // reconstruct the consensus graph with the
-                // current sync graph.
+            let should_reset = {
+                // Check if we skip some block bodies. It's either because they
+                // are never retrieved after a long time, or they have invalid
+                // bodies. Blocks found invalid above have entered consensus
+                // with their bodies persisted, so they are not seen as missing.
+                let skipped_body_blocks =
+                    self.consensus.get_blocks_needing_bodies();
+                if !skipped_body_blocks.is_empty() || !invalid_set.is_empty() {
+                    warn!("Has invalid blocks after downloading block bodies!");
+                    inner.needs_consensus_reset = true;
+                }
+                inner.needs_consensus_reset
+            };
+            drop(inner);
+
+            if should_reset {
+                // Release the sync-graph write lock while ConsensusGraph::reset
+                // performs DB reads and graph reconstruction. If reset fails,
+                // `needs_consensus_reset` remains true so future calls retry.
                 if let Err(err) = self.consensus.reset() {
                     error!(
                         "Failed to reset consensus graph during sync recovery: {}; aborting recovery before header replay",
@@ -2214,41 +2221,45 @@ impl SynchronizationGraph {
                     );
                     return Err(err);
                 }
-                inner.needs_consensus_reset = false;
-                let genesis_hash =
-                    self.data_man.get_cur_consensus_era_genesis_hash();
-                if let Some(info) =
-                    self.data_man.local_block_info_by_hash(&genesis_hash)
-                {
-                    self.consensus
-                        .set_initial_sequence_number(info.get_seq_num());
-                }
+                let mut inner = self.inner.write();
+                if inner.needs_consensus_reset {
+                    inner.needs_consensus_reset = false;
+                    let genesis_hash =
+                        self.data_man.get_cur_consensus_era_genesis_hash();
+                    if let Some(info) =
+                        self.data_man.local_block_info_by_hash(&genesis_hash)
+                    {
+                        self.consensus
+                            .set_initial_sequence_number(info.get_seq_num());
+                    }
 
-                let all_block_indices: HashSet<_> = inner
-                    .hash_to_arena_indices
-                    .iter()
-                    .filter_map(|(hash, i)| {
-                        (*hash != genesis_hash).then_some(*i)
-                    })
-                    .collect();
-                // Send blocks in topological order.
-                let sorted_blocks = inner.topological_sort(all_block_indices);
-                for i in sorted_blocks {
-                    self.consensus
-                        .on_new_block(&inner.arena[i].block_header.hash());
-                }
-                let new_to_fill_blocks: HashSet<_> =
-                    self.consensus.get_blocks_needing_bodies();
-                if !new_to_fill_blocks.is_empty() {
-                    // This should not happen if stable checkpoint is not
-                    // reverted because we have downloaded
-                    // all blocks in its subtree.
-                    warn!(
-                        "{} new block bodies to get",
-                        new_to_fill_blocks.len()
-                    );
-                    inner.block_to_fill_set = new_to_fill_blocks;
-                    return Ok(false);
+                    let all_block_indices: HashSet<_> = inner
+                        .hash_to_arena_indices
+                        .iter()
+                        .filter_map(|(hash, i)| {
+                            (*hash != genesis_hash).then_some(*i)
+                        })
+                        .collect();
+                    // Send blocks in topological order.
+                    let sorted_blocks =
+                        inner.topological_sort(all_block_indices);
+                    for i in sorted_blocks {
+                        self.consensus
+                            .on_new_block(&inner.arena[i].block_header.hash());
+                    }
+                    let new_to_fill_blocks: HashSet<_> =
+                        self.consensus.get_blocks_needing_bodies();
+                    if !new_to_fill_blocks.is_empty() {
+                        // This should not happen if stable checkpoint is not
+                        // reverted because we have downloaded
+                        // all blocks in its subtree.
+                        warn!(
+                            "{} new block bodies to get",
+                            new_to_fill_blocks.len()
+                        );
+                        inner.block_to_fill_set = new_to_fill_blocks;
+                        return Ok(false);
+                    }
                 }
             }
         }

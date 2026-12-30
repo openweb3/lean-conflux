@@ -2172,17 +2172,6 @@ impl ConsensusGraphInner {
         }
     }
 
-    pub fn expected_difficulty(&self, parent_hash: &H256) -> U256 {
-        self.try_expected_difficulty(parent_hash)
-            .unwrap_or_else(|| {
-                warn!(
-                    "Missing difficulty history for parent {:?}; retaining current_difficulty {}",
-                    parent_hash, self.current_difficulty
-                );
-                self.current_difficulty
-            })
-    }
-
     fn adjust_difficulty(&mut self, new_best_arena_index: usize) {
         let new_best_hash = self.arena[new_best_arena_index].hash.clone();
         let new_best_difficulty = self.arena[new_best_arena_index].difficulty;

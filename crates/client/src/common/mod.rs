@@ -547,7 +547,7 @@ pub fn initialize_not_light_node_modules(
         SyncPhaseType::CatchUpRecoverBlockHeaderFromDB,
         light_provider,
         consensus.clone(),
-        Some(exit.clone()),
+        exit.clone(),
     ));
     sync.register().unwrap();
 

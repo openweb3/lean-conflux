@@ -453,7 +453,7 @@ impl SynchronizationProtocolHandler {
         initial_sync_phase: SyncPhaseType,
         sync_graph: SharedSynchronizationGraph,
         light_provider: Arc<LightProvider>, consensus: Arc<ConsensusGraph>,
-        exit: Option<Arc<(Mutex<bool>, Condvar)>>,
+        exit: Arc<(Mutex<bool>, Condvar)>,
     ) -> Self {
         let sync_state = Arc::new(SynchronizationState::new(
             protocol_config.is_consortium,

@@ -19,7 +19,6 @@ use std::{
     ops::Deref,
     path::Path,
     sync::Arc,
-    thread,
     time::Duration,
 };
 
@@ -89,7 +88,7 @@ fn prepare_state_db(
     let saved_checkpoint_sync_url = conf.raw_conf.checkpoint_sync_url.take();
     let init_res = initialize_not_light_node_modules(
         conf,
-        exit_cond_var,
+        exit_cond_var.clone(),
         NodeType::Archive,
     );
     conf.raw_conf.checkpoint_sync_listen_addr = saved_checkpoint_listen_addr;
@@ -112,7 +111,14 @@ fn prepare_state_db(
     drop(checkpoint_sync_server_handle);
 
     while sync_service.catch_up_mode() {
-        thread::sleep(Duration::from_secs(1));
+        let mut exit = exit_cond_var.0.lock();
+        if *exit {
+            return Err(
+                "Node shutdown requested while waiting for catch-up during state dump"
+                    .into(),
+            );
+        }
+        exit_cond_var.1.wait_for(&mut exit, Duration::from_secs(1));
     }
 
     /*

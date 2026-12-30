@@ -22,9 +22,14 @@ impl BlockGeneratorTestApi {
         let interval = Duration::from_millis(interval_ms);
         while self.is_running() {
             if !self.sync.catch_up_mode() {
-                let block =
-                    self.assembler.assemble_new_mining_block(Some(3000));
-                self.generate_block_impl(block);
+                match self.assembler.try_assemble_new_mining_block(Some(3000)) {
+                    Ok(block) => {
+                        self.generate_block_impl(block);
+                    }
+                    Err(err) => {
+                        debug!("Skipping auto_block_generation: {}", err);
+                    }
+                }
             }
             thread::sleep(interval);
         }
@@ -53,11 +58,14 @@ impl BlockGeneratorTestApi {
         &self, num_txs: usize, block_size_limit: usize,
         additional_transactions: Vec<Arc<SignedTransaction>>,
     ) -> H256 {
-        let block = self.assembler.assemble_new_block(
-            num_txs,
-            block_size_limit,
-            additional_transactions,
-        );
+        let block = self
+            .assembler
+            .try_assemble_new_block(
+                num_txs,
+                block_size_limit,
+                additional_transactions,
+            )
+            .expect("test_api generate_block failed");
         self.generate_block_impl(block)
     }
 
@@ -70,15 +78,18 @@ impl BlockGeneratorTestApi {
         blame: Option<u32>, state_root: Option<H256>,
         receipts_root: Option<H256>, logs_bloom_hash: Option<H256>,
     ) -> H256 {
-        let block = self.assembler.assemble_new_block_with_blame_info(
-            num_txs,
-            block_size_limit,
-            additional_transactions,
-            blame,
-            state_root,
-            receipts_root,
-            logs_bloom_hash,
-        );
+        let block = self
+            .assembler
+            .assemble_new_block_with_blame_info(
+                num_txs,
+                block_size_limit,
+                additional_transactions,
+                blame,
+                state_root,
+                receipts_root,
+                logs_bloom_hash,
+            )
+            .expect("test_api generate_block_with_blame_info failed");
         self.generate_block_impl(block)
     }
 
@@ -86,8 +97,10 @@ impl BlockGeneratorTestApi {
         &self, transactions: Vec<Arc<SignedTransaction>>,
         adaptive: Option<bool>,
     ) -> H256 {
-        let block =
-            self.assembler.assemble_custom_block(transactions, adaptive);
+        let block = self
+            .assembler
+            .assemble_custom_block(transactions, adaptive)
+            .expect("test_api generate_custom_block failed");
 
         self.generate_block_impl(block)
     }
