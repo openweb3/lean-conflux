@@ -42,6 +42,8 @@ struct PendingPingQueue {
 impl PendingPingQueue {
     fn contains(&self, id: &NodeId) -> bool { self.ids.contains(id) }
 
+    fn is_empty(&self) -> bool { self.queue.is_empty() }
+
     fn push(&mut self, node: NodeEntry) -> bool {
         if self.queue.len() >= MAX_PENDING_PINGS || !self.ids.insert(node.id) {
             return false;
@@ -99,17 +101,15 @@ struct PingRequest {
 struct FindNodeRequest {
     sent_at: Instant,
     endpoint: SocketAddr,
-    is_tagged: bool,
     num_chunks: usize,
     received_chunks: HashSet<usize>,
 }
 
 impl FindNodeRequest {
-    fn new(endpoint: SocketAddr, is_tagged: bool) -> Self {
+    fn new(endpoint: SocketAddr) -> Self {
         Self {
             sent_at: Instant::now(),
             endpoint,
-            is_tagged,
             num_chunks: 0,
             received_chunks: HashSet::new(),
         }
@@ -142,10 +142,10 @@ impl FindNodeRequest {
     }
 
     fn should_penalize_timeout(&self) -> bool {
-        // Legacy wire compatibility does not emit a 0-chunk Neighbours packet
-        // for tagged queries with zero matches, so timing out before any chunk
-        // arrives must not penalize a healthy peer.
-        !self.is_completed() && (!self.is_tagged || self.num_chunks > 0)
+        // Legacy wire compatibility emits no Neighbours packet for either
+        // general or tagged queries when there are zero matching nodes, so a
+        // 0-chunk timeout is inconclusive and confirmed via Ping instead.
+        !self.is_completed() && self.num_chunks > 0
     }
 }
 
@@ -514,11 +514,14 @@ impl DiscoveryService {
                 true
             }
         });
+        let mut confirm_liveness_ids = Vec::new();
         let find_timeout = self.config.find_node_timeout;
         self.in_flight_find_nodes.retain(|node_id, req| {
             if now.duration_since(req.sent_at) > find_timeout {
                 if req.should_penalize_timeout() {
                     expired_ids.push(*node_id);
+                } else if !req.is_completed() {
+                    confirm_liveness_ids.push(*node_id);
                 }
                 false
             } else {
@@ -529,6 +532,15 @@ impl DiscoveryService {
             self.node_db.write().note_failure(
                 &id, false, /* by_connection */ true, /* trusted_only */
             );
+        }
+        for id in confirm_liveness_ids {
+            let entry = self.node_db.read().get(&id, true).map(|n| NodeEntry {
+                id: n.id,
+                endpoint: n.endpoint.clone(),
+            });
+            if let Some(entry) = entry {
+                self.try_ping(entry).await;
+            }
         }
 
         while self.in_flight_pings.len() < self.config.max_nodes_ping {
@@ -572,7 +584,9 @@ impl DiscoveryService {
             }
         }
 
-        let has_in_flight = !self.in_flight_find_nodes.is_empty();
+        let has_in_flight = !self.in_flight_find_nodes.is_empty()
+            || !self.in_flight_pings.is_empty()
+            || !self.adding_nodes.is_empty();
         match advance_discovery_round(round, tried_count, has_in_flight) {
             Some(next) => self.discovery_round = Some(next),
             None => self.stop_round(),
@@ -643,10 +657,7 @@ impl DiscoveryService {
                 Ok(_) => {
                     self.in_flight_find_nodes.insert(
                         node.id,
-                        FindNodeRequest::new(
-                            node.endpoint.udp_address(),
-                            is_tagged,
-                        ),
+                        FindNodeRequest::new(node.endpoint.udp_address()),
                     );
                     if is_tagged {
                         self.archive_discovery_nodes.insert(node.id);
@@ -693,7 +704,7 @@ mod tests {
     fn find_node_request_validates_endpoint_and_chunk_bounds() {
         let expected: SocketAddr = "127.0.0.1:32323".parse().unwrap();
         let other: SocketAddr = "127.0.0.1:40000".parse().unwrap();
-        let mut req = FindNodeRequest::new(expected, false);
+        let mut req = FindNodeRequest::new(expected);
 
         // Sender endpoint must match the queried endpoint.
         assert!(matches!(
@@ -780,16 +791,13 @@ mod tests {
     }
 
     #[test]
-    fn tagged_find_node_timeout_without_chunks_does_not_penalize() {
+    fn find_node_timeout_without_chunks_is_inconclusive_for_all_queries() {
         let expected: SocketAddr = "127.0.0.1:32323".parse().unwrap();
-        let tagged = FindNodeRequest::new(expected, true);
-        assert!(!tagged.should_penalize_timeout());
+        let req = FindNodeRequest::new(expected);
+        assert!(!req.should_penalize_timeout());
 
-        let mut tagged_partial = FindNodeRequest::new(expected, true);
-        assert!(tagged_partial.record_chunk(expected, 1, 2, 0).unwrap());
-        assert!(tagged_partial.should_penalize_timeout());
-
-        let untagged = FindNodeRequest::new(expected, false);
-        assert!(untagged.should_penalize_timeout());
+        let mut partial = FindNodeRequest::new(expected);
+        assert!(partial.record_chunk(expected, 1, 2, 0).unwrap());
+        assert!(partial.should_penalize_timeout());
     }
 }

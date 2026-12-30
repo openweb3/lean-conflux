@@ -21,7 +21,7 @@ use crate::{
     },
     DisconnectReason, UpdateNodeOperation,
 };
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use diem_types::validator_config::{ConsensusPublicKey, ConsensusVRFPublicKey};
 use log::{debug, trace, warn};
 use std::{
@@ -329,7 +329,12 @@ pub async fn run_active_session(
     });
 
     // 3. Reader loop.
+    let mut read_buf_slab_cap: usize = read_buf.capacity();
     let (close_op, close_reason): (Option<UpdateNodeOperation>, String) = loop {
+        if read_buf.is_empty() && read_buf_slab_cap > 64 * 1024 {
+            read_buf = BytesMut::new();
+            read_buf_slab_cap = 0;
+        }
         let maybe_frame = tokio::select! {
             biased;
             res = wait_disconnect(&mut reader_stop_rx) => {
@@ -353,6 +358,8 @@ pub async fn run_active_session(
 
         let frame = match maybe_frame {
             Ok(Some(f)) => {
+                read_buf_slab_cap =
+                    read_buf_slab_cap.max(read_buf.capacity()).max(f.len());
                 handle.set_recv_buf_bytes(read_buf.len());
                 READ_METER.mark(f.len());
                 f
@@ -400,8 +407,14 @@ pub async fn run_active_session(
                 let negotiated =
                     peer_protocols.iter().any(|p| p.protocol == protocol);
                 if negotiated && shared.handlers.read().contains_key(&protocol) {
-                    let permit_cost = packet
-                        .data
+                    let data = if read_buf_slab_cap
+                        > packet.data.len().saturating_mul(2).max(4096)
+                    {
+                        Bytes::copy_from_slice(&packet.data)
+                    } else {
+                        packet.data
+                    };
+                    let permit_cost = data
                         .len()
                         .clamp(1, DISPATCH_SHARD_BYTE_BUDGET)
                         as u32;
@@ -427,9 +440,10 @@ pub async fn run_active_session(
                     };
                     let msg = SessionCallback::Message {
                         protocol,
+                        peer_id,
                         session_id: session_id.clone(),
                         node_id,
-                        data: packet.data,
+                        data,
                         _byte_permit: Some(byte_permit),
                     };
                     let send_ok = tokio::select! {
@@ -506,6 +520,7 @@ pub async fn run_active_session(
     //    subsequent session for the same NodeId always enqueues Connected
     //    after Disconnected.
     disconnect_permit.send(SessionCallback::Disconnected {
+        peer_id,
         session_id,
         node_id,
         peer_protocols,

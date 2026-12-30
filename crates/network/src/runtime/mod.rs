@@ -317,7 +317,7 @@ impl TokioNetworkService {
     }
 
     pub fn drop_peer(&self, node: NodeEntry) -> Result<(), Error> {
-        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(0);
+        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
         if self
             .shared
             .swarm_tx
@@ -347,7 +347,7 @@ impl TokioNetworkService {
         &self, handler: Arc<dyn NetworkProtocolHandler + Sync>,
         protocol: ProtocolId, version: ProtocolVersion,
     ) -> Result<(), Error> {
-        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(0);
+        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
         if !self.dispatch.send_general(GeneralCallback::Initialize {
             protocol,
             handler: handler.clone(),
@@ -387,7 +387,14 @@ impl TokioNetworkService {
         &self, handler: Arc<dyn NetworkProtocolHandler + Sync>,
         protocol: ProtocolId,
     ) -> TokioNetworkContext<'_> {
-        TokioNetworkContext::new(&self.shared, handler, protocol, None, None)
+        TokioNetworkContext::new(
+            &self.shared,
+            handler,
+            protocol,
+            None,
+            None,
+            None,
+        )
     }
 
     pub fn get_peer_info(&self) -> Vec<PeerInfo> {
@@ -481,7 +488,7 @@ impl TokioNetworkService {
     pub fn disconnect_node(
         &self, id: &NodeId, op: Option<UpdateNodeOperation>,
     ) -> bool {
-        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(0);
+        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
         if let Some(handle) = self.shared.router.remove_by_id(id) {
             if handle.mark_expired() {
                 if self
@@ -602,6 +609,7 @@ pub struct TokioNetworkContext<'a> {
     min_supported_version: ProtocolVersion,
     session_id: Option<&'a SessionId>,
     callback_node_id: Option<NodeId>,
+    callback_peer_id: Option<usize>,
 }
 
 impl<'a> TokioNetworkContext<'a> {
@@ -609,6 +617,7 @@ impl<'a> TokioNetworkContext<'a> {
         shared: &'a Arc<TokioSharedState>,
         handler: Arc<dyn NetworkProtocolHandler + Sync>, protocol: ProtocolId,
         session_id: Option<&'a SessionId>, callback_node_id: Option<NodeId>,
+        callback_peer_id: Option<usize>,
     ) -> Self {
         let min_supported_version = handler.minimum_supported_version();
         Self {
@@ -618,6 +627,7 @@ impl<'a> TokioNetworkContext<'a> {
             min_supported_version,
             session_id,
             callback_node_id,
+            callback_peer_id,
         }
     }
 
@@ -733,6 +743,12 @@ impl<'a> NetworkContextTrait for TokioNetworkContext<'a> {
     fn disconnect_peer(
         &self, node_id: &NodeId, op: Option<UpdateNodeOperation>, reason: &str,
     ) {
+        let is_explicit_penalty = matches!(
+            op,
+            Some(UpdateNodeOperation::Remove | UpdateNodeOperation::Demotion)
+        );
+        let matches_callback =
+            self.callback_node_id == Some(*node_id) && self.session_id.is_some();
         let removed = match (self.callback_node_id, self.session_id) {
             (Some(cb_node), Some(cb_sid)) if cb_node == *node_id => {
                 self.shared.router.remove_if_matches(node_id, cb_sid)
@@ -740,7 +756,7 @@ impl<'a> NetworkContextTrait for TokioNetworkContext<'a> {
             _ => self.shared.router.remove_by_id(node_id),
         };
         if let Some(handle) = removed {
-            if handle.mark_expired() {
+            if handle.mark_expired() || is_explicit_penalty {
                 if self
                     .shared
                     .swarm_tx
@@ -757,6 +773,20 @@ impl<'a> NetworkContextTrait for TokioNetworkContext<'a> {
                         reason.into(),
                     ));
                 }
+            }
+        } else if matches_callback && is_explicit_penalty {
+            if let Some(cb_peer_id) = self.callback_peer_id {
+                // Transport EOF may already have expired and removed the router
+                // entry while earlier Message callbacks are still queued.
+                // Forward explicit Remove/Demotion scoped to the originating
+                // peer_id so replacement sessions are never touched.
+                let _ = self.shared.swarm_tx.send(SwarmCommand::Disconnect {
+                    peer_id: Some(cb_peer_id),
+                    node_id: *node_id,
+                    op,
+                    reason: reason.into(),
+                    ack: None,
+                });
             }
         }
     }
@@ -765,10 +795,16 @@ impl<'a> NetworkContextTrait for TokioNetworkContext<'a> {
         &self, node_id: &NodeId, session: &SessionId,
         op: Option<UpdateNodeOperation>, reason: &str,
     ) {
+        let is_explicit_penalty = matches!(
+            op,
+            Some(UpdateNodeOperation::Remove | UpdateNodeOperation::Demotion)
+        );
+        let matches_callback = self.callback_node_id == Some(*node_id)
+            && self.session_id == Some(session);
         if let Some(handle) =
             self.shared.router.remove_if_matches(node_id, session)
         {
-            if handle.mark_expired() {
+            if handle.mark_expired() || is_explicit_penalty {
                 if self
                     .shared
                     .swarm_tx
@@ -785,6 +821,16 @@ impl<'a> NetworkContextTrait for TokioNetworkContext<'a> {
                         reason.into(),
                     ));
                 }
+            }
+        } else if matches_callback && is_explicit_penalty {
+            if let Some(cb_peer_id) = self.callback_peer_id {
+                let _ = self.shared.swarm_tx.send(SwarmCommand::Disconnect {
+                    peer_id: Some(cb_peer_id),
+                    node_id: *node_id,
+                    op,
+                    reason: reason.into(),
+                    ack: None,
+                });
             }
         }
     }

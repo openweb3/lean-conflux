@@ -151,6 +151,10 @@ impl SessionPacket {
     }
 
     pub fn decode_disconnect(data: &[u8]) -> Result<DisconnectReason, Error> {
+        const MAX_DISCONNECT_PAYLOAD_LEN: usize = 1024;
+        if data.len() > MAX_DISCONNECT_PAYLOAD_LEN {
+            bail!(Error::BadProtocol);
+        }
         let rlp = rlp::Rlp::new(data);
         Ok(rlp.as_val()?)
     }
@@ -302,5 +306,14 @@ mod tests {
                 bit
             );
         }
+    }
+
+    #[test]
+    fn rejects_oversized_disconnect_payload() {
+        let oversized = vec![0x41u8; 2048];
+        assert!(matches!(
+            SessionPacket::decode_disconnect(&oversized),
+            Err(Error::BadProtocol)
+        ));
     }
 }

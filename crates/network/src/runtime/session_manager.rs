@@ -86,7 +86,6 @@ pub struct RuntimeSessionManager {
     cur_ingress: usize,
     max_handshakes: usize,
     next_conn_id: usize,
-    next_peer_id: usize,
     pending_by_conn: HashMap<usize, PendingRecord>,
     pending_outbound_by_node: HashMap<NodeId, usize>,
     active_by_peer: HashMap<usize, ActiveRecord>,
@@ -106,7 +105,6 @@ impl RuntimeSessionManager {
             cur_ingress: 0,
             max_handshakes,
             next_conn_id: 0,
-            next_peer_id: 0,
             pending_by_conn: HashMap::new(),
             pending_outbound_by_node: HashMap::new(),
             active_by_peer: HashMap::new(),
@@ -260,12 +258,6 @@ impl RuntimeSessionManager {
             .filter(|r| !r.originated && !r.handle.is_expired())
             .map(|r| r.node_id)
             .collect()
-    }
-
-    pub fn alloc_peer_id(&mut self) -> usize {
-        let id = self.next_peer_id;
-        self.next_peer_id = self.next_peer_id.wrapping_add(1);
-        id
     }
 
     pub fn try_begin_outbound(

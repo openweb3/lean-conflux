@@ -491,7 +491,9 @@ impl Swarm {
                 self.save_queue.enqueue(snapshots, Some(ack));
             }
             SwarmCommand::GetPendingSessions { node_id, reply } => {
-                let _ = reply.send(self.sessions.pending_session_details(node_id));
+                let _ = reply.try_send(
+                    self.sessions.pending_session_details(node_id),
+                );
             }
             SwarmCommand::Disconnect {
                 peer_id,
@@ -519,6 +521,13 @@ impl Swarm {
                     }
                     handle.trigger_disconnect(DisconnectReason::Custom(reason));
                     newly_expired
+                } else if peer_id.is_none()
+                    && self.sessions.cancel_pending_outbound(&node_id)
+                {
+                    if let Some(op) = op {
+                        self.apply_reputation(&node_id, op);
+                    }
+                    true
                 } else {
                     if peer_id.is_some() {
                         if let Some(
@@ -535,7 +544,7 @@ impl Swarm {
                     false
                 };
                 if let Some(tx) = ack {
-                    let _ = tx.send(disconnected);
+                    let _ = tx.try_send(disconnected);
                 }
             }
             SwarmCommand::DropPeer { node_id, ack } => {
@@ -555,7 +564,7 @@ impl Swarm {
                 }
                 self.shared.node_db.write().remove(&node_id);
                 if let Some(tx) = ack {
-                    let _ = tx.send(());
+                    let _ = tx.try_send(());
                 }
             }
             SwarmCommand::AddTag {
@@ -640,12 +649,13 @@ impl Swarm {
         );
 
         let mut started = 0usize;
+        let mut remaining_non_reserved = self
+            .shared
+            .config
+            .max_outgoing_peers
+            .saturating_sub(egress_count + pending_egress_count);
         let mut seen = HashSet::new();
-        for id in reserved_nodes
-            .into_iter()
-            .chain(sampled_archive_nodes.iter().copied())
-            .chain(samples)
-        {
+        for id in reserved_nodes {
             if started >= budget {
                 break;
             }
@@ -658,6 +668,24 @@ impl Swarm {
             let is_archive = sampled_archive_nodes.contains(&id);
             if self.connect_peer(&id, is_archive) {
                 started += 1;
+                remaining_non_reserved =
+                    remaining_non_reserved.saturating_sub(1);
+            }
+        }
+        for id in sampled_archive_nodes.iter().copied().chain(samples) {
+            if started >= budget || remaining_non_reserved == 0 {
+                break;
+            }
+            if id == self_id
+                || !seen.insert(id)
+                || self.sessions.contains_node(&id)
+            {
+                continue;
+            }
+            let is_archive = sampled_archive_nodes.contains(&id);
+            if self.connect_peer(&id, is_archive) {
+                started += 1;
+                remaining_non_reserved -= 1;
             }
         }
         debug!(
@@ -889,7 +917,7 @@ impl Swarm {
             }
         }
 
-        let peer_id = self.sessions.alloc_peer_id();
+        let peer_id = info.conn_id;
         let Some(shard) = self
             .shared
             .dispatch

@@ -41,7 +41,6 @@ pub struct ShardHandle {
 struct GeneralQueueState {
     queue: VecDeque<GeneralCallback>,
     pending_timeouts: HashSet<(ProtocolId, TimerToken)>,
-    pending_work: HashSet<(ProtocolId, HandlerWorkType)>,
     closed: bool,
 }
 
@@ -57,7 +56,6 @@ impl GeneralQueue {
                 Mutex::new(GeneralQueueState {
                     queue: VecDeque::new(),
                     pending_timeouts: HashSet::new(),
-                    pending_work: HashSet::new(),
                     closed: false,
                 }),
                 Condvar::new(),
@@ -70,21 +68,12 @@ impl GeneralQueue {
         if state.closed {
             return false;
         }
-        match &cb {
-            GeneralCallback::Timeout { protocol, token } => {
-                if !state.pending_timeouts.insert((*protocol, *token)) {
-                    return true;
-                }
+        // Only coalesce timer ticks; Work callbacks are counting notifications
+        // (e.g. AsyncTaskQueue::dispatch pops one task per callback).
+        if let GeneralCallback::Timeout { protocol, token } = &cb {
+            if !state.pending_timeouts.insert((*protocol, *token)) {
+                return true;
             }
-            GeneralCallback::Work {
-                protocol,
-                work_type,
-            } => {
-                if !state.pending_work.insert((*protocol, *work_type)) {
-                    return true;
-                }
-            }
-            GeneralCallback::Initialize { .. } => {}
         }
         state.queue.push_back(cb);
         drop(state);
@@ -96,17 +85,8 @@ impl GeneralQueue {
         let mut state = self.inner.0.lock();
         loop {
             if let Some(cb) = state.queue.pop_front() {
-                match &cb {
-                    GeneralCallback::Timeout { protocol, token } => {
-                        state.pending_timeouts.remove(&(*protocol, *token));
-                    }
-                    GeneralCallback::Work {
-                        protocol,
-                        work_type,
-                    } => {
-                        state.pending_work.remove(&(*protocol, *work_type));
-                    }
-                    GeneralCallback::Initialize { .. } => {}
+                if let GeneralCallback::Timeout { protocol, token } = &cb {
+                    state.pending_timeouts.remove(&(*protocol, *token));
                 }
                 return Some(cb);
             }
@@ -149,12 +129,14 @@ pub enum SessionCallback {
     },
     Message {
         protocol: ProtocolId,
+        peer_id: usize,
         session_id: SessionId,
         node_id: NodeId,
         data: Bytes,
         _byte_permit: Option<OwnedSemaphorePermit>,
     },
     Disconnected {
+        peer_id: usize,
         session_id: SessionId,
         node_id: NodeId,
         peer_protocols: Vec<ProtocolInfo>,
@@ -443,6 +425,7 @@ fn handle_session_callback(state: &Arc<TokioSharedState>, cb: SessionCallback) {
             // Publish the replacement into `router` strictly on the NodeId's
             // FIFO dispatch shard after all callbacks from any previous
             // session for this NodeId have completed.
+            let peer_id = handle.peer_id;
             state.router.insert_if_live(handle);
             for proto in peer_protocols {
                 let handler = state.handlers.read().get(&proto.protocol).cloned();
@@ -453,6 +436,7 @@ fn handle_session_callback(state: &Arc<TokioSharedState>, cb: SessionCallback) {
                         proto.protocol,
                         Some(&session_id),
                         Some(node_id),
+                        Some(peer_id),
                     );
                     handler.on_peer_connected(
                         &ctx,
@@ -465,6 +449,7 @@ fn handle_session_callback(state: &Arc<TokioSharedState>, cb: SessionCallback) {
         }
         SessionCallback::Message {
             protocol,
+            peer_id,
             session_id,
             node_id,
             data,
@@ -478,6 +463,7 @@ fn handle_session_callback(state: &Arc<TokioSharedState>, cb: SessionCallback) {
                     protocol,
                     Some(&session_id),
                     Some(node_id),
+                    Some(peer_id),
                 );
                 handler.on_message(&ctx, &node_id, &data);
             } else {
@@ -486,6 +472,7 @@ fn handle_session_callback(state: &Arc<TokioSharedState>, cb: SessionCallback) {
             drop(_byte_permit);
         }
         SessionCallback::Disconnected {
+            peer_id,
             session_id,
             node_id,
             peer_protocols,
@@ -499,8 +486,25 @@ fn handle_session_callback(state: &Arc<TokioSharedState>, cb: SessionCallback) {
                         proto.protocol,
                         Some(&session_id),
                         Some(node_id),
+                        Some(peer_id),
                     );
-                    handler.on_peer_disconnected(&ctx, &node_id);
+                    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
+                        handler.on_peer_disconnected(&ctx, &node_id);
+                    })) {
+                        let msg = payload
+                            .downcast_ref::<&str>()
+                            .copied()
+                            .or_else(|| {
+                                payload
+                                    .downcast_ref::<String>()
+                                    .map(|s| s.as_str())
+                            })
+                            .unwrap_or("non-string panic payload");
+                        error!(
+                            "Disconnect handler panicked for protocol={:?}, node={:?}, peer={}: {}",
+                            proto.protocol, node_id, peer_id, msg
+                        );
+                    }
                 }
             }
         }
@@ -520,9 +524,10 @@ fn handle_general_callback(state: &Arc<TokioSharedState>, cb: GeneralCallback) {
                 protocol,
                 None,
                 None,
+                None,
             );
             handler.initialize(&ctx);
-            let _ = ack.send(());
+            let _ = ack.try_send(());
         }
         GeneralCallback::Timeout { protocol, token } => {
             let handler = state.handlers.read().get(&protocol).cloned();
@@ -531,6 +536,7 @@ fn handle_general_callback(state: &Arc<TokioSharedState>, cb: GeneralCallback) {
                     state,
                     handler.clone(),
                     protocol,
+                    None,
                     None,
                     None,
                 );
@@ -547,6 +553,7 @@ fn handle_general_callback(state: &Arc<TokioSharedState>, cb: GeneralCallback) {
                     state,
                     handler.clone(),
                     protocol,
+                    None,
                     None,
                     None,
                 );
@@ -675,7 +682,7 @@ mod tests {
     }
 
     #[test]
-    fn general_queue_coalesces_duplicate_timeouts_and_work() {
+    fn general_queue_coalesces_duplicate_timeouts_but_preserves_work() {
         let q = GeneralQueue::new();
         let proto = *b"cfx";
         assert!(q.push(GeneralCallback::Timeout {
@@ -698,6 +705,10 @@ mod tests {
             protocol: proto,
             work_type: 7,
         }));
+        assert!(q.push(GeneralCallback::Work {
+            protocol: proto,
+            work_type: 7,
+        }));
         q.close();
 
         let mut timeouts = Vec::new();
@@ -710,15 +721,114 @@ mod tests {
             }
         }
         assert_eq!(timeouts, vec![1, 2]);
-        assert_eq!(works, vec![7]);
+        assert_eq!(works, vec![7, 7, 7]);
     }
 
-    #[test]
-    fn session_callback_panic_retires_session_and_preserves_worker() {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+    struct PanicOnDisconnectHandler;
+    impl NetworkProtocolHandler for PanicOnDisconnectHandler {
+        fn minimum_supported_version(&self) -> ProtocolVersion {
+            ProtocolVersion(1)
+        }
+        fn initialize(&self, _io: &dyn NetworkContext) {}
+        fn on_peer_connected(
+            &self, _io: &dyn NetworkContext, _node_id: &NodeId,
+            _peer_protocol_version: ProtocolVersion,
+            _pos_public_key: Option<(ConsensusPublicKey, ConsensusVRFPublicKey)>,
+        ) {
+        }
+        fn on_peer_disconnected(
+            &self, _io: &dyn NetworkContext, _node_id: &NodeId,
+        ) {
+            panic!("disconnect boom");
+        }
+        fn on_timeout(&self, _io: &dyn NetworkContext, _timer: TimerToken) {}
+        fn send_local_message(
+            &self, _io: &dyn NetworkContext, _message: Vec<u8>,
+        ) {
+        }
+        fn on_work_dispatch(
+            &self, _io: &dyn NetworkContext, _work_type: HandlerWorkType,
+        ) {
+        }
+        fn on_message(
+            &self, _io: &dyn NetworkContext, _node: &NodeId, _data: &[u8],
+        ) {
+        }
+    }
+
+    struct RecordDisconnectHandler {
+        called: Arc<AtomicBool>,
+    }
+    impl NetworkProtocolHandler for RecordDisconnectHandler {
+        fn minimum_supported_version(&self) -> ProtocolVersion {
+            ProtocolVersion(1)
+        }
+        fn initialize(&self, _io: &dyn NetworkContext) {}
+        fn on_peer_connected(
+            &self, _io: &dyn NetworkContext, _node_id: &NodeId,
+            _peer_protocol_version: ProtocolVersion,
+            _pos_public_key: Option<(ConsensusPublicKey, ConsensusVRFPublicKey)>,
+        ) {
+        }
+        fn on_peer_disconnected(
+            &self, _io: &dyn NetworkContext, _node_id: &NodeId,
+        ) {
+            self.called.store(true, Ordering::Release);
+        }
+        fn on_timeout(&self, _io: &dyn NetworkContext, _timer: TimerToken) {}
+        fn send_local_message(
+            &self, _io: &dyn NetworkContext, _message: Vec<u8>,
+        ) {
+        }
+        fn on_work_dispatch(
+            &self, _io: &dyn NetworkContext, _work_type: HandlerWorkType,
+        ) {
+        }
+        fn on_message(
+            &self, _io: &dyn NetworkContext, _node: &NodeId, _data: &[u8],
+        ) {
+        }
+    }
+
+    struct RemoveOnMessageHandler;
+    impl NetworkProtocolHandler for RemoveOnMessageHandler {
+        fn minimum_supported_version(&self) -> ProtocolVersion {
+            ProtocolVersion(1)
+        }
+        fn initialize(&self, _io: &dyn NetworkContext) {}
+        fn on_peer_connected(
+            &self, _io: &dyn NetworkContext, _node_id: &NodeId,
+            _peer_protocol_version: ProtocolVersion,
+            _pos_public_key: Option<(ConsensusPublicKey, ConsensusVRFPublicKey)>,
+        ) {
+        }
+        fn on_peer_disconnected(
+            &self, _io: &dyn NetworkContext, _node_id: &NodeId,
+        ) {
+        }
+        fn on_timeout(&self, _io: &dyn NetworkContext, _timer: TimerToken) {}
+        fn send_local_message(
+            &self, _io: &dyn NetworkContext, _message: Vec<u8>,
+        ) {
+        }
+        fn on_work_dispatch(
+            &self, _io: &dyn NetworkContext, _work_type: HandlerWorkType,
+        ) {
+        }
+        fn on_message(
+            &self, io: &dyn NetworkContext, node: &NodeId, _data: &[u8],
+        ) {
+            io.disconnect_peer(
+                node,
+                Some(crate::UpdateNodeOperation::Remove),
+                "bad frame",
+            );
+        }
+    }
+
+    fn make_test_shared(
+        rt_handle: tokio::runtime::Handle,
+    ) -> (Arc<TokioSharedState>, mpsc::UnboundedReceiver<SwarmCommand>) {
         let cfg = NetworkConfiguration::new_with_port(
             1,
             0,
@@ -732,7 +842,7 @@ mod tests {
         };
         let pub_ep = resolve_initial_public_endpoint(&cfg, &local_ep);
         let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-        let (swarm_tx, mut swarm_rx) = mpsc::unbounded_channel();
+        let (swarm_tx, swarm_rx) = mpsc::unbounded_channel();
         let (_nat_tx, nat_ready) = tokio::sync::watch::channel(true);
         let shared = Arc::new(TokioSharedState {
             network_id: 1,
@@ -750,10 +860,117 @@ mod tests {
             delay: None,
             swarm_tx,
             dispatch: std::sync::OnceLock::new(),
-            rt_handle: rt.handle().clone(),
+            rt_handle,
             shutdown_rx,
             nat_ready,
         });
+        (shared, swarm_rx)
+    }
+
+    #[test]
+    fn disconnected_callback_panic_does_not_skip_other_protocols() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (shared, _swarm_rx) = make_test_shared(rt.handle().clone());
+        let p1 = *b"aaa";
+        let p2 = *b"bbb";
+        let second_called = Arc::new(AtomicBool::new(false));
+        shared
+            .handlers
+            .write()
+            .insert(p1, Arc::new(PanicOnDisconnectHandler));
+        shared.handlers.write().insert(
+            p2,
+            Arc::new(RecordDisconnectHandler {
+                called: second_called.clone(),
+            }),
+        );
+
+        handle_session_callback_guarded(
+            &shared,
+            SessionCallback::Disconnected {
+                peer_id: 1,
+                session_id: SessionId::default(),
+                node_id: NodeId::from_low_u64_be(9),
+                peer_protocols: vec![
+                    ProtocolInfo {
+                        protocol: p1,
+                        version: ProtocolVersion(1),
+                    },
+                    ProtocolInfo {
+                        protocol: p2,
+                        version: ProtocolVersion(1),
+                    },
+                ],
+            },
+        );
+        assert!(second_called.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn disconnect_peer_forwards_remove_after_transport_eof_without_affecting_replacement() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (shared, mut swarm_rx) = make_test_shared(rt.handle().clone());
+        let proto = *b"cfx";
+        shared
+            .handlers
+            .write()
+            .insert(proto, Arc::new(RemoveOnMessageHandler));
+
+        let node_id = NodeId::from_low_u64_be(12);
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 32323);
+        let old_sid = SessionId::default();
+        let new_sid = SessionId::default();
+        let (new_handle, ..) = ActiveSessionHandle::new(
+            22,
+            new_sid,
+            node_id,
+            addr,
+            false,
+            vec![],
+            0,
+        );
+        shared.router.insert_if_live(new_handle.clone());
+
+        // Queued message for already-expired/replaced peer_id 11 still forwards
+        // Remove for peer_id 11 without touching replacement peer_id 22.
+        handle_session_callback_guarded(
+            &shared,
+            SessionCallback::Message {
+                protocol: proto,
+                peer_id: 11,
+                session_id: old_sid,
+                node_id,
+                data: Bytes::from_static(b"bad"),
+                _byte_permit: None,
+            },
+        );
+
+        assert!(!new_handle.is_expired());
+        assert!(shared.router.get_by_id(&node_id).is_some_and(|h| h.peer_id == 22));
+        assert!(matches!(
+            swarm_rx.try_recv().unwrap(),
+            SwarmCommand::Disconnect {
+                peer_id: Some(11),
+                op: Some(crate::UpdateNodeOperation::Remove),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn session_callback_panic_retires_session_and_preserves_worker() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (shared, mut swarm_rx) = make_test_shared(rt.handle().clone());
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 32323);
 
         let seen_second = Arc::new(AtomicBool::new(false));
         let proto = *b"cfx";
@@ -784,6 +1001,7 @@ mod tests {
             &shared,
             SessionCallback::Message {
                 protocol: proto,
+                peer_id: 1,
                 session_id: session_id.clone(),
                 node_id,
                 data: Bytes::from_static(b"panic"),
@@ -801,6 +1019,7 @@ mod tests {
             &shared,
             SessionCallback::Message {
                 protocol: proto,
+                peer_id: 1,
                 session_id,
                 node_id,
                 data: Bytes::from_static(b"ok"),

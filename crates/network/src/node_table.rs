@@ -20,6 +20,7 @@ use std::{
     fmt::{self, Display, Formatter},
     fs,
     hash::{Hash, Hasher},
+    io::{BufWriter, Write},
     net::{
         Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6,
         ToSocketAddrs,
@@ -904,8 +905,11 @@ impl NodeTableSaveSnapshot {
 
         let write_result = (|| -> std::io::Result<()> {
             let file = fs::File::create(&tmp_path)?;
-            serde_json::to_writer_pretty(&file, &self.table)
+            let mut writer = BufWriter::new(&file);
+            serde_json::to_writer_pretty(&mut writer, &self.table)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+            writer.flush()?;
+            drop(writer);
             file.sync_all()?;
             drop(file);
             fs::rename(&tmp_path, &self.path)?;

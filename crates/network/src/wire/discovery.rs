@@ -135,12 +135,11 @@ pub fn encode_discovery_packet(
             num_chunks,
             chunk_index,
         } => {
-            let msg = WireNeighboursChunk {
-                neighbors: neighbors.clone(),
-                num_chunks: *num_chunks,
-                chunk_index: *chunk_index,
-            };
-            (PACKET_NEIGHBOURS, msg.rlp_bytes().to_vec())
+            let mut rlp = RlpStream::new_list(3);
+            rlp.append_list(neighbors.as_slice());
+            rlp.append(num_chunks);
+            rlp.append(chunk_index);
+            (PACKET_NEIGHBOURS, rlp.out().to_vec())
         }
     };
 
