@@ -46,6 +46,7 @@ pub struct PendingRecord {
     pub remote_id: Option<NodeId>,
     pub remote_addr: SocketAddr,
     pub originated: bool,
+    pub is_archive_dial: bool,
     pub cancel_tx: watch::Sender<bool>,
 }
 
@@ -122,6 +123,28 @@ impl RuntimeSessionManager {
         self.pending_outbound_by_node.len()
     }
 
+    pub fn pending_archive_outbound_count(&self) -> usize {
+        self.pending_by_conn
+            .values()
+            .filter(|r| r.originated && r.is_archive_dial)
+            .count()
+    }
+
+    pub fn active_count(&self) -> usize { self.active_by_peer.len() }
+
+    pub fn active_handles(&self) -> Vec<Arc<ActiveSessionHandle>> {
+        self.active_by_peer
+            .values()
+            .map(|r| r.handle.clone())
+            .collect()
+    }
+
+    pub fn cancel_all_pending(&mut self) {
+        for rec in self.pending_by_conn.values() {
+            let _ = rec.cancel_tx.send(true);
+        }
+    }
+
     pub fn cancel_pending_outbound(&mut self, node_id: &NodeId) -> bool {
         let Some(conn_id) = self.pending_outbound_by_node.remove(node_id) else {
             return false;
@@ -194,6 +217,7 @@ impl RuntimeSessionManager {
 
     pub fn try_begin_outbound(
         &mut self, remote_id: NodeId, remote_addr: SocketAddr,
+        is_archive_dial: bool,
     ) -> Result<(usize, watch::Receiver<bool>), String> {
         if self.contains_node(&remote_id) {
             return Err(format!("session already exists for {:?}", remote_id));
@@ -216,6 +240,7 @@ impl RuntimeSessionManager {
                 remote_id: Some(remote_id),
                 remote_addr,
                 originated: true,
+                is_archive_dial,
                 cancel_tx,
             },
         );
@@ -246,6 +271,7 @@ impl RuntimeSessionManager {
                 remote_id: None,
                 remote_addr,
                 originated: false,
+                is_archive_dial: false,
                 cancel_tx,
             },
         );
@@ -504,8 +530,10 @@ mod tests {
             &SessionIpLimitConfig::default(),
         );
 
-        let (_conn_id, cancel_rx) = mgr.try_begin_outbound(remote, addr).unwrap();
+        let (_conn_id, cancel_rx) =
+            mgr.try_begin_outbound(remote, addr, false).unwrap();
         assert_eq!(mgr.pending_outbound_count(), 1);
+        assert_eq!(mgr.pending_archive_outbound_count(), 0);
         assert!(mgr.try_begin_inbound(addr).is_err());
 
         assert!(mgr.cancel_pending_outbound(&remote));
@@ -513,6 +541,36 @@ mod tests {
         assert_eq!(mgr.pending_count(), 0);
         assert!(*cancel_rx.borrow());
         assert!(mgr.try_begin_inbound(addr).is_ok());
+    }
+
+    #[test]
+    fn pending_archive_outbound_count_tracks_lifecycle() {
+        let own = NodeId::from_low_u64_be(1);
+        let a1 = NodeId::from_low_u64_be(2);
+        let a2 = NodeId::from_low_u64_be(3);
+        let a3 = NodeId::from_low_u64_be(4);
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 32323);
+        let mut mgr = RuntimeSessionManager::new(
+            own,
+            4,
+            8,
+            &SessionIpLimitConfig::default(),
+        );
+
+        let (c1, _) = mgr.try_begin_outbound(a1, addr, true).unwrap();
+        let (c2, _) = mgr.try_begin_outbound(a2, addr, true).unwrap();
+        let (_c3, _) = mgr.try_begin_outbound(a3, addr, true).unwrap();
+        assert_eq!(mgr.pending_archive_outbound_count(), 3);
+
+        mgr.finish_pending_failed(c1);
+        assert_eq!(mgr.pending_archive_outbound_count(), 2);
+
+        assert!(mgr.cancel_pending_outbound(&a3));
+        assert_eq!(mgr.pending_archive_outbound_count(), 1);
+
+        let rec = mgr.take_pending(c2).unwrap();
+        assert!(rec.originated && rec.is_archive_dial);
+        assert_eq!(mgr.pending_archive_outbound_count(), 0);
     }
 
     #[test]

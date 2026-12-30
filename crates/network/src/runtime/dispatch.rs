@@ -4,7 +4,10 @@
 
 use crate::{
     node_table::NodeId,
-    runtime::{TokioNetworkContext, TokioSharedState},
+    runtime::{
+        session_router::ActiveSessionHandle, TokioNetworkContext,
+        TokioSharedState,
+    },
     HandlerWorkType, NetworkProtocolHandler, ProtocolId, ProtocolInfo,
     SessionId, TimerToken,
 };
@@ -23,6 +26,7 @@ const GENERAL_WORKERS: usize = 4;
 
 pub enum SessionCallback {
     Connected {
+        handle: Arc<ActiveSessionHandle>,
         session_id: SessionId,
         node_id: NodeId,
         peer_protocols: Vec<ProtocolInfo>,
@@ -161,11 +165,16 @@ impl DispatchPool {
 fn handle_session_callback(state: &Arc<TokioSharedState>, cb: SessionCallback) {
     match cb {
         SessionCallback::Connected {
+            handle,
             session_id,
             node_id,
             peer_protocols,
             pos_public_key,
         } => {
+            // Publish the replacement into `router` strictly on the NodeId's
+            // FIFO dispatch shard after all callbacks from any previous
+            // session for this NodeId have completed.
+            state.router.insert_if_live(handle);
             for proto in peer_protocols {
                 let handler = state.handlers.read().get(&proto.protocol).cloned();
                 if let Some(handler) = handler {
@@ -174,6 +183,7 @@ fn handle_session_callback(state: &Arc<TokioSharedState>, cb: SessionCallback) {
                         handler.clone(),
                         proto.protocol,
                         Some(&session_id),
+                        Some(node_id),
                     );
                     handler.on_peer_connected(
                         &ctx,
@@ -197,6 +207,7 @@ fn handle_session_callback(state: &Arc<TokioSharedState>, cb: SessionCallback) {
                     handler.clone(),
                     protocol,
                     Some(&session_id),
+                    Some(node_id),
                 );
                 handler.on_message(&ctx, &node_id, &data);
             } else {
@@ -216,6 +227,7 @@ fn handle_session_callback(state: &Arc<TokioSharedState>, cb: SessionCallback) {
                         handler.clone(),
                         proto.protocol,
                         Some(&session_id),
+                        Some(node_id),
                     );
                     handler.on_peer_disconnected(&ctx, &node_id);
                 }
@@ -231,8 +243,13 @@ fn handle_general_callback(state: &Arc<TokioSharedState>, cb: GeneralCallback) {
             handler,
             ack,
         } => {
-            let ctx =
-                TokioNetworkContext::new(state, handler.clone(), protocol, None);
+            let ctx = TokioNetworkContext::new(
+                state,
+                handler.clone(),
+                protocol,
+                None,
+                None,
+            );
             handler.initialize(&ctx);
             let _ = ack.send(());
         }
@@ -243,6 +260,7 @@ fn handle_general_callback(state: &Arc<TokioSharedState>, cb: GeneralCallback) {
                     state,
                     handler.clone(),
                     protocol,
+                    None,
                     None,
                 );
                 handler.on_timeout(&ctx, token);
@@ -258,6 +276,7 @@ fn handle_general_callback(state: &Arc<TokioSharedState>, cb: GeneralCallback) {
                     state,
                     handler.clone(),
                     protocol,
+                    None,
                     None,
                 );
                 handler.on_work_dispatch(&ctx, work_type);

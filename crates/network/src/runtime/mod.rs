@@ -83,6 +83,7 @@ pub struct TokioNetworkService {
     shared: Arc<TokioSharedState>,
     dispatch: Arc<DispatchPool>,
     shutdown_tx: watch::Sender<bool>,
+    swarm_done_rx: parking_lot::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
 }
 
 impl TokioNetworkService {
@@ -168,15 +169,17 @@ impl TokioNetworkService {
         );
         debug!("Tokio backend listening at {:?}", listen_address);
 
-        let udp_port = config.udp_port.unwrap_or_else(|| listen_address.port());
+        let requested_udp_port =
+            config.udp_port.unwrap_or_else(|| listen_address.port());
+        let mut udp_addr = listen_address;
+        udp_addr.set_port(requested_udp_port);
+        let std_udp = std::net::UdpSocket::bind(udp_addr)?;
+        std_udp.set_nonblocking(true)?;
+        let udp_port = std_udp.local_addr()?.port();
         let local_endpoint = NodeEndpoint {
             address: listen_address,
             udp_port,
         };
-        let mut udp_addr = local_endpoint.address;
-        udp_addr.set_port(local_endpoint.udp_port);
-        let std_udp = std::net::UdpSocket::bind(udp_addr)?;
-        std_udp.set_nonblocking(true)?;
 
         let initial_public =
             resolve_initial_public_endpoint(config, &local_endpoint);
@@ -272,13 +275,18 @@ impl TokioNetworkService {
             swarm_rx,
             shutdown_rx,
         );
-        rt_handle.spawn(swarm.run());
+        let (swarm_done_tx, swarm_done_rx) = std::sync::mpsc::sync_channel(0);
+        rt_handle.spawn(async move {
+            swarm.run().await;
+            drop(swarm_done_tx);
+        });
 
         Ok(Self {
             runtime: Some(runtime),
             shared,
             dispatch,
             shutdown_tx,
+            swarm_done_rx: parking_lot::Mutex::new(Some(swarm_done_rx)),
         })
     }
 
@@ -351,7 +359,7 @@ impl TokioNetworkService {
         &self, handler: Arc<dyn NetworkProtocolHandler + Sync>,
         protocol: ProtocolId,
     ) -> TokioNetworkContext<'_> {
-        TokioNetworkContext::new(&self.shared, handler, protocol, None)
+        TokioNetworkContext::new(&self.shared, handler, protocol, None, None)
     }
 
     pub fn get_peer_info(&self) -> Vec<PeerInfo> {
@@ -425,14 +433,14 @@ impl TokioNetworkService {
     pub fn disconnect_node(
         &self, id: &NodeId, op: Option<UpdateNodeOperation>,
     ) -> bool {
+        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(0);
         if let Some(handle) = self.shared.router.remove_by_id(id) {
             if handle.mark_expired() {
-                let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(0);
                 if self
                     .shared
                     .swarm_tx
                     .send(SwarmCommand::Disconnect {
-                        peer_id: handle.peer_id,
+                        peer_id: Some(handle.peer_id),
                         node_id: *id,
                         op,
                         reason: "disconnect requested".into(),
@@ -447,6 +455,21 @@ impl TokioNetworkService {
                     ));
                 }
             }
+        } else if self
+            .shared
+            .swarm_tx
+            .send(SwarmCommand::Disconnect {
+                peer_id: None,
+                node_id: *id,
+                op,
+                reason: "disconnect requested".into(),
+                ack: Some(ack_tx),
+            })
+            .is_ok()
+        {
+            // Cover sessions admitted by Swarm whose `SessionCallback::Connected`
+            // has not yet published the handle into `shared.router`.
+            let _ = ack_rx.recv_timeout(Duration::from_secs(2));
         }
         true
     }
@@ -471,6 +494,7 @@ impl Drop for TokioNetworkService {
     fn drop(&mut self) {
         let _ = self.shutdown_tx.send(true);
         let _ = self.shared.swarm_tx.send(SwarmCommand::Shutdown);
+        let swarm_done_rx = self.swarm_done_rx.lock().take();
         if let Some(rt) = self.runtime.take() {
             if tokio::runtime::Handle::try_current().is_ok()
                 || self.dispatch.is_pool_thread()
@@ -482,12 +506,20 @@ impl Drop for TokioNetworkService {
                 let _ = std::thread::Builder::new()
                     .name("p2p-rt-shutdown".into())
                     .spawn(move || {
+                        if let Some(rx) = swarm_done_rx {
+                            let _ = rx.recv_timeout(Duration::from_millis(1500));
+                        }
                         rt.shutdown_timeout(Duration::from_secs(2));
                         dispatch.shutdown();
                     });
                 return;
             }
+            if let Some(rx) = swarm_done_rx {
+                let _ = rx.recv_timeout(Duration::from_millis(1500));
+            }
             rt.shutdown_timeout(Duration::from_secs(2));
+        } else if let Some(rx) = swarm_done_rx {
+            let _ = rx.recv_timeout(Duration::from_millis(1500));
         }
         self.dispatch.shutdown();
     }
@@ -499,13 +531,14 @@ pub struct TokioNetworkContext<'a> {
     protocol: ProtocolId,
     min_supported_version: ProtocolVersion,
     session_id: Option<&'a SessionId>,
+    callback_node_id: Option<NodeId>,
 }
 
 impl<'a> TokioNetworkContext<'a> {
     pub fn new(
         shared: &'a Arc<TokioSharedState>,
         handler: Arc<dyn NetworkProtocolHandler + Sync>, protocol: ProtocolId,
-        session_id: Option<&'a SessionId>,
+        session_id: Option<&'a SessionId>, callback_node_id: Option<NodeId>,
     ) -> Self {
         let min_supported_version = handler.minimum_supported_version();
         Self {
@@ -514,7 +547,24 @@ impl<'a> TokioNetworkContext<'a> {
             protocol,
             min_supported_version,
             session_id,
+            callback_node_id,
         }
+    }
+
+    fn resolve_session_handle(
+        &self, node_id: &NodeId,
+    ) -> Option<Arc<crate::runtime::session_router::ActiveSessionHandle>> {
+        let handle = self.shared.router.get_by_id(node_id)?;
+        if let (Some(cb_node), Some(cb_sid)) =
+            (self.callback_node_id, self.session_id)
+        {
+            if cb_node == *node_id
+                && (handle.is_expired() || &handle.session_id != cb_sid)
+            {
+                return None;
+            }
+        }
+        Some(handle)
     }
 
     pub fn protocol_handler(&self) -> &dyn NetworkProtocolHandler {
@@ -533,10 +583,7 @@ impl<'a> NetworkContextTrait for TokioNetworkContext<'a> {
     }
 
     fn get_peer_connection_origin(&self, node_id: &NodeId) -> Option<bool> {
-        self.shared
-            .router
-            .get_by_id(node_id)
-            .map(|h| h.originated)
+        self.resolve_session_handle(node_id).map(|h| h.originated)
     }
 
     fn send(
@@ -561,7 +608,7 @@ impl<'a> NetworkContextTrait for TokioNetworkContext<'a> {
 
         let handle = match expected {
             Some(id) => Some(self.shared.router.get_by_session(node_id, id)?),
-            None => self.shared.router.get_by_id(node_id),
+            None => self.resolve_session_handle(node_id),
         };
 
         trace!("Sending {} bytes to {} (Tokio)", msg.len(), node_id);
@@ -615,13 +662,19 @@ impl<'a> NetworkContextTrait for TokioNetworkContext<'a> {
     fn disconnect_peer(
         &self, node_id: &NodeId, op: Option<UpdateNodeOperation>, reason: &str,
     ) {
-        if let Some(handle) = self.shared.router.remove_by_id(node_id) {
+        let removed = match (self.callback_node_id, self.session_id) {
+            (Some(cb_node), Some(cb_sid)) if cb_node == *node_id => {
+                self.shared.router.remove_if_matches(node_id, cb_sid)
+            }
+            _ => self.shared.router.remove_by_id(node_id),
+        };
+        if let Some(handle) = removed {
             if handle.mark_expired() {
                 if self
                     .shared
                     .swarm_tx
                     .send(SwarmCommand::Disconnect {
-                        peer_id: handle.peer_id,
+                        peer_id: Some(handle.peer_id),
                         node_id: *node_id,
                         op,
                         reason: reason.into(),
@@ -649,7 +702,7 @@ impl<'a> NetworkContextTrait for TokioNetworkContext<'a> {
                     .shared
                     .swarm_tx
                     .send(SwarmCommand::Disconnect {
-                        peer_id: handle.peer_id,
+                        peer_id: Some(handle.peer_id),
                         node_id: *node_id,
                         op,
                         reason: reason.into(),

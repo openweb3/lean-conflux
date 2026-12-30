@@ -453,8 +453,11 @@ impl SessionRouter {
             .ok_or(Error::Expired)
     }
 
-    pub fn insert(&self, handle: Arc<ActiveSessionHandle>) {
-        self.sessions.write().insert(handle.node_id, handle);
+    pub fn insert_if_live(&self, handle: Arc<ActiveSessionHandle>) {
+        let mut sessions = self.sessions.write();
+        if !handle.is_expired() {
+            sessions.insert(handle.node_id, handle);
+        }
     }
 
     pub fn remove_if_matches(

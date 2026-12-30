@@ -36,7 +36,7 @@ use tokio::{
 pub enum SwarmCommand {
     Start,
     Disconnect {
-        peer_id: usize,
+        peer_id: Option<usize>,
         node_id: NodeId,
         op: Option<UpdateNodeOperation>,
         reason: String,
@@ -299,6 +299,34 @@ impl Swarm {
             }
         }
 
+        // Gracefully tear down pending and active sessions so protocol
+        // handlers that received `on_peer_connected` also receive
+        // `on_peer_disconnected` before runtime shutdown cancels tasks.
+        self.sessions.cancel_all_pending();
+        for handle in self.sessions.active_handles() {
+            handle.mark_expired();
+            self.shared
+                .router
+                .remove_if_peer_id(&handle.node_id, handle.peer_id);
+            handle.trigger_disconnect(DisconnectReason::DisconnectRequested);
+        }
+        let drain_deadline =
+            tokio::time::Instant::now() + Duration::from_millis(1200);
+        while self.sessions.active_count() > 0 {
+            match tokio::time::timeout_at(drain_deadline, self.event_rx.recv())
+                .await
+            {
+                Ok(Some(SwarmEvent::SessionClosed {
+                    peer_id, node_id, ..
+                })) => {
+                    self.shared.router.remove_if_peer_id(&node_id, peer_id);
+                    let _ = self.sessions.on_session_closed(peer_id);
+                }
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => break,
+            }
+        }
+
         // Flush any queued node-table snapshots before Swarm exits.
         drop(save_tx);
         let _ = tokio::time::timeout(Duration::from_secs(1), save_task).await;
@@ -338,7 +366,8 @@ impl Swarm {
         let archive_val: String = NODE_TAG_ARCHIVE.into();
         let archive = self
             .sessions
-            .count_egress_with_tag(&archive_key, &archive_val);
+            .count_egress_with_tag(&archive_key, &archive_val)
+            + self.sessions.pending_archive_outbound_count();
 
         let enough_general = egress >= self.shared.config.max_outgoing_peers;
         let enough_archive =
@@ -386,14 +415,23 @@ impl Swarm {
                 reason,
                 ack,
             } => {
-                if let Some(handle) = self.sessions.get_active_by_peer(peer_id) {
-                    self.shared.router.remove_if_peer_id(&node_id, peer_id);
+                let target = match peer_id {
+                    Some(pid) => {
+                        self.sessions.get_active_by_peer(pid).map(|h| (pid, h))
+                    }
+                    None => self.sessions.get_active_by_node(&node_id),
+                };
+                if let Some((pid, handle)) = target {
+                    // Mark expired BEFORE removing from router so a queued
+                    // `SessionCallback::Connected` cannot publish it via
+                    // `insert_if_live`.
+                    handle.mark_expired();
+                    self.shared.router.remove_if_peer_id(&node_id, pid);
                     if let Some(op) =
-                        self.sessions.mark_reputation_applied(peer_id, op)
+                        self.sessions.mark_reputation_applied(pid, op)
                     {
                         self.apply_reputation(&node_id, op);
                     }
-                    handle.mark_expired();
                     handle.trigger_disconnect(DisconnectReason::Custom(reason));
                 } else if let Some(
                     op @ (UpdateNodeOperation::Remove
@@ -413,12 +451,12 @@ impl Swarm {
                 if let Some((peer_id, handle)) =
                     self.sessions.get_active_by_node(&node_id)
                 {
+                    handle.mark_expired();
                     self.shared.router.remove_if_peer_id(&node_id, peer_id);
                     let _ = self.sessions.mark_reputation_applied(
                         peer_id,
                         Some(UpdateNodeOperation::Failure),
                     );
-                    handle.mark_expired();
                     handle.trigger_disconnect(DisconnectReason::Custom(
                         "peer dropped in manual".into(),
                     ));
@@ -497,17 +535,21 @@ impl Swarm {
                 .saturating_sub(handshake_count),
         );
 
-        let candidates: Vec<NodeId> = reserved_nodes
+        let candidates: Vec<(NodeId, bool)> = reserved_nodes
             .into_iter()
-            .chain(sampled_archive_nodes)
+            .chain(sampled_archive_nodes.iter().copied())
             .chain(samples)
             .filter(|id| !self.sessions.contains_node(id) && *id != self_id)
             .take(budget)
+            .map(|id| {
+                let is_archive = sampled_archive_nodes.contains(&id);
+                (id, is_archive)
+            })
             .collect();
 
         let mut started = 0usize;
-        for id in candidates {
-            if self.connect_peer(&id) {
+        for (id, is_archive) in candidates {
+            if self.connect_peer(&id, is_archive) {
                 started += 1;
             }
         }
@@ -526,7 +568,8 @@ impl Swarm {
         let key: String = NODE_TAG_NODE_TYPE.into();
         let value: String = NODE_TAG_ARCHIVE.into();
         let archive_sessions =
-            self.sessions.count_egress_with_tag(&key, &value);
+            self.sessions.count_egress_with_tag(&key, &value)
+                + self.sessions.pending_archive_outbound_count();
         if archive_sessions >= self.shared.config.max_outgoing_peers_archive {
             return HashSet::new();
         }
@@ -538,7 +581,7 @@ impl Swarm {
         )
     }
 
-    fn connect_peer(&mut self, id: &NodeId) -> bool {
+    fn connect_peer(&mut self, id: &NodeId, is_archive_dial: bool) -> bool {
         if self.sessions.contains_node(id) {
             return false;
         }
@@ -551,14 +594,16 @@ impl Swarm {
             return false;
         }
 
-        let (conn_id, cancel_rx) =
-            match self.sessions.try_begin_outbound(*id, address) {
-                Ok(pair) => pair,
-                Err(reason) => {
-                    debug!("Failed to begin outbound {:?}: {}", id, reason);
-                    return false;
-                }
-            };
+        let (conn_id, cancel_rx) = match self
+            .sessions
+            .try_begin_outbound(*id, address, is_archive_dial)
+        {
+            Ok(pair) => pair,
+            Err(reason) => {
+                debug!("Failed to begin outbound {:?}: {}", id, reason);
+                return false;
+            }
+        };
 
         let shared = self.shared.clone();
         let event_tx = self.event_tx.clone();
@@ -651,9 +696,9 @@ impl Swarm {
                         "kill connection by token, deregister = true, reason = \"Remove old session from the same node\" (id={})",
                         old_peer_id
                     );
+                    old_handle.mark_expired();
                     self.sessions.detach_replaced_active(old_peer_id);
                     self.shared.router.remove_if_peer_id(&remote_id, old_peer_id);
-                    old_handle.mark_expired();
                     old_handle.trigger_disconnect(DisconnectReason::Custom(
                         "Remove old session from the same node".into(),
                     ));
@@ -732,7 +777,13 @@ impl Swarm {
             );
 
         self.sessions.insert_active(handle.clone());
-        self.shared.router.insert(handle.clone());
+        if rec.originated && rec.is_archive_dial {
+            self.sessions.add_tag_by_node(
+                &remote_id,
+                NODE_TAG_NODE_TYPE.into(),
+                NODE_TAG_ARCHIVE.into(),
+            );
+        }
 
         {
             let mut db = self.shared.node_db.write();

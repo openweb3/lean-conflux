@@ -79,13 +79,7 @@ pub async fn run_active_session(
         let cancelled_while_waiting = tokio::select! {
             biased;
             res = wait_disconnect(&mut reader_stop_rx) => Some(res),
-            _ = async {
-                while !*prev_rx.borrow() {
-                    if prev_rx.changed().await.is_err() {
-                        break;
-                    }
-                }
-            } => None,
+            _ = wait_done(&mut prev_rx) => None,
         };
         if let Some(maybe_reason) = cancelled_while_waiting {
             handle.mark_expired();
@@ -101,6 +95,10 @@ pub async fn run_active_session(
             )
             .await;
             let _ = stream.shutdown().await;
+            // Preserve the transitive A -> B -> C ordering chain so any
+            // replacement waiting on B's done_guard still waits until A
+            // finishes enqueueing Disconnected.
+            wait_done(&mut prev_rx).await;
             drop(done_guard);
             let _ = swarm_tx.send(SwarmEvent::SessionClosed {
                 peer_id,
@@ -183,6 +181,7 @@ pub async fn run_active_session(
     // `on_peer_connected` always precedes `on_message`. Interrupt if
     // disconnected while waiting for a full dispatch shard.
     let connect_cb = SessionCallback::Connected {
+        handle: handle.clone(),
         session_id: session_id.clone(),
         node_id,
         peer_protocols: peer_protocols.clone(),
@@ -243,121 +242,17 @@ pub async fn run_active_session(
     let writer_task = tokio::spawn(async move {
         let mut disconnect_reason: Option<DisconnectReason> = None;
         let mut high_streak = 0usize;
-        let mut normal_streak = 0usize;
+        let mut normal_since_low = 0usize;
         loop {
-            enum WriteAction {
-                Disconnect(DisconnectReason),
-                High(OutboundFrame),
-                Normal(OutboundFrame),
-                Low(OutboundFrame),
-                Stop,
-            }
-
-            let pending_disc = writer_stop_rx.borrow().clone();
-            let action = if let Some(reason) = pending_disc {
-                WriteAction::Disconnect(reason)
-            } else if high_streak >= HIGH_BURST_LIMIT {
-                if let Ok(f) = normal_rx.try_recv() {
-                    high_streak = 0;
-                    normal_streak = 1;
-                    WriteAction::Normal(f)
-                } else if let Ok(f) = low_rx.try_recv() {
-                    high_streak = 0;
-                    normal_streak = 0;
-                    WriteAction::Low(f)
-                } else {
-                    high_streak = 0;
-                    tokio::select! {
-                        biased;
-                        res = wait_disconnect(&mut writer_stop_rx) => {
-                            match res {
-                                Some(reason) => WriteAction::Disconnect(reason),
-                                None => WriteAction::Stop,
-                            }
-                        }
-                        frame = high_rx.recv() => {
-                            match frame {
-                                Some(f) => { high_streak = 1; normal_streak = 0; WriteAction::High(f) }
-                                None => WriteAction::Stop,
-                            }
-                        }
-                        frame = normal_rx.recv() => {
-                            match frame {
-                                Some(f) => { high_streak = 0; normal_streak = 1; WriteAction::Normal(f) }
-                                None => WriteAction::Stop,
-                            }
-                        }
-                        frame = low_rx.recv() => {
-                            match frame {
-                                Some(f) => { high_streak = 0; normal_streak = 0; WriteAction::Low(f) }
-                                None => WriteAction::Stop,
-                            }
-                        }
-                    }
-                }
-            } else if normal_streak >= NORMAL_BURST_LIMIT {
-                if let Ok(f) = low_rx.try_recv() {
-                    normal_streak = 0;
-                    WriteAction::Low(f)
-                } else {
-                    normal_streak = 0;
-                    tokio::select! {
-                        biased;
-                        res = wait_disconnect(&mut writer_stop_rx) => {
-                            match res {
-                                Some(reason) => WriteAction::Disconnect(reason),
-                                None => WriteAction::Stop,
-                            }
-                        }
-                        frame = high_rx.recv() => {
-                            match frame {
-                                Some(f) => { high_streak += 1; normal_streak = 0; WriteAction::High(f) }
-                                None => WriteAction::Stop,
-                            }
-                        }
-                        frame = normal_rx.recv() => {
-                            match frame {
-                                Some(f) => { high_streak = 0; normal_streak = 1; WriteAction::Normal(f) }
-                                None => WriteAction::Stop,
-                            }
-                        }
-                        frame = low_rx.recv() => {
-                            match frame {
-                                Some(f) => { high_streak = 0; normal_streak = 0; WriteAction::Low(f) }
-                                None => WriteAction::Stop,
-                            }
-                        }
-                    }
-                }
-            } else {
-                tokio::select! {
-                    biased;
-                    res = wait_disconnect(&mut writer_stop_rx) => {
-                        match res {
-                            Some(reason) => WriteAction::Disconnect(reason),
-                            None => WriteAction::Stop,
-                        }
-                    }
-                    frame = high_rx.recv() => {
-                        match frame {
-                            Some(f) => { high_streak += 1; normal_streak = 0; WriteAction::High(f) }
-                            None => WriteAction::Stop,
-                        }
-                    }
-                    frame = normal_rx.recv() => {
-                        match frame {
-                            Some(f) => { high_streak = 0; normal_streak += 1; WriteAction::Normal(f) }
-                            None => WriteAction::Stop,
-                        }
-                    }
-                    frame = low_rx.recv() => {
-                        match frame {
-                            Some(f) => { high_streak = 0; normal_streak = 0; WriteAction::Low(f) }
-                            None => WriteAction::Stop,
-                        }
-                    }
-                }
-            };
+            let action = poll_next_write(
+                &mut writer_stop_rx,
+                &mut high_rx,
+                &mut normal_rx,
+                &mut low_rx,
+                &mut high_streak,
+                &mut normal_since_low,
+            )
+            .await;
 
             let (frame, counter, label) = match action {
                 WriteAction::Disconnect(reason) => {
@@ -609,6 +504,103 @@ pub async fn run_active_session(
     });
 }
 
+enum WriteAction {
+    Disconnect(DisconnectReason),
+    High(OutboundFrame),
+    Normal(OutboundFrame),
+    Low(OutboundFrame),
+    Stop,
+}
+
+/// Select the next frame to write while preventing starvation of both
+/// `normal_rx` and `low_rx`. `normal_since_low` is intentionally NOT reset on
+/// `High` frames so alternating `High`/`Normal` bursts always yield to `Low`.
+async fn poll_next_write(
+    writer_stop_rx: &mut watch::Receiver<Option<DisconnectReason>>,
+    high_rx: &mut mpsc::Receiver<OutboundFrame>,
+    normal_rx: &mut mpsc::Receiver<OutboundFrame>,
+    low_rx: &mut mpsc::Receiver<OutboundFrame>,
+    high_streak: &mut usize,
+    normal_since_low: &mut usize,
+) -> WriteAction {
+    if let Some(reason) = writer_stop_rx.borrow().clone() {
+        return WriteAction::Disconnect(reason);
+    }
+
+    if *high_streak >= HIGH_BURST_LIMIT {
+        if *normal_since_low >= NORMAL_BURST_LIMIT {
+            if let Ok(f) = low_rx.try_recv() {
+                *high_streak = 0;
+                *normal_since_low = 0;
+                return WriteAction::Low(f);
+            }
+            if let Ok(f) = normal_rx.try_recv() {
+                *high_streak = 0;
+                *normal_since_low += 1;
+                return WriteAction::Normal(f);
+            }
+        } else {
+            if let Ok(f) = normal_rx.try_recv() {
+                *high_streak = 0;
+                *normal_since_low += 1;
+                return WriteAction::Normal(f);
+            }
+            if let Ok(f) = low_rx.try_recv() {
+                *high_streak = 0;
+                *normal_since_low = 0;
+                return WriteAction::Low(f);
+            }
+        }
+        *high_streak = 0;
+    } else if *normal_since_low >= NORMAL_BURST_LIMIT {
+        if let Ok(f) = low_rx.try_recv() {
+            *high_streak = 0;
+            *normal_since_low = 0;
+            return WriteAction::Low(f);
+        }
+        *normal_since_low = 0;
+    }
+
+    tokio::select! {
+        biased;
+        res = wait_disconnect(writer_stop_rx) => match res {
+            Some(reason) => WriteAction::Disconnect(reason),
+            None => WriteAction::Stop,
+        },
+        frame = high_rx.recv() => match frame {
+            Some(f) => {
+                *high_streak += 1;
+                WriteAction::High(f)
+            }
+            None => WriteAction::Stop,
+        },
+        frame = normal_rx.recv() => match frame {
+            Some(f) => {
+                *high_streak = 0;
+                *normal_since_low += 1;
+                WriteAction::Normal(f)
+            }
+            None => WriteAction::Stop,
+        },
+        frame = low_rx.recv() => match frame {
+            Some(f) => {
+                *high_streak = 0;
+                *normal_since_low = 0;
+                WriteAction::Low(f)
+            }
+            None => WriteAction::Stop,
+        },
+    }
+}
+
+async fn wait_done(rx: &mut watch::Receiver<bool>) {
+    while !*rx.borrow() {
+        if rx.changed().await.is_err() {
+            break;
+        }
+    }
+}
+
 async fn wait_disconnect(
     rx: &mut watch::Receiver<Option<DisconnectReason>>,
 ) -> Option<DisconnectReason> {
@@ -746,5 +738,158 @@ mod tests {
             SessionCallback::Disconnected { .. }
         ));
         drop(shutdown_tx);
+    }
+
+    #[tokio::test]
+    async fn writer_schedule_does_not_starve_low_under_high_and_normal_bursts() {
+        use crate::throttling::ThrottleGuard;
+        use std::time::Instant;
+
+        let (high_tx, mut high_rx) = mpsc::channel(256);
+        let (normal_tx, mut normal_rx) = mpsc::channel(256);
+        let (low_tx, mut low_rx) = mpsc::channel(256);
+        let (_disc_tx, mut disc_rx) = watch::channel(None);
+
+        let make_frame = |tag: u8| OutboundFrame {
+            bytes: vec![tag],
+            created_at: Instant::now(),
+            is_high_priority: tag == 0,
+            _guard: ThrottleGuard::try_acquire(1, tag == 0).unwrap(),
+        };
+
+        for _ in 0..200 {
+            high_tx.try_send(make_frame(0)).unwrap();
+            normal_tx.try_send(make_frame(1)).unwrap();
+            low_tx.try_send(make_frame(2)).unwrap();
+        }
+
+        let mut high_streak = 0usize;
+        let mut normal_since_low = 0usize;
+        let mut high_seen = 0usize;
+        let mut normal_seen = 0usize;
+        let mut low_seen = 0usize;
+
+        for _ in 0..200 {
+            match poll_next_write(
+                &mut disc_rx,
+                &mut high_rx,
+                &mut normal_rx,
+                &mut low_rx,
+                &mut high_streak,
+                &mut normal_since_low,
+            )
+            .await
+            {
+                WriteAction::High(_) => high_seen += 1,
+                WriteAction::Normal(_) => normal_seen += 1,
+                WriteAction::Low(_) => low_seen += 1,
+                other => panic!("unexpected write action: {:?}", matches!(other, WriteAction::Stop)),
+            }
+        }
+
+        assert!(high_seen > normal_seen, "high={high_seen} normal={normal_seen}");
+        assert!(normal_seen > 0, "normal starved");
+        assert!(low_seen > 0, "low starved: high={high_seen} normal={normal_seen}");
+    }
+
+    #[tokio::test]
+    async fn cancelling_waiter_preserves_prev_done_ordering_chain() {
+        let cfg = NetworkConfiguration::new_with_port(
+            1,
+            0,
+            crate::DiscoveryConfiguration::default(),
+        );
+        let keys = Random.generate().unwrap();
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 32323);
+        let local_ep = NodeEndpoint {
+            address: addr,
+            udp_port: 32323,
+        };
+        let pub_ep = resolve_initial_public_endpoint(&cfg, &local_ep);
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (swarm_tx, _swarm_rx) = mpsc::unbounded_channel();
+        let (_nat_tx, nat_ready) = watch::channel(true);
+        let shared = Arc::new(TokioSharedState {
+            network_id: 1,
+            keys,
+            config: cfg,
+            local_address: addr,
+            public_endpoint: Arc::new(parking_lot::RwLock::new(pub_ep)),
+            protocols: parking_lot::RwLock::new(vec![]),
+            minimum_peer_protocol_version: parking_lot::RwLock::new(vec![]),
+            handlers: parking_lot::RwLock::new(std::collections::HashMap::new()),
+            router: crate::runtime::session_router::SessionRouter::new(),
+            node_db: Arc::new(parking_lot::RwLock::new(
+                crate::node_database::NodeDatabase::new(None, 1),
+            )),
+            reserved_nodes: parking_lot::RwLock::new(
+                std::collections::HashSet::new(),
+            ),
+            pos_public_key: None,
+            delay: None,
+            swarm_tx,
+            dispatch: std::sync::OnceLock::new(),
+            rt_handle: tokio::runtime::Handle::current(),
+            shutdown_rx,
+            nat_ready,
+        });
+
+        let (a_done_tx, a_done_rx) = watch::channel(false);
+        let (b_done_tx, b_done_rx) = watch::channel(false);
+        let (shard_tx, _shard_rx) = mpsc::channel(4);
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let (handle, high_rx, normal_rx, low_rx, disc_rx) =
+            ActiveSessionHandle::new(
+                11,
+                SessionId::default(),
+                NodeId::from_low_u64_be(42),
+                addr,
+                true,
+                vec![],
+                0,
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let listen_addr = listener.local_addr().unwrap();
+        let (client_res, server_res) =
+            tokio::join!(TcpStream::connect(listen_addr), listener.accept());
+        let _client = client_res.unwrap();
+        let (server, _) = server_res.unwrap();
+
+        let task = tokio::spawn(run_active_session(
+            server,
+            BytesMut::new(),
+            handle.clone(),
+            high_rx,
+            normal_rx,
+            low_rx,
+            disc_rx,
+            shard_tx,
+            event_tx,
+            shared,
+            None,
+            Some(a_done_rx),
+            b_done_tx,
+        ));
+
+        handle.trigger_disconnect(DisconnectReason::Custom("replaced".into()));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // B must NOT signal done or SessionClosed while A is still unfinished.
+        assert!(!*b_done_rx.borrow());
+        assert!(event_rx.try_recv().is_err());
+
+        // Once A finishes, B completes promptly.
+        let _ = a_done_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("B must finish after A")
+            .unwrap();
+        assert!(*b_done_rx.borrow());
+        assert!(matches!(
+            event_rx.try_recv().unwrap(),
+            SwarmEvent::SessionClosed { peer_id: 11, .. }
+        ));
     }
 }

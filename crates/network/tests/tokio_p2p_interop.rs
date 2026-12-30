@@ -1249,3 +1249,85 @@ fn tokio_session_replacement_preserves_disconnect_before_connect_order() {
     });
     assert_eq!(handler.messages()[0], payload);
 }
+
+#[test]
+fn ephemeral_udp_port_zero_and_graceful_disconnect_on_drop() {
+    let k_node = Random.generate().unwrap();
+    let k_peer = Random.generate().unwrap();
+    let id_node = *k_node.public();
+    let pk_peer = pos_keys(91);
+
+    let mut cfg = make_config(&k_node, 0, false, false);
+    cfg.udp_port = Some(0);
+    cfg.public_address = None;
+
+    let mut svc = NetworkService::new(cfg);
+    svc.initialize(pos_keys(90)).unwrap();
+    let handler = OrderedLifecycleHandler::new();
+    svc.register_protocol(handler.clone(), PROTO_CFX, ProtocolVersion(2))
+        .unwrap();
+    let addr_node = svc.local_addr().unwrap();
+    svc.start();
+
+    // Verify connecting peer succeeds and advertised HELLO UDP port is non-zero.
+    let mut stream = TcpStream::connect(addr_node).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    stream.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+    let codec = ConfluxFrameCodec::default();
+    let mut read_buf = bytes::BytesMut::new();
+    let remote_id = raw_handshake(
+        &mut stream,
+        &mut read_buf,
+        &codec,
+        HandshakeRole::Outbound { remote_id: id_node },
+        &k_peer,
+    );
+    assert_eq!(remote_id, id_node);
+    let hello = HelloMessage {
+        network_id: 1029,
+        protocols: vec![ProtocolInfo {
+            protocol: PROTO_CFX,
+            version: ProtocolVersion(2),
+        }],
+        public_endpoint: NodeEndpoint {
+            address: stream.local_addr().unwrap(),
+            udp_port: stream.local_addr().unwrap().port(),
+        },
+        pos_public_key: Some(pk_peer),
+    };
+    write_raw_frame(
+        &mut stream,
+        &codec,
+        SessionPacket::assemble(
+            PACKET_HELLO,
+            PACKET_HEADER_VERSION,
+            None,
+            hello.encode(),
+        ),
+    );
+    let hello_frame = read_raw_frame(&mut stream, &mut read_buf, &codec);
+    let hello_pkt = SessionPacket::parse(hello_frame.freeze()).unwrap();
+    assert_eq!(hello_pkt.id, PACKET_HELLO);
+    let remote_hello = HelloMessage::decode(&hello_pkt.data, 1029).unwrap();
+    assert_ne!(
+        remote_hello.public_endpoint.udp_port, 0,
+        "HELLO must advertise bound ephemeral UDP port instead of 0"
+    );
+
+    wait_until(Duration::from_secs(5), "ephemeral udp peer connected", || {
+        handler.events().len() == 1
+    });
+    assert_eq!(handler.events()[0].0, "connected");
+
+    // Dropping the live NetworkService must trigger graceful teardown and
+    // deliver `on_peer_disconnected` to the handler that saw `connected`.
+    drop(svc);
+    let events = handler.events();
+    assert_eq!(
+        events.len(),
+        2,
+        "expected connected + disconnected on drop, got {events:?}"
+    );
+    assert_eq!(events[1].0, "disconnected");
+    assert_eq!(events[1].1, events[0].1);
+}
