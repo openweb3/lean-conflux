@@ -1152,6 +1152,7 @@ impl Configuration {
                 "sqlite" => DbType::Sqlite,
                 _ => panic!("Invalid block_db_type parameter!"),
             },
+            sqlite_db_path: None,
             additional_maintained_block_body_epoch_count: self
                 .raw_conf
                 .additional_maintained_block_body_epoch_count,

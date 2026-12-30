@@ -67,8 +67,10 @@ struct CheckpointServerState {
     pos_verifier: Option<Arc<PosVerifier>>,
     era_epoch_count: u64,
     pow_config: ProofOfWorkConfig,
-    bundle_cache: Arc<tokio::sync::Mutex<Option<CachedBundle>>>,
-    status_cache: Arc<tokio::sync::Mutex<Option<CachedStatus>>>,
+    bundle_cache: Arc<parking_lot::RwLock<Option<CachedBundle>>>,
+    bundle_build_lock: Arc<tokio::sync::Mutex<()>>,
+    status_cache: Arc<parking_lot::RwLock<Option<CachedStatus>>>,
+    status_build_lock: Arc<tokio::sync::Mutex<()>>,
     in_flight_requests: Arc<tokio::sync::Semaphore>,
     blocking_permits: Arc<tokio::sync::Semaphore>,
 }
@@ -489,8 +491,10 @@ pub fn build_checkpoint_sync_router(
         pos_verifier,
         era_epoch_count,
         pow_config,
-        bundle_cache: Arc::new(tokio::sync::Mutex::new(None)),
-        status_cache: Arc::new(tokio::sync::Mutex::new(None)),
+        bundle_cache: Arc::new(parking_lot::RwLock::new(None)),
+        bundle_build_lock: Arc::new(tokio::sync::Mutex::new(())),
+        status_cache: Arc::new(parking_lot::RwLock::new(None)),
+        status_build_lock: Arc::new(tokio::sync::Mutex::new(())),
         in_flight_requests: Arc::new(tokio::sync::Semaphore::new(
             MAX_CONCURRENT_CHECKPOINT_REQUESTS,
         )),
@@ -588,16 +592,34 @@ fn build_latest_bundle_bytes(
 fn build_checkpoint_status(
     data_man: &BlockDataManager, pos_verifier: Option<&PosVerifier>,
     era_epoch_count: u64, pow_config: &ProofOfWorkConfig,
-) -> CheckpointStatus {
+) -> (CheckpointStatus, bool) {
     let true_genesis_hash = data_man.true_genesis.hash();
     for _ in 0..MAX_ERA_CHANGE_RETRIES {
         let era_pivot_hash = data_man.get_cur_consensus_era_genesis_hash();
         let min_pivot_epoch = if era_pivot_hash == true_genesis_hash {
             None
         } else {
-            lookup_pos_min_pivot_epoch(data_man, pos_verifier, era_pivot_hash)
-                .ok()
-                .flatten()
+            match lookup_pos_min_pivot_epoch(
+                data_man,
+                pos_verifier,
+                era_pivot_hash,
+            ) {
+                Ok(min_ep) => min_ep,
+                Err(_) => {
+                    if data_man.get_cur_consensus_era_genesis_hash()
+                        != era_pivot_hash
+                    {
+                        continue;
+                    }
+                    return (
+                        CheckpointStatus::unavailable(
+                            data_man,
+                            era_epoch_count,
+                        ),
+                        false,
+                    );
+                }
+            }
         };
         match CheckpointStatus::from_data_manager_for_era(
             data_man,
@@ -606,17 +628,60 @@ fn build_checkpoint_status(
             min_pivot_epoch,
             Some(era_pivot_hash),
         ) {
-            Ok(status) => return status,
+            Ok(status) => {
+                let cacheable =
+                    status.ready && status.checkpoint_commitment.is_some();
+                return (status, cacheable);
+            }
             Err(ExtractCheckpointError::EraChanged) => continue,
-            Err(ExtractCheckpointError::Failed(_)) => break,
+            Err(ExtractCheckpointError::Failed(_)) => {
+                return (
+                    CheckpointStatus::unavailable(data_man, era_epoch_count),
+                    false,
+                );
+            }
         }
     }
-    CheckpointStatus::from_data_manager(
-        data_man,
-        era_epoch_count,
-        pow_config,
-        None,
+    (
+        CheckpointStatus::unavailable(data_man, era_epoch_count),
+        false,
     )
+}
+
+fn try_get_cached_bundle(
+    cache: &parking_lot::RwLock<Option<CachedBundle>>, cur_era: H256,
+    cur_stable: H256,
+) -> Option<Bytes> {
+    let guard = cache.read();
+    let cached = guard.as_ref()?;
+    if cached.era_pivot_hash == cur_era
+        && cached.stable_hash == cur_stable
+        && (cached.has_stable_state_root
+            || cached.fetched_at.elapsed() < STATUS_CACHE_TTL)
+    {
+        Some(cached.payload.clone())
+    } else {
+        None
+    }
+}
+
+fn try_get_cached_status(
+    cache: &parking_lot::RwLock<Option<CachedStatus>>, cur_era: H256,
+    cur_stable: H256,
+) -> Option<CheckpointStatus> {
+    let guard = cache.read();
+    let cached = guard.as_ref()?;
+    if cached.era_pivot_hash == cur_era
+        && cached.stable_hash == cur_stable
+        && cached.status.ready
+        && cached.status.checkpoint_commitment.is_some()
+        && (cached.status.stable_state_root.is_some()
+            || cached.fetched_at.elapsed() < STATUS_CACHE_TTL)
+    {
+        Some(cached.status.clone())
+    } else {
+        None
+    }
 }
 
 async fn handle_latest(
@@ -632,29 +697,38 @@ async fn handle_latest(
             .into_response();
     };
 
-    // Serialize concurrent builds for the same checkpoint so only one blocking
-    // DB extraction runs at a time, and reuse the serialized payload while the
-    // checkpoint hashes remain unchanged (expiring shortly if
-    // `stable_state_root` is still missing).
-    let mut cache = state.bundle_cache.lock().await;
+    // Fast path: serve cache hits without waiting for any in-flight build or
+    // blocking permit.
     let cur_era = state.data_man.get_cur_consensus_era_genesis_hash();
     let cur_stable = state.data_man.get_cur_consensus_era_stable_hash();
-    if let Some(cached) = cache.as_ref() {
-        if cached.era_pivot_hash == cur_era
-            && cached.stable_hash == cur_stable
-            && (cached.has_stable_state_root
-                || cached.fetched_at.elapsed() < STATUS_CACHE_TTL)
-        {
-            return (
-                StatusCode::OK,
-                [(header::CONTENT_TYPE, "application/json")],
-                cached.payload.clone(),
-            )
-                .into_response();
-        }
+    if let Some(payload) =
+        try_get_cached_bundle(&state.bundle_cache, cur_era, cur_stable)
+    {
+        return (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/json")],
+            payload,
+        )
+            .into_response();
     }
 
-    let Ok(blocking_permit) = state.blocking_permits.clone().acquire_owned().await
+    // Single-flight rebuild without holding the cache lock across `.await`.
+    let _single_flight = state.bundle_build_lock.lock().await;
+    let cur_era = state.data_man.get_cur_consensus_era_genesis_hash();
+    let cur_stable = state.data_man.get_cur_consensus_era_stable_hash();
+    if let Some(payload) =
+        try_get_cached_bundle(&state.bundle_cache, cur_era, cur_stable)
+    {
+        return (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/json")],
+            payload,
+        )
+            .into_response();
+    }
+
+    let Ok(blocking_permit) =
+        state.blocking_permits.clone().acquire_owned().await
     else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -669,33 +743,41 @@ async fn handle_latest(
     let pos_verifier = state.pos_verifier.clone();
     let era_epoch_count = state.era_epoch_count;
     let pow_config = state.pow_config.clone();
+    let bundle_cache = state.bundle_cache.clone();
     let build_res = tokio::task::spawn_blocking(move || {
         let _blocking_permit = blocking_permit;
-        build_latest_bundle_bytes(
+        let res = build_latest_bundle_bytes(
             &data_man,
             pos_verifier.as_deref(),
             era_epoch_count,
             &pow_config,
-        )
-    })
-    .await;
-
-    match build_res {
-        Ok(Ok((era_pivot_hash, stable_hash, has_stable_state_root, payload))) => {
-            *cache = Some(CachedBundle {
+        );
+        if let Ok((
+            era_pivot_hash,
+            stable_hash,
+            has_stable_state_root,
+            ref payload,
+        )) = res
+        {
+            *bundle_cache.write() = Some(CachedBundle {
                 era_pivot_hash,
                 stable_hash,
                 has_stable_state_root,
                 fetched_at: Instant::now(),
                 payload: payload.clone(),
             });
-            (
-                StatusCode::OK,
-                [(header::CONTENT_TYPE, "application/json")],
-                payload,
-            )
-                .into_response()
         }
+        res
+    })
+    .await;
+
+    match build_res {
+        Ok(Ok((_, _, _, payload))) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/json")],
+            payload,
+        )
+            .into_response(),
         Ok(Err(err)) => (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": err })),
@@ -724,22 +806,25 @@ async fn handle_status(
             .into_response();
     };
 
-    let mut cache = state.status_cache.lock().await;
     let cur_era = state.data_man.get_cur_consensus_era_genesis_hash();
     let cur_stable = state.data_man.get_cur_consensus_era_stable_hash();
-    if let Some(cached) = cache.as_ref() {
-        if cached.era_pivot_hash == cur_era
-            && cached.stable_hash == cur_stable
-            && cached.status.checkpoint_commitment.is_some()
-            && (cached.status.stable_state_root.is_some()
-                || cached.fetched_at.elapsed() < STATUS_CACHE_TTL)
-        {
-            return (StatusCode::OK, Json(cached.status.clone()))
-                .into_response();
-        }
+    if let Some(status) =
+        try_get_cached_status(&state.status_cache, cur_era, cur_stable)
+    {
+        return (StatusCode::OK, Json(status)).into_response();
     }
 
-    let Ok(blocking_permit) = state.blocking_permits.clone().acquire_owned().await
+    let _single_flight = state.status_build_lock.lock().await;
+    let cur_era = state.data_man.get_cur_consensus_era_genesis_hash();
+    let cur_stable = state.data_man.get_cur_consensus_era_stable_hash();
+    if let Some(status) =
+        try_get_cached_status(&state.status_cache, cur_era, cur_stable)
+    {
+        return (StatusCode::OK, Json(status)).into_response();
+    }
+
+    let Ok(blocking_permit) =
+        state.blocking_permits.clone().acquire_owned().await
     else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -754,26 +839,28 @@ async fn handle_status(
     let pos_verifier = state.pos_verifier.clone();
     let era_epoch_count = state.era_epoch_count;
     let pow_config = state.pow_config.clone();
+    let status_cache = state.status_cache.clone();
     match tokio::task::spawn_blocking(move || {
         let _blocking_permit = blocking_permit;
-        build_checkpoint_status(
+        let (status, cacheable) = build_checkpoint_status(
             &data_man,
             pos_verifier.as_deref(),
             era_epoch_count,
             &pow_config,
-        )
-    })
-    .await
-    {
-        Ok(status) => {
-            *cache = Some(CachedStatus {
+        );
+        if cacheable {
+            *status_cache.write() = Some(CachedStatus {
                 era_pivot_hash: status.era_pivot_hash,
                 stable_hash: status.stable_hash,
                 fetched_at: Instant::now(),
                 status: status.clone(),
             });
-            (StatusCode::OK, Json(status)).into_response()
         }
+        status
+    })
+    .await
+    {
+        Ok(status) => (StatusCode::OK, Json(status)).into_response(),
         Err(join_err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({
@@ -1379,8 +1466,10 @@ mod tests {
             pos_verifier: None,
             era_epoch_count,
             pow_config: pow_cfg.clone(),
-            bundle_cache: Arc::new(tokio::sync::Mutex::new(None)),
-            status_cache: Arc::new(tokio::sync::Mutex::new(None)),
+            bundle_cache: Arc::new(parking_lot::RwLock::new(None)),
+            bundle_build_lock: Arc::new(tokio::sync::Mutex::new(())),
+            status_cache: Arc::new(parking_lot::RwLock::new(None)),
+            status_build_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_requests: exhausted_sem,
             blocking_permits: Arc::new(tokio::sync::Semaphore::new(1)),
         };
@@ -1428,8 +1517,10 @@ mod tests {
             pos_verifier: None,
             era_epoch_count,
             pow_config: pow_cfg,
-            bundle_cache: Arc::new(tokio::sync::Mutex::new(None)),
-            status_cache: Arc::new(tokio::sync::Mutex::new(None)),
+            bundle_cache: Arc::new(parking_lot::RwLock::new(None)),
+            bundle_build_lock: Arc::new(tokio::sync::Mutex::new(())),
+            status_cache: Arc::new(parking_lot::RwLock::new(None)),
+            status_build_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_requests: Arc::new(tokio::sync::Semaphore::new(4)),
             blocking_permits: Arc::new(tokio::sync::Semaphore::new(1)),
         };
@@ -1452,16 +1543,14 @@ mod tests {
             assert_eq!(r1.status(), reqwest::StatusCode::OK);
             let t1 = cached_state
                 .status_cache
-                .lock()
-                .await
+                .read()
                 .as_ref()
                 .expect("status cached")
                 .fetched_at;
             assert_eq!(
                 cached_state
                     .status_cache
-                    .lock()
-                    .await
+                    .read()
                     .as_ref()
                     .unwrap()
                     .era_pivot_hash,
@@ -1471,8 +1560,7 @@ mod tests {
             assert_eq!(r2.status(), reqwest::StatusCode::OK);
             let t2 = cached_state
                 .status_cache
-                .lock()
-                .await
+                .read()
                 .as_ref()
                 .unwrap()
                 .fetched_at;
@@ -1596,8 +1684,10 @@ mod tests {
             pos_verifier: None,
             era_epoch_count,
             pow_config: pow_cfg,
-            bundle_cache: Arc::new(tokio::sync::Mutex::new(None)),
-            status_cache: Arc::new(tokio::sync::Mutex::new(None)),
+            bundle_cache: Arc::new(parking_lot::RwLock::new(None)),
+            bundle_build_lock: Arc::new(tokio::sync::Mutex::new(())),
+            status_cache: Arc::new(parking_lot::RwLock::new(None)),
+            status_build_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_requests: Arc::new(tokio::sync::Semaphore::new(4)),
             blocking_permits: Arc::new(tokio::sync::Semaphore::new(1)),
         };
@@ -1638,7 +1728,7 @@ mod tests {
             H256::zero(),
         );
         runtime.block_on(async {
-            let mut guard = state.bundle_cache.lock().await;
+            let mut guard = state.bundle_cache.write();
             guard.as_mut().unwrap().fetched_at =
                 Instant::now() - STATUS_CACHE_TTL - Duration::from_millis(50);
         });
@@ -1872,6 +1962,226 @@ mod tests {
                 resource_weak.upgrade().is_none(),
                 "server task should exit and release captured Arc after drain"
             );
+        });
+    }
+
+    #[test]
+    fn test_pending_pos_decision_returns_uncached_unavailable_status() {
+        use cfxcore::consensus::pos_handler::{PosConfiguration, PosVerifier};
+        use diem_config::keys::ConfigKey;
+        use diem_crypto::Uniform;
+        use diem_types::validator_config::{
+            ConsensusPrivateKey, ConsensusVRFPrivateKey,
+        };
+        use rand_08::{prelude::StdRng, SeedableRng};
+
+        let era_epoch_count = 20u64;
+        let base_conf = make_test_conf(era_epoch_count);
+        let vc = make_test_verification_config(&base_conf);
+        let pow = make_test_pow();
+        let pow_cfg = make_test_pow_config();
+
+        let dir = TempDir::new();
+        let dm = make_data_man(dir.path());
+        let genesis_hash = dm.true_genesis.hash();
+
+        let mut parent = genesis_hash;
+        for height in 1..era_epoch_count {
+            let (hash, block) =
+                mine_sample_block(&pow, &vc, parent, height, height * 1000);
+            dm.insert_block_header(
+                hash,
+                Arc::new(block.block_header.clone()),
+                true,
+            );
+            dm.insert_local_block_info(
+                &hash,
+                LocalBlockInfo::new(
+                    BlockStatus::Valid,
+                    height,
+                    dm.get_instance_id(),
+                ),
+            );
+            dm.insert_executed_epoch_set_hashes_to_db(height, &vec![hash]);
+            parent = hash;
+        }
+
+        // Era genesis carries a PoS reference whose pivot decision is NOT yet
+        // committed in `PosVerifier`.
+        let mut nonce = era_epoch_count * 1000;
+        let (era_hash, era_block) = loop {
+            let mut header = primitives::BlockHeaderBuilder::new()
+                .with_parent_hash(parent)
+                .with_height(era_epoch_count)
+                .with_gas_limit(cfx_parameters::consensus::GENESIS_GAS_LIMIT.into())
+                .with_nonce(nonce.into())
+                .with_difficulty(10.into())
+                .with_pos_reference(Some(H256::repeat_byte(0x77)))
+                .build();
+            header.pow_hash = None;
+            if vc.verify_pow(&pow, &mut header).is_ok() {
+                header.compute_hash();
+                let h = header.hash();
+                break (
+                    h,
+                    primitives::Block::new(header, vec![]),
+                );
+            }
+            nonce += 1;
+        };
+        dm.insert_block_header(
+            era_hash,
+            Arc::new(era_block.block_header.clone()),
+            true,
+        );
+        dm.insert_local_block_info(
+            &era_hash,
+            LocalBlockInfo::new(
+                BlockStatus::Valid,
+                era_epoch_count,
+                dm.get_instance_id(),
+            ),
+        );
+        dm.insert_epoch_execution_context(
+            era_hash,
+            EpochExecutionContext {
+                start_block_number: 42,
+            },
+            true,
+        );
+        dm.insert_executed_epoch_set_hashes_to_db(
+            era_epoch_count,
+            &vec![era_hash],
+        );
+        dm.set_cur_consensus_era_genesis_hash(&era_hash, &era_hash);
+
+        let mut rng = StdRng::from_seed([0u8; 32]);
+        let pos_verifier = PosVerifier::new(
+            None,
+            PosConfiguration {
+                bls_key: ConfigKey::new(ConsensusPrivateKey::generate(&mut rng)),
+                vrf_key: ConfigKey::new(ConsensusVRFPrivateKey::generate(
+                    &mut rng,
+                )),
+                diem_conf_path: Default::default(),
+                protocol_conf: Default::default(),
+                pos_initial_nodes_path: String::new(),
+                vrf_proposal_threshold: Default::default(),
+                pos_state_config: Default::default(),
+            },
+            1,
+        );
+
+        let (status, cacheable) = build_checkpoint_status(
+            &dm,
+            Some(&pos_verifier),
+            era_epoch_count,
+            &pow_cfg,
+        );
+        assert!(!cacheable);
+        assert!(!status.ready);
+        assert_eq!(status.checkpoint_commitment, None);
+    }
+
+    #[test]
+    fn test_cache_hit_does_not_block_on_exhausted_blocking_permits() {
+        let era_epoch_count = 20u64;
+        let runtime = TokioRuntime::new().expect("tokio runtime");
+        let base_conf = make_test_conf(era_epoch_count);
+        let vc = make_test_verification_config(&base_conf);
+        let pow = make_test_pow();
+        let pow_cfg = make_test_pow_config();
+
+        let src_dir = TempDir::new();
+        let src_dm = make_data_man(src_dir.path());
+        let (era_hash, stable_hash) =
+            anchor_sample_source(&src_dm, era_epoch_count, &vc, &pow);
+        let status = CheckpointStatus::from_data_manager(
+            &src_dm,
+            era_epoch_count,
+            &pow_cfg,
+            None,
+        );
+        assert!(status.ready);
+
+        // Pre-populate both caches and leave zero blocking permits while
+        // holding both single-flight build locks.
+        let state = CheckpointServerState {
+            data_man: src_dm,
+            pos_verifier: None,
+            era_epoch_count,
+            pow_config: pow_cfg,
+            bundle_cache: Arc::new(parking_lot::RwLock::new(Some(
+                CachedBundle {
+                    era_pivot_hash: era_hash,
+                    stable_hash,
+                    has_stable_state_root: true,
+                    fetched_at: Instant::now(),
+                    payload: Bytes::from_static(b"{\"cached\":true}"),
+                },
+            ))),
+            bundle_build_lock: Arc::new(tokio::sync::Mutex::new(())),
+            status_cache: Arc::new(parking_lot::RwLock::new(Some(
+                CachedStatus {
+                    era_pivot_hash: era_hash,
+                    stable_hash,
+                    fetched_at: Instant::now(),
+                    status,
+                },
+            ))),
+            status_build_lock: Arc::new(tokio::sync::Mutex::new(())),
+            in_flight_requests: Arc::new(tokio::sync::Semaphore::new(4)),
+            blocking_permits: Arc::new(tokio::sync::Semaphore::new(0)),
+        };
+
+        let router = Router::new()
+            .route(CHECKPOINT_LATEST_PATH, get(handle_latest))
+            .route(CHECKPOINT_STATUS_PATH, get(handle_status))
+            .with_state(state.clone());
+
+        runtime.block_on(async {
+            let _held_bundle_build = state.bundle_build_lock.lock().await;
+            let _held_status_build = state.status_build_lock.lock().await;
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let server_handle = tokio::spawn(async move {
+                let _ = axum::serve(listener, router).await;
+            });
+
+            let http_client = reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .expect("http client");
+
+            let (latest_res, status_res) = tokio::time::timeout(
+                Duration::from_secs(1),
+                async {
+                    let l = http_client
+                        .get(format!("http://{}{}", addr, CHECKPOINT_LATEST_PATH))
+                        .send()
+                        .await
+                        .expect("latest req");
+                    let s = http_client
+                        .get(format!("http://{}{}", addr, CHECKPOINT_STATUS_PATH))
+                        .send()
+                        .await
+                        .expect("status req");
+                    (l, s)
+                },
+            )
+            .await
+            .expect("cache hits must not block on build lock or blocking_permits");
+
+            assert_eq!(latest_res.status(), reqwest::StatusCode::OK);
+            assert_eq!(
+                latest_res.bytes().await.unwrap().as_ref(),
+                b"{\"cached\":true}"
+            );
+            assert_eq!(status_res.status(), reqwest::StatusCode::OK);
+            server_handle.abort();
         });
     }
 }

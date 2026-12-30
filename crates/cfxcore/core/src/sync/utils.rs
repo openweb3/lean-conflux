@@ -162,19 +162,24 @@ pub fn initialize_data_manager(
         }),
     ));
 
+    let mut dm_conf = DataManagerConfiguration::new(
+        false,                          /* do not persist transaction
+                                         * address */
+        false, /* do not persist block number index */
+        Duration::from_millis(300_000), /* max cached tx count */
+        dbtype,
+    );
+    if matches!(dm_conf.db_type, DbType::Sqlite) {
+        dm_conf.sqlite_db_path = Some(Path::new(db_dir).join("sqlite_db"));
+    }
+
     let data_man = Arc::new(BlockDataManager::new(
         CacheConfig::default(),
         genesis_block.clone(),
         ledger_db.clone(),
         storage_manager,
         worker_thread_pool,
-        DataManagerConfiguration::new(
-            false,                          /* do not persist transaction
-                                             * address */
-            false, /* do not persist block number index */
-            Duration::from_millis(300_000), /* max cached tx count */
-            dbtype,
-        ),
+        dm_conf,
         pow,
     ));
     (data_man, genesis_block)

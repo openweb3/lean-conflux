@@ -227,10 +227,13 @@ impl BlockDataManager {
         );
         let mut db_manager = match config.db_type {
             DbType::Rocksdb => DBManager::new_from_rocksdb(db, pow.clone()),
-            DbType::Sqlite => DBManager::new_from_sqlite(
-                Path::new("./sqlite_db"),
-                pow.clone(),
-            ),
+            DbType::Sqlite => {
+                let sqlite_path = config
+                    .sqlite_db_path
+                    .as_deref()
+                    .unwrap_or_else(|| Path::new("./sqlite_db"));
+                DBManager::new_from_sqlite(sqlite_path, pow.clone())
+            }
         };
         if config.enable_static_files {
             let sf_dir = config
@@ -1908,12 +1911,19 @@ impl BlockDataManager {
             &era_pivot_hash,
         );
 
+        let epochs: Vec<u64> = executed_epoch_sets.keys().copied().collect();
+        self.db_manager.try_ensure_no_existing_checkpoint_bootstrap_keys(
+            &boundary_hashes,
+            era_pivot_hash,
+            &epochs,
+        )?;
+
         let has_atomic = self.db_manager.has_atomic_batch();
         if !has_atomic {
             let journal = CheckpointBootstrapJournal {
                 era_pivot_hash,
                 boundary_hashes,
-                epochs: executed_epoch_sets.keys().copied().collect(),
+                epochs,
             };
             let encoded = serde_json::to_vec(&journal).map_err(|e| {
                 format!("failed to encode checkpoint bootstrap journal: {}", e)
@@ -2457,6 +2467,7 @@ pub struct DataManagerConfiguration {
     pub persist_block_number_index: bool,
     pub tx_cache_index_maintain_timeout: Duration,
     pub db_type: DbType,
+    pub sqlite_db_path: Option<PathBuf>,
     pub additional_maintained_block_body_epoch_count: Option<usize>,
     pub additional_maintained_execution_result_epoch_count: Option<usize>,
     pub additional_maintained_reward_epoch_count: Option<usize>,
@@ -2485,6 +2496,7 @@ impl DataManagerConfiguration {
             persist_block_number_index,
             tx_cache_index_maintain_timeout,
             db_type,
+            sqlite_db_path: None,
             additional_maintained_block_body_epoch_count: None,
             additional_maintained_execution_result_epoch_count: None,
             additional_maintained_reward_epoch_count: None,

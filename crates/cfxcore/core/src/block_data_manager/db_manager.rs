@@ -895,6 +895,139 @@ impl DBManager {
             })
     }
 
+    /// Ensure none of the keys a checkpoint bootstrap will write already exist
+    /// in the destination database, so pre-existing synced headers/records are
+    /// never journaled, overwritten, or deleted on rollback.
+    pub fn try_ensure_no_existing_checkpoint_bootstrap_keys(
+        &self, boundary_hashes: &[H256], era_pivot_hash: H256, epochs: &[u64],
+    ) -> Result<(), String> {
+        let misc_db = self.table_db.get(&DBTable::Misc).unwrap();
+        if misc_db
+            .get(b"checkpoint")
+            .map_err(|e| format!("failed to check checkpoint key: {}", e))?
+            .is_some()
+        {
+            return Err(
+                "refusing checkpoint bootstrap: destination DB already contains pre-existing checkpoint marker"
+                    .into(),
+            );
+        }
+        if misc_db
+            .get(CHECKPOINT_SYNC_IN_PROGRESS_KEY)
+            .map_err(|e| {
+                format!(
+                    "failed to check checkpoint sync in-progress marker: {}",
+                    e
+                )
+            })?
+            .is_some()
+        {
+            return Err(
+                "refusing checkpoint bootstrap: destination DB already contains pre-existing checkpoint_sync_in_progress journal"
+                    .into(),
+            );
+        }
+
+        let blocks_db = self.table_db.get(&DBTable::Blocks).unwrap();
+        for hash in boundary_hashes {
+            if blocks_db
+                .get(hash.as_bytes())
+                .map_err(|e| {
+                    format!(
+                        "failed to check existing block header {:?}: {}",
+                        hash, e
+                    )
+                })?
+                .is_some()
+            {
+                return Err(format!(
+                    "refusing checkpoint bootstrap: destination DB already contains pre-existing block header {:?}",
+                    hash
+                ));
+            }
+            if blocks_db
+                .get(&local_block_info_key(hash))
+                .map_err(|e| {
+                    format!(
+                        "failed to check existing local_block_info {:?}: {}",
+                        hash, e
+                    )
+                })?
+                .is_some()
+            {
+                return Err(format!(
+                    "refusing checkpoint bootstrap: destination DB already contains pre-existing local_block_info {:?}",
+                    hash
+                ));
+            }
+        }
+        if blocks_db
+            .get(era_pivot_hash.as_bytes())
+            .map_err(|e| {
+                format!(
+                    "failed to check existing era genesis header {:?}: {}",
+                    era_pivot_hash, e
+                )
+            })?
+            .is_some()
+        {
+            return Err(format!(
+                "refusing checkpoint bootstrap: destination DB already contains pre-existing era genesis header {:?}",
+                era_pivot_hash
+            ));
+        }
+        if blocks_db
+            .get(&local_block_info_key(&era_pivot_hash))
+            .map_err(|e| {
+                format!(
+                    "failed to check existing era genesis local_block_info {:?}: {}",
+                    era_pivot_hash, e
+                )
+            })?
+            .is_some()
+        {
+            return Err(format!(
+                "refusing checkpoint bootstrap: destination DB already contains pre-existing era genesis local_block_info {:?}",
+                era_pivot_hash
+            ));
+        }
+        if blocks_db
+            .get(&epoch_execution_context_key(&era_pivot_hash))
+            .map_err(|e| {
+                format!(
+                    "failed to check existing era genesis execution context {:?}: {}",
+                    era_pivot_hash, e
+                )
+            })?
+            .is_some()
+        {
+            return Err(format!(
+                "refusing checkpoint bootstrap: destination DB already contains pre-existing era genesis execution context {:?}",
+                era_pivot_hash
+            ));
+        }
+
+        let epoch_db = self.table_db.get(&DBTable::EpochNumbers).unwrap();
+        for epoch in epochs {
+            if epoch_db
+                .get(&executed_epoch_set_key(*epoch)[0..9])
+                .map_err(|e| {
+                    format!(
+                        "failed to check existing executed epoch set {}: {}",
+                        epoch, e
+                    )
+                })?
+                .is_some()
+            {
+                return Err(format!(
+                    "refusing checkpoint bootstrap: destination DB already contains pre-existing executed epoch set {}",
+                    epoch
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Delete only keys owned by a checkpoint bootstrap (`header`,
     /// `local_block_info`, `epoch_execution_context`, and
     /// `executed_epoch_set_hashes` — never `skipped_epoch_set_hashes`).
