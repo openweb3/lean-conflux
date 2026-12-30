@@ -254,8 +254,8 @@ pub struct Cli {
     pub checkpoint_sync_trusted_hash: Option<String>,
 
     /// Listen address (e.g. 127.0.0.1:12540) to serve era checkpoint bundles
-    /// over HTTP. Non-loopback addresses require
-    /// `--checkpoint-sync-allow-public-listen`.
+    /// over HTTP. Only loopback addresses are supported. For remote access,
+    /// terminate TLS at an HTTPS reverse proxy.
     #[arg(
         id = "checkpoint-sync-listen-addr",
         long = "checkpoint-sync-listen-addr",

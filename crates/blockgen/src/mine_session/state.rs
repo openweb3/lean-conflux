@@ -47,9 +47,29 @@ impl MineState {
         self.last_failed_assemble
     }
 
-    pub fn record_failed_assemble(&mut self, best_block_hash: H256) {
-        self.last_failed_assemble = Some((best_block_hash, Instant::now()));
-        self.last_assemble_at = Instant::now();
+    pub fn record_failed_assemble(&mut self, failed_tip: H256) {
+        self.last_failed_assemble = Some((failed_tip, Instant::now()));
+        // If the active mining job targets a different parent than the tip that
+        // just failed assembly, clear it so the 60s Stratum heartbeat does not
+        // re-broadcast stale work, while keeping `job_history` intact for
+        // in-flight solutions. Do not reset `last_assemble_at`.
+        if self
+            .mining_job
+            .as_ref()
+            .is_some_and(|job| *job.block.block_header.parent_hash() != failed_tip)
+        {
+            self.mining_job = None;
+        }
+    }
+
+    #[cfg(test)]
+    pub fn set_last_notify_at_for_test(&mut self, at: Instant) {
+        self.last_notify_at = at;
+    }
+
+    #[cfg(test)]
+    pub fn set_last_assemble_at_for_test(&mut self, at: Instant) {
+        self.last_assemble_at = at;
     }
 
     #[cfg(test)]

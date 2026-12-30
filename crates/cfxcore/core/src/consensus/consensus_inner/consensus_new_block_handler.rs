@@ -34,7 +34,7 @@ use std::{
         atomic::{AtomicU64, Ordering::Relaxed},
         Arc,
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 pub struct ConsensusNewBlockHandler {
@@ -979,6 +979,7 @@ impl ConsensusNewBlockHandler {
     fn preactivate_block_with_failed_parents(
         &self, inner: &mut ConsensusGraphInner, me: usize,
         failed_difficulty_parents: &mut HashSet<usize>,
+        coalesce_known_deferred_parents: bool,
     ) -> Option<BlockStatus> {
         debug!(
             "Start to preactivate block {} index = {}",
@@ -1025,7 +1026,12 @@ impl ConsensusNewBlockHandler {
         // blocks whose `last_pivot_in_past` fell behind `cur_era_stable_height`
         // can still activate as `Pending`.
         let expected_difficulty = if !pending {
-            if failed_difficulty_parents.contains(&parent) {
+            if failed_difficulty_parents.contains(&parent)
+                || (coalesce_known_deferred_parents
+                    && inner
+                        .deferred_preactivation_by_parent
+                        .contains_key(&parent))
+            {
                 return None;
             }
             let Some(diff) =
@@ -1855,8 +1861,7 @@ impl ConsensusNewBlockHandler {
         };
 
         let mut just_failed_parents = HashSet::new();
-        let activated_any = if inner.arena[me].data.inactive_dependency_cnt == 0
-        {
+        if inner.arena[me].data.inactive_dependency_cnt == 0 {
             let mut queue: VecDeque<usize> = VecDeque::new();
             queue.push_back(me);
             self.process_activation_queue(
@@ -1864,7 +1869,8 @@ impl ConsensusNewBlockHandler {
                 meter,
                 &mut queue,
                 &mut just_failed_parents,
-            )
+                true,
+            );
         } else {
             debug!(
                 "Block {} (hash = {}) is non-active with active counter {}",
@@ -1872,23 +1878,19 @@ impl ConsensusNewBlockHandler {
                 inner.arena[me].hash,
                 inner.arena[me].data.inactive_dependency_cnt
             );
-            false
-        };
-        if activated_any && !inner.deferred_preactivation_by_parent.is_empty() {
-            const DEFERRED_RETRY_ACTIVATION_STRIDE: u64 = 16;
-            inner.deferred_retry_activations_since_probe =
-                inner.deferred_retry_activations_since_probe.saturating_add(1);
-            if inner.cur_era_stable_height
+        }
+        const DEFERRED_RETRY_INTERVAL: Duration = Duration::from_secs(2);
+        if !inner.deferred_preactivation_by_parent.is_empty()
+            && (inner.cur_era_stable_height
                 > inner.deferred_retry_last_stable_height
-                || inner.deferred_retry_activations_since_probe
-                    >= DEFERRED_RETRY_ACTIVATION_STRIDE
-            {
-                self.retry_deferred_preactivations_skipping(
-                    inner,
-                    meter,
-                    &just_failed_parents,
-                );
-            }
+                || inner.deferred_retry_last_probe.elapsed()
+                    >= DEFERRED_RETRY_INTERVAL)
+        {
+            self.retry_deferred_preactivations_skipping(
+                inner,
+                meter,
+                &just_failed_parents,
+            );
         }
     }
 
@@ -1907,41 +1909,28 @@ impl ConsensusNewBlockHandler {
         skip_parents: &HashSet<usize>,
     ) -> bool {
         inner.deferred_retry_last_stable_height = inner.cur_era_stable_height;
-        inner.deferred_retry_activations_since_probe = 0;
+        inner.deferred_retry_last_probe = Instant::now();
 
         let deferred =
             std::mem::take(&mut inner.deferred_preactivation_by_parent);
         let mut failed_difficulty_parents = skip_parents.clone();
         let mut ready_queue = VecDeque::new();
-        for (parent, children) in deferred {
-            if skip_parents.contains(&parent) {
-                let entry = inner
-                    .deferred_preactivation_by_parent
-                    .entry(parent)
-                    .or_default();
-                for idx in children {
-                    if !inner.arena[idx].data.activated
-                        && !inner.arena[idx].data.partial_invalid
-                        && inner.arena[idx].data.inactive_dependency_cnt == 0
-                        && !entry.contains(&idx)
-                    {
-                        entry.push(idx);
-                    }
-                }
-                if entry.is_empty() {
-                    inner.deferred_preactivation_by_parent.remove(&parent);
-                }
+        for (parent, mut children) in deferred {
+            children.retain(|&idx| {
+                !inner.arena[idx].data.activated
+                    && !inner.arena[idx].data.partial_invalid
+                    && inner.arena[idx].data.inactive_dependency_cnt == 0
+            });
+            if children.is_empty() {
                 continue;
             }
-            for idx in children {
-                if inner.arena[idx].data.activated
-                    || inner.arena[idx].data.partial_invalid
-                    || inner.arena[idx].data.inactive_dependency_cnt != 0
-                {
-                    continue;
-                }
-                ready_queue.push_back(idx);
+            if skip_parents.contains(&parent) {
+                inner
+                    .deferred_preactivation_by_parent
+                    .insert(parent, children);
+                continue;
             }
+            ready_queue.extend(children);
         }
         if !ready_queue.is_empty() {
             self.process_activation_queue(
@@ -1949,6 +1938,7 @@ impl ConsensusNewBlockHandler {
                 meter,
                 &mut ready_queue,
                 &mut failed_difficulty_parents,
+                false,
             )
         } else {
             false
@@ -1959,6 +1949,7 @@ impl ConsensusNewBlockHandler {
         &self, inner: &mut ConsensusGraphInner, meter: &ConfirmationMeter,
         queue: &mut VecDeque<usize>,
         failed_difficulty_parents: &mut HashSet<usize>,
+        coalesce_known_deferred_parents: bool,
     ) -> bool {
         let mut activated_any = false;
         while let Some(me) = queue.pop_front() {
@@ -1970,6 +1961,7 @@ impl ConsensusNewBlockHandler {
                     inner,
                     me,
                     failed_difficulty_parents,
+                    coalesce_known_deferred_parents,
                 )
             } else if inner.arena[me].data.partial_invalid {
                 Some(BlockStatus::PartialInvalid)

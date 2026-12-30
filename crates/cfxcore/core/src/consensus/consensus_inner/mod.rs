@@ -50,6 +50,7 @@ use std::{
     convert::TryFrom,
     mem,
     sync::Arc,
+    time::Instant,
 };
 lazy_static! {
     static ref INVALID_BLAME_OR_STATE_ROOT_COUNTER: Arc<dyn Counter<usize>> =
@@ -513,12 +514,11 @@ pub struct ConsensusGraphInner {
     /// Blocks whose preactivation was deferred because difficulty adjustment
     /// history was not yet available in the database, grouped by parent arena
     /// index so sibling blocks do not trigger repeated failed lookups.
-    deferred_preactivation_by_parent: HashMap<usize, Vec<usize>>,
+    deferred_preactivation_by_parent: HashMap<usize, HashSet<usize>>,
     /// `cur_era_stable_height` when deferred preactivations were last retried.
     deferred_retry_last_stable_height: u64,
-    /// Number of block activations observed since deferred preactivations were
-    /// last retried.
-    deferred_retry_activations_since_probe: u64,
+    /// Wall-clock timestamp of the last deferred preactivation retry probe.
+    deferred_retry_last_probe: Instant,
     /// It maintains the expected difficulty of the next local mined block.
     pub current_difficulty: U256,
     /// The cache to store Anticone information of each node. This could be
@@ -658,7 +658,7 @@ impl ConsensusGraphInner {
             invalid_block_queue: BinaryHeap::new(),
             deferred_preactivation_by_parent: HashMap::new(),
             deferred_retry_last_stable_height: cur_era_genesis_height,
-            deferred_retry_activations_since_probe: 0,
+            deferred_retry_last_probe: Instant::now(),
             pow_config,
             pow,
             current_difficulty: initial_difficulty.into(),
@@ -798,13 +798,14 @@ impl ConsensusGraphInner {
 
     pub(crate) fn enqueue_deferred_preactivation(&mut self, idx: usize) {
         let parent = self.arena[idx].parent;
-        let siblings = self
-            .deferred_preactivation_by_parent
+        self.deferred_preactivation_by_parent
             .entry(parent)
-            .or_default();
-        if !siblings.contains(&idx) {
-            siblings.push(idx);
-        }
+            .or_default()
+            .insert(idx);
+    }
+
+    pub(crate) fn has_deferred_preactivations(&self) -> bool {
+        !self.deferred_preactivation_by_parent.is_empty()
     }
 
     #[cfg(test)]
@@ -822,7 +823,7 @@ impl ConsensusGraphInner {
     pub(crate) fn test_deferred_preactivation_len(&self) -> usize {
         self.deferred_preactivation_by_parent
             .values()
-            .map(Vec::len)
+            .map(HashSet::len)
             .sum()
     }
 

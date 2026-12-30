@@ -2592,6 +2592,7 @@ dependencies = [
  "rpassword",
  "secret-store",
  "serde_json",
+ "subtle",
  "threadpool",
  "tokio",
  "txgen",

@@ -21,6 +21,20 @@ lazy_static! {
         GaugeUsize::register_with_group("txpool", "packed_account_size");
 }
 
+/// Error returned by [`BlockAssembler::try_assemble_new_block`] carrying the
+/// txpool snapshot tip that was selected when assembly failed.
+#[derive(Debug, Clone)]
+pub struct AssembleBlockError {
+    pub best_block_hash: H256,
+    pub message: String,
+}
+
+impl std::fmt::Display for AssembleBlockError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
 /// The interface for a conflux block generator
 pub struct BlockAssembler {
     graph: SharedSynchronizationGraph,
@@ -236,7 +250,7 @@ impl BlockAssembler {
     pub fn try_assemble_new_block(
         &self, num_txs: usize, block_size_limit: usize,
         additional_transactions: Vec<Arc<SignedTransaction>>,
-    ) -> Result<Block, String> {
+    ) -> Result<Block, AssembleBlockError> {
         let consensus_graph = self.consensus_graph();
 
         let (best_info, block_gas_limit, transactions, maybe_base_price) =
@@ -288,6 +302,10 @@ impl BlockAssembler {
             maybe_pos_reference,
             maybe_base_price,
         )
+        .map_err(|message| AssembleBlockError {
+            best_block_hash,
+            message,
+        })
     }
 
     /// Assemble a new block without nonce
@@ -307,7 +325,7 @@ impl BlockAssembler {
 
     pub fn try_assemble_new_mining_block(
         &self, num_txs: Option<usize>,
-    ) -> Result<Block, String> {
+    ) -> Result<Block, AssembleBlockError> {
         self.try_assemble_new_block(
             num_txs.unwrap_or(MAX_TRANSACTION_COUNT_PER_BLOCK),
             self.max_consensus_block_size_in_bytes,

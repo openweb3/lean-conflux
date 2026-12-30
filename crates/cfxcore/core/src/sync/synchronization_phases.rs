@@ -394,11 +394,15 @@ impl SynchronizationPhaseTrait for CatchUpCheckpointPhase {
 
 pub struct CatchUpFillBlockBodyPhase {
     pub graph: SharedSynchronizationGraph,
+    reset_failed: parking_lot::Mutex<Option<String>>,
 }
 
 impl CatchUpFillBlockBodyPhase {
     pub fn new(graph: SharedSynchronizationGraph) -> Self {
-        CatchUpFillBlockBodyPhase { graph }
+        CatchUpFillBlockBodyPhase {
+            graph,
+            reset_failed: parking_lot::Mutex::new(None),
+        }
     }
 }
 
@@ -413,13 +417,25 @@ impl SynchronizationPhaseTrait for CatchUpFillBlockBodyPhase {
         &self, io: &dyn NetworkContext,
         sync_handler: &SynchronizationProtocolHandler,
     ) -> SyncPhaseType {
+        if self.reset_failed.lock().is_some() {
+            return self.phase_type();
+        }
         if self.graph.is_fill_block_completed() {
-            if self.graph.complete_filling_block_bodies() {
-                return SyncPhaseType::CatchUpSyncBlock;
-            } else {
-                // consensus graph is reconstructed and we need to request more
-                // bodies
-                sync_handler.request_block_bodies(io)
+            match self.graph.complete_filling_block_bodies() {
+                Ok(true) => return SyncPhaseType::CatchUpSyncBlock,
+                Ok(false) => {
+                    // consensus graph is reconstructed and we need to request
+                    // more bodies
+                    sync_handler.request_block_bodies(io)
+                }
+                Err(err) => {
+                    error!(
+                        "CatchUpFillBlockBodyPhase halted: failed to reset consensus graph ({}). \
+                         Required difficulty adjustment history is missing; restore missing history or resync from a complete checkpoint.",
+                        err
+                    );
+                    *self.reset_failed.lock() = Some(err);
+                }
             }
         }
         self.phase_type()
@@ -429,6 +445,7 @@ impl SynchronizationPhaseTrait for CatchUpFillBlockBodyPhase {
         &self, io: &dyn NetworkContext,
         sync_handler: &SynchronizationProtocolHandler,
     ) {
+        *self.reset_failed.lock() = None;
         info!("start phase {:?}", self.name());
         {
             let full_state_start_height = self

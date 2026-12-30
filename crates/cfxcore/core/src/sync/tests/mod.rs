@@ -471,7 +471,7 @@ fn catch_up_body_is_checked_against_parent_before_promotion() {
             ));
         }
 
-        assert!(sync.complete_filling_block_bodies());
+        assert_eq!(sync.complete_filling_block_bodies(), Ok(true));
 
         let inner = sync.inner.read();
         assert!(!inner.locked_for_catchup);
@@ -515,7 +515,7 @@ fn test_locked_for_catchup_buffers_and_replays_headers() {
             .contains_key(&buffered_hash)
     );
 
-    assert!(sync.complete_filling_block_bodies());
+    assert_eq!(sync.complete_filling_block_bodies(), Ok(true));
 
     let inner = sync.inner.read();
     assert!(!inner.locked_for_catchup);

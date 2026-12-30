@@ -221,6 +221,9 @@ impl ConsensusGraph {
     pub fn update_total_weight_delta_heartbeat(&self) {
         self.confirmation_meter
             .update_total_weight_delta_heartbeat();
+        if self.inner.read().has_deferred_preactivations() {
+            self.retry_deferred_preactivations();
+        }
     }
 
     /// construct_pivot_state() rebuild pivot chain state info from db

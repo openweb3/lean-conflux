@@ -130,14 +130,8 @@ fn validate_auth_token(token: &str) -> Result<Vec<u8>, String> {
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    let mut diff = (a.len() ^ b.len()) as u8;
-    let max_len = a.len().max(b.len());
-    for i in 0..max_len {
-        let x = a.get(i).copied().unwrap_or(0);
-        let y = b.get(i).copied().unwrap_or(0);
-        diff |= std::hint::black_box(x ^ y);
-    }
-    std::hint::black_box(diff) == 0
+    use subtle::ConstantTimeEq;
+    bool::from(a.ct_eq(b))
 }
 
 fn authorize_request(
@@ -2471,6 +2465,12 @@ mod tests {
             },
             true,
         );
+        dm.insert_epoch_execution_commitment(
+            era_hash,
+            dm.true_genesis_state_root(),
+            H256::zero(),
+            H256::zero(),
+        );
         dm.insert_executed_epoch_set_hashes_to_db(
             era_epoch_count,
             &vec![era_hash],
@@ -2493,6 +2493,26 @@ mod tests {
             },
             1,
         );
+
+        match extract_and_serialize_latest_bundle(
+            &dm,
+            Some(&pos_verifier),
+            era_epoch_count,
+            &pow_cfg,
+            MAX_CHECKPOINT_BUNDLE_BYTES,
+        ) {
+            Err(BundleBuildError::Transient(msg)) => {
+                assert!(
+                    msg.contains("PoS pivot decision"),
+                    "expected pending PoS decision error, got: {}",
+                    msg
+                );
+            }
+            Ok(_) => panic!("expected pending PoS decision Transient error"),
+            Err(BundleBuildError::Oversized(msg)) => {
+                panic!("expected Transient error, got Oversized: {}", msg)
+            }
+        }
 
         let (status, cacheable) = build_checkpoint_status_with_limit(
             &dm,

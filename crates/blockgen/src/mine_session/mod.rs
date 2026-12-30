@@ -102,7 +102,6 @@ impl<'a> MiningSession<'a> {
     }
 
     fn update_mining_task(&mut self) {
-        let best_block_hash = self.consensus.best_block_hash();
         let next_mining_block = match self
             .assembler
             .try_assemble_new_mining_block(None)
@@ -110,7 +109,7 @@ impl<'a> MiningSession<'a> {
             Ok(block) => block,
             Err(e) => {
                 warn!("Deferring mining task assembly: {}", e);
-                self.state.record_failed_assemble(best_block_hash);
+                self.state.record_failed_assemble(e.best_block_hash);
                 return;
             }
         };
@@ -205,5 +204,46 @@ mod tests {
             Instant::now() - BLOCK_FORCE_UPDATE_INTERVAL - Duration::from_secs(1),
         );
         assert!(!MiningSession::should_backoff_failed_assemble(&state, tip_a));
+    }
+
+    #[test]
+    fn test_failed_assemble_invalidates_stale_job_without_resetting_age() {
+        let mut state = MineState::with_capacity(4);
+        let tip_a = H256::from_low_u64_be(1);
+        let tip_b = H256::from_low_u64_be(2);
+        let block_a = primitives::Block::new(
+            primitives::BlockHeaderBuilder::new()
+                .with_parent_hash(tip_a)
+                .with_height(1)
+                .with_difficulty(1.into())
+                .build(),
+            vec![],
+        );
+        let problem_a = ProofOfWorkProblem::from_block_header(&block_a.block_header);
+        state.update_job(block_a, problem_a);
+
+        let old_assemble = Instant::now() - Duration::from_secs(30);
+        let old_notify = Instant::now() - Duration::from_secs(120);
+        state.set_last_assemble_at_for_test(old_assemble);
+        state.set_last_notify_at_for_test(old_notify);
+
+        // Failure on the same parent keeps the active job intact.
+        state.record_failed_assemble(tip_a);
+        assert!(state.mining_block().is_some());
+        assert!(state.last_assemble_elapsed() >= Duration::from_secs(30));
+
+        // Failure on a new parent invalidates the stale active job and stops
+        // heartbeat re-broadcast, while preserving job_history for solutions.
+        state.record_failed_assemble(tip_b);
+        assert!(state.mining_block().is_none());
+        assert!(state.check_for_renotification().is_none());
+        assert!(state.last_assemble_elapsed() >= Duration::from_secs(30));
+        let claimed = state.validate_and_claim_solution(
+            &cfxcore::pow::ProofOfWorkSolution {
+                nonce: 0.into(),
+            },
+            |p, _| p.block_hash == problem_a.block_hash,
+        );
+        assert!(claimed.is_some());
     }
 }

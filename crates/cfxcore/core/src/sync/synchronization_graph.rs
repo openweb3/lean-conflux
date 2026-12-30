@@ -213,6 +213,10 @@ pub struct SynchronizationGraphInner {
     /// Headers received while `locked_for_catchup` is active, replayed once
     /// catch-up completes instead of being dropped.
     pub catchup_buffered_headers: VecDeque<BlockHeader>,
+    /// Set when invalid/skipped block bodies require resetting and replaying
+    /// the consensus graph, and cleared only after `ConsensusGraph::reset()`
+    /// succeeds.
+    pub needs_consensus_reset: bool,
     machine: Arc<Machine>,
     pub pos_verifier: Arc<PosVerifier>,
 }
@@ -256,6 +260,7 @@ impl SynchronizationGraphInner {
             old_era_blocks_frontier_set: Default::default(),
             block_to_fill_set: Default::default(),
             catchup_buffered_headers: Default::default(),
+            needs_consensus_reset: false,
             locked_for_catchup: false,
             machine,
             pos_verifier,
@@ -2116,11 +2121,14 @@ impl SynchronizationGraph {
     /// sync graph and consensus graph.
     ///
     /// If some blocks become invalid after validating their bodies, we need to
-    /// remove them and reconstruct the consensus graph. Return `false` if
+    /// remove them and reconstruct the consensus graph. Return `Ok(false)` if
     /// there are blocks in the new consensus graph whose bodies are missing.
-    /// Return `true` if we do not need to reconstruct consensus, or all blocks
-    /// in the new consensus graph already have bodies.
-    pub fn complete_filling_block_bodies(&self) -> bool {
+    /// Return `Ok(true)` if we do not need to reconstruct consensus, or all
+    /// blocks in the new consensus graph already have bodies. Return `Err` if
+    /// resetting the consensus graph fails (for example due to missing
+    /// difficulty adjustment history) so callers do not confuse a failed reset
+    /// with missing bodies.
+    pub fn complete_filling_block_bodies(&self) -> Result<bool, String> {
         let start = Instant::now();
         {
             let inner = &mut *self.inner.write();
@@ -2193,6 +2201,9 @@ impl SynchronizationGraph {
                 self.consensus.get_blocks_needing_bodies();
             if !skipped_body_blocks.is_empty() || !invalid_set.is_empty() {
                 warn!("Has invalid blocks after downloading block bodies!");
+                inner.needs_consensus_reset = true;
+            }
+            if inner.needs_consensus_reset {
                 // Some headers should not enter consensus, so we just
                 // reconstruct the consensus graph with the
                 // current sync graph.
@@ -2201,8 +2212,9 @@ impl SynchronizationGraph {
                         "Failed to reset consensus graph during sync recovery: {}; aborting recovery before header replay",
                         err
                     );
-                    return false;
+                    return Err(err);
                 }
+                inner.needs_consensus_reset = false;
 
                 let all_block_indices: HashSet<_> = inner
                     .hash_to_arena_indices
@@ -2226,7 +2238,7 @@ impl SynchronizationGraph {
                         new_to_fill_blocks.len()
                     );
                     inner.block_to_fill_set = new_to_fill_blocks;
-                    return false;
+                    return Ok(false);
                 }
             }
         }
@@ -2254,7 +2266,7 @@ impl SynchronizationGraph {
             buffered_count,
             start.elapsed()
         );
-        true
+        Ok(true)
     }
 
     /// Retry headers and full blocks still waiting for PoS dependencies.

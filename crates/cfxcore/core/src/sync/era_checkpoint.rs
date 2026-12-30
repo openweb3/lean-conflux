@@ -1066,10 +1066,60 @@ impl EraCheckpointBundle {
 
         // Collect additional referee/DAG boundary headers strictly reachable in
         // `Past(era_genesis)` within `boundary_start..=era_epoch`.
+        // Parent edges within `(boundary_start, era_epoch]` are required by
+        // the verifier, so fail loudly instead of silently omitting them.
         while let Some(hdr) = bfs_queue.pop_front() {
-            for h in std::iter::once(*hdr.parent_hash())
-                .chain(hdr.referee_hashes().iter().copied())
-            {
+            let parent_hash = *hdr.parent_hash();
+            let parent_required =
+                hdr.height() > boundary_start && parent_hash != true_genesis_hash;
+            if !seen_hashes.contains(&parent_hash) {
+                let (Some(child_hdr), Some(local_info)) = (
+                    data_man.block_header_by_hash(&parent_hash),
+                    data_man.local_block_info_by_hash(&parent_hash),
+                ) else {
+                    if parent_required {
+                        return Err(format!(
+                            "missing required parent header/local_info {:?} for boundary header {:?} at height {}",
+                            parent_hash,
+                            hdr.hash(),
+                            hdr.height()
+                        ));
+                    }
+                    continue;
+                };
+                if child_hdr.height() < boundary_start
+                    || !matches!(
+                        local_info.get_status(),
+                        BlockStatus::Valid | BlockStatus::PartialInvalid
+                    )
+                    || local_info.get_seq_num() >= era_seq_num
+                {
+                    if parent_required {
+                        return Err(format!(
+                            "required parent header {:?} for boundary header {:?} (height {}) cannot be included in boundary window",
+                            parent_hash,
+                            hdr.hash(),
+                            hdr.height()
+                        ));
+                    }
+                } else {
+                    if boundary_headers.len() >= MAX_BOUNDARY_HEADERS {
+                        return Err(format!(
+                            "boundary_headers exceeded MAX_BOUNDARY_HEADERS ({}) during DAG traversal",
+                            MAX_BOUNDARY_HEADERS
+                        ));
+                    }
+                    seen_hashes.insert(parent_hash);
+                    boundary_headers.push(CheckpointBoundaryHeader {
+                        hash: parent_hash,
+                        header_rlp: rlp::encode(child_hdr.as_ref()).to_vec(),
+                        local_info: CheckpointLocalBlockInfo::from(local_info),
+                    });
+                    bfs_queue.push_back(child_hdr);
+                }
+            }
+
+            for h in hdr.referee_hashes().iter().copied() {
                 if seen_hashes.contains(&h) {
                     continue;
                 }
@@ -1101,6 +1151,43 @@ impl EraCheckpointBundle {
                     local_info: CheckpointLocalBlockInfo::from(local_info),
                 });
                 bfs_queue.push_back(child_hdr);
+            }
+        }
+
+        // Defense-in-depth: ensure every included boundary header and era
+        // genesis has its parent present whenever height > boundary_start.
+        if era_genesis_header.height() > boundary_start
+            && *era_genesis_header.parent_hash() != true_genesis_hash
+            && !seen_hashes.contains(era_genesis_header.parent_hash())
+        {
+            return Err(format!(
+                "era genesis {:?} at height {} omits required parent {:?} inside boundary window (start {})",
+                era_pivot_hash,
+                era_genesis_header.height(),
+                era_genesis_header.parent_hash(),
+                boundary_start
+            ));
+        }
+        for entry in &boundary_headers {
+            let hdr = data_man
+                .block_header_by_hash(&entry.hash)
+                .ok_or_else(|| {
+                    format!(
+                        "missing boundary header {:?} during parent completeness check",
+                        entry.hash
+                    )
+                })?;
+            if hdr.height() > boundary_start
+                && *hdr.parent_hash() != true_genesis_hash
+                && !seen_hashes.contains(hdr.parent_hash())
+            {
+                return Err(format!(
+                    "boundary header {:?} at height {} omits required parent {:?} inside boundary window (start {})",
+                    entry.hash,
+                    hdr.height(),
+                    hdr.parent_hash(),
+                    boundary_start
+                ));
             }
         }
 
@@ -1572,6 +1659,38 @@ impl EraCheckpointBundle {
                             hash, my_diff, min_diff, max_diff
                         ));
                     }
+                }
+                let genesis_gas_limit =
+                    cfx_types::U256::from(cfx_parameters::consensus::GENESIS_GAS_LIMIT);
+                let parent_gas_limit = if hdr.height()
+                    == params.transition_heights.cip1559
+                {
+                    genesis_gas_limit
+                        .checked_mul(ELASTICITY_MULTIPLIER.into())
+                        .ok_or_else(|| {
+                            format!(
+                                "parent gas_limit overflow for header {:?}",
+                                hash
+                            )
+                        })?
+                } else {
+                    genesis_gas_limit
+                };
+                let delta = parent_gas_limit / gas_limit_divisor;
+                let gas_upper =
+                    parent_gas_limit.saturating_add(delta).saturating_sub(1.into());
+                let gas_lower = std::cmp::max(
+                    parent_gas_limit.saturating_sub(delta).saturating_add(1.into()),
+                    min_gas_limit,
+                );
+                if *hdr.gas_limit() < gas_lower || *hdr.gas_limit() > gas_upper {
+                    return Err(format!(
+                        "header {:?} gas_limit {} outside [{}, {}]",
+                        hash,
+                        hdr.gas_limit(),
+                        gas_lower,
+                        gas_upper
+                    ));
                 }
             } else if let Some(&parent_idx) =
                 decoded_boundary.get(hdr.parent_hash())
@@ -6012,5 +6131,228 @@ mod tests {
         assert!(validate_era_start_block_number(min_start, 5, &sets).is_ok());
         assert!(validate_era_start_block_number(max_start, 5, &sets).is_ok());
         assert!(validate_era_start_block_number(max_start + 1, 5, &sets).is_err());
+    }
+
+    #[test]
+    fn test_heartbeat_retries_deferred_linear_chain() {
+        let pow = make_pow();
+        let vc = make_verification_config();
+        let era_epoch = 20u64;
+        let dir = TempDir::new();
+        let dm = make_data_man(dir.path());
+        let genesis_hash = dm.true_genesis.hash();
+        dm.insert_executed_epoch_set_hashes_to_db(0, &vec![genesis_hash]);
+        dm.insert_epoch_execution_context(
+            genesis_hash,
+            EpochExecutionContext {
+                start_block_number: 0,
+            },
+            true,
+        );
+
+        let (_sync, consensus) =
+            initialize_synchronization_graph_with_data_manager(
+                dm.clone(),
+                50,
+                20000,
+                500,
+                50,
+                era_epoch,
+                pow.clone(),
+                VmFactory::new(1024 * 32),
+            );
+
+        let (b1_hash, b1) = mine_simple_block(
+            &pow,
+            &vc,
+            genesis_hash,
+            vec![],
+            1,
+            1000,
+            U256::from(10),
+        );
+        let (b2_hash, b2) = mine_simple_block(
+            &pow,
+            &vc,
+            b1_hash,
+            vec![],
+            2,
+            2000,
+            U256::from(10),
+        );
+        dm.insert_block(Arc::new(b1.clone()), true);
+        dm.insert_block(Arc::new(b2.clone()), true);
+
+        consensus.on_new_block(&b1_hash);
+        let idx_b2 = consensus.test_enqueue_deferred_preactivation(&b2.block_header);
+        assert!(!consensus.inner.read().test_is_activated(idx_b2));
+
+        // Heartbeat retries deferred blocks even when no new blocks arrive.
+        consensus.update_total_weight_delta_heartbeat();
+        let inner = consensus.inner.read();
+        assert!(inner.test_is_activated(idx_b2));
+        assert_eq!(inner.test_deferred_preactivation_len(), 0);
+        assert_eq!(consensus.best_block_hash(), b2_hash);
+    }
+
+    #[test]
+    fn test_height_one_gas_limit_out_of_bounds_rejected() {
+        let pow = make_pow();
+        let pow_cfg = make_pow_config();
+        let vc = make_verification_config();
+        let dir = TempDir::new();
+        let dm = make_data_man(dir.path());
+        let true_genesis = dm.true_genesis.hash();
+
+        // Build an era_epoch = 1 bundle whose height-1 header has true_genesis
+        // as parent and a gas_limit far above GENESIS_GAS_LIMIT bounds.
+        let invalid_gas =
+            U256::from(cfx_parameters::consensus::GENESIS_GAS_LIMIT) * 2;
+        let mut nonce = 0u64;
+        let bad_hdr = loop {
+            let mut h = primitives::BlockHeaderBuilder::new()
+                .with_parent_hash(true_genesis)
+                .with_height(1)
+                .with_timestamp(1000)
+                .with_difficulty(U256::from(10))
+                .with_gas_limit(invalid_gas)
+                .with_nonce(nonce.into())
+                .build();
+            h.pow_hash = None;
+            if vc.verify_pow(&pow, &mut h).is_ok() {
+                h.compute_hash();
+                break h;
+            }
+            nonce += 1;
+        };
+        let bad_hash = bad_hdr.hash();
+        let era_rlp = rlp::encode(&bad_hdr).to_vec();
+        let mut bundle = EraCheckpointBundle {
+            version: CHECKPOINT_BUNDLE_VERSION,
+            true_genesis_hash: true_genesis,
+            era_epoch_count: 1,
+            era_epoch: 1,
+            era_pivot_hash: bad_hash,
+            era_genesis_start_block_number: 1,
+            era_genesis_header_rlp: era_rlp.clone(),
+            era_genesis_local_info: CheckpointLocalBlockInfo {
+                status: BlockStatus::Valid.to_db_status(),
+                seq_num: 1,
+                instance_id: 0,
+            },
+            stable_epoch: 1,
+            stable_hash: bad_hash,
+            stable_header_rlp: era_rlp,
+            stable_local_info: CheckpointLocalBlockInfo {
+                status: BlockStatus::Valid.to_db_status(),
+                seq_num: 1,
+                instance_id: 0,
+            },
+            stable_state_root: None,
+            trusted_blame_block: None,
+            executed_epoch_sets: vec![(1, vec![bad_hash])],
+            boundary_headers: vec![],
+            checkpoint_commitment: H256::zero(),
+        };
+        bundle.checkpoint_commitment = bundle.checkpoint_commitment_hash();
+
+        let err = bundle
+            .validate_and_verify(
+                true_genesis,
+                1,
+                bundle.checkpoint_commitment,
+                &vc,
+                &pow_cfg,
+                &pow,
+                false,
+            )
+            .err()
+            .expect("height-1 bad gas_limit must be rejected");
+        assert!(err.contains("gas_limit"), "unexpected error: {}", err);
+    }
+
+    #[test]
+    fn test_extraction_rejects_missing_required_parent_in_boundary_window() {
+        let pow = make_pow();
+        let pow_cfg = make_pow_config();
+        let vc = make_verification_config();
+        let era_epoch = 20u64;
+        let dir = TempDir::new();
+        let (dm, _bundle) =
+            build_sample_checkpoint_source(dir.path(), era_epoch);
+        let era_hash = dm.get_cur_consensus_era_genesis_hash();
+        let era_hdr = dm.block_header_by_hash(&era_hash).unwrap();
+        let era_parent = *era_hdr.parent_hash();
+
+        // Insert a side-branch block referenced by a new era-epoch header whose
+        // own parent is NOT present in DB (yet height > boundary_start = 1).
+        let missing_parent = H256::repeat_byte(0xaa);
+        let (orphan_side_hash, orphan_side) = mine_simple_block(
+            &pow,
+            &vc,
+            missing_parent,
+            vec![],
+            era_epoch - 1,
+            500_000,
+            U256::from(10),
+        );
+        dm.insert_block_header(
+            orphan_side_hash,
+            Arc::new(orphan_side.block_header.clone()),
+            true,
+        );
+        dm.insert_local_block_info(
+            &orphan_side_hash,
+            LocalBlockInfo::new(BlockStatus::Valid, 1, dm.get_instance_id()),
+        );
+
+        let (new_era_hash, new_era_block) = mine_simple_block(
+            &pow,
+            &vc,
+            era_parent,
+            vec![orphan_side_hash],
+            era_epoch,
+            600_000,
+            U256::from(10),
+        );
+        dm.insert_block_header(
+            new_era_hash,
+            Arc::new(new_era_block.block_header.clone()),
+            true,
+        );
+        dm.insert_local_block_info(
+            &new_era_hash,
+            LocalBlockInfo::new(
+                BlockStatus::Valid,
+                era_epoch + 10,
+                dm.get_instance_id(),
+            ),
+        );
+        dm.insert_epoch_execution_context(
+            new_era_hash,
+            EpochExecutionContext {
+                start_block_number: era_epoch,
+            },
+            true,
+        );
+        dm.insert_executed_epoch_set_hashes_to_db(
+            era_epoch,
+            &vec![new_era_hash],
+        );
+        dm.set_cur_consensus_era_genesis_hash(&new_era_hash, &new_era_hash);
+
+        let err = EraCheckpointBundle::extract_from_data_manager(
+            &dm,
+            era_epoch,
+            &pow_cfg,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("missing required parent"),
+            "unexpected error: {}",
+            err
+        );
     }
 }
