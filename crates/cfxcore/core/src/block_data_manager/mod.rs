@@ -160,6 +160,7 @@ pub struct BlockDataManager {
     cache_man: Arc<Mutex<CacheManager<CacheId>>>,
     pub target_difficulty_manager: TargetDifficultyManager,
     gc_progress: Arc<Mutex<GCProgress>>,
+    checkpoint_bootstrap_range: RwLock<Option<(u64, u64)>>,
     #[ignore_malloc_size_of = "atomic flag"]
     freeze_in_progress: AtomicBool,
 
@@ -254,6 +255,8 @@ impl BlockDataManager {
         }
         let previous_db_progress =
             db_manager.gc_progress_from_db().unwrap_or(0);
+        let checkpoint_bootstrap_range =
+            db_manager.checkpoint_bootstrap_range_from_db();
 
         let data_man = Self {
             block_headers: RwLock::new(HashMap::new()),
@@ -295,6 +298,7 @@ impl BlockDataManager {
             gc_progress: Arc::new(Mutex::new(GCProgress::new(
                 previous_db_progress,
             ))),
+            checkpoint_bootstrap_range: RwLock::new(checkpoint_bootstrap_range),
             freeze_in_progress: AtomicBool::new(false),
         };
 
@@ -1905,10 +1909,23 @@ impl BlockDataManager {
                 &mut batch, *epoch, hashes,
             );
         }
+        let first_imported_epoch = executed_epoch_sets
+            .keys()
+            .next()
+            .copied()
+            .unwrap_or_else(|| era_genesis_header.height());
+        let era_epoch = era_genesis_header.height();
         self.db_manager.batch_insert_checkpoint_hashes(
             &mut batch,
             &era_pivot_hash,
             &era_pivot_hash,
+        );
+        self.db_manager
+            .batch_insert_gc_progress(&mut batch, first_imported_epoch);
+        self.db_manager.batch_insert_checkpoint_bootstrap_range(
+            &mut batch,
+            first_imported_epoch,
+            era_epoch,
         );
 
         let epochs: Vec<u64> = executed_epoch_sets.keys().copied().collect();
@@ -1990,6 +2007,11 @@ impl BlockDataManager {
         let mut stable_hash = self.cur_consensus_era_stable_hash.write();
         *era_hash = era_pivot_hash;
         *stable_hash = era_pivot_hash;
+        drop(stable_hash);
+        drop(era_hash);
+        self.gc_progress.lock().next_to_process = first_imported_epoch;
+        *self.checkpoint_bootstrap_range.write() =
+            Some((first_imported_epoch, era_epoch));
         Ok(())
     }
 
@@ -2067,14 +2089,28 @@ impl BlockDataManager {
     pub fn get_parent_epochs_for(
         &self, mut block: EpochId, mut count: u64,
     ) -> (EpochId, Vec<EpochId>) {
+        let era_genesis = *self.cur_consensus_era_genesis_hash.read();
         let mut epochs_reverse_order = vec![];
         while count > 0 {
+            if block == NULL_EPOCH {
+                break;
+            }
             debug!("getting parent for block {:?}", block);
+            let Some(header) = self.block_header_by_hash(&block) else {
+                warn!(
+                    "get_parent_epochs_for stopped early at missing header {:?}",
+                    block
+                );
+                block = NULL_EPOCH;
+                break;
+            };
             epochs_reverse_order.push(block);
-            block = *self.block_header_by_hash(&block).unwrap().parent_hash();
-            if block == NULL_EPOCH
-                || block == *self.cur_consensus_era_genesis_hash.read()
-            {
+            if block == era_genesis {
+                block = NULL_EPOCH;
+                break;
+            }
+            block = *header.parent_hash();
+            if block == NULL_EPOCH || block == era_genesis {
                 break;
             }
             count -= 1;
@@ -2083,6 +2119,41 @@ impl BlockDataManager {
         debug!("get_parent_epochs stopped at block {:?}", block);
         epochs_reverse_order.reverse();
         (block, epochs_reverse_order)
+    }
+
+    pub fn gc_next_to_process(&self) -> u64 {
+        self.gc_progress.lock().next_to_process
+    }
+
+    pub fn checkpoint_bootstrap_range(&self) -> Option<(u64, u64)> {
+        *self.checkpoint_bootstrap_range.read()
+    }
+
+    fn is_before_checkpoint_bootstrap(&self, epoch_number: u64) -> bool {
+        self.checkpoint_bootstrap_range
+            .read()
+            .is_some_and(|(boot_start, _)| epoch_number < boot_start)
+    }
+
+    /// Return all epoch block hashes for GC/pruning. For epochs imported by
+    /// checkpoint bootstrap (which store executed sets without skipped sets),
+    /// fall back to `executed_epoch_set_hashes_from_db` without treating
+    /// missing skipped sets as empty for normal epochs.
+    fn epoch_set_hashes_for_gc(&self, epoch_number: u64) -> Option<Vec<H256>> {
+        if let Some(hashes) = self.all_epoch_set_hashes_from_db(epoch_number) {
+            return Some(hashes);
+        }
+        let in_bootstrap_range = self
+            .checkpoint_bootstrap_range
+            .read()
+            .is_some_and(|(boot_start, boot_end)| {
+                epoch_number >= boot_start && epoch_number <= boot_end
+            });
+        if in_bootstrap_range {
+            self.executed_epoch_set_hashes_from_db(epoch_number)
+        } else {
+            None
+        }
     }
 
     pub fn get_snapshot_epoch_count(&self) -> u32 {
@@ -2312,8 +2383,11 @@ impl BlockDataManager {
                 return;
             }
             let epoch_to_remove = base_epoch - defer_epochs as u64;
+            if self.is_before_checkpoint_bootstrap(epoch_to_remove) {
+                return;
+            }
             let epoch_blocks =
-                match self.all_epoch_set_hashes_from_db(epoch_to_remove) {
+                match self.epoch_set_hashes_for_gc(epoch_to_remove) {
                     None => {
                         warn!(
                             "GC epoch set is missing! epoch_to_remove: {}",
@@ -2399,35 +2473,45 @@ impl BlockDataManager {
                 .flatten()
                 .all(|defer| (defer as u64) <= threshold);
 
-                if let Some(epoch_blocks) =
-                    self.all_epoch_set_hashes_from_db(epoch_to_prune)
-                {
-                    let true_genesis = self.true_genesis.hash();
-                    let cur_era_genesis =
-                        self.get_cur_consensus_era_genesis_hash();
-                    let cur_era_stable =
-                        self.get_cur_consensus_era_stable_hash();
-                    let mut has_protected = false;
-                    for h in epoch_blocks {
-                        if h == true_genesis
-                            || h == cur_era_genesis
-                            || h == cur_era_stable
-                        {
-                            has_protected = true;
-                            continue;
+                if !self.is_before_checkpoint_bootstrap(epoch_to_prune) {
+                    if let Some(epoch_blocks) =
+                        self.epoch_set_hashes_for_gc(epoch_to_prune)
+                    {
+                        let true_genesis = self.true_genesis.hash();
+                        let cur_era_genesis =
+                            self.get_cur_consensus_era_genesis_hash();
+                        let cur_era_stable =
+                            self.get_cur_consensus_era_stable_hash();
+                        let mut has_protected = false;
+                        for h in epoch_blocks {
+                            if h == true_genesis
+                                || h == cur_era_genesis
+                                || h == cur_era_stable
+                            {
+                                has_protected = true;
+                                continue;
+                            }
+                            self.remove_epoch_execution_context(&h);
+                            self.remove_epoch_execution_context_from_db(&h);
+                            self.remove_epoch_execution_commitment(&h);
+                            self.remove_epoch_execution_commitment_from_db(&h);
+                            self.remove_local_block_info(
+                                &h,
+                                true, /* remove_db */
+                            );
+                            if self.config.prune_old_era_headers {
+                                self.remove_block_header(
+                                    &h,
+                                    true, /* remove_db */
+                                );
+                            }
                         }
-                        self.remove_epoch_execution_context(&h);
-                        self.remove_epoch_execution_context_from_db(&h);
-                        self.remove_epoch_execution_commitment(&h);
-                        self.remove_epoch_execution_commitment_from_db(&h);
-                        self.remove_local_block_info(&h, true /* remove_db */);
-                        if self.config.prune_old_era_headers {
-                            self.remove_block_header(&h, true /* remove_db */);
+                        if !has_protected && safe_to_remove_epoch_set {
+                            self.db_manager
+                                .remove_all_epoch_set_hashes_from_db(
+                                    epoch_to_prune,
+                                );
                         }
-                    }
-                    if !has_protected && safe_to_remove_epoch_set {
-                        self.db_manager
-                            .remove_all_epoch_set_hashes_from_db(epoch_to_prune);
                     }
                 }
             }
@@ -2440,7 +2524,10 @@ impl BlockDataManager {
         if let Some(defer_epochs) = maybe_defer_epochs {
             if epoch_number > defer_epochs as u64 {
                 let epoch_to_remove = epoch_number - defer_epochs as u64;
-                match self.all_epoch_set_hashes_from_db(epoch_to_remove) {
+                if self.is_before_checkpoint_bootstrap(epoch_to_remove) {
+                    return;
+                }
+                match self.epoch_set_hashes_for_gc(epoch_to_remove) {
                     None => warn!(
                         "GC epoch set is missing! epoch_to_remove: {}",
                         epoch_to_remove
@@ -2692,5 +2779,160 @@ mod tests {
             .db_manager
             .block_header_from_db(&genesis.hash())
             .is_some());
+    }
+
+    #[test]
+    fn test_checkpoint_bootstrap_gc_cursor_and_pruning() {
+        let dir = TempDir::new("cfx_gc_bootstrap");
+        let db_dir = dir.0.join("block_db");
+        let storage_dir = dir.0.join("storage");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        std::fs::create_dir_all(&storage_dir).unwrap();
+
+        let ledger_db = db::open_database(
+            db_dir.to_str().unwrap(),
+            &db::db_config(
+                &db_dir,
+                Some(32),
+                db::DatabaseCompactionProfile::default(),
+                crate::db::NUM_COLUMNS,
+                false,
+            ),
+        )
+        .unwrap();
+        let storage_manager = Arc::new(
+            StorageManager::new(StorageConfiguration::new_default(
+                storage_dir.to_str().unwrap(),
+                10,
+                4,
+            ))
+            .unwrap(),
+        );
+        let worker_pool = Arc::new(Mutex::new(ThreadPool::with_name(
+            "test_gc_bootstrap".into(),
+            1,
+        )));
+
+        let machine = Arc::new(cfx_executor::machine::Machine::new_with_builtin(
+            Default::default(),
+            cfx_executor::machine::VmFactory::default(),
+        ));
+        let genesis = Arc::new(crate::genesis_block::genesis_block(
+            &storage_manager,
+            Default::default(),
+            cfx_types::Address::zero(),
+            cfx_types::U256::from(10),
+            machine,
+            false,
+            None,
+            &Some(crate::genesis_block::GenesisPosState {
+                initial_nodes: vec![],
+                initial_committee: vec![],
+                initial_seed: Default::default(),
+            }),
+        ));
+        let mut config = DataManagerConfiguration::new(
+            false,
+            false,
+            Duration::from_secs(60),
+            DbType::Rocksdb,
+        );
+        config.additional_maintained_block_body_epoch_count = Some(5);
+        config.static_files_era_epoch_count = 10;
+        config.prune_old_era_metadata = true;
+        config.prune_old_era_headers = true;
+        config.checkpoint_gc_time_in_epoch_count = 1;
+
+        let dm = BlockDataManager::new(
+            CacheConfig::default(),
+            genesis.clone(),
+            ledger_db,
+            storage_manager,
+            worker_pool,
+            config,
+            Arc::new(PowComputer::new(true)),
+        );
+
+        // Bootstrap at era_epoch = 40 with imported epochs 21..=40 (no skipped sets).
+        let mut boundary_headers = Vec::new();
+        let mut executed_epoch_sets = BTreeMap::new();
+        let mut h21 = H256::zero();
+        let mut era_header = BlockHeaderBuilder::new().with_height(40).build();
+        for ep in 21u64..=40u64 {
+            let hdr = BlockHeaderBuilder::new().with_height(ep).build();
+            let h = hdr.hash();
+            executed_epoch_sets.insert(ep, vec![h]);
+            if ep == 21 {
+                h21 = h;
+            }
+            if ep == 40 {
+                era_header = hdr;
+            } else {
+                boundary_headers.push((
+                    h,
+                    hdr,
+                    LocalBlockInfo::new(BlockStatus::Valid, ep, 0),
+                ));
+            }
+        }
+        let era_hash = era_header.hash();
+        dm.commit_checkpoint_bootstrap(
+            &boundary_headers,
+            era_hash,
+            era_header,
+            LocalBlockInfo::new(BlockStatus::Valid, 40, 0),
+            EpochExecutionContext {
+                start_block_number: 100,
+            },
+            &executed_epoch_sets,
+        )
+        .expect("commit checkpoint bootstrap");
+
+        assert_eq!(dm.gc_next_to_process(), 21);
+        assert_eq!(dm.checkpoint_bootstrap_range(), Some((21, 40)));
+        assert_eq!(dm.db_manager.gc_progress_from_db(), Some(21));
+        assert_eq!(
+            dm.db_manager.checkpoint_bootstrap_range_from_db(),
+            Some((21, 40))
+        );
+
+        // Insert a dummy body on imported epoch 21 to verify body GC works
+        // without a skipped set.
+        let dummy_block = Block::new(
+            dm.block_header_by_hash(&h21).unwrap().as_ref().clone(),
+            vec![],
+        );
+        dm.insert_block(Arc::new(dummy_block), true);
+        assert!(dm.db_manager.block_body_from_db(&h21).is_some());
+
+        // Insert a post-bootstrap normal epoch 41 with ONLY an executed set and
+        // NO skipped set: it must NOT be treated as complete or pruned.
+        let h41_hdr = BlockHeaderBuilder::new().with_height(41).build();
+        let h41 = h41_hdr.hash();
+        dm.insert_block_header(h41, Arc::new(h41_hdr), true);
+        dm.insert_local_block_info(
+            &h41,
+            LocalBlockInfo::new(BlockStatus::Valid, 41, dm.get_instance_id()),
+        );
+        dm.db_manager
+            .insert_executed_epoch_set_hashes_to_db(41, &vec![h41]);
+        assert!(dm.all_epoch_set_hashes_from_db(41).is_none());
+        assert!(dm.epoch_set_hashes_for_gc(41).is_none());
+
+        // Advance checkpoint & GC past 41 + 2 * 10 = 61 (also prunes 21).
+        dm.new_checkpoint(62, 62);
+        dm.database_gc(63);
+        assert_eq!(dm.gc_next_to_process(), 62);
+
+        // Imported epoch 21 was pruned despite having no skipped set.
+        assert!(dm.db_manager.block_body_from_db(&h21).is_none());
+        assert!(dm.db_manager.block_header_from_db(&h21).is_none());
+        assert!(dm.db_manager.local_block_info_from_db(&h21).is_none());
+        assert!(dm.db_manager.executed_epoch_set_hashes_from_db(21).is_none());
+
+        // Normal epoch 41 with missing skipped set was NOT pruned.
+        assert!(dm.db_manager.block_header_from_db(&h41).is_some());
+        assert!(dm.db_manager.local_block_info_from_db(&h41).is_some());
+        assert!(dm.db_manager.executed_epoch_set_hashes_from_db(41).is_some());
     }
 }

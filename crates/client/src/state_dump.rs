@@ -84,12 +84,30 @@ fn prepare_state_db(
     config: &StateDumpConfig,
 ) -> Result<(StateDbGeneric, H256), String> {
     println("Preparing state...");
-    let (data_man, _, _, consensus, sync_service, _, _, _, _, _, _, _, _) =
-        initialize_not_light_node_modules(
-            conf,
-            exit_cond_var,
-            NodeType::Archive,
-        )?;
+    let saved_checkpoint_listen_addr =
+        conf.raw_conf.checkpoint_sync_listen_addr.take();
+    let init_res = initialize_not_light_node_modules(
+        conf,
+        exit_cond_var,
+        NodeType::Archive,
+    );
+    conf.raw_conf.checkpoint_sync_listen_addr = saved_checkpoint_listen_addr;
+    let (
+        data_man,
+        _,
+        _,
+        consensus,
+        sync_service,
+        _,
+        _,
+        tokio_runtime,
+        _,
+        _,
+        _,
+        checkpoint_sync_server_handle,
+        _,
+    ) = init_res?;
+    drop(checkpoint_sync_server_handle);
 
     while sync_service.catch_up_mode() {
         thread::sleep(Duration::from_secs(1));
@@ -126,6 +144,7 @@ fn prepare_state_db(
         .ok_or("Failed to get state")?;
 
     let state_db = StateDbGeneric::new(state);
+    drop(tokio_runtime);
 
     Ok((state_db, *state_root))
 }

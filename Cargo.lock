@@ -2575,6 +2575,7 @@ dependencies = [
  "diem-crypto",
  "diem-types",
  "dir",
+ "futures 0.3.30",
  "jsonrpsee",
  "keccak-hash",
  "log",

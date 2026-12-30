@@ -423,21 +423,23 @@ impl SnapshotManifestManager {
             );
 
         let parent_snapshot_height = if parent_snapshot_epoch == NULL_EPOCH {
-            0
+            snapshot_block_header
+                .height()
+                .saturating_sub(pivot_chain_parts.len() as u64)
         } else {
             ctx.manager
                 .graph
                 .data_man
                 .block_header_by_hash(&parent_snapshot_epoch)
-                .unwrap()
-                .height()
+                .map(|h| h.height())
+                .unwrap_or(0)
         };
         let snapshot_state_root = state_root_vec[offset].clone();
         let state_root_hash = state_root_vec[offset].compute_state_root_hash();
 
-        let snapshot_before_stable_checkpoint = if snapshot_block_header
-            .height()
-            > snapshot_epoch_count as u64
+        let snapshot_before_stable_checkpoint = if parent_snapshot_epoch
+            != NULL_EPOCH
+            && snapshot_block_header.height() > snapshot_epoch_count as u64
         {
             let (grandparent_snapshot_epoch, grandparent_pivot_chain_parts) =
                 ctx.manager.graph.data_man.get_parent_epochs_for(
@@ -447,14 +449,16 @@ impl SnapshotManifestManager {
 
             let grandparent_snapshot_height =
                 if grandparent_snapshot_epoch == NULL_EPOCH {
-                    0
+                    parent_snapshot_height.saturating_sub(
+                        grandparent_pivot_chain_parts.len() as u64,
+                    )
                 } else {
                     ctx.manager
                         .graph
                         .data_man
                         .block_header_by_hash(&grandparent_snapshot_epoch)
-                        .unwrap()
-                        .height()
+                        .map(|h| h.height())
+                        .unwrap_or(0)
                 };
             debug!(
                 "grandparent snapshot epoch {:?}, height {}",

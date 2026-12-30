@@ -46,6 +46,7 @@ const BLOCK_REWARD_RESULT_SUFFIX_BYTE: u8 = 8;
 const BLOCK_TERMINAL_KEY: &[u8] = b"block_terminals";
 const GC_PROGRESS_KEY: &[u8] = b"gc_progress";
 const CHECKPOINT_SYNC_IN_PROGRESS_KEY: &[u8] = b"checkpoint_sync_in_progress";
+const CHECKPOINT_BOOTSTRAP_RANGE_KEY: &[u8] = b"checkpoint_bootstrap_range";
 
 #[derive(Clone, Copy, Hash, Ord, PartialOrd, Eq, PartialEq, EnumIter)]
 enum DBTable {
@@ -735,6 +736,39 @@ impl DBManager {
         self.load_decodable_val(DBTable::Misc, GC_PROGRESS_KEY)
     }
 
+    pub fn batch_insert_gc_progress(
+        &self, batch: &mut EpochDbBatch, next_to_process: u64,
+    ) {
+        batch.push_encodable(
+            DBTable::Misc,
+            GC_PROGRESS_KEY.to_vec(),
+            &next_to_process,
+        );
+    }
+
+    pub fn batch_insert_checkpoint_bootstrap_range(
+        &self, batch: &mut EpochDbBatch, start_epoch: u64, end_epoch: u64,
+    ) {
+        let mut s = rlp::RlpStream::new_list(2);
+        s.append(&start_epoch).append(&end_epoch);
+        batch.push_raw(
+            DBTable::Misc,
+            CHECKPOINT_BOOTSTRAP_RANGE_KEY.to_vec(),
+            s.out().to_vec(),
+        );
+    }
+
+    pub fn checkpoint_bootstrap_range_from_db(&self) -> Option<(u64, u64)> {
+        let bytes = self.load_from_db(
+            DBTable::Misc,
+            CHECKPOINT_BOOTSTRAP_RANGE_KEY,
+        )?;
+        let rlp = rlp::Rlp::new(&bytes);
+        let start_epoch: u64 = rlp.val_at(0).ok()?;
+        let end_epoch: u64 = rlp.val_at(1).ok()?;
+        Some((start_epoch, end_epoch))
+    }
+
     pub fn insert_pos_reward(
         &self, pos_epoch: u64, pos_reward: &PosRewardInfo,
     ) {
@@ -924,6 +958,21 @@ impl DBManager {
         {
             return Err(
                 "refusing checkpoint bootstrap: destination DB already contains pre-existing checkpoint_sync_in_progress journal"
+                    .into(),
+            );
+        }
+        if misc_db
+            .get(CHECKPOINT_BOOTSTRAP_RANGE_KEY)
+            .map_err(|e| {
+                format!(
+                    "failed to check checkpoint bootstrap range marker: {}",
+                    e
+                )
+            })?
+            .is_some()
+        {
+            return Err(
+                "refusing checkpoint bootstrap: destination DB already contains pre-existing checkpoint_bootstrap_range marker"
                     .into(),
             );
         }

@@ -4,12 +4,12 @@
 
 use crate::configuration::Configuration;
 use axum::{
-    body::Bytes,
+    body::{Body, Bytes},
     extract::State,
     http::{header, StatusCode},
-    response::IntoResponse,
+    response::{IntoResponse, Response},
     routing::get,
-    Json, Router,
+    Router,
 };
 use cfx_types::H256;
 use cfxcore::{
@@ -37,28 +37,21 @@ pub const CHECKPOINT_STATUS_PATH: &str = "/v1/checkpoint/status";
 
 const DEFAULT_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CHECKPOINT_BUNDLE_BYTES: usize = 32 * 1024 * 1024;
-const MAX_ERROR_BODY_BYTES: usize = 1024;
 const MAX_REDIRECTS: usize = 5;
 const MAX_CONCURRENT_CHECKPOINT_REQUESTS: usize = 16;
 const MAX_CONCURRENT_BLOCKING_TASKS: usize = 2;
 const STATUS_CACHE_TTL: Duration = Duration::from_secs(2);
 const SERVER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+const RESPONSE_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
 const MAX_ERA_CHANGE_RETRIES: usize = 3;
 
-struct CachedBundle {
-    era_pivot_hash: H256,
-    stable_hash: H256,
-    has_stable_state_root: bool,
-    fetched_at: Instant,
-    payload: Bytes,
-}
-
-struct CachedStatus {
+struct CachedSnapshot {
     era_pivot_hash: H256,
     stable_hash: H256,
     fetched_at: Instant,
     status: CheckpointStatus,
+    payload: Bytes,
 }
 
 #[derive(Clone)]
@@ -68,10 +61,8 @@ struct CheckpointServerState {
     era_epoch_count: u64,
     pow_config: ProofOfWorkConfig,
     max_bundle_bytes: usize,
-    bundle_cache: Arc<parking_lot::RwLock<Option<CachedBundle>>>,
-    bundle_build_lock: Arc<tokio::sync::Mutex<()>>,
-    status_cache: Arc<parking_lot::RwLock<Option<CachedStatus>>>,
-    status_build_lock: Arc<tokio::sync::Mutex<()>>,
+    snapshot_cache: Arc<parking_lot::RwLock<Option<CachedSnapshot>>>,
+    snapshot_build_lock: Arc<tokio::sync::Mutex<()>>,
     in_flight_requests: Arc<tokio::sync::Semaphore>,
     blocking_permits: Arc<tokio::sync::Semaphore>,
 }
@@ -366,14 +357,9 @@ async fn fetch_checkpoint_bundle_with_limit(
 
     let status = response.status();
     if !status.is_success() {
-        let err_bytes =
-            read_body_bounded(response, MAX_ERROR_BODY_BYTES, false)
-                .await
-                .unwrap_or_default();
-        let snippet = String::from_utf8_lossy(&err_bytes);
         return Err(format!(
-            "checkpoint sync server {} returned HTTP {}: {}",
-            safe_origin, status, snippet
+            "checkpoint sync server {} returned HTTP {}",
+            safe_origin, status
         ));
     }
 
@@ -507,10 +493,8 @@ fn build_checkpoint_sync_router_with_max_bytes(
         era_epoch_count,
         pow_config,
         max_bundle_bytes,
-        bundle_cache: Arc::new(parking_lot::RwLock::new(None)),
-        bundle_build_lock: Arc::new(tokio::sync::Mutex::new(())),
-        status_cache: Arc::new(parking_lot::RwLock::new(None)),
-        status_build_lock: Arc::new(tokio::sync::Mutex::new(())),
+        snapshot_cache: Arc::new(parking_lot::RwLock::new(None)),
+        snapshot_build_lock: Arc::new(tokio::sync::Mutex::new(())),
         in_flight_requests: Arc::new(tokio::sync::Semaphore::new(
             MAX_CONCURRENT_CHECKPOINT_REQUESTS,
         )),
@@ -648,26 +632,74 @@ fn extract_and_serialize_latest_bundle(
         .into())
 }
 
-fn build_latest_bundle_bytes_with_limit(
-    data_man: &BlockDataManager, pos_verifier: Option<&PosVerifier>,
-    era_epoch_count: u64, pow_config: &ProofOfWorkConfig,
-    max_bundle_bytes: usize,
-) -> Result<(H256, H256, bool, Bytes), String> {
-    let (bundle, payload) = extract_and_serialize_latest_bundle(
-        data_man,
-        pos_verifier,
-        era_epoch_count,
-        pow_config,
-        max_bundle_bytes,
-    )?;
-    Ok((
-        bundle.era_pivot_hash,
-        bundle.stable_hash,
-        bundle.stable_state_root.is_some(),
-        payload,
-    ))
+struct PermitBytesStream {
+    payload: Bytes,
+    offset: usize,
+    chunk_size: usize,
+    _permit: tokio::sync::OwnedSemaphorePermit,
 }
 
+impl futures::Stream for PermitBytesStream {
+    type Item = Result<Bytes, std::convert::Infallible>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        if self.offset >= self.payload.len() {
+            return std::task::Poll::Ready(None);
+        }
+        let end = self
+            .offset
+            .saturating_add(self.chunk_size)
+            .min(self.payload.len());
+        let chunk = self.payload.slice(self.offset..end);
+        self.offset = end;
+        std::task::Poll::Ready(Some(Ok(chunk)))
+    }
+}
+
+fn json_error_response(status: StatusCode, err: impl Into<String>) -> Response {
+    let body = serde_json::json!({ "error": err.into() }).to_string();
+    (
+        status,
+        [(header::CONTENT_TYPE, "application/json")],
+        Bytes::from(body),
+    )
+        .into_response()
+}
+
+fn permit_json_response(
+    status: StatusCode, payload: Bytes,
+    permit: tokio::sync::OwnedSemaphorePermit,
+) -> Response {
+    let content_len = payload.len();
+    let stream = PermitBytesStream {
+        payload,
+        offset: 0,
+        chunk_size: RESPONSE_STREAM_CHUNK_BYTES,
+        _permit: permit,
+    };
+    let mut resp = Response::new(Body::from_stream(stream));
+    *resp.status_mut() = status;
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("application/json"),
+    );
+    if let Ok(len_val) = header::HeaderValue::from_str(&content_len.to_string())
+    {
+        headers.insert(header::CONTENT_LENGTH, len_val);
+    }
+    resp
+}
+
+enum SnapshotFetchError {
+    Unavailable(CheckpointStatus, String),
+    JoinError(String),
+}
+
+#[cfg(test)]
 fn build_checkpoint_status_with_limit(
     data_man: &BlockDataManager, pos_verifier: Option<&PosVerifier>,
     era_epoch_count: u64, pow_config: &ProofOfWorkConfig,
@@ -688,27 +720,10 @@ fn build_checkpoint_status_with_limit(
     }
 }
 
-fn try_get_cached_bundle(
-    cache: &parking_lot::RwLock<Option<CachedBundle>>, cur_era: H256,
+fn try_get_cached_snapshot(
+    cache: &parking_lot::RwLock<Option<CachedSnapshot>>, cur_era: H256,
     cur_stable: H256,
-) -> Option<Bytes> {
-    let guard = cache.read();
-    let cached = guard.as_ref()?;
-    if cached.era_pivot_hash == cur_era
-        && cached.stable_hash == cur_stable
-        && (cached.has_stable_state_root
-            || cached.fetched_at.elapsed() < STATUS_CACHE_TTL)
-    {
-        Some(cached.payload.clone())
-    } else {
-        None
-    }
-}
-
-fn try_get_cached_status(
-    cache: &parking_lot::RwLock<Option<CachedStatus>>, cur_era: H256,
-    cur_stable: H256,
-) -> Option<CheckpointStatus> {
+) -> Option<(CheckpointStatus, Bytes)> {
     let guard = cache.read();
     let cached = guard.as_ref()?;
     if cached.era_pivot_hash == cur_era
@@ -718,67 +733,47 @@ fn try_get_cached_status(
         && (cached.status.stable_state_root.is_some()
             || cached.fetched_at.elapsed() < STATUS_CACHE_TTL)
     {
-        Some(cached.status.clone())
+        Some((cached.status.clone(), cached.payload.clone()))
     } else {
         None
     }
 }
 
-async fn handle_latest(
-    State(state): State<CheckpointServerState>,
-) -> impl IntoResponse {
-    let Ok(_req_permit) = state.in_flight_requests.try_acquire() else {
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(serde_json::json!({
-                "error": "too many concurrent checkpoint requests"
-            })),
-        )
-            .into_response();
-    };
-
+async fn get_or_build_snapshot(
+    state: &CheckpointServerState,
+) -> Result<(CheckpointStatus, Bytes), SnapshotFetchError> {
     // Fast path: serve cache hits without waiting for any in-flight build or
     // blocking permit.
     let cur_era = state.data_man.get_cur_consensus_era_genesis_hash();
     let cur_stable = state.data_man.get_cur_consensus_era_stable_hash();
-    if let Some(payload) =
-        try_get_cached_bundle(&state.bundle_cache, cur_era, cur_stable)
+    if let Some(snapshot) =
+        try_get_cached_snapshot(&state.snapshot_cache, cur_era, cur_stable)
     {
-        return (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, "application/json")],
-            payload,
-        )
-            .into_response();
+        return Ok(snapshot);
     }
 
-    // Single-flight rebuild without holding the cache lock across `.await`.
-    // Move the owned lock guard into `spawn_blocking` so disconnecting clients
-    // cannot drop the guard while extraction is still running.
-    let single_flight = state.bundle_build_lock.clone().lock_owned().await;
+    // Single-flight rebuild shared by `/status` and `/latest`. Move the owned
+    // lock guard into `spawn_blocking` so disconnecting clients cannot drop
+    // the guard while extraction is still running.
+    let single_flight = state.snapshot_build_lock.clone().lock_owned().await;
     let cur_era = state.data_man.get_cur_consensus_era_genesis_hash();
     let cur_stable = state.data_man.get_cur_consensus_era_stable_hash();
-    if let Some(payload) =
-        try_get_cached_bundle(&state.bundle_cache, cur_era, cur_stable)
+    if let Some(snapshot) =
+        try_get_cached_snapshot(&state.snapshot_cache, cur_era, cur_stable)
     {
-        return (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, "application/json")],
-            payload,
-        )
-            .into_response();
+        return Ok(snapshot);
     }
 
     let Ok(blocking_permit) =
         state.blocking_permits.clone().acquire_owned().await
     else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({
-                "error": "checkpoint server is shutting down"
-            })),
-        )
-            .into_response();
+        return Err(SnapshotFetchError::Unavailable(
+            CheckpointStatus::unavailable(
+                &state.data_man,
+                state.era_epoch_count,
+            ),
+            "checkpoint server is shutting down".into(),
+        ));
     };
 
     let data_man = state.data_man.clone();
@@ -786,137 +781,100 @@ async fn handle_latest(
     let era_epoch_count = state.era_epoch_count;
     let pow_config = state.pow_config.clone();
     let max_bundle_bytes = state.max_bundle_bytes;
-    let bundle_cache = state.bundle_cache.clone();
+    let snapshot_cache = state.snapshot_cache.clone();
     let build_res = tokio::task::spawn_blocking(move || {
         let _single_flight = single_flight;
         let _blocking_permit = blocking_permit;
-        let res = build_latest_bundle_bytes_with_limit(
+        match extract_and_serialize_latest_bundle(
             &data_man,
             pos_verifier.as_deref(),
             era_epoch_count,
             &pow_config,
             max_bundle_bytes,
-        );
-        if let Ok((
-            era_pivot_hash,
-            stable_hash,
-            has_stable_state_root,
-            ref payload,
-        )) = res
-        {
-            *bundle_cache.write() = Some(CachedBundle {
-                era_pivot_hash,
-                stable_hash,
-                has_stable_state_root,
-                fetched_at: Instant::now(),
-                payload: payload.clone(),
-            });
+        ) {
+            Ok((bundle, payload)) => {
+                let status = CheckpointStatus::from_bundle(&bundle);
+                *snapshot_cache.write() = Some(CachedSnapshot {
+                    era_pivot_hash: status.era_pivot_hash,
+                    stable_hash: status.stable_hash,
+                    fetched_at: Instant::now(),
+                    status: status.clone(),
+                    payload: payload.clone(),
+                });
+                Ok((status, payload))
+            }
+            Err(err) => Err((
+                CheckpointStatus::unavailable(&data_man, era_epoch_count),
+                err,
+            )),
         }
-        res
     })
     .await;
 
     match build_res {
-        Ok(Ok((_, _, _, payload))) => (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, "application/json")],
-            payload,
-        )
-            .into_response(),
-        Ok(Err(err)) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({ "error": err })),
-        )
-            .into_response(),
-        Err(join_err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({
-                "error": format!("checkpoint extraction task failed: {}", join_err)
-            })),
-        )
-            .into_response(),
+        Ok(Ok(snapshot)) => Ok(snapshot),
+        Ok(Err((status, err))) => {
+            Err(SnapshotFetchError::Unavailable(status, err))
+        }
+        Err(join_err) => Err(SnapshotFetchError::JoinError(format!(
+            "checkpoint extraction task failed: {}",
+            join_err
+        ))),
+    }
+}
+
+async fn handle_latest(
+    State(state): State<CheckpointServerState>,
+) -> Response {
+    let Ok(req_permit) = state.in_flight_requests.clone().try_acquire_owned()
+    else {
+        return json_error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many concurrent checkpoint requests",
+        );
+    };
+
+    match get_or_build_snapshot(&state).await {
+        Ok((_, payload)) => {
+            permit_json_response(StatusCode::OK, payload, req_permit)
+        }
+        Err(SnapshotFetchError::Unavailable(_, err)) => {
+            json_error_response(StatusCode::SERVICE_UNAVAILABLE, err)
+        }
+        Err(SnapshotFetchError::JoinError(err)) => {
+            json_error_response(StatusCode::INTERNAL_SERVER_ERROR, err)
+        }
     }
 }
 
 async fn handle_status(
     State(state): State<CheckpointServerState>,
-) -> impl IntoResponse {
-    let Ok(_req_permit) = state.in_flight_requests.try_acquire() else {
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(serde_json::json!({
-                "error": "too many concurrent checkpoint requests"
-            })),
-        )
-            .into_response();
-    };
-
-    let cur_era = state.data_man.get_cur_consensus_era_genesis_hash();
-    let cur_stable = state.data_man.get_cur_consensus_era_stable_hash();
-    if let Some(status) =
-        try_get_cached_status(&state.status_cache, cur_era, cur_stable)
-    {
-        return (StatusCode::OK, Json(status)).into_response();
-    }
-
-    let single_flight = state.status_build_lock.clone().lock_owned().await;
-    let cur_era = state.data_man.get_cur_consensus_era_genesis_hash();
-    let cur_stable = state.data_man.get_cur_consensus_era_stable_hash();
-    if let Some(status) =
-        try_get_cached_status(&state.status_cache, cur_era, cur_stable)
-    {
-        return (StatusCode::OK, Json(status)).into_response();
-    }
-
-    let Ok(blocking_permit) =
-        state.blocking_permits.clone().acquire_owned().await
+) -> Response {
+    let Ok(req_permit) = state.in_flight_requests.clone().try_acquire_owned()
     else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({
-                "error": "checkpoint server is shutting down"
-            })),
-        )
-            .into_response();
+        return json_error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many concurrent checkpoint requests",
+        );
     };
 
-    let data_man = state.data_man.clone();
-    let pos_verifier = state.pos_verifier.clone();
-    let era_epoch_count = state.era_epoch_count;
-    let pow_config = state.pow_config.clone();
-    let max_bundle_bytes = state.max_bundle_bytes;
-    let status_cache = state.status_cache.clone();
-    match tokio::task::spawn_blocking(move || {
-        let _single_flight = single_flight;
-        let _blocking_permit = blocking_permit;
-        let (status, cacheable) = build_checkpoint_status_with_limit(
-            &data_man,
-            pos_verifier.as_deref(),
-            era_epoch_count,
-            &pow_config,
-            max_bundle_bytes,
-        );
-        if cacheable {
-            *status_cache.write() = Some(CachedStatus {
-                era_pivot_hash: status.era_pivot_hash,
-                stable_hash: status.stable_hash,
-                fetched_at: Instant::now(),
-                status: status.clone(),
-            });
+    let status = match get_or_build_snapshot(&state).await {
+        Ok((status, _)) => status,
+        Err(SnapshotFetchError::Unavailable(status, _)) => status,
+        Err(SnapshotFetchError::JoinError(err)) => {
+            return json_error_response(StatusCode::INTERNAL_SERVER_ERROR, err);
         }
-        status
-    })
-    .await
-    {
-        Ok(status) => (StatusCode::OK, Json(status)).into_response(),
-        Err(join_err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({
-                "error": format!("checkpoint status task failed: {}", join_err)
-            })),
-        )
-            .into_response(),
-    }
+    };
+    let payload = match serde_json::to_vec(&status) {
+        Ok(bytes) => Bytes::from(bytes),
+        Err(err) => {
+            return json_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to serialize checkpoint status: {}", err),
+            );
+        }
+    };
+    permit_json_response(StatusCode::OK, payload, req_permit)
 }
 
 pub async fn start_checkpoint_sync_server(
@@ -1515,10 +1473,8 @@ mod tests {
             era_epoch_count,
             pow_config: pow_cfg.clone(),
             max_bundle_bytes: MAX_CHECKPOINT_BUNDLE_BYTES,
-            bundle_cache: Arc::new(parking_lot::RwLock::new(None)),
-            bundle_build_lock: Arc::new(tokio::sync::Mutex::new(())),
-            status_cache: Arc::new(parking_lot::RwLock::new(None)),
-            status_build_lock: Arc::new(tokio::sync::Mutex::new(())),
+            snapshot_cache: Arc::new(parking_lot::RwLock::new(None)),
+            snapshot_build_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_requests: exhausted_sem,
             blocking_permits: Arc::new(tokio::sync::Semaphore::new(1)),
         };
@@ -1560,22 +1516,21 @@ mod tests {
         assert_eq!(l_code, reqwest::StatusCode::TOO_MANY_REQUESTS);
         server_handle.abort();
 
-        // Status response is cached for subsequent requests.
+        // Status and latest share a single snapshot cache and build.
         let cached_state = CheckpointServerState {
             data_man: src_dm,
             pos_verifier: None,
             era_epoch_count,
             pow_config: pow_cfg,
             max_bundle_bytes: MAX_CHECKPOINT_BUNDLE_BYTES,
-            bundle_cache: Arc::new(parking_lot::RwLock::new(None)),
-            bundle_build_lock: Arc::new(tokio::sync::Mutex::new(())),
-            status_cache: Arc::new(parking_lot::RwLock::new(None)),
-            status_build_lock: Arc::new(tokio::sync::Mutex::new(())),
+            snapshot_cache: Arc::new(parking_lot::RwLock::new(None)),
+            snapshot_build_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_requests: Arc::new(tokio::sync::Semaphore::new(4)),
             blocking_permits: Arc::new(tokio::sync::Semaphore::new(1)),
         };
         let cached_router = Router::new()
             .route(CHECKPOINT_STATUS_PATH, get(handle_status))
+            .route(CHECKPOINT_LATEST_PATH, get(handle_latest))
             .with_state(cached_state.clone());
         let (c_addr, c_handle) = runtime.block_on(async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -1588,33 +1543,41 @@ mod tests {
             (addr, handle)
         });
         runtime.block_on(async {
-            let url = format!("http://{}{}", c_addr, CHECKPOINT_STATUS_PATH);
-            let r1 = http_client.get(&url).send().await.expect("r1");
+            let status_url =
+                format!("http://{}{}", c_addr, CHECKPOINT_STATUS_PATH);
+            let latest_url =
+                format!("http://{}{}", c_addr, CHECKPOINT_LATEST_PATH);
+            let r1 = http_client.get(&status_url).send().await.expect("r1");
             assert_eq!(r1.status(), reqwest::StatusCode::OK);
             let t1 = cached_state
-                .status_cache
+                .snapshot_cache
                 .read()
                 .as_ref()
-                .expect("status cached")
+                .expect("snapshot cached")
                 .fetched_at;
             assert_eq!(
                 cached_state
-                    .status_cache
+                    .snapshot_cache
                     .read()
                     .as_ref()
                     .unwrap()
                     .era_pivot_hash,
                 era_hash
             );
-            let r2 = http_client.get(&url).send().await.expect("r2");
+            let r2 = http_client.get(&status_url).send().await.expect("r2");
             assert_eq!(r2.status(), reqwest::StatusCode::OK);
-            let t2 = cached_state
-                .status_cache
+            let r3 = http_client.get(&latest_url).send().await.expect("r3");
+            assert_eq!(r3.status(), reqwest::StatusCode::OK);
+            let t3 = cached_state
+                .snapshot_cache
                 .read()
                 .as_ref()
                 .unwrap()
                 .fetched_at;
-            assert_eq!(t1, t2, "second status call should hit cache");
+            assert_eq!(
+                t1, t3,
+                "subsequent status and latest calls should reuse shared snapshot cache"
+            );
         });
         c_handle.abort();
     }
@@ -1735,10 +1698,8 @@ mod tests {
             era_epoch_count,
             pow_config: pow_cfg,
             max_bundle_bytes: MAX_CHECKPOINT_BUNDLE_BYTES,
-            bundle_cache: Arc::new(parking_lot::RwLock::new(None)),
-            bundle_build_lock: Arc::new(tokio::sync::Mutex::new(())),
-            status_cache: Arc::new(parking_lot::RwLock::new(None)),
-            status_build_lock: Arc::new(tokio::sync::Mutex::new(())),
+            snapshot_cache: Arc::new(parking_lot::RwLock::new(None)),
+            snapshot_build_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_requests: Arc::new(tokio::sync::Semaphore::new(4)),
             blocking_permits: Arc::new(tokio::sync::Semaphore::new(1)),
         };
@@ -1779,7 +1740,7 @@ mod tests {
             H256::zero(),
         );
         runtime.block_on(async {
-            let mut guard = state.bundle_cache.write();
+            let mut guard = state.snapshot_cache.write();
             guard.as_mut().unwrap().fetched_at =
                 Instant::now() - STATUS_CACHE_TTL - Duration::from_millis(50);
         });
@@ -2156,33 +2117,24 @@ mod tests {
         );
         assert!(status.ready);
 
-        // Pre-populate both caches and leave zero blocking permits while
-        // holding both single-flight build locks.
+        // Pre-populate shared snapshot cache and leave zero blocking permits
+        // while holding the single-flight build lock.
         let state = CheckpointServerState {
             data_man: src_dm,
             pos_verifier: None,
             era_epoch_count,
             pow_config: pow_cfg,
             max_bundle_bytes: MAX_CHECKPOINT_BUNDLE_BYTES,
-            bundle_cache: Arc::new(parking_lot::RwLock::new(Some(
-                CachedBundle {
-                    era_pivot_hash: era_hash,
-                    stable_hash,
-                    has_stable_state_root: true,
-                    fetched_at: Instant::now(),
-                    payload: Bytes::from_static(b"{\"cached\":true}"),
-                },
-            ))),
-            bundle_build_lock: Arc::new(tokio::sync::Mutex::new(())),
-            status_cache: Arc::new(parking_lot::RwLock::new(Some(
-                CachedStatus {
+            snapshot_cache: Arc::new(parking_lot::RwLock::new(Some(
+                CachedSnapshot {
                     era_pivot_hash: era_hash,
                     stable_hash,
                     fetched_at: Instant::now(),
                     status,
+                    payload: Bytes::from_static(b"{\"cached\":true}"),
                 },
             ))),
-            status_build_lock: Arc::new(tokio::sync::Mutex::new(())),
+            snapshot_build_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_requests: Arc::new(tokio::sync::Semaphore::new(4)),
             blocking_permits: Arc::new(tokio::sync::Semaphore::new(0)),
         };
@@ -2193,8 +2145,7 @@ mod tests {
             .with_state(state.clone());
 
         runtime.block_on(async {
-            let _held_bundle_build = state.bundle_build_lock.lock().await;
-            let _held_status_build = state.status_build_lock.lock().await;
+            let _held_snapshot_build = state.snapshot_build_lock.lock().await;
 
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
                 .await
@@ -2297,6 +2248,175 @@ mod tests {
                 body.contains("exceeds maximum allowed size"),
                 "unexpected body: {}",
                 body
+            );
+
+            server_handle.abort();
+        });
+    }
+
+    #[test]
+    fn test_fetch_checkpoint_bundle_omits_error_response_body() {
+        let runtime = TokioRuntime::new().expect("tokio runtime");
+        let secret = "super-secret-proxy-echo-token-987654";
+        let router = Router::new().route(
+            CHECKPOINT_LATEST_PATH,
+            get(move || async move {
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!("upstream rejected URI containing {}", secret),
+                )
+            }),
+        );
+        let (addr, server_handle) = runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let handle = tokio::spawn(async move {
+                let _ = axum::serve(listener, router).await;
+            });
+            (addr, handle)
+        });
+        let url = format!("http://{}{}?token={}", addr, CHECKPOINT_LATEST_PATH, secret);
+        let err = runtime
+            .block_on(fetch_checkpoint_bundle(&url, Duration::from_secs(5)))
+            .expect_err("non-2xx response must return error");
+        assert!(
+            err.contains("HTTP 400"),
+            "expected HTTP status in error: {}",
+            err
+        );
+        assert!(
+            !err.contains(secret),
+            "error leaked echoed secret from response body: {}",
+            err
+        );
+        server_handle.abort();
+    }
+
+    #[test]
+    fn test_in_flight_permit_held_during_active_download_and_released_on_cancel()
+    {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let era_epoch_count = 20u64;
+        let runtime = TokioRuntime::new().expect("tokio runtime");
+        let base_conf = make_test_conf(era_epoch_count);
+        let vc = make_test_verification_config(&base_conf);
+        let pow = make_test_pow();
+        let pow_cfg = make_test_pow_config();
+
+        let src_dir = TempDir::new();
+        let src_dm = make_data_man(src_dir.path());
+        let (era_hash, stable_hash) =
+            anchor_sample_source(&src_dm, era_epoch_count, &vc, &pow);
+        let status = CheckpointStatus::from_data_manager(
+            &src_dm,
+            era_epoch_count,
+            &pow_cfg,
+            None,
+        );
+        let large_payload = Bytes::from(vec![b'x'; 8 * 1024 * 1024]);
+        let state = CheckpointServerState {
+            data_man: src_dm,
+            pos_verifier: None,
+            era_epoch_count,
+            pow_config: pow_cfg,
+            max_bundle_bytes: MAX_CHECKPOINT_BUNDLE_BYTES,
+            snapshot_cache: Arc::new(parking_lot::RwLock::new(Some(
+                CachedSnapshot {
+                    era_pivot_hash: era_hash,
+                    stable_hash,
+                    fetched_at: Instant::now(),
+                    status,
+                    payload: large_payload,
+                },
+            ))),
+            snapshot_build_lock: Arc::new(tokio::sync::Mutex::new(())),
+            in_flight_requests: Arc::new(tokio::sync::Semaphore::new(1)),
+            blocking_permits: Arc::new(tokio::sync::Semaphore::new(0)),
+        };
+        let router = Router::new()
+            .route(CHECKPOINT_LATEST_PATH, get(handle_latest))
+            .with_state(state);
+
+        runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let server_handle = tokio::spawn(async move {
+                let _ = axum::serve(listener, router).await;
+            });
+
+            // Open raw stream, send request, and read headers only without
+            // draining the 8 MiB body.
+            let mut stream = tokio::net::TcpStream::connect(addr)
+                .await
+                .expect("connect");
+            stream
+                .write_all(
+                    format!(
+                        "GET {} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+                        CHECKPOINT_LATEST_PATH
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .expect("write req");
+            let mut reader = BufReader::new(stream);
+            let mut status_line = String::new();
+            reader
+                .read_line(&mut status_line)
+                .await
+                .expect("read status line");
+            assert!(
+                status_line.contains("200 OK"),
+                "expected 200 OK, got {}",
+                status_line
+            );
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).await.expect("read header");
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+            }
+
+            let http_client = reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .expect("http client");
+            let latest_url =
+                format!("http://{}{}", addr, CHECKPOINT_LATEST_PATH);
+
+            // While the first download is still open, the second request must
+            // receive 429 Too Many Requests.
+            let r_busy = http_client
+                .get(&latest_url)
+                .send()
+                .await
+                .expect("busy request");
+            assert_eq!(r_busy.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+
+            // Disconnect the first client and verify the permit is released.
+            drop(reader);
+            let mut released = false;
+            for _ in 0..40 {
+                let resp = http_client
+                    .get(&latest_url)
+                    .send()
+                    .await
+                    .expect("retry request");
+                if resp.status() == reqwest::StatusCode::OK {
+                    released = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(
+                released,
+                "in-flight permit was not released after client disconnect"
             );
 
             server_handle.abort();

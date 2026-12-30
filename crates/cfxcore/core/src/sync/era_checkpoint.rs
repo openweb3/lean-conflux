@@ -2919,17 +2919,25 @@ mod tests {
                 instance_id: 0,
             },
         });
-        assert!(bad
-            .validate_and_verify(
-                true_genesis,
-                era_epoch_count,
-                trusted,
-                &vc,
-                &pow_cfg,
-                &pow,
-                false,
-            )
-            .is_err());
+        bad.checkpoint_commitment = bad.checkpoint_commitment_hash();
+        let bad_trusted = bad.checkpoint_commitment;
+        let reach_err = match bad.validate_and_verify(
+            true_genesis,
+            era_epoch_count,
+            bad_trusted,
+            &vc,
+            &pow_cfg,
+            &pow,
+            false,
+        ) {
+            Ok(_) => panic!("unreachable boundary header must be rejected"),
+            Err(err) => err,
+        };
+        assert!(
+            reach_err.contains("not reachable"),
+            "unexpected error: {}",
+            reach_err
+        );
 
         // Boundary header with seq_num >= era_genesis seq_num.
         let mut bad = bundle.clone();
@@ -4731,5 +4739,289 @@ mod tests {
             )
             .expect_err("mid-period difficulty change must be rejected");
         assert!(err2.contains("difficulty"), "unexpected error: {}", err2);
+    }
+
+    #[test]
+    #[should_panic(expected = "missing difficulty adjustment history window")]
+    fn test_with_era_genesis_panics_when_distinct_stable_missing_difficulty_history(
+    ) {
+        let pow = make_pow();
+        let vc = make_verification_config();
+        let era_epoch = 20u64;
+        let stable_epoch = 40u64;
+        let dir = TempDir::new();
+        let dm = make_data_man(dir.path());
+        let (era_hash, era_block) = mine_simple_block(
+            &pow,
+            &vc,
+            dm.true_genesis.hash(),
+            vec![],
+            era_epoch,
+            1000,
+            U256::from(10),
+        );
+        let (stable_hash, stable_block) = mine_simple_block(
+            &pow,
+            &vc,
+            era_hash,
+            vec![],
+            stable_epoch,
+            2000,
+            U256::from(10),
+        );
+        dm.insert_block_header(
+            era_hash,
+            Arc::new(era_block.block_header.clone()),
+            true,
+        );
+        dm.insert_local_block_info(
+            &era_hash,
+            LocalBlockInfo::new(
+                BlockStatus::Valid,
+                era_epoch,
+                dm.get_instance_id(),
+            ),
+        );
+        dm.insert_epoch_execution_context(
+            era_hash,
+            EpochExecutionContext {
+                start_block_number: era_epoch,
+            },
+            true,
+        );
+        dm.insert_block_header(
+            stable_hash,
+            Arc::new(stable_block.block_header.clone()),
+            true,
+        );
+        dm.insert_executed_epoch_set_hashes_to_db(era_epoch, &vec![era_hash]);
+        dm.set_cur_consensus_era_genesis_hash(&era_hash, &stable_hash);
+        assert_ne!(era_hash, stable_hash);
+
+        let _ = initialize_synchronization_graph_with_data_manager(
+            dm,
+            50,
+            20000,
+            500,
+            50,
+            era_epoch,
+            pow,
+            VmFactory::new(1024 * 32),
+        );
+    }
+
+    #[test]
+    fn test_multi_block_checkpoint_epoch_survives_five_children_and_restart() {
+        let pow = make_pow();
+        let pow_cfg = make_pow_config();
+        let vc = make_verification_config();
+        let era_epoch_count = 20u64;
+        let src_dir = TempDir::new();
+        let src_dm = make_data_man(src_dir.path());
+        let mut parent = src_dm.true_genesis.hash();
+        let mut seq = 1u64;
+        for height in 1..era_epoch_count {
+            let (hash, block) = mine_simple_block(
+                &pow,
+                &vc,
+                parent,
+                vec![],
+                height,
+                height * 1000,
+                U256::from(10),
+            );
+            src_dm.insert_block_header(
+                hash,
+                Arc::new(block.block_header.clone()),
+                true,
+            );
+            src_dm.insert_local_block_info(
+                &hash,
+                LocalBlockInfo::new(
+                    BlockStatus::Valid,
+                    seq,
+                    src_dm.get_instance_id(),
+                ),
+            );
+            seq += 1;
+            src_dm.insert_executed_epoch_set_hashes_to_db(height, &vec![hash]);
+            parent = hash;
+        }
+        let (side_hash, side_block) = mine_simple_block(
+            &pow,
+            &vc,
+            parent,
+            vec![],
+            era_epoch_count,
+            50_000,
+            U256::from(10),
+        );
+        src_dm.insert_block_header(
+            side_hash,
+            Arc::new(side_block.block_header.clone()),
+            true,
+        );
+        src_dm.insert_local_block_info(
+            &side_hash,
+            LocalBlockInfo::new(
+                BlockStatus::Valid,
+                seq,
+                src_dm.get_instance_id(),
+            ),
+        );
+        seq += 1;
+        let (era_hash, era_block) = mine_simple_block(
+            &pow,
+            &vc,
+            parent,
+            vec![side_hash],
+            era_epoch_count,
+            60_000,
+            U256::from(10),
+        );
+        src_dm.insert_block_header(
+            era_hash,
+            Arc::new(era_block.block_header.clone()),
+            true,
+        );
+        src_dm.insert_local_block_info(
+            &era_hash,
+            LocalBlockInfo::new(
+                BlockStatus::Valid,
+                seq,
+                src_dm.get_instance_id(),
+            ),
+        );
+        src_dm.insert_epoch_execution_context(
+            era_hash,
+            EpochExecutionContext {
+                start_block_number: 100,
+            },
+            true,
+        );
+        let expected_era_set = vec![side_hash, era_hash];
+        src_dm.insert_executed_epoch_set_hashes_to_db(
+            era_epoch_count,
+            &expected_era_set,
+        );
+        src_dm.set_cur_consensus_era_genesis_hash(&era_hash, &era_hash);
+
+        let bundle = EraCheckpointBundle::extract_from_data_manager(
+            &src_dm,
+            era_epoch_count,
+            &pow_cfg,
+            None,
+            None,
+        )
+        .expect("extract multi-block bundle");
+
+        let dst_dir = TempDir::new();
+        let dst_dm = make_data_man(dst_dir.path());
+        assert!(bundle
+            .apply_to_fresh_db(
+                &dst_dm,
+                era_epoch_count,
+                bundle.checkpoint_commitment,
+                &vc,
+                &pow_cfg,
+                &pow,
+                false,
+            )
+            .expect("apply bundle"));
+
+        let (_sync, consensus) =
+            initialize_synchronization_graph_with_data_manager(
+                dst_dm.clone(),
+                50,
+                20000,
+                500,
+                50,
+                era_epoch_count,
+                make_pow(),
+                VmFactory::new(1024 * 32),
+            );
+        let mut prev = era_hash;
+        for step in 1..=6u64 {
+            let expected_diff = consensus.expected_difficulty(&prev);
+            let (child_hash, mut child_block) = mine_simple_block(
+                &pow,
+                &vc,
+                prev,
+                vec![],
+                era_epoch_count + step,
+                70_000 + step * 1000,
+                expected_diff,
+            );
+            let (res, _) = _sync.insert_block_header(
+                &mut child_block.block_header,
+                false,
+                true,
+                true,
+                true,
+            );
+            assert!(matches!(
+                res,
+                crate::sync::synchronization_graph::BlockHeaderInsertionResult::NewValid
+            ));
+            consensus.on_new_block(&child_hash);
+            prev = child_hash;
+        }
+        assert_eq!(
+            dst_dm.executed_epoch_set_hashes_from_db(era_epoch_count),
+            Some(expected_era_set.clone()),
+            "delayed persistence must not overwrite multi-block checkpoint epoch set"
+        );
+
+        // Simulate restart on the same DB.
+        let (_sync2, consensus2) =
+            initialize_synchronization_graph_with_data_manager(
+                dst_dm.clone(),
+                50,
+                20000,
+                500,
+                50,
+                era_epoch_count,
+                make_pow(),
+                VmFactory::new(1024 * 32),
+            );
+        assert!(consensus2
+            .inner
+            .read()
+            .try_expected_difficulty(&era_hash)
+            .is_some());
+        assert_eq!(
+            dst_dm.executed_epoch_set_hashes_from_db(era_epoch_count),
+            Some(expected_era_set)
+        );
+    }
+
+    #[test]
+    fn test_get_parent_epochs_for_stops_at_checkpoint_era_genesis() {
+        let pow = make_pow();
+        let pow_cfg = make_pow_config();
+        let vc = make_verification_config();
+        let era_epoch_count = 40u64;
+        let src_dir = TempDir::new();
+        let (_, bundle) =
+            build_sample_checkpoint_source(src_dir.path(), era_epoch_count);
+
+        let dst_dir = TempDir::new();
+        let dst_dm = make_data_man(dst_dir.path());
+        assert!(bundle
+            .apply_to_fresh_db(
+                &dst_dm,
+                era_epoch_count,
+                bundle.checkpoint_commitment,
+                &vc,
+                &pow_cfg,
+                &pow,
+                false,
+            )
+            .expect("apply bundle"));
+
+        let (parent, parts) =
+            dst_dm.get_parent_epochs_for(bundle.era_pivot_hash, 2000);
+        assert_eq!(parent, primitives::NULL_EPOCH);
+        assert_eq!(parts, vec![bundle.era_pivot_hash]);
     }
 }

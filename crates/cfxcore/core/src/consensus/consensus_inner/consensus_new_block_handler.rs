@@ -671,14 +671,23 @@ impl ConsensusNewBlockHandler {
         }
 
         // Check whether difficulty is set correctly
-        if inner.arena[new].difficulty
-            != inner.expected_difficulty(&inner.arena[parent].hash)
-        {
-            warn!(
-                "Partially invalid due to wrong difficulty. {:?}",
-                inner.arena[new].hash
-            );
-            return false;
+        match inner.try_expected_difficulty(&inner.arena[parent].hash) {
+            Some(expected_diff)
+                if inner.arena[new].difficulty == expected_diff => {}
+            Some(_) => {
+                warn!(
+                    "Partially invalid due to wrong difficulty. {:?}",
+                    inner.arena[new].hash
+                );
+                return false;
+            }
+            None => {
+                warn!(
+                    "Partially invalid due to missing difficulty history for parent {:?} of {:?}",
+                    inner.arena[parent].hash, inner.arena[new].hash
+                );
+                return false;
+            }
         }
 
         // Check adaptivity match. Note that in bench mode we do not check

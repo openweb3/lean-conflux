@@ -100,53 +100,8 @@ impl TargetDifficultyManager {
         &self, consensus: C, pow_config: &ProofOfWorkConfig, cur_hash: &H256,
     ) -> U256
     where C: ConsensusProvider {
-        if let Some(target_diff) = self.get(cur_hash) {
-            // The target difficulty of this period is already computed and
-            // cached.
-            return target_diff;
-        }
-
-        let mut cur_header = consensus
-            .block_header_by_hash(cur_hash)
-            .expect("Must already in BlockDataManager block_header");
-        let epoch = cur_header.height();
-        assert_ne!(epoch, 0);
-        debug_assert!(
-            epoch
-                == (epoch
-                    / pow_config.difficulty_adjustment_epoch_period(epoch))
-                    * pow_config.difficulty_adjustment_epoch_period(epoch)
-        );
-
-        let mut cur = cur_hash.clone();
-        let cur_difficulty = cur_header.difficulty().clone();
-        let mut block_count = 0 as u64;
-        let max_time = cur_header.timestamp();
-        let mut min_time = 0;
-
-        // Collect the total block count and the timespan in the current period
-        for _ in 0..pow_config.difficulty_adjustment_epoch_period(epoch) {
-            block_count += consensus.num_blocks_in_epoch(&cur);
-            cur = cur_header.parent_hash().clone();
-            cur_header = consensus.block_header_by_hash(&cur).unwrap();
-            if cur_header.timestamp() != 0 {
-                min_time = cur_header.timestamp();
-            }
-            assert!(max_time >= min_time);
-        }
-
-        let target_diff = compute_clamped_target_difficulty(
-            pow_config,
-            epoch,
-            block_count,
-            max_time - min_time,
-            cur_difficulty,
-        );
-
-        // Caching the computed target difficulty of this period.
-        self.set(*cur_hash, target_diff);
-
-        target_diff
+        self.try_target_difficulty(consensus, pow_config, cur_hash)
+            .expect("difficulty adjustment history must exist")
     }
 
     /// Fallible single-pass variant of `target_difficulty` that returns `None`
@@ -175,7 +130,7 @@ impl TargetDifficultyManager {
         let mut min_time = 0u64;
 
         for _ in 0..period {
-            block_count += consensus.try_num_blocks_in_epoch(&cur)?;
+            block_count += consensus.num_blocks_in_epoch(&cur)?;
             cur = *cur_header.parent_hash();
             cur_header = consensus.block_header_by_hash(&cur)?;
             if cur_header.timestamp() != 0 {
