@@ -22,7 +22,7 @@ use crate::{
         dispatch::{DispatchPool, GeneralCallback},
         nat::{resolve_initial_public_endpoint, spawn_nat_mapping},
         session_router::{OutboundFrame, SessionRouter},
-        swarm::{Swarm, SwarmCommand},
+        swarm::{SaveQueue, Swarm, SwarmCommand},
     },
     service::{
         load_key, save_key, ProtocolVersion, SessionDetails, DEFAULT_PORT,
@@ -84,6 +84,8 @@ pub struct TokioNetworkService {
     dispatch: Arc<DispatchPool>,
     shutdown_tx: watch::Sender<bool>,
     swarm_done_rx: parking_lot::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    save_queue: SaveQueue,
+    save_thread: parking_lot::Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl TokioNetworkService {
@@ -265,12 +267,20 @@ impl TokioNetworkService {
             nat_ready,
         });
 
-        let dispatch = Arc::new(DispatchPool::start(shared.clone()));
+        let dispatch = Arc::new(DispatchPool::start(shared.clone()).map_err(Error::Io)?);
         let _ = shared.dispatch.set(dispatch.clone());
+
+        let (save_queue, save_thread) = match SaveQueue::spawn() {
+            Ok(pair) => pair,
+            Err(e) => {
+                dispatch.shutdown();
+                return Err(Error::Io(e));
+            }
+        };
 
         // Runtime-owned NodeDatabase disables synchronous drop saves so
         // dropping `Arc<TokioSharedState>` never blocks async threads or spawns
-        // untracked detached threads; Swarm flushes via its blocking save task.
+        // untracked detached threads; Swarm flushes via the dedicated save thread.
         shared.node_db.write().set_save_on_drop(false);
         let swarm = Swarm::new(
             shared.clone(),
@@ -278,6 +288,7 @@ impl TokioNetworkService {
             udp_socket,
             swarm_rx,
             shutdown_rx,
+            save_queue.clone(),
         );
         let (swarm_done_tx, swarm_done_rx) = std::sync::mpsc::sync_channel(0);
         rt_handle.spawn(async move {
@@ -291,6 +302,8 @@ impl TokioNetworkService {
             dispatch,
             shutdown_tx,
             swarm_done_rx: parking_lot::Mutex::new(Some(swarm_done_rx)),
+            save_queue,
+            save_thread: parking_lot::Mutex::new(Some(save_thread)),
         })
     }
 
@@ -342,7 +355,11 @@ impl TokioNetworkService {
         }) {
             return Err(Error::Expired);
         }
-        ack_rx.recv().expect("protocol register error");
+        ack_rx.recv().map_err(|_| {
+            Error::Msg(
+                "protocol register error: initialize failed or panicked".into(),
+            )
+        })?;
 
         self.shared.handlers.write().insert(protocol, handler.clone());
         {
@@ -422,19 +439,42 @@ impl TokioNetworkService {
     pub fn get_detailed_sessions(
         &self, node_id: Option<NodeId>,
     ) -> Option<Vec<SessionDetails>> {
-        match node_id {
-            None => Some(
-                self.shared
-                    .router
-                    .all()
-                    .into_iter()
-                    .map(|h| h.details())
-                    .collect(),
-            ),
-            Some(id) => {
-                let handle = self.shared.router.get_by_id(&id)?;
-                Some(vec![handle.details()])
+        let mut details: Vec<SessionDetails> = match node_id {
+            None => self
+                .shared
+                .router
+                .all()
+                .into_iter()
+                .map(|h| h.details())
+                .collect(),
+            Some(id) => self
+                .shared
+                .router
+                .get_by_id(&id)
+                .map(|h| vec![h.details()])
+                .unwrap_or_default(),
+        };
+
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        if self
+            .shared
+            .swarm_tx
+            .send(SwarmCommand::GetPendingSessions {
+                node_id,
+                reply: reply_tx,
+            })
+            .is_ok()
+        {
+            if let Ok(mut pending) = reply_rx.recv_timeout(Duration::from_secs(1))
+            {
+                details.append(&mut pending);
             }
+        }
+
+        if node_id.is_some() && details.is_empty() {
+            None
+        } else {
+            Some(details)
         }
     }
 
@@ -507,6 +547,22 @@ impl Drop for TokioNetworkService {
         let _ = self.shutdown_tx.send(true);
         let _ = self.shared.swarm_tx.send(SwarmCommand::Shutdown);
         let swarm_done_rx = self.swarm_done_rx.lock().take();
+        let save_queue = self.save_queue.clone();
+        let save_thread = self.save_thread.lock().take();
+        let shared = self.shared.clone();
+        let finish_saves = move || {
+            if !save_queue.is_closed() {
+                let final_snapshots = shared.node_db.write().prepare_save();
+                if !final_snapshots.is_empty() {
+                    save_queue.enqueue(final_snapshots, None);
+                }
+                save_queue.close();
+            }
+            if let Some(handle) = save_thread {
+                let _ = handle.join();
+            }
+        };
+
         if let Some(rt) = self.runtime.take() {
             if tokio::runtime::Handle::try_current().is_ok()
                 || self.dispatch.is_pool_thread()
@@ -523,6 +579,7 @@ impl Drop for TokioNetworkService {
                         }
                         rt.shutdown_timeout(Duration::from_secs(2));
                         dispatch.shutdown();
+                        finish_saves();
                     });
                 return;
             }
@@ -534,6 +591,7 @@ impl Drop for TokioNetworkService {
             let _ = rx.recv_timeout(Duration::from_millis(3500));
         }
         self.dispatch.shutdown();
+        finish_saves();
     }
 }
 
@@ -734,9 +792,15 @@ impl<'a> NetworkContextTrait for TokioNetworkContext<'a> {
     fn register_timer(
         &self, token: TimerToken, delay: Duration,
     ) -> Result<(), Error> {
-        if delay.is_zero() {
-            return Err(Error::Msg("timer delay must be non-zero".into()));
-        }
+        let delay = if delay.is_zero() {
+            warn!(
+                "Timer {:?} registered for protocol {:?} with zero delay; clamping to 1ms",
+                token, self.protocol
+            );
+            Duration::from_millis(1)
+        } else {
+            delay
+        };
         let protocol = self.protocol;
         let dispatch = self.shared.dispatch.get().cloned();
         let mut shutdown_rx = self.shared.shutdown_rx.clone();

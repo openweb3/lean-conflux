@@ -6,6 +6,7 @@ use crate::{
     ip::{new_session_ip_limit, SessionIpLimit, SessionIpLimitConfig},
     node_table::NodeId,
     runtime::session_router::ActiveSessionHandle,
+    service::{ConnectionDetails, SessionDetails},
     SessionId, UpdateNodeOperation,
 };
 use std::{
@@ -50,12 +51,19 @@ pub struct PendingRecord {
     pub cancel_tx: watch::Sender<bool>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReputationState {
+    Pending,
+    SuppressAutoClose,
+    Applied,
+}
+
 pub struct ActiveRecord {
     pub node_id: NodeId,
     pub remote_addr: SocketAddr,
     pub originated: bool,
     pub handle: Arc<ActiveSessionHandle>,
-    pub reputation_applied: bool,
+    pub reputation_state: ReputationState,
 }
 
 pub enum IngressAdmission {
@@ -118,6 +126,33 @@ impl RuntimeSessionManager {
     }
 
     pub fn pending_count(&self) -> usize { self.pending_by_conn.len() }
+
+    pub fn pending_session_details(
+        &self, node_id: Option<NodeId>,
+    ) -> Vec<SessionDetails> {
+        self.pending_by_conn
+            .iter()
+            .filter(|(_, rec)| node_id.is_none() || rec.remote_id == node_id)
+            .map(|(conn_id, rec)| SessionDetails {
+                originated: rec.originated,
+                node_id: rec.remote_id,
+                address: rec.remote_addr,
+                connection: ConnectionDetails {
+                    token: *conn_id,
+                    recv_buf: 0,
+                    sending_buf: 0,
+                    priority_queue_normal: 0,
+                    priority_queue_high: 0,
+                    interest: "Tokio".to_string(),
+                    registered: true,
+                },
+                status: "handshaking".to_string(),
+                last_read: "0ns".to_string(),
+                last_write: "0ns".to_string(),
+                last_write_status: "Complete".to_string(),
+            })
+            .collect()
+    }
 
     pub fn pending_outbound_count(&self) -> usize {
         self.pending_outbound_by_node.len()
@@ -403,7 +438,7 @@ impl RuntimeSessionManager {
                 remote_addr,
                 originated,
                 handle,
-                reputation_applied: false,
+                reputation_state: ReputationState::Pending,
             },
         );
     }
@@ -412,11 +447,35 @@ impl RuntimeSessionManager {
         &mut self, peer_id: usize, op: Option<UpdateNodeOperation>,
     ) -> Option<UpdateNodeOperation> {
         let rec = self.active_by_peer.get_mut(&peer_id)?;
-        if rec.reputation_applied {
-            return None;
+        match rec.reputation_state {
+            ReputationState::Applied => None,
+            ReputationState::SuppressAutoClose => {
+                if matches!(
+                    op,
+                    Some(
+                        UpdateNodeOperation::Remove
+                            | UpdateNodeOperation::Demotion
+                    )
+                ) {
+                    rec.reputation_state = ReputationState::Applied;
+                    op
+                } else {
+                    None
+                }
+            }
+            ReputationState::Pending => {
+                if op.is_some() {
+                    rec.reputation_state = ReputationState::Applied;
+                    op
+                } else {
+                    // Suppress automatic Failure on SessionClosed while still
+                    // allowing a subsequent explicit Remove/Demotion before
+                    // SessionClosed arrives.
+                    rec.reputation_state = ReputationState::SuppressAutoClose;
+                    None
+                }
+            }
         }
-        rec.reputation_applied = true;
-        op
     }
 
     pub fn get_active_by_node(
@@ -434,7 +493,7 @@ impl RuntimeSessionManager {
     }
 
     /// Remove an active record on `SessionClosed`. Returns the removed record
-    /// so caller can apply `op` if `!rec.reputation_applied`.
+    /// so caller can apply `op` if `rec.reputation_state == ReputationState::Pending`.
     pub fn on_session_closed(&mut self, peer_id: usize) -> Option<ActiveRecord> {
         let rec = self.active_by_peer.remove(&peer_id)?;
         if self.active_node_to_peer.get(&rec.node_id) == Some(&peer_id) {
@@ -450,8 +509,11 @@ impl RuntimeSessionManager {
 
     pub fn detach_replaced_active(&mut self, old_peer_id: usize) {
         if let Some(rec) = self.active_by_peer.get_mut(&old_peer_id) {
-            // Sim-dial replacement must never penalize the peer.
-            rec.reputation_applied = true;
+            // Sim-dial replacement suppresses automatic Failure on close while
+            // still permitting an explicit Remove/Demotion if needed.
+            if rec.reputation_state == ReputationState::Pending {
+                rec.reputation_state = ReputationState::SuppressAutoClose;
+            }
             if self.active_node_to_peer.get(&rec.node_id) == Some(&old_peer_id) {
                 self.active_node_to_peer.remove(&rec.node_id);
             }
@@ -700,5 +762,76 @@ mod tests {
             val.clone()
         ));
         assert_eq!(mgr.count_with_tag(&key, &val), 1);
+    }
+
+    #[test]
+    fn disconnect_none_suppresses_auto_close_but_allows_subsequent_remove() {
+        let own = NodeId::from_low_u64_be(1);
+        let remote = NodeId::from_low_u64_be(2);
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 32323);
+        let mut mgr = RuntimeSessionManager::new(
+            own,
+            4,
+            4,
+            &SessionIpLimitConfig::default(),
+        );
+        let (handle, ..) = ActiveSessionHandle::new(
+            7,
+            SessionId::default(),
+            remote,
+            addr,
+            true,
+            vec![],
+            0,
+        );
+        mgr.insert_active(handle);
+
+        assert!(mgr.mark_reputation_applied(7, None).is_none());
+        assert_eq!(
+            mgr.active_by_peer.get(&7).unwrap().reputation_state,
+            ReputationState::SuppressAutoClose
+        );
+        // Auto-close Failure must be suppressed.
+        assert!(mgr
+            .mark_reputation_applied(7, Some(UpdateNodeOperation::Failure))
+            .is_none());
+        // Explicit Remove must still be applied.
+        assert!(matches!(
+            mgr.mark_reputation_applied(7, Some(UpdateNodeOperation::Remove)),
+            Some(UpdateNodeOperation::Remove)
+        ));
+        assert_eq!(
+            mgr.active_by_peer.get(&7).unwrap().reputation_state,
+            ReputationState::Applied
+        );
+        // Subsequent Demotion is ignored once Applied.
+        assert!(mgr
+            .mark_reputation_applied(7, Some(UpdateNodeOperation::Demotion))
+            .is_none());
+    }
+
+    #[test]
+    fn pending_session_details_filters_by_node_id() {
+        let own = NodeId::from_low_u64_be(1);
+        let r1 = NodeId::from_low_u64_be(2);
+        let addr1 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 32323);
+        let addr2 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 32324);
+        let mut mgr = RuntimeSessionManager::new(
+            own,
+            4,
+            4,
+            &SessionIpLimitConfig::default(),
+        );
+        mgr.try_begin_outbound(r1, addr1, false).unwrap();
+        mgr.try_begin_inbound(addr2).unwrap();
+
+        let all = mgr.pending_session_details(None);
+        assert_eq!(all.len(), 2);
+        assert!(all.iter().all(|d| d.status == "handshaking"));
+
+        let filtered = mgr.pending_session_details(Some(r1));
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].node_id, Some(r1));
+        assert!(filtered[0].originated);
     }
 }

@@ -38,7 +38,6 @@ diem-types = { workspace = true }
 cfx-util-macros = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
-crossbeam-channel = { workspace = true }
 
 [dev-dependencies]
 rand_08 = { workspace = true }

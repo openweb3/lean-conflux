@@ -4,7 +4,7 @@
 
 use crate::{
     runtime::{
-        dispatch::SessionCallback,
+        dispatch::{SessionCallback, ShardHandle, DISPATCH_SHARD_BYTE_BUDGET},
         session_router::{
             ActiveSessionHandle, OutboundFrame,
             HIGH_PACKET_SEND_TO_WRITE_ELAPSED_TIME,
@@ -50,7 +50,7 @@ pub async fn run_active_session(
     mut normal_rx: mpsc::Receiver<OutboundFrame>,
     mut low_rx: mpsc::Receiver<OutboundFrame>,
     disconnect_rx: watch::Receiver<Option<DisconnectReason>>,
-    shard_tx: mpsc::Sender<SessionCallback>,
+    shard: ShardHandle,
     swarm_tx: mpsc::UnboundedSender<SwarmEvent>,
     shared: Arc<TokioSharedState>,
     pos_public_key: Option<(ConsensusPublicKey, ConsensusVRFPublicKey)>,
@@ -159,7 +159,7 @@ pub async fn run_active_session(
             });
             return;
         }
-        res = shard_tx.clone().reserve_owned() => {
+        res = shard.tx.clone().reserve_owned() => {
             match res {
                 Ok(permit) => permit,
                 Err(_) => {
@@ -189,7 +189,7 @@ pub async fn run_active_session(
     let cancelled_during_connect = tokio::select! {
         biased;
         res = wait_disconnect(&mut reader_stop_rx) => Some(res),
-        sent = shard_tx.send(connect_cb) => {
+        sent = shard.tx.send(connect_cb) => {
             if sent.is_err() {
                 drop(disconnect_permit);
                 drop(done_guard);
@@ -400,11 +400,37 @@ pub async fn run_active_session(
                 let negotiated =
                     peer_protocols.iter().any(|p| p.protocol == protocol);
                 if negotiated && shared.handlers.read().contains_key(&protocol) {
+                    let permit_cost = packet
+                        .data
+                        .len()
+                        .clamp(1, DISPATCH_SHARD_BYTE_BUDGET)
+                        as u32;
+                    let byte_permit = tokio::select! {
+                        biased;
+                        res = wait_disconnect(&mut reader_stop_rx) => {
+                            let reason = res
+                                .map(|r| r.to_string())
+                                .unwrap_or_else(|| "disconnect requested".to_string());
+                            let op = if writer_failed.load(Ordering::Acquire) {
+                                Some(UpdateNodeOperation::Failure)
+                            } else {
+                                None
+                            };
+                            break (op, reason);
+                        }
+                        permit = shard.byte_budget.clone().acquire_many_owned(permit_cost) => {
+                            match permit {
+                                Ok(p) => p,
+                                Err(_) => break (None, "dispatch closed".to_string()),
+                            }
+                        }
+                    };
                     let msg = SessionCallback::Message {
                         protocol,
                         session_id: session_id.clone(),
                         node_id,
                         data: packet.data,
+                        _byte_permit: Some(byte_permit),
                     };
                     let send_ok = tokio::select! {
                         biased;
@@ -419,7 +445,7 @@ pub async fn run_active_session(
                             };
                             break (op, reason);
                         }
-                        sent = shard_tx.send(msg) => sent.is_ok(),
+                        sent = shard.tx.send(msg) => sent.is_ok(),
                     };
                     if !send_ok {
                         break (None, "dispatch closed".to_string());
@@ -663,6 +689,12 @@ mod tests {
 
         // Capacity 2: 1 slot reserved for Disconnected, 1 slot for Connected.
         let (shard_tx, mut shard_rx) = mpsc::channel(2);
+        let shard = ShardHandle {
+            tx: shard_tx,
+            byte_budget: Arc::new(tokio::sync::Semaphore::new(
+                DISPATCH_SHARD_BYTE_BUDGET,
+            )),
+        };
         let (event_tx, mut event_rx) = mpsc::unbounded_channel();
         let (done_tx, done_rx) = watch::channel(false);
         let (handle, high_rx, normal_rx, low_rx, disc_rx) =
@@ -697,7 +729,7 @@ mod tests {
             normal_rx,
             low_rx,
             disc_rx,
-            shard_tx,
+            shard,
             event_tx,
             shared,
             None,
@@ -832,6 +864,12 @@ mod tests {
         let (a_done_tx, a_done_rx) = watch::channel(false);
         let (b_done_tx, b_done_rx) = watch::channel(false);
         let (shard_tx, _shard_rx) = mpsc::channel(4);
+        let shard = ShardHandle {
+            tx: shard_tx,
+            byte_budget: Arc::new(tokio::sync::Semaphore::new(
+                DISPATCH_SHARD_BYTE_BUDGET,
+            )),
+        };
         let (event_tx, mut event_rx) = mpsc::unbounded_channel();
         let (handle, high_rx, normal_rx, low_rx, disc_rx) =
             ActiveSessionHandle::new(
@@ -861,7 +899,7 @@ mod tests {
             normal_rx,
             low_rx,
             disc_rx,
-            shard_tx,
+            shard,
             event_tx,
             shared,
             None,

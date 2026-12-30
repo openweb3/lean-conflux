@@ -5,17 +5,19 @@
 use crate::{
     node_table::NodeId,
     runtime::{
-        session_router::ActiveSessionHandle, TokioNetworkContext,
-        TokioSharedState,
+        session_router::ActiveSessionHandle, swarm::SwarmCommand,
+        TokioNetworkContext, TokioSharedState,
     },
-    HandlerWorkType, NetworkProtocolHandler, ProtocolId, ProtocolInfo,
-    SessionId, TimerToken,
+    DisconnectReason, HandlerWorkType, NetworkProtocolHandler, ProtocolId,
+    ProtocolInfo, SessionId, TimerToken,
 };
 use bytes::Bytes;
 use diem_types::validator_config::{ConsensusPublicKey, ConsensusVRFPublicKey};
-use log::warn;
+use log::{error, warn};
 use parking_lot::{Condvar, Mutex};
 use std::{
+    collections::{HashSet, VecDeque},
+    panic::{catch_unwind, AssertUnwindSafe},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -23,11 +25,105 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 
 pub const DISPATCH_SHARD_CAPACITY: usize = 4096;
+pub const DISPATCH_SHARD_BYTE_BUDGET: usize = 64 * 1024 * 1024;
 const GENERAL_WORKERS: usize = 4;
 const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Clone)]
+pub struct ShardHandle {
+    pub tx: mpsc::Sender<SessionCallback>,
+    pub byte_budget: Arc<Semaphore>,
+}
+
+struct GeneralQueueState {
+    queue: VecDeque<GeneralCallback>,
+    pending_timeouts: HashSet<(ProtocolId, TimerToken)>,
+    pending_work: HashSet<(ProtocolId, HandlerWorkType)>,
+    closed: bool,
+}
+
+#[derive(Clone)]
+struct GeneralQueue {
+    inner: Arc<(Mutex<GeneralQueueState>, Condvar)>,
+}
+
+impl GeneralQueue {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new((
+                Mutex::new(GeneralQueueState {
+                    queue: VecDeque::new(),
+                    pending_timeouts: HashSet::new(),
+                    pending_work: HashSet::new(),
+                    closed: false,
+                }),
+                Condvar::new(),
+            )),
+        }
+    }
+
+    fn push(&self, cb: GeneralCallback) -> bool {
+        let mut state = self.inner.0.lock();
+        if state.closed {
+            return false;
+        }
+        match &cb {
+            GeneralCallback::Timeout { protocol, token } => {
+                if !state.pending_timeouts.insert((*protocol, *token)) {
+                    return true;
+                }
+            }
+            GeneralCallback::Work {
+                protocol,
+                work_type,
+            } => {
+                if !state.pending_work.insert((*protocol, *work_type)) {
+                    return true;
+                }
+            }
+            GeneralCallback::Initialize { .. } => {}
+        }
+        state.queue.push_back(cb);
+        drop(state);
+        self.inner.1.notify_one();
+        true
+    }
+
+    fn pop(&self) -> Option<GeneralCallback> {
+        let mut state = self.inner.0.lock();
+        loop {
+            if let Some(cb) = state.queue.pop_front() {
+                match &cb {
+                    GeneralCallback::Timeout { protocol, token } => {
+                        state.pending_timeouts.remove(&(*protocol, *token));
+                    }
+                    GeneralCallback::Work {
+                        protocol,
+                        work_type,
+                    } => {
+                        state.pending_work.remove(&(*protocol, *work_type));
+                    }
+                    GeneralCallback::Initialize { .. } => {}
+                }
+                return Some(cb);
+            }
+            if state.closed {
+                return None;
+            }
+            self.inner.1.wait(&mut state);
+        }
+    }
+
+    fn close(&self) {
+        let mut state = self.inner.0.lock();
+        state.closed = true;
+        drop(state);
+        self.inner.1.notify_all();
+    }
+}
 
 struct WorkerExitGuard {
     finished: Arc<AtomicBool>,
@@ -56,6 +152,7 @@ pub enum SessionCallback {
         session_id: SessionId,
         node_id: NodeId,
         data: Bytes,
+        _byte_permit: Option<OwnedSemaphorePermit>,
     },
     Disconnected {
         session_id: SessionId,
@@ -83,37 +180,80 @@ pub enum GeneralCallback {
 /// Isolated thread pools executing synchronous `NetworkProtocolHandler`
 /// callbacks off the Tokio network IO worker threads.
 ///
-/// - `shard_senders`: sharded per-`NodeId` bounded FIFO queues guaranteeing
-///   strict `on_peer_connected` -> `on_message*` -> `on_peer_disconnected`
-///   ordering across sessions for the same peer.
-/// - `general_tx`: shared pool for `initialize`, `on_timeout`, and
-///   `on_work_dispatch`.
+/// - `shard_senders`: sharded per-`NodeId` bounded FIFO queues (plus a
+///   per-shard byte semaphore) guaranteeing strict
+///   `on_peer_connected` -> `on_message*` -> `on_peer_disconnected` ordering
+///   across sessions for the same peer.
+/// - `general_queue`: coalescing shared pool for `initialize`, `on_timeout`,
+///   and `on_work_dispatch`.
 pub struct DispatchPool {
-    shard_senders: Mutex<Option<Vec<mpsc::Sender<SessionCallback>>>>,
-    general_tx: Mutex<Option<crossbeam_channel::Sender<GeneralCallback>>>,
+    shard_senders: Mutex<Option<Vec<ShardHandle>>>,
+    general_queue: GeneralQueue,
     threads: Mutex<Vec<(JoinHandle<()>, Arc<AtomicBool>)>>,
     active_workers: Arc<(Mutex<usize>, Condvar)>,
 }
 
+fn join_workers(
+    threads: Vec<(JoinHandle<()>, Arc<AtomicBool>)>,
+    active_workers: &Arc<(Mutex<usize>, Condvar)>,
+) {
+    let cur = thread::current().id();
+    let expected_remaining =
+        usize::from(threads.iter().any(|(h, _)| h.thread().id() == cur));
+    let deadline = Instant::now() + SHUTDOWN_JOIN_TIMEOUT;
+    {
+        let (lock, cvar) = &**active_workers;
+        let mut active = lock.lock();
+        while *active > expected_remaining {
+            if cvar.wait_until(&mut active, deadline).timed_out() {
+                break;
+            }
+        }
+    }
+    for (handle, finished) in threads {
+        if handle.thread().id() == cur {
+            continue;
+        }
+        if finished.load(Ordering::Acquire) {
+            let _ = handle.join();
+        } else {
+            warn!(
+                "Dispatch worker {:?} did not exit within {:?}; detaching",
+                handle.thread().name(),
+                SHUTDOWN_JOIN_TIMEOUT
+            );
+        }
+    }
+}
+
 impl DispatchPool {
-    pub fn start(shared: Arc<TokioSharedState>) -> Self {
+    pub fn start(shared: Arc<TokioSharedState>) -> std::io::Result<Self> {
         let num_shards = std::thread::available_parallelism()
             .map(|n| n.get().clamp(4, 16))
             .unwrap_or(4);
 
         let total_workers = num_shards + GENERAL_WORKERS;
-        let active_workers = Arc::new((Mutex::new(total_workers), Condvar::new()));
+        let active_workers = Arc::new((Mutex::new(0), Condvar::new()));
         let mut shard_senders = Vec::with_capacity(num_shards);
         let mut threads = Vec::with_capacity(total_workers);
+        let general_queue = GeneralQueue::new();
 
         for idx in 0..num_shards {
             let (tx, mut rx) = mpsc::channel(DISPATCH_SHARD_CAPACITY);
-            shard_senders.push(tx);
+            shard_senders.push(ShardHandle {
+                tx,
+                byte_budget: Arc::new(Semaphore::new(
+                    DISPATCH_SHARD_BYTE_BUDGET,
+                )),
+            });
             let state = shared.clone();
             let finished = Arc::new(AtomicBool::new(false));
             let guard_finished = finished.clone();
             let guard_active = active_workers.clone();
-            let handle = thread::Builder::new()
+            {
+                *active_workers.0.lock() += 1;
+            }
+            match thread::Builder::new()
                 .name(format!("p2p-dispatch-{idx}"))
                 .spawn(move || {
                     let _exit = WorkerExitGuard {
@@ -121,47 +261,64 @@ impl DispatchPool {
                         active_workers: guard_active,
                     };
                     while let Some(cb) = rx.blocking_recv() {
-                        handle_session_callback(&state, cb);
+                        handle_session_callback_guarded(&state, cb);
                     }
-                })
-                .expect("failed to spawn p2p-dispatch thread");
-            threads.push((handle, finished));
+                }) {
+                Ok(handle) => threads.push((handle, finished)),
+                Err(e) => {
+                    let mut active = active_workers.0.lock();
+                    *active = active.saturating_sub(1);
+                    drop(active);
+                    drop(shard_senders);
+                    general_queue.close();
+                    join_workers(threads, &active_workers);
+                    return Err(e);
+                }
+            }
         }
 
-        let (general_tx, general_rx) =
-            crossbeam_channel::unbounded::<GeneralCallback>();
         for idx in 0..GENERAL_WORKERS {
-            let rx = general_rx.clone();
+            let queue = general_queue.clone();
             let state = shared.clone();
             let finished = Arc::new(AtomicBool::new(false));
             let guard_finished = finished.clone();
             let guard_active = active_workers.clone();
-            let handle = thread::Builder::new()
+            {
+                *active_workers.0.lock() += 1;
+            }
+            match thread::Builder::new()
                 .name(format!("p2p-worker-{idx}"))
                 .spawn(move || {
                     let _exit = WorkerExitGuard {
                         finished: guard_finished,
                         active_workers: guard_active,
                     };
-                    while let Ok(cb) = rx.recv() {
-                        handle_general_callback(&state, cb);
+                    while let Some(cb) = queue.pop() {
+                        handle_general_callback_guarded(&state, cb);
                     }
-                })
-                .expect("failed to spawn p2p-worker thread");
-            threads.push((handle, finished));
+                }) {
+                Ok(handle) => threads.push((handle, finished)),
+                Err(e) => {
+                    let mut active = active_workers.0.lock();
+                    *active = active.saturating_sub(1);
+                    drop(active);
+                    drop(shard_senders);
+                    general_queue.close();
+                    join_workers(threads, &active_workers);
+                    return Err(e);
+                }
+            }
         }
 
-        Self {
+        Ok(Self {
             shard_senders: Mutex::new(Some(shard_senders)),
-            general_tx: Mutex::new(Some(general_tx)),
+            general_queue,
             threads: Mutex::new(threads),
             active_workers,
-        }
+        })
     }
 
-    pub fn shard_sender(
-        &self, node_id: &NodeId,
-    ) -> Option<mpsc::Sender<SessionCallback>> {
+    pub fn shard_sender(&self, node_id: &NodeId) -> Option<ShardHandle> {
         let guard = self.shard_senders.lock();
         let senders = guard.as_ref()?;
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -173,11 +330,7 @@ impl DispatchPool {
     }
 
     pub fn send_general(&self, cb: GeneralCallback) -> bool {
-        let guard = self.general_tx.lock();
-        match guard.as_ref() {
-            Some(tx) => tx.send(cb).is_ok(),
-            None => false,
-        }
+        self.general_queue.push(cb)
     }
 
     pub fn is_pool_thread(&self) -> bool {
@@ -187,35 +340,94 @@ impl DispatchPool {
 
     pub fn shutdown(&self) {
         self.shard_senders.lock().take();
-        self.general_tx.lock().take();
-        let cur = thread::current().id();
+        self.general_queue.close();
         let threads: Vec<_> = self.threads.lock().drain(..).collect();
-        let expected_remaining =
-            usize::from(threads.iter().any(|(h, _)| h.thread().id() == cur));
-        let deadline = Instant::now() + SHUTDOWN_JOIN_TIMEOUT;
-        {
-            let (lock, cvar) = &*self.active_workers;
-            let mut active = lock.lock();
-            while *active > expected_remaining {
-                if cvar.wait_until(&mut active, deadline).timed_out() {
-                    break;
-                }
+        join_workers(threads, &self.active_workers);
+    }
+}
+
+fn retire_panicked_session(
+    state: &Arc<TokioSharedState>, node_id: NodeId, session_id: &SessionId,
+    connected_handle: Option<&Arc<ActiveSessionHandle>>,
+) {
+    let removed = state.router.remove_if_matches(&node_id, session_id);
+    let target = removed.or_else(|| connected_handle.cloned());
+    if let Some(handle) = target {
+        if handle.mark_expired() {
+            if state
+                .swarm_tx
+                .send(SwarmCommand::Disconnect {
+                    peer_id: Some(handle.peer_id),
+                    node_id,
+                    op: None,
+                    reason: "protocol handler panic".into(),
+                    ack: None,
+                })
+                .is_err()
+            {
+                handle.trigger_disconnect(DisconnectReason::Custom(
+                    "protocol handler panic".into(),
+                ));
             }
         }
-        for (handle, finished) in threads {
-            if handle.thread().id() == cur {
-                continue;
-            }
-            if finished.load(Ordering::Acquire) {
-                let _ = handle.join();
-            } else {
-                warn!(
-                    "Dispatch worker {:?} did not exit within {:?}; detaching",
-                    handle.thread().name(),
-                    SHUTDOWN_JOIN_TIMEOUT
-                );
-            }
+    }
+}
+
+fn handle_session_callback_guarded(
+    state: &Arc<TokioSharedState>, cb: SessionCallback,
+) {
+    let (node_id, session_id, connected_handle) = match &cb {
+        SessionCallback::Connected {
+            handle,
+            session_id,
+            node_id,
+            ..
+        } => (*node_id, session_id.clone(), Some(handle.clone())),
+        SessionCallback::Message {
+            session_id,
+            node_id,
+            ..
         }
+        | SessionCallback::Disconnected {
+            session_id,
+            node_id,
+            ..
+        } => (*node_id, session_id.clone(), None),
+    };
+
+    if let Err(payload) =
+        catch_unwind(AssertUnwindSafe(|| handle_session_callback(state, cb)))
+    {
+        let msg = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(|s| s.as_str()))
+            .unwrap_or("non-string panic payload");
+        error!(
+            "Dispatch session callback panicked for node={:?}, session={:?}: {}",
+            node_id, session_id, msg
+        );
+        retire_panicked_session(
+            state,
+            node_id,
+            &session_id,
+            connected_handle.as_ref(),
+        );
+    }
+}
+
+fn handle_general_callback_guarded(
+    state: &Arc<TokioSharedState>, cb: GeneralCallback,
+) {
+    if let Err(payload) =
+        catch_unwind(AssertUnwindSafe(|| handle_general_callback(state, cb)))
+    {
+        let msg = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(|s| s.as_str()))
+            .unwrap_or("non-string panic payload");
+        error!("Dispatch general callback panicked: {}", msg);
     }
 }
 
@@ -256,6 +468,7 @@ fn handle_session_callback(state: &Arc<TokioSharedState>, cb: SessionCallback) {
             session_id,
             node_id,
             data,
+            _byte_permit,
         } => {
             let handler = state.handlers.read().get(&protocol).cloned();
             if let Some(handler) = handler {
@@ -270,6 +483,7 @@ fn handle_session_callback(state: &Arc<TokioSharedState>, cb: SessionCallback) {
             } else {
                 warn!("Work is handled by unknown handler {:?}", protocol);
             }
+            drop(_byte_permit);
         }
         SessionCallback::Disconnected {
             session_id,
@@ -347,6 +561,59 @@ fn handle_general_callback(state: &Arc<TokioSharedState>, cb: GeneralCallback) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        keylib::{Generator, Random},
+        node_database::NodeDatabase,
+        node_table::NodeEndpoint,
+        runtime::{nat::resolve_initial_public_endpoint, session_router::SessionRouter},
+        NetworkConfiguration, NetworkContext, ProtocolVersion,
+    };
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    struct PanicOnMessageHandler {
+        seen_second: Arc<AtomicBool>,
+    }
+
+    impl NetworkProtocolHandler for PanicOnMessageHandler {
+        fn minimum_supported_version(&self) -> ProtocolVersion {
+            ProtocolVersion(1)
+        }
+
+        fn initialize(&self, _io: &dyn NetworkContext) {}
+
+        fn on_peer_connected(
+            &self, _io: &dyn NetworkContext, _node_id: &NodeId,
+            _peer_protocol_version: ProtocolVersion,
+            _pos_public_key: Option<(ConsensusPublicKey, ConsensusVRFPublicKey)>,
+        ) {
+        }
+
+        fn on_peer_disconnected(
+            &self, _io: &dyn NetworkContext, _node_id: &NodeId,
+        ) {
+        }
+
+        fn on_timeout(&self, _io: &dyn NetworkContext, _timer: TimerToken) {}
+
+        fn send_local_message(
+            &self, _io: &dyn NetworkContext, _message: Vec<u8>,
+        ) {
+        }
+
+        fn on_work_dispatch(
+            &self, _io: &dyn NetworkContext, _work_type: HandlerWorkType,
+        ) {
+        }
+
+        fn on_message(
+            &self, _io: &dyn NetworkContext, _node: &NodeId, data: &[u8],
+        ) {
+            if data == b"panic" {
+                panic!("boom");
+            }
+            self.seen_second.store(true, Ordering::Release);
+        }
+    }
 
     #[test]
     fn shard_sender_is_stable_per_node_id() {
@@ -354,20 +621,24 @@ mod tests {
         let mut receivers = Vec::new();
         for _ in 0..8 {
             let (tx, rx) = mpsc::channel(4);
-            senders.push(tx);
+            senders.push(ShardHandle {
+                tx,
+                byte_budget: Arc::new(Semaphore::new(1024)),
+            });
             receivers.push(rx);
         }
         let pool = DispatchPool {
             shard_senders: Mutex::new(Some(senders)),
-            general_tx: Mutex::new(None),
+            general_queue: GeneralQueue::new(),
             threads: Mutex::new(Vec::new()),
             active_workers: Arc::new((Mutex::new(0), Condvar::new())),
         };
 
         let node_id = NodeId::from_low_u64_be(42);
-        let tx1 = pool.shard_sender(&node_id).unwrap();
-        let tx2 = pool.shard_sender(&node_id).unwrap();
-        assert!(tx1.same_channel(&tx2));
+        let h1 = pool.shard_sender(&node_id).unwrap();
+        let h2 = pool.shard_sender(&node_id).unwrap();
+        assert!(h1.tx.same_channel(&h2.tx));
+        assert!(Arc::ptr_eq(&h1.byte_budget, &h2.byte_budget));
     }
 
     #[test]
@@ -393,7 +664,7 @@ mod tests {
             .unwrap();
         let pool = Arc::new(DispatchPool {
             shard_senders: Mutex::new(Some(Vec::new())),
-            general_tx: Mutex::new(None),
+            general_queue: GeneralQueue::new(),
             threads: Mutex::new(vec![(handle, finished)]),
             active_workers,
         });
@@ -401,5 +672,141 @@ mod tests {
         done_rx
             .recv_timeout(std::time::Duration::from_secs(2))
             .expect("shutdown from pool thread should return without deadlocking");
+    }
+
+    #[test]
+    fn general_queue_coalesces_duplicate_timeouts_and_work() {
+        let q = GeneralQueue::new();
+        let proto = *b"cfx";
+        assert!(q.push(GeneralCallback::Timeout {
+            protocol: proto,
+            token: 1,
+        }));
+        assert!(q.push(GeneralCallback::Timeout {
+            protocol: proto,
+            token: 1,
+        }));
+        assert!(q.push(GeneralCallback::Timeout {
+            protocol: proto,
+            token: 2,
+        }));
+        assert!(q.push(GeneralCallback::Work {
+            protocol: proto,
+            work_type: 7,
+        }));
+        assert!(q.push(GeneralCallback::Work {
+            protocol: proto,
+            work_type: 7,
+        }));
+        q.close();
+
+        let mut timeouts = Vec::new();
+        let mut works = Vec::new();
+        while let Some(cb) = q.pop() {
+            match cb {
+                GeneralCallback::Timeout { token, .. } => timeouts.push(token),
+                GeneralCallback::Work { work_type, .. } => works.push(work_type),
+                GeneralCallback::Initialize { .. } => {}
+            }
+        }
+        assert_eq!(timeouts, vec![1, 2]);
+        assert_eq!(works, vec![7]);
+    }
+
+    #[test]
+    fn session_callback_panic_retires_session_and_preserves_worker() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let cfg = NetworkConfiguration::new_with_port(
+            1,
+            0,
+            crate::DiscoveryConfiguration::default(),
+        );
+        let keys = Random.generate().unwrap();
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 32323);
+        let local_ep = NodeEndpoint {
+            address: addr,
+            udp_port: 32323,
+        };
+        let pub_ep = resolve_initial_public_endpoint(&cfg, &local_ep);
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let (swarm_tx, mut swarm_rx) = mpsc::unbounded_channel();
+        let (_nat_tx, nat_ready) = tokio::sync::watch::channel(true);
+        let shared = Arc::new(TokioSharedState {
+            network_id: 1,
+            keys,
+            config: cfg,
+            local_address: addr,
+            public_endpoint: Arc::new(parking_lot::RwLock::new(pub_ep)),
+            protocols: parking_lot::RwLock::new(vec![]),
+            minimum_peer_protocol_version: parking_lot::RwLock::new(vec![]),
+            handlers: parking_lot::RwLock::new(std::collections::HashMap::new()),
+            router: SessionRouter::new(),
+            node_db: Arc::new(parking_lot::RwLock::new(NodeDatabase::new(None, 1))),
+            reserved_nodes: parking_lot::RwLock::new(HashSet::new()),
+            pos_public_key: None,
+            delay: None,
+            swarm_tx,
+            dispatch: std::sync::OnceLock::new(),
+            rt_handle: rt.handle().clone(),
+            shutdown_rx,
+            nat_ready,
+        });
+
+        let seen_second = Arc::new(AtomicBool::new(false));
+        let proto = *b"cfx";
+        shared.handlers.write().insert(
+            proto,
+            Arc::new(PanicOnMessageHandler {
+                seen_second: seen_second.clone(),
+            }),
+        );
+
+        let node_id = NodeId::from_low_u64_be(5);
+        let session_id = SessionId::default();
+        let (handle, ..) = ActiveSessionHandle::new(
+            1,
+            session_id.clone(),
+            node_id,
+            addr,
+            true,
+            vec![ProtocolInfo {
+                protocol: proto,
+                version: ProtocolVersion(1),
+            }],
+            0,
+        );
+        shared.router.insert_if_live(handle.clone());
+
+        handle_session_callback_guarded(
+            &shared,
+            SessionCallback::Message {
+                protocol: proto,
+                session_id: session_id.clone(),
+                node_id,
+                data: Bytes::from_static(b"panic"),
+                _byte_permit: None,
+            },
+        );
+        assert!(handle.is_expired());
+        assert!(shared.router.get_by_id(&node_id).is_none());
+        assert!(matches!(
+            swarm_rx.try_recv().unwrap(),
+            SwarmCommand::Disconnect { peer_id: Some(1), .. }
+        ));
+
+        handle_session_callback_guarded(
+            &shared,
+            SessionCallback::Message {
+                protocol: proto,
+                session_id,
+                node_id,
+                data: Bytes::from_static(b"ok"),
+                _byte_permit: None,
+            },
+        );
+        assert!(seen_second.load(Ordering::Acquire));
     }
 }

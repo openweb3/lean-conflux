@@ -57,8 +57,11 @@ impl PendingPingQueue {
     }
 }
 
-fn advance_discovery_round(round: u16, tried_count: usize) -> Option<u16> {
-    if tried_count == 0 || round + 1 >= DISCOVERY_MAX_STEPS {
+fn advance_discovery_round(
+    round: u16, tried_count: usize, has_in_flight: bool,
+) -> Option<u16> {
+    if (tried_count == 0 && !has_in_flight) || round + 1 >= DISCOVERY_MAX_STEPS
+    {
         None
     } else {
         Some(round + 1)
@@ -96,15 +99,17 @@ struct PingRequest {
 struct FindNodeRequest {
     sent_at: Instant,
     endpoint: SocketAddr,
+    is_tagged: bool,
     num_chunks: usize,
     received_chunks: HashSet<usize>,
 }
 
 impl FindNodeRequest {
-    fn new(endpoint: SocketAddr) -> Self {
+    fn new(endpoint: SocketAddr, is_tagged: bool) -> Self {
         Self {
             sent_at: Instant::now(),
             endpoint,
+            is_tagged,
             num_chunks: 0,
             received_chunks: HashSet::new(),
         }
@@ -135,6 +140,13 @@ impl FindNodeRequest {
     fn is_completed(&self) -> bool {
         self.num_chunks > 0 && self.num_chunks == self.received_chunks.len()
     }
+
+    fn should_penalize_timeout(&self) -> bool {
+        // Legacy wire compatibility does not emit a 0-chunk Neighbours packet
+        // for tagged queries with zero matches, so timing out before any chunk
+        // arrives must not penalize a healthy peer.
+        !self.is_completed() && (!self.is_tagged || self.num_chunks > 0)
+    }
 }
 
 pub struct DiscoveryService {
@@ -143,7 +155,9 @@ pub struct DiscoveryService {
     public_endpoint: Arc<RwLock<NodeEndpoint>>,
     discovery_initiated: bool,
     discovery_round: Option<u16>,
-    discovery_nodes: HashSet<NodeId>,
+    general_discovery_nodes: HashSet<NodeId>,
+    archive_discovery_nodes: HashSet<NodeId>,
+    archive_first: bool,
     in_flight_pings: HashMap<NodeId, PingRequest>,
     in_flight_find_nodes: HashMap<NodeId, FindNodeRequest>,
     adding_nodes: PendingPingQueue,
@@ -170,7 +184,9 @@ impl DiscoveryService {
             public_endpoint,
             discovery_initiated: false,
             discovery_round: None,
-            discovery_nodes: HashSet::new(),
+            general_discovery_nodes: HashSet::new(),
+            archive_discovery_nodes: HashSet::new(),
+            archive_first: false,
             in_flight_pings: HashMap::new(),
             in_flight_find_nodes: HashMap::new(),
             adding_nodes: PendingPingQueue::default(),
@@ -473,12 +489,15 @@ impl DiscoveryService {
 
     fn start_round(&mut self) {
         self.discovery_round = Some(0);
-        self.discovery_nodes.clear();
+        self.general_discovery_nodes.clear();
+        self.archive_discovery_nodes.clear();
+        self.archive_first = !self.archive_first;
     }
 
     fn stop_round(&mut self) {
         self.discovery_round = None;
-        self.discovery_nodes.clear();
+        self.general_discovery_nodes.clear();
+        self.archive_discovery_nodes.clear();
         self.disc_general = false;
         self.disc_archive = false;
     }
@@ -498,7 +517,7 @@ impl DiscoveryService {
         let find_timeout = self.config.find_node_timeout;
         self.in_flight_find_nodes.retain(|node_id, req| {
             if now.duration_since(req.sent_at) > find_timeout {
-                if !req.is_completed() {
+                if req.should_penalize_timeout() {
                     expired_ids.push(*node_id);
                 }
                 false
@@ -537,65 +556,82 @@ impl DiscoveryService {
         }
 
         let mut tried_count = 0usize;
-        if self.disc_general {
-            let sampled: Vec<NodeEntry> = self
-                .node_db
-                .read()
-                .sample_trusted_nodes(
-                    self.config.discover_node_count,
-                    &self.ip_filter,
-                )
-                .into_iter()
-                .filter(|n| {
-                    !self.discovery_nodes.contains(&n.id)
-                        && !self.in_flight_find_nodes.contains_key(&n.id)
-                })
-                .collect();
-            tried_count += self.send_find_nodes(sampled, None, None).await;
+        if self.archive_first {
+            if self.disc_archive {
+                tried_count += self.discover_archive().await;
+            }
+            if self.disc_general {
+                tried_count += self.discover_general().await;
+            }
+        } else {
+            if self.disc_general {
+                tried_count += self.discover_general().await;
+            }
+            if self.disc_archive {
+                tried_count += self.discover_archive().await;
+            }
         }
 
-        if self.disc_archive {
-            let key: String = NODE_TAG_NODE_TYPE.into();
-            let value: String = NODE_TAG_ARCHIVE.into();
-            let sampled_nodes = {
-                let db = self.node_db.read();
-                let tagged = db.sample_trusted_node_ids_with_tag(
-                    self.config.discover_node_count / 2,
-                    &key,
-                    &value,
-                );
-                let rem =
-                    self.config.discover_node_count - tagged.len() as u32;
-                let random =
-                    db.sample_trusted_node_ids(rem, &self.ip_filter);
-                let ids: HashSet<NodeId> = tagged
-                    .into_iter()
-                    .chain(random)
-                    .filter(|id| {
-                        !self.discovery_nodes.contains(id)
-                            && !self.in_flight_find_nodes.contains_key(id)
-                    })
-                    .collect();
-                db.get_nodes(ids, true)
-            };
-            tried_count += self
-                .send_find_nodes(sampled_nodes, Some(key), Some(value))
-                .await;
-        }
-
-        match advance_discovery_round(round, tried_count) {
+        let has_in_flight = !self.in_flight_find_nodes.is_empty();
+        match advance_discovery_round(round, tried_count, has_in_flight) {
             Some(next) => self.discovery_round = Some(next),
             None => self.stop_round(),
         }
+    }
+
+    async fn discover_general(&mut self) -> usize {
+        let sampled: Vec<NodeEntry> = self
+            .node_db
+            .read()
+            .sample_trusted_nodes(
+                self.config.discover_node_count,
+                &self.ip_filter,
+            )
+            .into_iter()
+            .filter(|n| {
+                !self.general_discovery_nodes.contains(&n.id)
+                    && !self.in_flight_find_nodes.contains_key(&n.id)
+            })
+            .collect();
+        self.send_find_nodes(sampled, None, None).await
+    }
+
+    async fn discover_archive(&mut self) -> usize {
+        let key: String = NODE_TAG_NODE_TYPE.into();
+        let value: String = NODE_TAG_ARCHIVE.into();
+        let sampled_nodes = {
+            let db = self.node_db.read();
+            let tagged = db.sample_trusted_node_ids_with_tag(
+                self.config.discover_node_count / 2,
+                &key,
+                &value,
+            );
+            let rem = self.config.discover_node_count - tagged.len() as u32;
+            let random = db.sample_trusted_node_ids(rem, &self.ip_filter);
+            let ids: HashSet<NodeId> = tagged
+                .into_iter()
+                .chain(random)
+                .filter(|id| {
+                    !self.archive_discovery_nodes.contains(id)
+                        && !self.in_flight_find_nodes.contains_key(id)
+                })
+                .collect();
+            db.get_nodes(ids, true)
+        };
+        self.send_find_nodes(sampled_nodes, Some(key), Some(value))
+            .await
     }
 
     async fn send_find_nodes(
         &mut self, nodes: Vec<NodeEntry>, tag_key: Option<String>,
         tag_value: Option<String>,
     ) -> usize {
+        let is_tagged = tag_key.is_some();
         let mut sent = 0;
         for node in nodes {
-            if self.in_flight_find_nodes.contains_key(&node.id) {
+            if !self.is_allowed(&node)
+                || self.in_flight_find_nodes.contains_key(&node.id)
+            {
                 continue;
             }
             let msg = DiscoveryPacket::FindNode {
@@ -607,9 +643,16 @@ impl DiscoveryService {
                 Ok(_) => {
                     self.in_flight_find_nodes.insert(
                         node.id,
-                        FindNodeRequest::new(node.endpoint.udp_address()),
+                        FindNodeRequest::new(
+                            node.endpoint.udp_address(),
+                            is_tagged,
+                        ),
                     );
-                    self.discovery_nodes.insert(node.id);
+                    if is_tagged {
+                        self.archive_discovery_nodes.insert(node.id);
+                    } else {
+                        self.general_discovery_nodes.insert(node.id);
+                    }
                     sent += 1;
                 }
                 Err(e) => {
@@ -650,7 +693,7 @@ mod tests {
     fn find_node_request_validates_endpoint_and_chunk_bounds() {
         let expected: SocketAddr = "127.0.0.1:32323".parse().unwrap();
         let other: SocketAddr = "127.0.0.1:40000".parse().unwrap();
-        let mut req = FindNodeRequest::new(expected);
+        let mut req = FindNodeRequest::new(expected, false);
 
         // Sender endpoint must match the queried endpoint.
         assert!(matches!(
@@ -723,9 +766,30 @@ mod tests {
 
     #[test]
     fn discovery_round_ends_immediately_on_last_step() {
-        assert_eq!(advance_discovery_round(0, 1), Some(1));
-        assert_eq!(advance_discovery_round(DISCOVERY_MAX_STEPS - 2, 1), Some(DISCOVERY_MAX_STEPS - 1));
-        assert_eq!(advance_discovery_round(DISCOVERY_MAX_STEPS - 1, 1), None);
-        assert_eq!(advance_discovery_round(0, 0), None);
+        assert_eq!(advance_discovery_round(0, 1, false), Some(1));
+        assert_eq!(advance_discovery_round(0, 0, true), Some(1));
+        assert_eq!(
+            advance_discovery_round(DISCOVERY_MAX_STEPS - 2, 1, false),
+            Some(DISCOVERY_MAX_STEPS - 1)
+        );
+        assert_eq!(
+            advance_discovery_round(DISCOVERY_MAX_STEPS - 1, 1, true),
+            None
+        );
+        assert_eq!(advance_discovery_round(0, 0, false), None);
+    }
+
+    #[test]
+    fn tagged_find_node_timeout_without_chunks_does_not_penalize() {
+        let expected: SocketAddr = "127.0.0.1:32323".parse().unwrap();
+        let tagged = FindNodeRequest::new(expected, true);
+        assert!(!tagged.should_penalize_timeout());
+
+        let mut tagged_partial = FindNodeRequest::new(expected, true);
+        assert!(tagged_partial.record_chunk(expected, 1, 2, 0).unwrap());
+        assert!(tagged_partial.should_penalize_timeout());
+
+        let untagged = FindNodeRequest::new(expected, false);
+        assert!(untagged.should_penalize_timeout());
     }
 }

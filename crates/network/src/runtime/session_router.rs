@@ -66,16 +66,18 @@ lazy_static! {
 }
 
 pub(crate) struct QueueLenGuard {
-    handle: Arc<ActiveSessionHandle>,
+    handle: std::sync::Weak<ActiveSessionHandle>,
     priority: SendQueuePriority,
 }
 
 impl Drop for QueueLenGuard {
     fn drop(&mut self) {
-        self.handle
-            .queue_counter(self.priority)
-            .fetch_sub(1, Ordering::Relaxed);
-        NETWORK_SEND_QUEUE_SIZE.update(self.handle.total_queue_len());
+        if let Some(handle) = self.handle.upgrade() {
+            handle
+                .queue_counter(self.priority)
+                .fetch_sub(1, Ordering::Relaxed);
+            NETWORK_SEND_QUEUE_SIZE.update(handle.total_queue_len());
+        }
     }
 }
 
@@ -134,7 +136,7 @@ impl ReservedOutboundSlot {
         let counter = self.handle.queue_counter(self.priority);
         counter.fetch_add(1, Ordering::Relaxed);
         frame._queue_guard = Some(QueueLenGuard {
-            handle: self.handle.clone(),
+            handle: Arc::downgrade(&self.handle),
             priority: self.priority,
         });
         self.permit.send(frame);
@@ -336,7 +338,7 @@ impl ActiveSessionHandle {
         let len = frame.bytes.len();
         counter.fetch_add(1, Ordering::Relaxed);
         frame._queue_guard = Some(QueueLenGuard {
-            handle: self.clone(),
+            handle: Arc::downgrade(self),
             priority,
         });
         match tx.try_send(frame) {

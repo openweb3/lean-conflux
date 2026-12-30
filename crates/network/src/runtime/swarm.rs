@@ -3,12 +3,13 @@
 // See http://www.gnu.org/licenses/
 
 use crate::{
-    node_database::NodeDatabase,
     node_table::{NodeId, NodeTableSaveSnapshot},
     runtime::{
         discovery_service::{DiscoveryCommand, DiscoveryService},
         session_active::run_active_session,
-        session_manager::{IngressAdmission, RuntimeSessionManager},
+        session_manager::{
+            IngressAdmission, ReputationState, RuntimeSessionManager,
+        },
         session_pending::{
             run_pending_inbound, run_pending_outbound,
             send_disconnect_best_effort, PendingReadyInfo,
@@ -16,22 +17,25 @@ use crate::{
         session_router::ActiveSessionHandle,
         TokioSharedState,
     },
-    wire::frame::ConfluxFrameCodec,
+    service::SessionDetails,
+    wire::{frame::write_frame, frame::ConfluxFrameCodec, packet::SessionPacket},
     DisconnectReason, SessionId, UpdateNodeOperation, NODE_TAG_ARCHIVE,
     NODE_TAG_NODE_TYPE,
 };
 use log::{debug, trace, warn};
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use std::{
     cmp::min,
     collections::{HashMap, HashSet},
     net::SocketAddr,
     sync::Arc,
+    thread::JoinHandle,
     time::Duration,
 };
 use tokio::{
+    io::AsyncWriteExt,
     net::{TcpListener, UdpSocket},
-    sync::{mpsc, watch, Notify},
+    sync::{mpsc, watch},
     time::MissedTickBehavior,
 };
 
@@ -42,12 +46,42 @@ struct SaveQueueState {
 }
 
 #[derive(Clone)]
-struct SaveQueue {
-    inner: Arc<(Mutex<SaveQueueState>, Notify)>,
+pub(crate) struct SaveQueue {
+    inner: Arc<(Mutex<SaveQueueState>, Condvar)>,
 }
 
 impl SaveQueue {
-    fn new() -> Self {
+    pub(crate) fn spawn() -> std::io::Result<(Self, JoinHandle<()>)> {
+        let queue = Self {
+            inner: Arc::new((
+                Mutex::new(SaveQueueState {
+                    latest_snapshots: None,
+                    pending_acks: Vec::new(),
+                    closed: false,
+                }),
+                Condvar::new(),
+            )),
+        };
+        let worker = queue.clone();
+        let handle = std::thread::Builder::new()
+            .name("p2p-node-db-save".into())
+            .spawn(move || {
+                while let Some((snapshots, acks)) = worker.take_next() {
+                    if let Some(snapshots) = snapshots {
+                        for snapshot in snapshots {
+                            snapshot.write();
+                        }
+                    }
+                    for tx in acks {
+                        let _ = tx.send(());
+                    }
+                }
+            })?;
+        Ok((queue, handle))
+    }
+
+    #[cfg(test)]
+    fn new_unstarted() -> Self {
         Self {
             inner: Arc::new((
                 Mutex::new(SaveQueueState {
@@ -55,12 +89,12 @@ impl SaveQueue {
                     pending_acks: Vec::new(),
                     closed: false,
                 }),
-                Notify::new(),
+                Condvar::new(),
             )),
         }
     }
 
-    fn enqueue(
+    pub(crate) fn enqueue(
         &self, snapshots: Vec<NodeTableSaveSnapshot>,
         ack: Option<std::sync::mpsc::SyncSender<()>>,
     ) {
@@ -75,49 +109,35 @@ impl SaveQueue {
         self.inner.1.notify_one();
     }
 
-    fn close(&self) {
+    pub(crate) fn is_closed(&self) -> bool { self.inner.0.lock().closed }
+
+    pub(crate) fn close(&self) {
         let mut state = self.inner.0.lock();
         state.closed = true;
         drop(state);
-        self.inner.1.notify_one();
+        self.inner.1.notify_all();
     }
 
-    async fn take_next(
+    fn take_next(
         &self,
     ) -> Option<(
         Option<Vec<NodeTableSaveSnapshot>>,
         Vec<std::sync::mpsc::SyncSender<()>>,
     )> {
+        let mut state = self.inner.0.lock();
         loop {
-            let notified = {
-                let mut state = self.inner.0.lock();
-                if state.latest_snapshots.is_some()
-                    || !state.pending_acks.is_empty()
-                {
-                    let snaps = state.latest_snapshots.take();
-                    let acks = std::mem::take(&mut state.pending_acks);
-                    return Some((snaps, acks));
-                }
-                if state.closed {
-                    return None;
-                }
-                self.inner.1.notified()
-            };
-            notified.await;
+            if state.latest_snapshots.is_some() || !state.pending_acks.is_empty()
+            {
+                let snaps = state.latest_snapshots.take();
+                let acks = std::mem::take(&mut state.pending_acks);
+                return Some((snaps, acks));
+            }
+            if state.closed {
+                return None;
+            }
+            self.inner.1.wait(&mut state);
         }
     }
-}
-
-async fn flush_and_stop_save_worker(
-    node_db: &parking_lot::RwLock<NodeDatabase>, save_queue: &SaveQueue,
-    save_task: tokio::task::JoinHandle<()>,
-) {
-    let final_snapshots = node_db.write().prepare_save();
-    if !final_snapshots.is_empty() {
-        save_queue.enqueue(final_snapshots, None);
-    }
-    save_queue.close();
-    let _ = tokio::time::timeout(Duration::from_secs(2), save_task).await;
 }
 
 pub enum SwarmCommand {
@@ -141,6 +161,10 @@ pub enum SwarmCommand {
     },
     SaveNodeDb {
         ack: std::sync::mpsc::SyncSender<()>,
+    },
+    GetPendingSessions {
+        node_id: Option<NodeId>,
+        reply: std::sync::mpsc::SyncSender<Vec<SessionDetails>>,
     },
     Shutdown,
 }
@@ -170,16 +194,17 @@ pub struct Swarm {
     event_tx: mpsc::UnboundedSender<SwarmEvent>,
     event_rx: mpsc::UnboundedReceiver<SwarmEvent>,
     shutdown_rx: watch::Receiver<bool>,
+    save_queue: SaveQueue,
     discovery_tx: Option<mpsc::UnboundedSender<DiscoveryCommand>>,
     last_session_done: HashMap<NodeId, (usize, watch::Receiver<bool>)>,
     started: bool,
 }
 
 impl Swarm {
-    pub fn new(
+    pub(crate) fn new(
         shared: Arc<TokioSharedState>, tcp_listener: TcpListener,
         udp_socket: UdpSocket, cmd_rx: mpsc::UnboundedReceiver<SwarmCommand>,
-        shutdown_rx: watch::Receiver<bool>,
+        shutdown_rx: watch::Receiver<bool>, save_queue: SaveQueue,
     ) -> Self {
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let sessions = RuntimeSessionManager::new(
@@ -197,34 +222,22 @@ impl Swarm {
             event_tx,
             event_rx,
             shutdown_rx,
+            save_queue,
             discovery_tx: None,
             last_session_done: HashMap::new(),
             started: false,
         }
     }
 
-    pub async fn run(mut self) {
-        // Coalescing background writer for NodeDatabase snapshots so disk I/O
-        // never blocks the Swarm event loop and stale periodic snapshots do
-        // not accumulate unboundedly behind a slow sync.
-        let save_queue = SaveQueue::new();
-        let worker_queue = save_queue.clone();
-        let save_task = tokio::spawn(async move {
-            while let Some((snapshots, acks)) = worker_queue.take_next().await {
-                if let Some(snapshots) = snapshots {
-                    let _ = tokio::task::spawn_blocking(move || {
-                        for snapshot in snapshots {
-                            snapshot.write();
-                        }
-                    })
-                    .await;
-                }
-                for tx in acks {
-                    let _ = tx.send(());
-                }
-            }
-        });
+    fn finish_save_queue(&self) {
+        let final_snapshots = self.shared.node_db.write().prepare_save();
+        if !final_snapshots.is_empty() {
+            self.save_queue.enqueue(final_snapshots, None);
+        }
+        self.save_queue.close();
+    }
 
+    pub async fn run(mut self) {
         // Phase 1: Wait for `Start` (or `Shutdown`) before accepting TCP or
         // starting discovery/housekeeping, matching legacy startup order.
         while !self.started {
@@ -232,12 +245,7 @@ impl Swarm {
                 biased;
                 res = self.shutdown_rx.changed() => {
                     if res.is_err() || *self.shutdown_rx.borrow() {
-                        flush_and_stop_save_worker(
-                            &self.shared.node_db,
-                            &save_queue,
-                            save_task,
-                        )
-                        .await;
+                        self.finish_save_queue();
                         return;
                     }
                 }
@@ -247,15 +255,10 @@ impl Swarm {
                             self.on_start();
                         }
                         Some(SwarmCommand::Shutdown) | None => {
-                            flush_and_stop_save_worker(
-                                &self.shared.node_db,
-                                &save_queue,
-                                save_task,
-                            )
-                            .await;
+                            self.finish_save_queue();
                             return;
                         }
-                        Some(other) => self.handle_command(other, &save_queue),
+                        Some(other) => self.handle_command(other),
                     }
                 }
             }
@@ -319,7 +322,7 @@ impl Swarm {
                 cmd = self.cmd_rx.recv() => {
                     match cmd {
                         Some(SwarmCommand::Shutdown) | None => break,
-                        Some(c) => self.handle_command(c, &save_queue),
+                        Some(c) => self.handle_command(c),
                     }
                 }
                 ev = self.event_rx.recv() => {
@@ -342,7 +345,7 @@ impl Swarm {
                         db.prepare_save()
                     };
                     if !snapshots.is_empty() {
-                        save_queue.enqueue(snapshots, None);
+                        self.save_queue.enqueue(snapshots, None);
                     }
                 }
                 _ = async {
@@ -416,12 +419,8 @@ impl Swarm {
         }
 
         // Flush any final and queued node-table snapshots before Swarm exits.
-        flush_and_stop_save_worker(
-            &self.shared.node_db,
-            &save_queue,
-            save_task,
-        )
-        .await;
+        // The dedicated OS save thread joins in `Drop for TokioNetworkService`.
+        self.finish_save_queue();
     }
 
     fn on_start(&mut self) {
@@ -484,12 +483,15 @@ impl Swarm {
         }
     }
 
-    fn handle_command(&mut self, cmd: SwarmCommand, save_queue: &SaveQueue) {
+    fn handle_command(&mut self, cmd: SwarmCommand) {
         match cmd {
             SwarmCommand::Start | SwarmCommand::Shutdown => {}
             SwarmCommand::SaveNodeDb { ack } => {
                 let snapshots = self.shared.node_db.write().prepare_save();
-                save_queue.enqueue(snapshots, Some(ack));
+                self.save_queue.enqueue(snapshots, Some(ack));
+            }
+            SwarmCommand::GetPendingSessions { node_id, reply } => {
+                let _ = reply.send(self.sessions.pending_session_details(node_id));
             }
             SwarmCommand::Disconnect {
                 peer_id,
@@ -518,14 +520,17 @@ impl Swarm {
                     handle.trigger_disconnect(DisconnectReason::Custom(reason));
                     newly_expired
                 } else {
-                    if let Some(
-                        op @ (UpdateNodeOperation::Remove
-                        | UpdateNodeOperation::Demotion),
-                    ) = op
-                    {
-                        // Even if SessionClosed raced ahead with op=None, preserve
-                        // explicit blacklist/demote decisions.
-                        self.apply_reputation(&node_id, op);
+                    if peer_id.is_some() {
+                        if let Some(
+                            op @ (UpdateNodeOperation::Remove
+                            | UpdateNodeOperation::Demotion),
+                        ) = op
+                        {
+                            // Even if SessionClosed raced ahead with op=None,
+                            // preserve explicit blacklist/demote decisions for
+                            // a known session.
+                            self.apply_reputation(&node_id, op);
+                        }
                     }
                     false
                 };
@@ -766,10 +771,10 @@ impl Swarm {
                 self.shared.router.remove_if_peer_id(&node_id, peer_id);
                 if let Some(rec) = self.sessions.on_session_closed(peer_id) {
                     debug!(
-                        "Session closed: peer={}, node={:?}, reason={}, rep_applied={}",
-                        peer_id, node_id, reason, rec.reputation_applied
+                        "Session closed: peer={}, node={:?}, reason={}, rep_state={:?}",
+                        peer_id, node_id, reason, rec.reputation_state
                     );
-                    if !rec.reputation_applied {
+                    if rec.reputation_state == ReputationState::Pending {
                         if let Some(op) = op {
                             self.apply_reputation(&node_id, op);
                         }
@@ -796,6 +801,27 @@ impl Swarm {
         };
 
         let remote_id = info.remote_id;
+        // Recheck blacklist right before admission/replacement in case the peer
+        // was blacklisted while its handshake was in flight.
+        if self.shared.node_db.write().evaluate_blacklisted(&remote_id) {
+            self.sessions.release_rejected_pending(&rec);
+            let mut stream = info.stream;
+            let header_version = info.peer_header_version;
+            tokio::spawn(async move {
+                let codec = ConfluxFrameCodec::default();
+                let disc = SessionPacket::encode_disconnect(
+                    &DisconnectReason::Blacklisted,
+                    header_version,
+                );
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(500),
+                    write_frame(&mut stream, &codec, disc),
+                )
+                .await;
+                let _ = stream.shutdown().await;
+            });
+            return;
+        }
         if !info.originated {
             match self.sessions.decide_ingress_admission(&remote_id) {
                 IngressAdmission::Insert => {}
@@ -864,7 +890,7 @@ impl Swarm {
         }
 
         let peer_id = self.sessions.alloc_peer_id();
-        let Some(shard_tx) = self
+        let Some(shard) = self
             .shared
             .dispatch
             .get()
@@ -925,7 +951,7 @@ impl Swarm {
             normal_rx,
             low_rx,
             disconnect_rx,
-            shard_tx,
+            shard,
             event_tx,
             shared,
             info.pos_public_key,
@@ -957,10 +983,11 @@ impl Swarm {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::node_database::NodeDatabase;
 
-    #[tokio::test]
-    async fn save_queue_coalesces_snapshots_and_preserves_acks() {
-        let queue = SaveQueue::new();
+    #[test]
+    fn save_queue_coalesces_snapshots_and_preserves_acks() {
+        let queue = SaveQueue::new_unstarted();
         let mut db = NodeDatabase::new(None, 2);
         let dir = format!(
             "/tmp/cfx-save-queue-test-{}",
@@ -981,7 +1008,7 @@ mod tests {
         queue.enqueue(empty, Some(ack2_tx));
         queue.close();
 
-        let (snaps, acks) = queue.take_next().await.unwrap();
+        let (snaps, acks) = queue.take_next().unwrap();
         assert!(snaps.is_some());
         assert_eq!(acks.len(), 2);
         for tx in acks {
@@ -989,7 +1016,7 @@ mod tests {
         }
         ack1_rx.recv().unwrap();
         ack2_rx.recv().unwrap();
-        assert!(queue.take_next().await.is_none());
+        assert!(queue.take_next().is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
