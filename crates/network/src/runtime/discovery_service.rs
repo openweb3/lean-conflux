@@ -30,6 +30,24 @@ use tokio::{
 };
 
 const DISCOVERY_MAX_STEPS: u16 = 4;
+const MAX_NEIGHBORS_CHUNKS: usize = 32;
+
+fn merge_refresh_flags(
+    round_active: bool, cur_general: &mut bool, cur_archive: &mut bool,
+    general: bool, archive: bool,
+) -> bool {
+    if round_active {
+        // OR-merge while a round is active so a slow tick cannot clear a class
+        // requested by a fast tick (or vice versa).
+        *cur_general |= general;
+        *cur_archive |= archive;
+        false
+    } else {
+        *cur_general = general;
+        *cur_archive = archive;
+        true
+    }
+}
 
 pub enum DiscoveryCommand {
     PingSeedNodes,
@@ -42,20 +60,43 @@ struct PingRequest {
     echo_hash: H256,
 }
 
-#[derive(Default)]
 struct FindNodeRequest {
-    sent_at: Option<Instant>,
+    sent_at: Instant,
+    endpoint: SocketAddr,
     num_chunks: usize,
     received_chunks: HashSet<usize>,
 }
 
 impl FindNodeRequest {
-    fn new() -> Self {
+    fn new(endpoint: SocketAddr) -> Self {
         Self {
-            sent_at: Some(Instant::now()),
+            sent_at: Instant::now(),
+            endpoint,
             num_chunks: 0,
             received_chunks: HashSet::new(),
         }
+    }
+
+    fn record_chunk(
+        &mut self, from: SocketAddr, neighbors_len: usize, num_chunks: usize,
+        chunk_index: usize,
+    ) -> Result<bool, Error> {
+        if from != self.endpoint
+            || neighbors_len == 0
+            || num_chunks == 0
+            || num_chunks > MAX_NEIGHBORS_CHUNKS
+            || chunk_index >= num_chunks
+        {
+            return Err(Error::BadProtocol);
+        }
+
+        if self.num_chunks == 0 {
+            self.num_chunks = num_chunks;
+        } else if self.num_chunks != num_chunks {
+            return Err(Error::BadProtocol);
+        }
+
+        Ok(self.received_chunks.insert(chunk_index))
     }
 
     fn is_completed(&self) -> bool {
@@ -150,9 +191,14 @@ impl DiscoveryService {
                             }
                         }
                         Some(DiscoveryCommand::UpdateRefreshFlags { general, archive }) => {
-                            self.disc_general = general;
-                            self.disc_archive = archive;
-                            if self.discovery_round.is_none() {
+                            let should_start = merge_refresh_flags(
+                                self.discovery_round.is_some(),
+                                &mut self.disc_general,
+                                &mut self.disc_archive,
+                                general,
+                                archive,
+                            );
+                            if should_start {
                                 self.start_round();
                             }
                         }
@@ -328,24 +374,16 @@ impl DiscoveryService {
                     Entry::Vacant(_) => return Ok(()),
                 };
 
-                if neighbors.is_empty()
-                    || num_chunks == 0
-                    || chunk_index >= num_chunks
-                {
-                    return Err(Error::BadProtocol);
-                }
-
-                let req = entry.get_mut();
-                if req.num_chunks == 0 {
-                    req.num_chunks = num_chunks;
-                } else if req.num_chunks != num_chunks {
-                    return Err(Error::BadProtocol);
-                }
-
-                if !req.received_chunks.insert(chunk_index) {
+                let inserted = entry.get_mut().record_chunk(
+                    from,
+                    neighbors.len(),
+                    num_chunks,
+                    chunk_index,
+                )?;
+                if !inserted {
                     return Ok(());
                 }
-                if req.is_completed() {
+                if entry.get().is_completed() {
                     entry.remove();
                 }
 
@@ -408,6 +446,8 @@ impl DiscoveryService {
     fn stop_round(&mut self) {
         self.discovery_round = None;
         self.discovery_nodes.clear();
+        self.disc_general = false;
+        self.disc_archive = false;
     }
 
     async fn round(&mut self) {
@@ -424,8 +464,7 @@ impl DiscoveryService {
         });
         let find_timeout = self.config.find_node_timeout;
         self.in_flight_find_nodes.retain(|node_id, req| {
-            let sent = req.sent_at.unwrap_or(now);
-            if now.duration_since(sent) > find_timeout {
+            if now.duration_since(req.sent_at) > find_timeout {
                 if !req.is_completed() {
                     expired_ids.push(*node_id);
                 }
@@ -525,8 +564,10 @@ impl DiscoveryService {
             };
             match self.send_packet(&msg, node.endpoint.udp_address()).await {
                 Ok(_) => {
-                    self.in_flight_find_nodes
-                        .insert(node.id, FindNodeRequest::new());
+                    self.in_flight_find_nodes.insert(
+                        node.id,
+                        FindNodeRequest::new(node.endpoint.udp_address()),
+                    );
                     self.discovery_nodes.insert(node.id);
                     sent += 1;
                 }
@@ -539,5 +580,69 @@ impl DiscoveryService {
             }
         }
         sent
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_refresh_flags_preserves_active_classes() {
+        let mut gen = false;
+        let mut arch = false;
+
+        // Idle: sets flags directly and requests starting a round.
+        assert!(merge_refresh_flags(false, &mut gen, &mut arch, false, true));
+        assert!(!gen && arch);
+
+        // Active: OR-merges so slow tick cannot clear active archive flag.
+        assert!(!merge_refresh_flags(true, &mut gen, &mut arch, true, false));
+        assert!(gen && arch);
+
+        // Idle again: replaces stale flags.
+        assert!(merge_refresh_flags(false, &mut gen, &mut arch, true, false));
+        assert!(gen && !arch);
+    }
+
+    #[test]
+    fn find_node_request_validates_endpoint_and_chunk_bounds() {
+        let expected: SocketAddr = "127.0.0.1:32323".parse().unwrap();
+        let other: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+        let mut req = FindNodeRequest::new(expected);
+
+        // Sender endpoint must match the queried endpoint.
+        assert!(matches!(
+            req.record_chunk(other, 1, 1, 0),
+            Err(Error::BadProtocol)
+        ));
+        // Invalid chunk metadata must be rejected.
+        assert!(matches!(
+            req.record_chunk(expected, 1, 0, 0),
+            Err(Error::BadProtocol)
+        ));
+        assert!(matches!(
+            req.record_chunk(expected, 1, MAX_NEIGHBORS_CHUNKS + 1, 0),
+            Err(Error::BadProtocol)
+        ));
+        assert!(matches!(
+            req.record_chunk(expected, 1, 2, 2),
+            Err(Error::BadProtocol)
+        ));
+        assert!(matches!(
+            req.record_chunk(expected, 0, 2, 0),
+            Err(Error::BadProtocol)
+        ));
+
+        // Valid multi-chunk completion and duplicate handling.
+        assert!(req.record_chunk(expected, 2, 2, 0).unwrap());
+        assert!(!req.is_completed());
+        assert!(!req.record_chunk(expected, 2, 2, 0).unwrap());
+        assert!(matches!(
+            req.record_chunk(expected, 2, 3, 1),
+            Err(Error::BadProtocol)
+        ));
+        assert!(req.record_chunk(expected, 1, 2, 1).unwrap());
+        assert!(req.is_completed());
     }
 }

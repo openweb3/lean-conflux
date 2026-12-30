@@ -14,15 +14,34 @@ use crate::{
 use bytes::Bytes;
 use diem_types::validator_config::{ConsensusPublicKey, ConsensusVRFPublicKey};
 use log::warn;
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use std::{
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
 
 pub const DISPATCH_SHARD_CAPACITY: usize = 4096;
 const GENERAL_WORKERS: usize = 4;
+const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+struct WorkerExitGuard {
+    finished: Arc<AtomicBool>,
+    active_workers: Arc<(Mutex<usize>, Condvar)>,
+}
+
+impl Drop for WorkerExitGuard {
+    fn drop(&mut self) {
+        self.finished.store(true, Ordering::Release);
+        let mut active = self.active_workers.0.lock();
+        *active = active.saturating_sub(1);
+        self.active_workers.1.notify_all();
+    }
+}
 
 pub enum SessionCallback {
     Connected {
@@ -72,7 +91,8 @@ pub enum GeneralCallback {
 pub struct DispatchPool {
     shard_senders: Mutex<Option<Vec<mpsc::Sender<SessionCallback>>>>,
     general_tx: Mutex<Option<crossbeam_channel::Sender<GeneralCallback>>>,
-    threads: Mutex<Vec<JoinHandle<()>>>,
+    threads: Mutex<Vec<(JoinHandle<()>, Arc<AtomicBool>)>>,
+    active_workers: Arc<(Mutex<usize>, Condvar)>,
 }
 
 impl DispatchPool {
@@ -81,22 +101,31 @@ impl DispatchPool {
             .map(|n| n.get().clamp(4, 16))
             .unwrap_or(4);
 
+        let total_workers = num_shards + GENERAL_WORKERS;
+        let active_workers = Arc::new((Mutex::new(total_workers), Condvar::new()));
         let mut shard_senders = Vec::with_capacity(num_shards);
-        let mut threads = Vec::with_capacity(num_shards + GENERAL_WORKERS);
+        let mut threads = Vec::with_capacity(total_workers);
 
         for idx in 0..num_shards {
             let (tx, mut rx) = mpsc::channel(DISPATCH_SHARD_CAPACITY);
             shard_senders.push(tx);
             let state = shared.clone();
+            let finished = Arc::new(AtomicBool::new(false));
+            let guard_finished = finished.clone();
+            let guard_active = active_workers.clone();
             let handle = thread::Builder::new()
                 .name(format!("p2p-dispatch-{idx}"))
                 .spawn(move || {
+                    let _exit = WorkerExitGuard {
+                        finished: guard_finished,
+                        active_workers: guard_active,
+                    };
                     while let Some(cb) = rx.blocking_recv() {
                         handle_session_callback(&state, cb);
                     }
                 })
                 .expect("failed to spawn p2p-dispatch thread");
-            threads.push(handle);
+            threads.push((handle, finished));
         }
 
         let (general_tx, general_rx) =
@@ -104,21 +133,29 @@ impl DispatchPool {
         for idx in 0..GENERAL_WORKERS {
             let rx = general_rx.clone();
             let state = shared.clone();
+            let finished = Arc::new(AtomicBool::new(false));
+            let guard_finished = finished.clone();
+            let guard_active = active_workers.clone();
             let handle = thread::Builder::new()
                 .name(format!("p2p-worker-{idx}"))
                 .spawn(move || {
+                    let _exit = WorkerExitGuard {
+                        finished: guard_finished,
+                        active_workers: guard_active,
+                    };
                     while let Ok(cb) = rx.recv() {
                         handle_general_callback(&state, cb);
                     }
                 })
                 .expect("failed to spawn p2p-worker thread");
-            threads.push(handle);
+            threads.push((handle, finished));
         }
 
         Self {
             shard_senders: Mutex::new(Some(shard_senders)),
             general_tx: Mutex::new(Some(general_tx)),
             threads: Mutex::new(threads),
+            active_workers,
         }
     }
 
@@ -145,7 +182,7 @@ impl DispatchPool {
 
     pub fn is_pool_thread(&self) -> bool {
         let cur = thread::current().id();
-        self.threads.lock().iter().any(|h| h.thread().id() == cur)
+        self.threads.lock().iter().any(|(h, _)| h.thread().id() == cur)
     }
 
     pub fn shutdown(&self) {
@@ -153,11 +190,31 @@ impl DispatchPool {
         self.general_tx.lock().take();
         let cur = thread::current().id();
         let threads: Vec<_> = self.threads.lock().drain(..).collect();
-        for handle in threads {
+        let expected_remaining =
+            usize::from(threads.iter().any(|(h, _)| h.thread().id() == cur));
+        let deadline = Instant::now() + SHUTDOWN_JOIN_TIMEOUT;
+        {
+            let (lock, cvar) = &*self.active_workers;
+            let mut active = lock.lock();
+            while *active > expected_remaining {
+                if cvar.wait_until(&mut active, deadline).timed_out() {
+                    break;
+                }
+            }
+        }
+        for (handle, finished) in threads {
             if handle.thread().id() == cur {
                 continue;
             }
-            let _ = handle.join();
+            if finished.load(Ordering::Acquire) {
+                let _ = handle.join();
+            } else {
+                warn!(
+                    "Dispatch worker {:?} did not exit within {:?}; detaching",
+                    handle.thread().name(),
+                    SHUTDOWN_JOIN_TIMEOUT
+                );
+            }
         }
     }
 }
@@ -304,6 +361,7 @@ mod tests {
             shard_senders: Mutex::new(Some(senders)),
             general_tx: Mutex::new(None),
             threads: Mutex::new(Vec::new()),
+            active_workers: Arc::new((Mutex::new(0), Condvar::new())),
         };
 
         let node_id = NodeId::from_low_u64_be(42);
@@ -316,9 +374,17 @@ mod tests {
     fn shutdown_from_pool_thread_does_not_panic() {
         let (tx, rx) = std::sync::mpsc::channel::<Arc<DispatchPool>>();
         let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let finished = Arc::new(AtomicBool::new(false));
+        let active_workers = Arc::new((Mutex::new(1), Condvar::new()));
+        let guard_finished = finished.clone();
+        let guard_active = active_workers.clone();
         let handle = thread::Builder::new()
             .name("p2p-worker-test".into())
             .spawn(move || {
+                let _exit = WorkerExitGuard {
+                    finished: guard_finished,
+                    active_workers: guard_active,
+                };
                 let pool = rx.recv().unwrap();
                 assert!(pool.is_pool_thread());
                 pool.shutdown();
@@ -328,7 +394,8 @@ mod tests {
         let pool = Arc::new(DispatchPool {
             shard_senders: Mutex::new(Some(Vec::new())),
             general_tx: Mutex::new(None),
-            threads: Mutex::new(vec![handle]),
+            threads: Mutex::new(vec![(handle, finished)]),
+            active_workers,
         });
         tx.send(pool.clone()).unwrap();
         done_rx

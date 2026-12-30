@@ -17,14 +17,14 @@ use crate::{
 };
 use bytes::BytesMut;
 use diem_types::validator_config::{ConsensusPublicKey, ConsensusVRFPublicKey};
-use log::{debug, trace};
+use log::{debug, trace, warn};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     net::TcpStream,
     sync::{mpsc, watch},
 };
 
-pub const HELLO_TIMEOUT: Duration = Duration::from_secs(300);
+pub const HELLO_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub struct PendingReadyInfo {
     pub conn_id: usize,
@@ -243,7 +243,7 @@ async fn complete_hello_exchange(
 ) -> Result<PendingReadyInfo, (Error, Option<UpdateNodeOperation>)> {
     let mut nat_ready = shared.nat_ready.clone();
     if !*nat_ready.borrow() {
-        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        let nat_res = tokio::time::timeout(Duration::from_secs(2), async {
             while !*nat_ready.borrow() {
                 if nat_ready.changed().await.is_err() {
                     break;
@@ -251,7 +251,14 @@ async fn complete_hello_exchange(
             }
         })
         .await;
+        if nat_res.is_err() {
+            warn!(
+                "NAT discovery did not finish within 2s before HELLO to {:?}; advertising fallback endpoint",
+                remote_addr
+            );
+        }
     }
+    let hello_deadline = tokio::time::Instant::now() + HELLO_TIMEOUT;
     let public_endpoint: NodeEndpoint = shared.public_endpoint.read().clone();
     let hello = HelloMessage {
         network_id: shared.network_id,
@@ -265,12 +272,16 @@ async fn complete_hello_exchange(
         None,
         hello.encode(),
     );
-    write_frame(&mut stream, &codec, hello_frame)
-        .await
-        .map_err(|e| (e, Some(UpdateNodeOperation::Failure)))?;
+    tokio::time::timeout_at(
+        hello_deadline,
+        write_frame(&mut stream, &codec, hello_frame),
+    )
+    .await
+    .map_err(|_| (Error::Msg("hello timeout".into()), Some(UpdateNodeOperation::Failure)))?
+    .map_err(|e| (e, Some(UpdateNodeOperation::Failure)))?;
 
-    let raw_frame = tokio::time::timeout(
-        HELLO_TIMEOUT,
+    let raw_frame = tokio::time::timeout_at(
+        hello_deadline,
         read_frame(&mut stream, &mut read_buf, &codec),
     )
     .await

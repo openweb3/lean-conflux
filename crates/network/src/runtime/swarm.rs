@@ -40,7 +40,7 @@ pub enum SwarmCommand {
         node_id: NodeId,
         op: Option<UpdateNodeOperation>,
         reason: String,
-        ack: Option<std::sync::mpsc::SyncSender<()>>,
+        ack: Option<std::sync::mpsc::SyncSender<bool>>,
     },
     DropPeer {
         node_id: NodeId,
@@ -327,7 +327,11 @@ impl Swarm {
             }
         }
 
-        // Flush any queued node-table snapshots before Swarm exits.
+        // Flush any final and queued node-table snapshots before Swarm exits.
+        let final_snapshots = self.shared.node_db.write().prepare_save();
+        if !final_snapshots.is_empty() {
+            let _ = save_tx.send((final_snapshots, None));
+        }
         drop(save_tx);
         let _ = tokio::time::timeout(Duration::from_secs(1), save_task).await;
     }
@@ -357,6 +361,11 @@ impl Swarm {
         }
     }
 
+    /// Matches Conflux's legacy two-tier discovery cadence:
+    /// - Fast ticks (`FAST_DISCOVERY_REFRESH`) refresh classes that still need
+    ///   outgoing peers (`!enough_*`).
+    /// - Slow ticks (`DISCOVERY_REFRESH`) refresh classes that already have
+    ///   enough peers (`enough_*`) to keep the node table warm.
     fn maybe_refresh_discovery(&self, fast: bool) {
         let Some(ref tx) = self.discovery_tx else {
             return;
@@ -421,11 +430,11 @@ impl Swarm {
                     }
                     None => self.sessions.get_active_by_node(&node_id),
                 };
-                if let Some((pid, handle)) = target {
+                let disconnected = if let Some((pid, handle)) = target {
                     // Mark expired BEFORE removing from router so a queued
                     // `SessionCallback::Connected` cannot publish it via
                     // `insert_if_live`.
-                    handle.mark_expired();
+                    let newly_expired = handle.mark_expired();
                     self.shared.router.remove_if_peer_id(&node_id, pid);
                     if let Some(op) =
                         self.sessions.mark_reputation_applied(pid, op)
@@ -433,17 +442,21 @@ impl Swarm {
                         self.apply_reputation(&node_id, op);
                     }
                     handle.trigger_disconnect(DisconnectReason::Custom(reason));
-                } else if let Some(
-                    op @ (UpdateNodeOperation::Remove
-                    | UpdateNodeOperation::Demotion),
-                ) = op
-                {
-                    // Even if SessionClosed raced ahead with op=None, preserve
-                    // explicit blacklist/demote decisions.
-                    self.apply_reputation(&node_id, op);
-                }
+                    newly_expired
+                } else {
+                    if let Some(
+                        op @ (UpdateNodeOperation::Remove
+                        | UpdateNodeOperation::Demotion),
+                    ) = op
+                    {
+                        // Even if SessionClosed raced ahead with op=None, preserve
+                        // explicit blacklist/demote decisions.
+                        self.apply_reputation(&node_id, op);
+                    }
+                    false
+                };
                 if let Some(tx) = ack {
-                    let _ = tx.send(());
+                    let _ = tx.send(disconnected);
                 }
             }
             SwarmCommand::DropPeer { node_id, ack } => {

@@ -968,6 +968,33 @@ fn tokio_disconnect_reputation_and_drop_peer() {
             && cfx_d.disconnected_nodes().len() == 1
     });
     assert_eq!(cfx_c.disconnected_nodes(), vec![id_d]);
+
+    // Verify `disconnect_node` reports whether a live session was actually disconnected.
+    let unknown_id = *Random.generate().unwrap().public();
+    assert!(
+        !svc_c.disconnect_node(&unknown_id, None),
+        "disconnect_node must return false for unknown peer"
+    );
+    let ke = Random.generate().unwrap();
+    let kf = Random.generate().unwrap();
+    let id_f = *kf.public();
+    let (svc_e, cfx_e, _hsb_e, _pk_e, _addr_e) = start_node(ke, 64, false, false);
+    let (svc_f, cfx_f, _hsb_f, _pk_f, addr_f) = start_node(kf, 65, false, false);
+    svc_e.add_peer(entry(id_f, addr_f)).unwrap();
+    svc_f.start();
+    svc_e.start();
+    wait_until(Duration::from_secs(5), "e & f connected", || {
+        cfx_e.connected_events().len() == 1
+            && cfx_f.connected_events().len() == 1
+    });
+    assert!(
+        svc_e.disconnect_node(&id_f, Some(UpdateNodeOperation::Remove)),
+        "disconnect_node must return true for connected peer"
+    );
+    assert!(
+        !svc_e.disconnect_node(&id_f, None),
+        "disconnect_node must return false for already-disconnected peer"
+    );
 }
 
 #[test]

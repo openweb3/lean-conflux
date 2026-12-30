@@ -20,6 +20,18 @@ use tokio::{
 };
 
 const EXPIRED_CLEANUP_INTERVAL: Duration = Duration::from_millis(250);
+pub const MAX_LATENCY_MS: f64 = 60_000.0;
+
+pub(crate) fn validate_latency_ms(latency_ms: f64) -> Result<Duration, Error> {
+    if !latency_ms.is_finite() || latency_ms < 0.0 || latency_ms > MAX_LATENCY_MS
+    {
+        return Err(Error::Msg(format!(
+            "invalid latency_ms {}: expected finite value in 0..={}",
+            latency_ms, MAX_LATENCY_MS
+        )));
+    }
+    Ok(Duration::from_millis(latency_ms.round() as u64))
+}
 
 struct DelayedEntry {
     due: Instant,
@@ -124,10 +136,12 @@ impl DelayScheduler {
         }
     }
 
-    pub fn set_latency(&self, node_id: NodeId, latency_ms: f64) {
-        self.latencies
-            .write()
-            .insert(node_id, Duration::from_millis(latency_ms as u64));
+    pub fn set_latency(
+        &self, node_id: NodeId, latency_ms: f64,
+    ) -> Result<(), Error> {
+        let duration = validate_latency_ms(latency_ms)?;
+        self.latencies.write().insert(node_id, duration);
+        Ok(())
     }
 
     pub fn latency_for(&self, node_id: &NodeId) -> Option<Duration> {
@@ -148,5 +162,37 @@ impl DelayScheduler {
             frame,
         };
         self.tx.send(entry).map_err(|_| Error::Expired)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_latency_bounds() {
+        assert_eq!(validate_latency_ms(0.0).unwrap(), Duration::from_millis(0));
+        assert_eq!(
+            validate_latency_ms(250.6).unwrap(),
+            Duration::from_millis(251)
+        );
+        assert_eq!(
+            validate_latency_ms(MAX_LATENCY_MS).unwrap(),
+            Duration::from_millis(60_000)
+        );
+
+        for invalid in [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            -1.0,
+            MAX_LATENCY_MS + 0.1,
+        ] {
+            assert!(
+                validate_latency_ms(invalid).is_err(),
+                "expected {} to be rejected",
+                invalid
+            );
+        }
     }
 }

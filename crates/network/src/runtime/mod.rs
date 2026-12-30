@@ -394,10 +394,7 @@ impl TokioNetworkService {
         &self, id: NodeId, latency_ms: f64,
     ) -> Result<(), Error> {
         match self.shared.delay {
-            Some(ref delay) => {
-                delay.set_latency(id, latency_ms);
-                Ok(())
-            }
+            Some(ref delay) => delay.set_latency(id, latency_ms),
             None => Err(
                 "conflux not in test mode, and does not support add_latency"
                     .into(),
@@ -454,6 +451,9 @@ impl TokioNetworkService {
                         "disconnect requested".into(),
                     ));
                 }
+                true
+            } else {
+                false
             }
         } else if self
             .shared
@@ -469,9 +469,10 @@ impl TokioNetworkService {
         {
             // Cover sessions admitted by Swarm whose `SessionCallback::Connected`
             // has not yet published the handle into `shared.router`.
-            let _ = ack_rx.recv_timeout(Duration::from_secs(2));
+            ack_rx.recv_timeout(Duration::from_secs(2)).unwrap_or(false)
+        } else {
+            false
         }
-        true
     }
 
     pub fn save_node_db(&self) {

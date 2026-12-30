@@ -63,6 +63,10 @@ impl SessionPacket {
         }
 
         let header_byte = data.split_off(data.len() - 1)[0];
+        if header_byte & 0xe0 != 0 {
+            debug!("unsupported reserved header bits: 0x{:02x}", header_byte);
+            return Err(Error::BadProtocol);
+        }
         let protocol_flag = header_byte & 1;
         let header_version = (header_byte & 0x0f) >> 1;
         if header_version > HEADER_VERSION_WITH_EXTENSION {
@@ -284,5 +288,19 @@ mod tests {
         )))
         .unwrap_err();
         assert!(matches!(err, Error::BadProtocol));
+    }
+
+    #[test]
+    fn rejects_reserved_header_bits() {
+        for bit in [0x20u8, 0x40, 0x80, 0xe0] {
+            assert!(
+                matches!(
+                    SessionPacket::parse(Bytes::from(vec![bit, PACKET_HELLO])),
+                    Err(Error::BadProtocol)
+                ),
+                "expected reserved bit 0x{:02x} to be rejected",
+                bit
+            );
+        }
     }
 }

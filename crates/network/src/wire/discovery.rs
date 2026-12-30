@@ -189,6 +189,9 @@ pub fn decode_discovery_packet(
     let rlp = Rlp::new(&signed[1..]);
     let decoded = match packet_id {
         PACKET_PING => {
+            if rlp.item_count()? != 4 {
+                return Err(Error::BadProtocol);
+            }
             let version: u32 = rlp.val_at(0)?;
             let from = NodeEndpoint::from_rlp(&rlp.at(1)?)?;
             let to = NodeEndpoint::from_rlp(&rlp.at(2)?)?;
@@ -201,6 +204,9 @@ pub fn decode_discovery_packet(
             }
         }
         PACKET_PONG => {
+            if rlp.item_count()? != 3 {
+                return Err(Error::BadProtocol);
+            }
             let to = NodeEndpoint::from_rlp(&rlp.at(0)?)?;
             let echo_hash: H256 = rlp.val_at(1)?;
             let expire_timestamp: u64 = rlp.val_at(2)?;
@@ -392,5 +398,46 @@ mod tests {
         );
         let decoded = decode_discovery_packet(&raw).unwrap().unwrap();
         assert_eq!(decoded.packet, pkt);
+    }
+
+    #[test]
+    fn rejects_ping_and_pong_with_extra_rlp_items() {
+        let keys = Random.generate().unwrap();
+        let sign_raw = |packet_id: u8, payload: Vec<u8>| {
+            let mut signed = Vec::with_capacity(1 + payload.len());
+            signed.push(packet_id);
+            signed.extend_from_slice(&payload);
+            let sig = sign(keys.secret(), &keccak(&signed)).unwrap();
+            let mut body = Vec::with_capacity(65 + signed.len());
+            body.extend_from_slice(&sig[..]);
+            body.extend_from_slice(&signed);
+            let hash = keccak(&body);
+            let mut out = Vec::with_capacity(1 + 32 + body.len());
+            out.push(UDP_PROTOCOL_DISCOVERY);
+            out.extend_from_slice(hash.as_bytes());
+            out.extend_from_slice(&body);
+            out
+        };
+
+        let mut ping_rlp = RlpStream::new_list(5);
+        ping_rlp.append(&DISCOVER_PROTOCOL_VERSION);
+        ep(32323).to_rlp_list(&mut ping_rlp);
+        ep(32324).to_rlp_list(&mut ping_rlp);
+        ping_rlp.append(&9_999_999u64);
+        ping_rlp.append(&1u64);
+        assert!(matches!(
+            decode_discovery_packet(&sign_raw(PACKET_PING, ping_rlp.out().to_vec())),
+            Err(Error::BadProtocol)
+        ));
+
+        let mut pong_rlp = RlpStream::new_list(4);
+        ep(32324).to_rlp_list(&mut pong_rlp);
+        pong_rlp.append(&H256::zero());
+        pong_rlp.append(&9_999_999u64);
+        pong_rlp.append(&1u64);
+        assert!(matches!(
+            decode_discovery_packet(&sign_raw(PACKET_PONG, pong_rlp.out().to_vec())),
+            Err(Error::BadProtocol)
+        ));
     }
 }

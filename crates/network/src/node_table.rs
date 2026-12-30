@@ -914,7 +914,19 @@ impl NodeTableSaveSnapshot {
 }
 
 impl Drop for NodeTable {
-    fn drop(&mut self) { self.save(); }
+    fn drop(&mut self) {
+        let Some(snapshot) = self.snapshot_for_save() else {
+            return;
+        };
+        if tokio::runtime::Handle::try_current().is_ok() {
+            // Avoid blocking Tokio async worker threads with sync_all/rename.
+            let _ = std::thread::Builder::new()
+                .name("node-table-drop-save".into())
+                .spawn(move || snapshot.write());
+        } else {
+            snapshot.write();
+        }
+    }
 }
 
 /// Check if node url is valid
