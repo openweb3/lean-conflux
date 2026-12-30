@@ -129,11 +129,11 @@ impl TestRpcServer for TestHandler {
             .max_block_size_in_bytes;
         let mut hashes = Vec::new();
         for _i in 0..num_blocks {
-            hashes.push(self.block_gen.generate_block(
-                0,
-                max_block_size,
-                vec![],
-            ));
+            hashes.push(
+                self.block_gen
+                    .generate_block(0, max_block_size, vec![])
+                    .map_err(internal_error_with_data)?,
+            );
         }
         Ok(hashes)
     }
@@ -186,9 +186,9 @@ impl TestRpcServer for TestHandler {
         &self, num_txs: usize, block_size_limit: usize,
     ) -> RpcResult<H256> {
         info!("RPC Request: generate_one_block()");
-        Ok(self
-            .block_gen
-            .generate_block(num_txs, block_size_limit, vec![]))
+        self.block_gen
+            .generate_block(num_txs, block_size_limit, vec![])
+            .map_err(internal_error_with_data)
     }
 
     fn generate_one_block_with_direct_txgen(
@@ -210,11 +210,13 @@ impl TestRpcServer for TestHandler {
                         num_txs_erc20,
                         self.common.consensus.best_chain_id().in_native_space(),
                     );
-                Ok(self.block_gen.generate_block(
-                    num_txs,
-                    block_size_limit,
-                    generated_transactions,
-                ))
+                self.block_gen
+                    .generate_block(
+                        num_txs,
+                        block_size_limit,
+                        generated_transactions,
+                    )
+                    .map_err(internal_error_with_data)
             }
         }
     }
@@ -243,21 +245,25 @@ impl TestRpcServer for TestHandler {
     ) -> RpcResult<H256> {
         let transactions =
             self.decode_raw_txs(raw, tx_data_len.unwrap_or(0))?;
-        Ok(self.block_gen.generate_custom_block(transactions, adaptive))
+        self.block_gen
+            .generate_custom_block(transactions, adaptive)
+            .map_err(internal_error_with_data)
     }
 
     fn generate_block_with_blame_info(
         &self, num_txs: usize, block_size_limit: usize, blame_info: BlameInfo,
     ) -> RpcResult<H256> {
-        Ok(self.block_gen.generate_block_with_blame_info(
-            num_txs,
-            block_size_limit,
-            vec![],
-            blame_info.blame.map(|x| x.as_u32()),
-            blame_info.deferred_state_root.map(|x| x.into()),
-            blame_info.deferred_receipts_root.map(|x| x.into()),
-            blame_info.deferred_logs_bloom_hash.map(|x| x.into()),
-        ))
+        self.block_gen
+            .generate_block_with_blame_info(
+                num_txs,
+                block_size_limit,
+                vec![],
+                blame_info.blame.map(|x| x.as_u32()),
+                blame_info.deferred_state_root.map(|x| x.into()),
+                blame_info.deferred_receipts_root.map(|x| x.into()),
+                blame_info.deferred_logs_bloom_hash.map(|x| x.into()),
+            )
+            .map_err(internal_error_with_data)
     }
 
     fn generate_block_with_nonce_and_timestamp(

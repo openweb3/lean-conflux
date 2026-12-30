@@ -21,7 +21,7 @@ use crate::{BlockGenerator, SolutionReceiver};
 use super::MineWorker;
 
 pub struct CpuMinerCoordinator {
-    problem_txs: Vec<mpsc::Sender<ProofOfWorkProblem>>,
+    problem_txs: Vec<mpsc::Sender<Option<ProofOfWorkProblem>>>,
 }
 
 impl CpuMinerCoordinator {
@@ -46,8 +46,14 @@ impl MineWorker for CpuMinerCoordinator {
     fn receive_problem(&self, problem: ProofOfWorkProblem) {
         for sender in &self.problem_txs {
             sender
-                .send(problem)
+                .send(Some(problem))
                 .expect("Failed to send the PoW problem.");
+        }
+    }
+
+    fn clear_problem(&self) {
+        for sender in &self.problem_txs {
+            let _ = sender.send(None);
         }
     }
 }
@@ -55,14 +61,14 @@ impl MineWorker for CpuMinerCoordinator {
 pub struct CpuMiner {
     bg: Arc<BlockGenerator>,
     solution_tx: mpsc::Sender<ProofOfWorkSolution>,
-    problem_rx: mpsc::Receiver<ProofOfWorkProblem>,
+    problem_rx: mpsc::Receiver<Option<ProofOfWorkProblem>>,
 }
 
 impl CpuMiner {
     pub fn spawn(
         bg: Arc<BlockGenerator>,
         solution_tx: mpsc::Sender<ProofOfWorkSolution>,
-        problem_rx: mpsc::Receiver<ProofOfWorkProblem>,
+        problem_rx: mpsc::Receiver<Option<ProofOfWorkProblem>>,
     ) {
         let worker = CpuMiner {
             bg,
@@ -85,17 +91,14 @@ impl CpuMiner {
         while bg.is_running() {
             match self.try_fetch_latest_problem() {
                 Err(Disconnected) => return,
-                Err(Empty) => {
-                    if maybe_problem.is_none() {
-                        thread::sleep(FETCH_PROBLEM_INTERVAL);
-                        continue;
-                    }
-                }
-                Ok(new_problem) => maybe_problem = Some(new_problem),
+                Err(Empty) => {}
+                Ok(new_problem) => maybe_problem = new_problem,
             };
 
-            // If there is a problem to be solved
-            let problem = maybe_problem.expect("already set");
+            let Some(problem) = maybe_problem else {
+                thread::sleep(FETCH_PROBLEM_INTERVAL);
+                continue;
+            };
             trace!("problem is {:?}", problem);
             let boundary = problem.boundary;
             let block_hash = problem.block_hash;
@@ -126,30 +129,81 @@ impl CpuMiner {
         }
     }
 
-    /// Drain the channel to check the latest problem
+    /// Drain the channel to check the latest problem update.
+    /// `Ok(None)` clears/pauses the current problem.
     fn try_fetch_latest_problem(
         &self,
-    ) -> Result<ProofOfWorkProblem, TryRecvError> {
-        use TryRecvError::*;
+    ) -> Result<Option<ProofOfWorkProblem>, TryRecvError> {
+        try_fetch_latest_problem_from(&self.problem_rx)
+    }
+}
 
-        let mut problem: Option<ProofOfWorkProblem> = None;
-        loop {
-            let maybe_new_problem = self.problem_rx.try_recv();
-            trace!("new problem: {:?}", problem);
-            match maybe_new_problem {
-                Err(Empty) => break,
-                Err(Disconnected) => {
-                    return Err(Disconnected);
-                }
-                Ok(new_problem) => {
-                    problem = Some(new_problem);
-                }
+fn try_fetch_latest_problem_from(
+    rx: &mpsc::Receiver<Option<ProofOfWorkProblem>>,
+) -> Result<Option<ProofOfWorkProblem>, TryRecvError> {
+    use TryRecvError::*;
+
+    let mut latest: Option<Option<ProofOfWorkProblem>> = None;
+    loop {
+        let maybe_new_problem = rx.try_recv();
+        trace!("new problem: {:?}", latest);
+        match maybe_new_problem {
+            Err(Empty) => break,
+            Err(Disconnected) => {
+                return Err(Disconnected);
+            }
+            Ok(new_problem) => {
+                latest = Some(new_problem);
             }
         }
-        if let Some(p) = problem {
-            Ok(p)
-        } else {
-            Err(Empty)
+    }
+    latest.ok_or(Empty)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cfx_types::H256;
+
+    fn sample_problem(id: u64) -> ProofOfWorkProblem {
+        ProofOfWorkProblem {
+            block_height: id,
+            block_hash: H256::from_low_u64_be(id),
+            difficulty: U256::one(),
+            boundary: U256::one(),
         }
+    }
+
+    #[test]
+    fn try_fetch_latest_problem_handles_pause_and_resume() {
+        let (tx, rx) = mpsc::channel();
+        assert_eq!(try_fetch_latest_problem_from(&rx), Err(TryRecvError::Empty));
+
+        let p1 = sample_problem(1);
+        tx.send(Some(p1)).unwrap();
+        tx.send(None).unwrap();
+        assert_eq!(try_fetch_latest_problem_from(&rx), Ok(None));
+
+        let p2 = sample_problem(2);
+        tx.send(None).unwrap();
+        tx.send(Some(p2)).unwrap();
+        assert_eq!(try_fetch_latest_problem_from(&rx), Ok(Some(p2)));
+        assert_eq!(try_fetch_latest_problem_from(&rx), Err(TryRecvError::Empty));
+    }
+
+    #[test]
+    fn coordinator_clear_problem_notifies_all_workers() {
+        let (tx1, rx1) = mpsc::channel();
+        let (tx2, rx2) = mpsc::channel();
+        let coordinator = CpuMinerCoordinator {
+            problem_txs: vec![tx1, tx2],
+        };
+
+        let p = sample_problem(7);
+        coordinator.receive_problem(p);
+        coordinator.clear_problem();
+
+        assert_eq!(try_fetch_latest_problem_from(&rx1), Ok(None));
+        assert_eq!(try_fetch_latest_problem_from(&rx2), Ok(None));
     }
 }

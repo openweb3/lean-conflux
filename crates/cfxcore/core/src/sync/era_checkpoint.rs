@@ -356,7 +356,7 @@ pub fn is_fresh_for_checkpoint_sync(
     if data_man.db_manager.try_checkpoint_hashes_from_db()?.is_some()
         || data_man.get_cur_consensus_era_genesis_hash()
             != data_man.true_genesis.hash()
-        || data_man.terminals_from_db().is_some()
+        || data_man.db_manager.try_has_terminals_in_db()?
         || data_man.has_incomplete_checkpoint_bootstrap()?
     {
         return Ok(false);
@@ -1035,6 +1035,10 @@ impl EraCheckpointBundle {
                                 epoch, MAX_BOUNDARY_HEADERS
                             ));
                         }
+                        // Mark candidates visited before DB/epoch lookups so
+                        // rejected older parents/referees are not re-decoded
+                        // via multiple side blocks and count toward the bound.
+                        visited.insert(next_h);
                         let (Some(next_hdr), Some(next_info)) = (
                             data_man.block_header_by_hash(&next_h),
                             data_man.local_block_info_by_hash(&next_h),
@@ -1056,7 +1060,6 @@ impl EraCheckpointBundle {
                                 }
                             }
                         }
-                        visited.insert(next_h);
                         parent_map.insert(next_h, cur_h);
                         remaining.remove(&next_h);
                         search_q.push_back((next_h, next_hdr));
@@ -4344,6 +4347,14 @@ mod tests {
             term_dm.get_cur_consensus_era_genesis_hash(),
             term_dm.true_genesis.hash()
         );
+
+        // DB with corrupt persisted terminals returns Ok(false) without panicking.
+        let corrupt_term_dir = TempDir::new();
+        let corrupt_term_dm = make_data_man(corrupt_term_dir.path());
+        corrupt_term_dm
+            .db_manager
+            .insert_raw_terminals_for_test(vec![0xff, 0x01]);
+        assert!(!is_fresh_for_checkpoint_sync(&corrupt_term_dm).unwrap());
     }
 
     #[test]
@@ -7148,5 +7159,86 @@ mod tests {
                 err
             ),
         }
+    }
+
+    #[test]
+    fn test_consensus_graph_inner_try_with_era_genesis_uses_explicit_genesis() {
+        let dir = TempDir::new();
+        let pow_cfg = make_pow_config();
+        let era_epoch = 40u64;
+        let dm = make_data_man(dir.path());
+        let pow = make_pow();
+        let vc = make_verification_config();
+        let (era_hash, era_block) = mine_simple_block(
+            &pow,
+            &vc,
+            dm.true_genesis.hash(),
+            vec![],
+            era_epoch,
+            600_000,
+            U256::from(10),
+        );
+        let (other_era_hash, other_era_block) = mine_simple_block(
+            &pow,
+            &vc,
+            era_hash,
+            vec![],
+            era_epoch * 2,
+            600_100,
+            U256::from(10),
+        );
+        dm.insert_block_header(
+            era_hash,
+            Arc::new(era_block.block_header.clone()),
+            true,
+        );
+        dm.insert_epoch_execution_context(
+            era_hash,
+            EpochExecutionContext {
+                start_block_number: era_epoch,
+            },
+            true,
+        );
+        dm.db_manager
+            .insert_executed_epoch_set_hashes_to_db(era_epoch, &vec![era_hash]);
+        dm.insert_block_header(
+            other_era_hash,
+            Arc::new(other_era_block.block_header.clone()),
+            true,
+        );
+        // Simulate a concurrent checkpoint advancing `data_man`'s live era
+        // genesis away from the `(era_hash, era_hash)` passed to
+        // `try_with_era_genesis`.
+        dm.set_cur_consensus_era_genesis_hash(&other_era_hash, &other_era_hash);
+
+        let pos_verifier = make_dummy_pos_verifier();
+        let inner = crate::consensus::ConsensusGraphInner::try_with_era_genesis(
+            pow_cfg,
+            pow,
+            pos_verifier,
+            dm,
+            crate::consensus::ConsensusInnerConfig {
+                adaptive_weight_beta: 1,
+                heavy_block_difficulty_ratio: 1000,
+                timer_chain_block_difficulty_ratio: 20,
+                timer_chain_beta: 180,
+                era_epoch_count: era_epoch,
+                enable_optimistic_execution: false,
+                enable_state_expose: false,
+                pos_pivot_decision_defer_epoch_count: 50,
+                cip113_pivot_decision_defer_epoch_count: 50,
+                cip113_transition_height: u64::MAX,
+                debug_dump_dir_invalid_state_root: None,
+                debug_invalid_state_root_epoch: None,
+                force_recompute_height_during_construct_pivot: None,
+                recovery_latest_mpt_snapshot: false,
+                use_isolated_db_for_mpt_table: false,
+            },
+            &era_hash,
+            &era_hash,
+        )
+        .expect("try_with_era_genesis must not read live era genesis hash");
+        assert_eq!(inner.best_block_hash(), era_hash);
+        assert_eq!(inner.cur_era_genesis_height(), era_epoch);
     }
 }

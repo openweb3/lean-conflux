@@ -57,7 +57,7 @@ impl BlockGeneratorTestApi {
     pub fn generate_block(
         &self, num_txs: usize, block_size_limit: usize,
         additional_transactions: Vec<Arc<SignedTransaction>>,
-    ) -> H256 {
+    ) -> Result<H256, String> {
         let block = self
             .assembler
             .try_assemble_new_block(
@@ -65,8 +65,8 @@ impl BlockGeneratorTestApi {
                 block_size_limit,
                 additional_transactions,
             )
-            .expect("test_api generate_block failed");
-        self.generate_block_impl(block)
+            .map_err(|e| e.to_string())?;
+        Ok(self.generate_block_impl(block))
     }
 
     /// Generate a block with transactions in the pool.
@@ -77,7 +77,7 @@ impl BlockGeneratorTestApi {
         additional_transactions: Vec<Arc<SignedTransaction>>,
         blame: Option<u32>, state_root: Option<H256>,
         receipts_root: Option<H256>, logs_bloom_hash: Option<H256>,
-    ) -> H256 {
+    ) -> Result<H256, String> {
         let block = self
             .assembler
             .assemble_new_block_with_blame_info(
@@ -89,20 +89,20 @@ impl BlockGeneratorTestApi {
                 receipts_root,
                 logs_bloom_hash,
             )
-            .expect("test_api generate_block_with_blame_info failed");
-        self.generate_block_impl(block)
+            .map_err(|e| e.to_string())?;
+        Ok(self.generate_block_impl(block))
     }
 
     pub fn generate_custom_block(
         &self, transactions: Vec<Arc<SignedTransaction>>,
         adaptive: Option<bool>,
-    ) -> H256 {
+    ) -> Result<H256, String> {
         let block = self
             .assembler
             .assemble_custom_block(transactions, adaptive)
-            .expect("test_api generate_custom_block failed");
+            .map_err(|e| e.to_string())?;
 
-        self.generate_block_impl(block)
+        Ok(self.generate_block_impl(block))
     }
 
     pub fn generate_custom_block_with_parent(

@@ -736,6 +736,21 @@ impl DBManager {
         self.load_decodable_list(DBTable::Misc, BLOCK_TERMINAL_KEY)
     }
 
+    pub fn try_has_terminals_in_db(&self) -> Result<bool, String> {
+        let _guard = self.bootstrap_write_lock.read();
+        self.table_db
+            .get(&DBTable::Misc)
+            .unwrap()
+            .get(BLOCK_TERMINAL_KEY)
+            .map(|v| v.is_some())
+            .map_err(|e| format!("failed to read block terminals: {}", e))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_raw_terminals_for_test(&self, raw: Vec<u8>) {
+        self.insert_to_db(DBTable::Misc, BLOCK_TERMINAL_KEY, raw);
+    }
+
     pub fn insert_epoch_execution_commitment_to_db(
         &self, hash: &H256, ctx: &EpochExecutionCommitment,
     ) {

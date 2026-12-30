@@ -1911,10 +1911,18 @@ impl ConsensusNewBlockHandler {
         inner.deferred_retry_last_stable_height = inner.cur_era_stable_height;
         inner.deferred_retry_last_probe = Instant::now();
 
-        let difficulty_refreshed = inner.try_refresh_deferred_difficulty();
+        let best_index = *inner.pivot_chain.last().expect("not empty");
+        let difficulty_refreshed = if skip_parents.contains(&best_index) {
+            false
+        } else {
+            inner.try_refresh_deferred_difficulty()
+        };
         let deferred =
             std::mem::take(&mut inner.deferred_preactivation_by_parent);
         let mut failed_difficulty_parents = skip_parents.clone();
+        if inner.has_deferred_difficulty() {
+            failed_difficulty_parents.insert(best_index);
+        }
         let mut ready_nodes = Vec::new();
         for (parent, mut children) in deferred {
             children.retain(|&idx| {
@@ -1925,7 +1933,7 @@ impl ConsensusNewBlockHandler {
             if children.is_empty() {
                 continue;
             }
-            if skip_parents.contains(&parent) {
+            if failed_difficulty_parents.contains(&parent) {
                 inner
                     .deferred_preactivation_by_parent
                     .insert(parent, children);

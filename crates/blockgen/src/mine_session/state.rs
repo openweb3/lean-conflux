@@ -50,7 +50,9 @@ impl MineState {
     /// Clear the active mining job if its parent differs from the live
     /// consensus tip, keeping `job_history` intact for in-flight solutions and
     /// leaving `last_assemble_at` unchanged.
-    pub fn invalidate_stale_job(&mut self, current_consensus_tip: H256) {
+    ///
+    /// Returns `true` if an active job was cleared.
+    pub fn invalidate_stale_job(&mut self, current_consensus_tip: H256) -> bool {
         if self
             .mining_job
             .as_ref()
@@ -59,17 +61,19 @@ impl MineState {
             })
         {
             self.mining_job = None;
+            return true;
         }
+        false
     }
 
     pub fn record_failed_assemble(
         &mut self, failed_txpool_tip: H256, current_consensus_tip: H256,
-    ) {
+    ) -> bool {
         self.last_failed_assemble = Some((failed_txpool_tip, Instant::now()));
         // Invalidate the active job against the live consensus tip rather than
         // a potentially lagging txpool snapshot, keeping `job_history` intact
         // for in-flight solutions and leaving `last_assemble_at` unchanged.
-        self.invalidate_stale_job(current_consensus_tip);
+        self.invalidate_stale_job(current_consensus_tip)
     }
 
     #[cfg(test)]

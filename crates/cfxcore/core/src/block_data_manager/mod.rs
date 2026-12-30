@@ -1834,6 +1834,15 @@ impl BlockDataManager {
                                 e
                             )
                         })?;
+                    if let Some(ref raw_gc) = journal.prev_gc_progress {
+                        <u64 as cfx_internal_common::DatabaseDecodable>::db_decode(raw_gc)
+                            .map_err(|e| {
+                                format!(
+                                    "invalid prev_gc_progress in checkpoint bootstrap journal: {:?}",
+                                    e
+                                )
+                            })?;
+                    }
                     Ok((
                         journal.era_pivot_hash,
                         journal.boundary_hashes,
@@ -4157,5 +4166,95 @@ mod tests {
             "unexpected error: {}",
             err
         );
+    }
+
+    #[test]
+    fn test_recover_incomplete_checkpoint_bootstrap_rejects_corrupt_prev_gc_progress(
+    ) {
+        let dir = TempDir::new("cfx_corrupt_prev_gc");
+        let db_dir = dir.0.join("block_db");
+        let storage_dir = dir.0.join("storage");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        std::fs::create_dir_all(&storage_dir).unwrap();
+
+        let ledger_db = db::open_database(
+            db_dir.to_str().unwrap(),
+            &db::db_config(
+                &db_dir,
+                Some(32),
+                db::DatabaseCompactionProfile::default(),
+                crate::db::NUM_COLUMNS,
+                false,
+            ),
+        )
+        .unwrap();
+        let storage_manager = Arc::new(
+            StorageManager::new(StorageConfiguration::new_default(
+                storage_dir.to_str().unwrap(),
+                10,
+                4,
+            ))
+            .unwrap(),
+        );
+        let worker_pool = Arc::new(Mutex::new(ThreadPool::with_name(
+            "test_corrupt_prev_gc".into(),
+            1,
+        )));
+        let machine = Arc::new(cfx_executor::machine::Machine::new_with_builtin(
+            Default::default(),
+            cfx_executor::machine::VmFactory::default(),
+        ));
+        let genesis = Arc::new(crate::genesis_block::genesis_block(
+            &storage_manager,
+            Default::default(),
+            cfx_types::Address::zero(),
+            cfx_types::U256::from(10),
+            machine,
+            false,
+            None,
+            &Some(crate::genesis_block::GenesisPosState {
+                initial_nodes: vec![],
+                initial_committee: vec![],
+                initial_seed: Default::default(),
+            }),
+        ));
+        let config = DataManagerConfiguration::new(
+            false,
+            false,
+            Duration::from_secs(60),
+            DbType::Rocksdb,
+        );
+        let dm = BlockDataManager::new(
+            CacheConfig::default(),
+            genesis,
+            ledger_db,
+            storage_manager,
+            worker_pool,
+            config,
+            Arc::new(PowComputer::new(true)),
+        );
+        dm.db_manager.insert_gc_progress_to_db(21);
+        assert_eq!(dm.db_manager.gc_progress_from_db(), Some(21));
+
+        let journal = CheckpointBootstrapJournal {
+            era_pivot_hash: H256::from_low_u64_be(0x1234),
+            boundary_hashes: vec![],
+            epochs: vec![],
+            prev_gc_progress: Some(vec![]),
+        };
+        dm.db_manager
+            .insert_checkpoint_sync_in_progress_to_db(
+                serde_json::to_vec(&journal).unwrap(),
+            )
+            .unwrap();
+
+        let err = dm.recover_incomplete_checkpoint_bootstrap().unwrap_err();
+        assert!(
+            err.contains("prev_gc_progress"),
+            "unexpected error: {}",
+            err
+        );
+        assert!(dm.has_incomplete_checkpoint_bootstrap().unwrap());
+        assert_eq!(dm.db_manager.gc_progress_from_db(), Some(21));
     }
 }

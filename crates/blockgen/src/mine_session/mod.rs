@@ -69,7 +69,9 @@ impl<'a> MiningSession<'a> {
         let consensus_tip = self.consensus.best_block_hash();
         let txpool_tip = self.assembler.txpool_best_block_hash();
         if Self::should_backoff_failed_assemble(&self.state, txpool_tip) {
-            self.state.invalidate_stale_job(consensus_tip);
+            if self.state.invalidate_stale_job(consensus_tip) {
+                self.miner.clear_problem();
+            }
             return false;
         }
 
@@ -114,6 +116,9 @@ impl<'a> MiningSession<'a> {
                 let consensus_tip = self.consensus.best_block_hash();
                 self.state
                     .record_failed_assemble(e.best_block_hash, consensus_tip);
+                if self.state.mining_block().is_none() {
+                    self.miner.clear_problem();
+                }
                 return;
             }
         };
@@ -236,15 +241,16 @@ mod tests {
 
         // Failure on a lagging txpool tip B while live consensus is still A
         // keeps the valid job on A intact without resetting its age.
-        state.record_failed_assemble(tip_b, tip_a);
+        assert!(!state.record_failed_assemble(tip_b, tip_a));
         assert!(state.mining_block().is_some());
         assert!(state.last_assemble_elapsed() >= Duration::from_secs(30));
 
         // Failure when live consensus has moved to B invalidates stale job A
         // (even if the failed txpool snapshot was still A) and stops heartbeat
         // re-broadcast, while preserving job_history for in-flight solutions.
-        state.record_failed_assemble(tip_a, tip_b);
+        assert!(state.record_failed_assemble(tip_a, tip_b));
         assert!(state.mining_block().is_none());
+        assert!(!state.invalidate_stale_job(tip_b));
         assert!(state.check_for_renotification().is_none());
         assert!(state.last_assemble_elapsed() >= Duration::from_secs(30));
         let claimed = state.validate_and_claim_solution(

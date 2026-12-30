@@ -482,15 +482,18 @@ impl StaticFileStore {
                     self.dir, e
                 )
             })?;
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
-            if path
-                .file_name()
-                .and_then(|s| s.to_str())
+            let file_name = entry.file_name();
+            if !file_name
+                .to_str()
                 .is_some_and(is_recognized_static_file)
             {
+                continue;
+            }
+            let path = entry.path();
+            let metadata = fs::metadata(&path).map_err(|e| {
+                format!("failed to inspect static file {:?}: {}", path, e)
+            })?;
+            if metadata.is_file() {
                 return Ok(true);
             }
         }
@@ -1010,5 +1013,25 @@ mod tests {
         fs::write(dir.path().join(FROZEN_META_FILE), 0u64.to_be_bytes())
             .unwrap();
         assert!(store.has_any_state().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_has_any_state_propagates_metadata_errors_for_recognized_files() {
+        let dir = TempDir::new("has_any_state_metadata_err");
+        let store = StaticFileStore::open(dir.path()).unwrap();
+        let broken_link = dir.path().join("headers_000000.seg");
+        std::os::unix::fs::symlink(
+            dir.path().join("does_not_exist.seg"),
+            &broken_link,
+        )
+        .unwrap();
+
+        let err = store.has_any_state().unwrap_err();
+        assert!(
+            err.contains("failed to inspect static file"),
+            "unexpected error: {}",
+            err
+        );
     }
 }

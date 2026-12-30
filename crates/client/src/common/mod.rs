@@ -619,32 +619,12 @@ pub fn initialize_not_light_node_modules(
         maybe_author.unwrap_or_default(),
         pos_verifier.clone(),
     ));
-    if conf.is_dev_mode() {
-        // If `dev_block_interval_ms` is None, blocks are generated after
-        // receiving RPC `cfx_sendRawTransaction`.
-        if let Some(interval_ms) = conf.raw_conf.dev_block_interval_ms {
-            // Automatic block generation with fixed interval.
-            let bg = blockgen.test_api();
-            info!("Start auto block generation");
-            thread::Builder::new()
-                .name("auto_mining".into())
-                .spawn(move || {
-                    bg.auto_block_generation(interval_ms);
-                })
-                .expect("Mining thread spawn error");
-        }
-    } else if let Some(author) = maybe_author {
-        if !author.is_genesis_valid_address() || author.is_builtin_address() {
-            panic!("mining-author must be user address or contract address, otherwise you will not get mining rewards!!!");
-        }
-        if pow_config.enable_mining() {
-            let bg = blockgen.clone();
-            thread::Builder::new()
-                .name("mining".into())
-                .spawn(move || {
-                    bg.mine();
-                })
-                .expect("Mining thread spawn error");
+    if !conf.is_dev_mode() {
+        if let Some(author) = maybe_author {
+            if !author.is_genesis_valid_address() || author.is_builtin_address()
+            {
+                panic!("mining-author must be user address or contract address, otherwise you will not get mining rewards!!!");
+            }
         }
     }
 
@@ -743,6 +723,30 @@ pub fn initialize_not_light_node_modules(
         };
 
     metrics::initialize(conf.metrics_config(), task_executor.clone());
+
+    if conf.is_dev_mode() {
+        // If `dev_block_interval_ms` is None, blocks are generated after
+        // receiving RPC `cfx_sendRawTransaction`.
+        if let Some(interval_ms) = conf.raw_conf.dev_block_interval_ms {
+            // Automatic block generation with fixed interval.
+            let bg = blockgen.test_api();
+            info!("Start auto block generation");
+            thread::Builder::new()
+                .name("auto_mining".into())
+                .spawn(move || {
+                    bg.auto_block_generation(interval_ms);
+                })
+                .expect("Mining thread spawn error");
+        }
+    } else if maybe_author.is_some() && pow_config.enable_mining() {
+        let bg = blockgen.clone();
+        thread::Builder::new()
+            .name("mining".into())
+            .spawn(move || {
+                bg.mine();
+            })
+            .expect("Mining thread spawn error");
+    }
 
     network.start();
 

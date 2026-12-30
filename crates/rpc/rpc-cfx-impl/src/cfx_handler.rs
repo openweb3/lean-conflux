@@ -591,9 +591,9 @@ impl CfxHandler {
         &self, num_txs: usize, block_size_limit: usize,
     ) -> CoreResult<H256> {
         info!("RPC Request: generate_one_block()");
-        Ok(self
-            .block_gen
-            .generate_block(num_txs, block_size_limit, vec![]))
+        self.block_gen
+            .generate_block(num_txs, block_size_limit, vec![])
+            .map_err(|e| internal_error_with_data(e).into())
     }
 }
 

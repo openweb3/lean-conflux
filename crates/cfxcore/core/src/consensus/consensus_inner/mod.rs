@@ -683,7 +683,8 @@ impl ConsensusGraphInner {
         // and then into synchronization graph. All the other blocks will be
         // inserted first into synchronization graph then consensus graph.
         // For genesis block, its past weight is simply zero (default value).
-        let (genesis_arena_index, _) = inner.insert(&genesis_block_header);
+        let (genesis_arena_index, _) =
+            inner.insert_impl(&genesis_block_header, true);
         if cur_era_genesis_block_hash == cur_era_stable_block_hash {
             inner
                 .initial_stable_future
@@ -1915,6 +1916,14 @@ impl ConsensusGraphInner {
     }
 
     fn insert(&mut self, block_header: &BlockHeader) -> (usize, usize) {
+        let is_era_genesis = block_header.hash()
+            == self.data_man.get_cur_consensus_era_genesis_hash();
+        self.insert_impl(block_header, is_era_genesis)
+    }
+
+    fn insert_impl(
+        &mut self, block_header: &BlockHeader, is_era_genesis: bool,
+    ) -> (usize, usize) {
         let hash = block_header.hash();
 
         let pow_quality =
@@ -1929,15 +1938,14 @@ impl ConsensusGraphInner {
             >= U512::from(self.inner_conf.timer_chain_block_difficulty_ratio)
                 * U512::from(block_header.difficulty());
 
-        let parent =
-            if hash != self.data_man.get_cur_consensus_era_genesis_hash() {
-                self.hash_to_arena_indices
-                    .get(block_header.parent_hash())
-                    .cloned()
-                    .unwrap()
-            } else {
-                NULL
-            };
+        let parent = if is_era_genesis {
+            NULL
+        } else {
+            self.hash_to_arena_indices
+                .get(block_header.parent_hash())
+                .cloned()
+                .unwrap()
+        };
 
         let mut referees: Vec<usize> = Vec::new();
         for hash in block_header.referee_hashes().iter() {
