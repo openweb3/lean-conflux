@@ -16,7 +16,7 @@ use rlp_derive::{RlpDecodable, RlpEncodable};
 pub const DISCOVER_PROTOCOL_VERSION: u32 = 1;
 pub const UDP_PROTOCOL_DISCOVERY: u8 = 1;
 pub const MAX_DATAGRAM_SIZE: usize = 1280;
-pub const NEIGHBORS_CHUNK_SIZE: usize = (MAX_DATAGRAM_SIZE - (1 + 109)) / 90;
+pub const NEIGHBORS_CHUNK_SIZE: usize = (MAX_DATAGRAM_SIZE - (1 + 109)) / 91;
 
 pub const PACKET_PING: u8 = 1;
 pub const PACKET_PONG: u8 = 2;
@@ -360,5 +360,37 @@ mod tests {
             decode_discovery_packet(&[UDP_PROTOCOL_DISCOVERY; 10]),
             Err(Error::BadProtocol)
         ));
+    }
+
+    #[test]
+    fn full_ipv6_neighbors_chunk_fits_max_datagram() {
+        use std::net::Ipv6Addr;
+
+        let keys = Random.generate().unwrap();
+        let addr: SocketAddr =
+            SocketAddr::new(IpAddr::V6("2001:db8::1".parse::<Ipv6Addr>().unwrap()), 32323);
+        let neighbors: Vec<NodeEntry> = (0..NEIGHBORS_CHUNK_SIZE)
+            .map(|i| NodeEntry {
+                id: NodeId::from_low_u64_be(i as u64 + 1),
+                endpoint: NodeEndpoint {
+                    address: addr,
+                    udp_port: 32324,
+                },
+            })
+            .collect();
+        let pkt = DiscoveryPacket::Neighbours {
+            neighbors,
+            num_chunks: 1,
+            chunk_index: 0,
+        };
+        let (raw, _) = encode_discovery_packet(&pkt, keys.secret()).unwrap();
+        assert!(
+            raw.len() <= MAX_DATAGRAM_SIZE,
+            "encoded IPv6 chunk len {} exceeds MAX_DATAGRAM_SIZE {}",
+            raw.len(),
+            MAX_DATAGRAM_SIZE
+        );
+        let decoded = decode_discovery_packet(&raw).unwrap().unwrap();
+        assert_eq!(decoded.packet, pkt);
     }
 }

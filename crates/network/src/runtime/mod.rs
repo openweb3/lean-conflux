@@ -75,6 +75,7 @@ pub struct TokioSharedState {
     pub dispatch: OnceLock<Arc<DispatchPool>>,
     pub rt_handle: Handle,
     pub shutdown_rx: watch::Receiver<bool>,
+    pub nat_ready: watch::Receiver<bool>,
 }
 
 pub struct TokioNetworkService {
@@ -89,6 +90,39 @@ impl TokioNetworkService {
         config: &NetworkConfiguration,
         pos_pub_keys: (ConsensusPublicKey, ConsensusVRFPublicKey),
     ) -> Result<Self, Error> {
+        if config.is_consortium {
+            return Err(Error::Msg(
+                "consortium mode is not supported".into(),
+            ));
+        }
+        if config.housekeeping_timeout.is_zero() {
+            return Err(Error::Msg(
+                "housekeeping_timeout must be non-zero".into(),
+            ));
+        }
+        if config.node_table_timeout.is_zero() {
+            return Err(Error::Msg(
+                "node_table_timeout must be non-zero".into(),
+            ));
+        }
+        if config.discovery_enabled {
+            if config.discovery_round_timeout.is_zero() {
+                return Err(Error::Msg(
+                    "discovery_round_timeout must be non-zero".into(),
+                ));
+            }
+            if config.fast_discovery_refresh_timeout.is_zero() {
+                return Err(Error::Msg(
+                    "fast_discovery_refresh_timeout must be non-zero".into(),
+                ));
+            }
+            if config.discovery_refresh_timeout.is_zero() {
+                return Err(Error::Msg(
+                    "discovery_refresh_timeout must be non-zero".into(),
+                ));
+            }
+        }
+
         let mut listen_address = match config.listen_address {
             None => SocketAddr::V4(SocketAddrV4::new(
                 Ipv4Addr::new(0, 0, 0, 0),
@@ -141,8 +175,7 @@ impl TokioNetworkService {
         };
         let mut udp_addr = local_endpoint.address;
         udp_addr.set_port(local_endpoint.udp_port);
-        let std_udp = std::net::UdpSocket::bind(udp_addr)
-            .expect("Error binding UDP socket");
+        let std_udp = std::net::UdpSocket::bind(udp_addr)?;
         std_udp.set_nonblocking(true)?;
 
         let initial_public =
@@ -205,12 +238,15 @@ impl TokioNetworkService {
             }
         }
 
+        let nat_ready =
+            spawn_nat_mapping(&rt_handle, config, local_endpoint, public_endpoint.clone());
+
         let shared = Arc::new(TokioSharedState {
             network_id: config.id,
             keys,
             config: config.clone(),
             local_address: listen_address,
-            public_endpoint: public_endpoint.clone(),
+            public_endpoint,
             protocols: RwLock::new(Vec::new()),
             minimum_peer_protocol_version: RwLock::new(Vec::new()),
             handlers: RwLock::new(HashMap::new()),
@@ -223,12 +259,11 @@ impl TokioNetworkService {
             dispatch: OnceLock::new(),
             rt_handle: rt_handle.clone(),
             shutdown_rx: shutdown_rx.clone(),
+            nat_ready,
         });
 
         let dispatch = Arc::new(DispatchPool::start(shared.clone()));
         let _ = shared.dispatch.set(dispatch.clone());
-
-        spawn_nat_mapping(&rt_handle, config, local_endpoint, public_endpoint);
 
         let swarm = Swarm::new(
             shared.clone(),
@@ -257,10 +292,17 @@ impl TokioNetworkService {
     }
 
     pub fn drop_peer(&self, node: NodeEntry) -> Result<(), Error> {
+        self.shared.node_db.write().remove(&node.id);
+        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(0);
         self.shared
             .swarm_tx
-            .send(SwarmCommand::DropPeer { node_id: node.id })
-            .map_err(|_| Error::Expired)
+            .send(SwarmCommand::DropPeer {
+                node_id: node.id,
+                ack: Some(ack_tx),
+            })
+            .map_err(|_| Error::Expired)?;
+        let _ = ack_rx.recv_timeout(Duration::from_secs(2));
+        Ok(())
     }
 
     pub fn local_addr(&self) -> SocketAddr { self.shared.local_address }
@@ -381,9 +423,6 @@ impl TokioNetworkService {
     ) -> bool {
         if let Some(handle) = self.shared.router.remove_by_id(id) {
             if handle.mark_expired() {
-                handle.trigger_disconnect(DisconnectReason::Custom(
-                    "disconnect requested".into(),
-                ));
                 let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(0);
                 if self
                     .shared
@@ -398,6 +437,10 @@ impl TokioNetworkService {
                     .is_ok()
                 {
                     let _ = ack_rx.recv_timeout(Duration::from_secs(2));
+                } else {
+                    handle.trigger_disconnect(DisconnectReason::Custom(
+                        "disconnect requested".into(),
+                    ));
                 }
             }
         }
@@ -528,6 +571,7 @@ impl<'a> NetworkContextTrait for TokioNetworkContext<'a> {
 
             match latency {
                 Some(delay) => {
+                    let slot = handle.try_reserve_slot(priority)?;
                     let is_high = matches!(priority, SendQueuePriority::High);
                     let guard =
                         ThrottleGuard::try_acquire(packet.len(), is_high)?;
@@ -541,7 +585,7 @@ impl<'a> NetworkContextTrait for TokioNetworkContext<'a> {
                         .delay
                         .as_ref()
                         .unwrap()
-                        .schedule(delay, handle, frame, priority)?;
+                        .schedule(delay, slot, frame)?;
                 }
                 None => {
                     handle.try_send(packet, priority)?;
@@ -556,16 +600,22 @@ impl<'a> NetworkContextTrait for TokioNetworkContext<'a> {
     ) {
         if let Some(handle) = self.shared.router.remove_by_id(node_id) {
             if handle.mark_expired() {
-                handle.trigger_disconnect(DisconnectReason::Custom(
-                    reason.into(),
-                ));
-                let _ = self.shared.swarm_tx.send(SwarmCommand::Disconnect {
-                    peer_id: handle.peer_id,
-                    node_id: *node_id,
-                    op,
-                    reason: reason.into(),
-                    ack: None,
-                });
+                if self
+                    .shared
+                    .swarm_tx
+                    .send(SwarmCommand::Disconnect {
+                        peer_id: handle.peer_id,
+                        node_id: *node_id,
+                        op,
+                        reason: reason.into(),
+                        ack: None,
+                    })
+                    .is_err()
+                {
+                    handle.trigger_disconnect(DisconnectReason::Custom(
+                        reason.into(),
+                    ));
+                }
             }
         }
     }
@@ -578,16 +628,22 @@ impl<'a> NetworkContextTrait for TokioNetworkContext<'a> {
             self.shared.router.remove_if_matches(node_id, session)
         {
             if handle.mark_expired() {
-                handle.trigger_disconnect(DisconnectReason::Custom(
-                    reason.into(),
-                ));
-                let _ = self.shared.swarm_tx.send(SwarmCommand::Disconnect {
-                    peer_id: handle.peer_id,
-                    node_id: *node_id,
-                    op,
-                    reason: reason.into(),
-                    ack: None,
-                });
+                if self
+                    .shared
+                    .swarm_tx
+                    .send(SwarmCommand::Disconnect {
+                        peer_id: handle.peer_id,
+                        node_id: *node_id,
+                        op,
+                        reason: reason.into(),
+                        ack: None,
+                    })
+                    .is_err()
+                {
+                    handle.trigger_disconnect(DisconnectReason::Custom(
+                        reason.into(),
+                    ));
+                }
             }
         }
     }
@@ -595,6 +651,9 @@ impl<'a> NetworkContextTrait for TokioNetworkContext<'a> {
     fn register_timer(
         &self, token: TimerToken, delay: Duration,
     ) -> Result<(), Error> {
+        if delay.is_zero() {
+            return Err(Error::Msg("timer delay must be non-zero".into()));
+        }
         let protocol = self.protocol;
         let dispatch = self.shared.dispatch.get().cloned();
         let mut shutdown_rx = self.shared.shutdown_rx.clone();

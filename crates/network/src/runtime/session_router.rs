@@ -31,6 +31,7 @@ use tokio::sync::{mpsc, watch};
 
 pub const HIGH_QUEUE_CAPACITY: usize = 4096;
 pub const NORMAL_QUEUE_CAPACITY: usize = 8192;
+pub const LOW_QUEUE_CAPACITY: usize = 8192;
 
 lazy_static! {
     pub(crate) static ref READ_METER: Arc<dyn Meter> =
@@ -74,6 +75,7 @@ pub struct OutboundFrame {
 pub struct SessionStats {
     pub high_queue_len: AtomicUsize,
     pub normal_queue_len: AtomicUsize,
+    pub low_queue_len: AtomicUsize,
     pub recv_buf_bytes: AtomicUsize,
     pub sending_buf_bytes: AtomicUsize,
     pub last_read_ms: AtomicU64,
@@ -85,11 +87,38 @@ impl Default for SessionStats {
         Self {
             high_queue_len: AtomicUsize::new(0),
             normal_queue_len: AtomicUsize::new(0),
+            low_queue_len: AtomicUsize::new(0),
             recv_buf_bytes: AtomicUsize::new(0),
             sending_buf_bytes: AtomicUsize::new(0),
             last_read_ms: AtomicU64::new(0),
             last_write_ms: AtomicU64::new(0),
         }
+    }
+}
+
+pub struct ReservedOutboundSlot {
+    handle: Arc<ActiveSessionHandle>,
+    permit: mpsc::OwnedPermit<OutboundFrame>,
+    priority: SendQueuePriority,
+}
+
+impl ReservedOutboundSlot {
+    #[inline]
+    pub fn is_expired(&self) -> bool { self.handle.is_expired() }
+
+    pub fn send(self, frame: OutboundFrame) -> Result<(), Error> {
+        if self.handle.is_expired() {
+            return Err(Error::Expired);
+        }
+        if ConfluxFrameCodec::default().is_oversized(frame.bytes.len()) {
+            return Err(Error::OversizedPacket);
+        }
+        let len = frame.bytes.len();
+        let counter = self.handle.queue_counter(self.priority);
+        counter.fetch_add(1, Ordering::Relaxed);
+        self.permit.send(frame);
+        self.handle.record_enqueued(len, self.priority);
+        Ok(())
     }
 }
 
@@ -104,6 +133,7 @@ pub struct ActiveSessionHandle {
     pub connected_at: Instant,
     high_tx: mpsc::Sender<OutboundFrame>,
     normal_tx: mpsc::Sender<OutboundFrame>,
+    low_tx: mpsc::Sender<OutboundFrame>,
     disconnect_tx: watch::Sender<Option<DisconnectReason>>,
     expired: AtomicBool,
     pub stats: SessionStats,
@@ -119,10 +149,12 @@ impl ActiveSessionHandle {
         Arc<Self>,
         mpsc::Receiver<OutboundFrame>,
         mpsc::Receiver<OutboundFrame>,
+        mpsc::Receiver<OutboundFrame>,
         watch::Receiver<Option<DisconnectReason>>,
     ) {
         let (high_tx, high_rx) = mpsc::channel(HIGH_QUEUE_CAPACITY);
         let (normal_tx, normal_rx) = mpsc::channel(NORMAL_QUEUE_CAPACITY);
+        let (low_tx, low_rx) = mpsc::channel(LOW_QUEUE_CAPACITY);
         let (disconnect_tx, disconnect_rx) = watch::channel(None);
 
         let handle = Arc::new(Self {
@@ -136,12 +168,13 @@ impl ActiveSessionHandle {
             connected_at: Instant::now(),
             high_tx,
             normal_tx,
+            low_tx,
             disconnect_tx,
             expired: AtomicBool::new(false),
             stats: SessionStats::default(),
         });
 
-        (handle, high_rx, normal_rx, disconnect_rx)
+        (handle, high_rx, normal_rx, low_rx, disconnect_rx)
     }
 
     #[inline]
@@ -171,7 +204,7 @@ impl ActiveSessionHandle {
         for peer_protocol in &self.peer_protocols {
             if protocol == peer_protocol.protocol {
                 if min_protocol_version <= peer_protocol.version {
-                    break;
+                    return Ok(());
                 } else {
                     bail!(Error::SendUnsupportedMessage {
                         protocol,
@@ -188,7 +221,82 @@ impl ActiveSessionHandle {
                 }
             }
         }
-        Ok(())
+        bail!(Error::SendUnsupportedMessage {
+            protocol,
+            msg_id: parse_msg_id_leb128_2_bytes_at_most(&mut msg).map_err(
+                |_| {
+                    Error::Msg(
+                        "msg_id parse failed when checking protocol version"
+                            .into(),
+                    )
+                },
+            )?,
+            peer_protocol_version: None,
+            min_supported_version: None,
+        });
+    }
+
+    fn queue_sender(
+        &self, priority: SendQueuePriority,
+    ) -> &mpsc::Sender<OutboundFrame> {
+        match priority {
+            SendQueuePriority::High => &self.high_tx,
+            SendQueuePriority::Normal => &self.normal_tx,
+            SendQueuePriority::Low => &self.low_tx,
+        }
+    }
+
+    fn queue_counter(&self, priority: SendQueuePriority) -> &AtomicUsize {
+        match priority {
+            SendQueuePriority::High => &self.stats.high_queue_len,
+            SendQueuePriority::Normal => &self.stats.normal_queue_len,
+            SendQueuePriority::Low => &self.stats.low_queue_len,
+        }
+    }
+
+    pub fn total_queue_len(&self) -> usize {
+        self.stats.high_queue_len.load(Ordering::Relaxed)
+            + self.stats.normal_queue_len.load(Ordering::Relaxed)
+            + self.stats.low_queue_len.load(Ordering::Relaxed)
+    }
+
+    fn record_enqueued(&self, len: usize, priority: SendQueuePriority) {
+        SEND_METER.mark(len);
+        match priority {
+            SendQueuePriority::High => {
+                SEND_HIGH_PRIORITY_METER.mark(len);
+            }
+            SendQueuePriority::Normal => {
+                SEND_NORMAL_PRIORITY_METER.mark(len);
+            }
+            SendQueuePriority::Low => {
+                SEND_LOW_PRIORITY_METER.mark(len);
+            }
+        }
+        NETWORK_SEND_QUEUE_SIZE.update(self.total_queue_len());
+    }
+
+    pub fn try_reserve_slot(
+        self: &Arc<Self>, priority: SendQueuePriority,
+    ) -> Result<ReservedOutboundSlot, Error> {
+        if self.is_expired() {
+            return Err(Error::Expired);
+        }
+        let permit = self
+            .queue_sender(priority)
+            .clone()
+            .try_reserve_owned()
+            .map_err(|err| match err {
+                mpsc::error::TrySendError::Full(_) => {
+                    Error::Throttling(ThrottlingReason::QueueFull)
+                }
+                mpsc::error::TrySendError::Closed(_) => Error::Expired,
+            })?;
+        Ok(ReservedOutboundSlot {
+            handle: self.clone(),
+            permit,
+            priority,
+        })
     }
 
     pub fn try_send_frame(
@@ -201,34 +309,14 @@ impl ActiveSessionHandle {
             return Err(Error::OversizedPacket);
         }
 
-        let (tx, counter) = match priority {
-            SendQueuePriority::High => {
-                (&self.high_tx, &self.stats.high_queue_len)
-            }
-            SendQueuePriority::Normal | SendQueuePriority::Low => {
-                (&self.normal_tx, &self.stats.normal_queue_len)
-            }
-        };
+        let tx = self.queue_sender(priority);
+        let counter = self.queue_counter(priority);
 
         let len = frame.bytes.len();
         counter.fetch_add(1, Ordering::Relaxed);
         match tx.try_send(frame) {
             Ok(()) => {
-                SEND_METER.mark(len);
-                match priority {
-                    SendQueuePriority::High => {
-                        SEND_HIGH_PRIORITY_METER.mark(len);
-                    }
-                    SendQueuePriority::Normal => {
-                        SEND_NORMAL_PRIORITY_METER.mark(len);
-                    }
-                    SendQueuePriority::Low => {
-                        SEND_LOW_PRIORITY_METER.mark(len);
-                    }
-                }
-                let qlen = self.stats.high_queue_len.load(Ordering::Relaxed)
-                    + self.stats.normal_queue_len.load(Ordering::Relaxed);
-                NETWORK_SEND_QUEUE_SIZE.update(qlen);
+                self.record_enqueued(len, priority);
                 Ok(())
             }
             Err(mpsc::error::TrySendError::Full(_frame)) => {
@@ -312,7 +400,8 @@ impl ActiveSessionHandle {
                 priority_queue_normal: self
                     .stats
                     .normal_queue_len
-                    .load(Ordering::Relaxed),
+                    .load(Ordering::Relaxed)
+                    + self.stats.low_queue_len.load(Ordering::Relaxed),
                 priority_queue_high: self
                     .stats
                     .high_queue_len
@@ -397,22 +486,62 @@ mod tests {
     #[test]
     fn try_send_rejects_oversized_packet_before_enqueue() {
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 32323);
-        let (handle, _high_rx, _normal_rx, _disc_rx) = ActiveSessionHandle::new(
-            1,
-            SessionId::default(),
-            NodeId::default(),
-            addr,
-            true,
-            vec![],
-            0,
-        );
+        let (handle, _high_rx, _normal_rx, _low_rx, _disc_rx) =
+            ActiveSessionHandle::new(
+                1,
+                SessionId::default(),
+                NodeId::default(),
+                addr,
+                true,
+                vec![],
+                0,
+            );
 
         let err = handle
             .try_send(vec![0u8; MAX_DATA_LEN + 1], SendQueuePriority::Normal)
             .unwrap_err();
         assert!(matches!(err, Error::OversizedPacket));
-        assert_eq!(handle.stats.high_queue_len.load(Ordering::Relaxed), 0);
-        assert_eq!(handle.stats.normal_queue_len.load(Ordering::Relaxed), 0);
+        assert_eq!(handle.total_queue_len(), 0);
         assert!(!handle.is_expired());
+    }
+
+    #[test]
+    fn unnegotiated_protocol_rejected_and_low_normal_isolated() {
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 32323);
+        let (handle, _high_rx, mut normal_rx, mut low_rx, _disc_rx) =
+            ActiveSessionHandle::new(
+                2,
+                SessionId::default(),
+                NodeId::default(),
+                addr,
+                true,
+                vec![ProtocolInfo {
+                    protocol: *b"cfx",
+                    version: ProtocolVersion(2),
+                }],
+                0,
+            );
+
+        let err = handle
+            .check_message_protocol_version(*b"hsb", ProtocolVersion(1), &[1u8])
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            Error::SendUnsupportedMessage {
+                peer_protocol_version: None,
+                ..
+            }
+        ));
+
+        handle
+            .try_send(vec![1u8; 4], SendQueuePriority::Low)
+            .unwrap();
+        handle
+            .try_send(vec![2u8; 4], SendQueuePriority::Normal)
+            .unwrap();
+        assert_eq!(handle.stats.low_queue_len.load(Ordering::Relaxed), 1);
+        assert_eq!(handle.stats.normal_queue_len.load(Ordering::Relaxed), 1);
+        assert_eq!(low_rx.try_recv().unwrap().bytes, vec![1u8; 4]);
+        assert_eq!(normal_rx.try_recv().unwrap().bytes, vec![2u8; 4]);
     }
 }

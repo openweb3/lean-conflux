@@ -22,7 +22,7 @@ use std::{
         Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6,
         ToSocketAddrs,
     },
-    path::{Path, PathBuf},
+    path::PathBuf,
     slice,
     str::FromStr,
     time::{self, Duration, SystemTime},
@@ -828,18 +828,14 @@ impl NodeTable {
 
     /// Save the (un)trusted_nodes.json file.
     pub fn save(&self) {
-        let path = match self.path {
-            Some(ref path) => Path::new(path),
-            None => return,
-        };
-
-        if let Some(dir) = path.parent() {
-            if let Err(e) = fs::create_dir_all(dir) {
-                warn!("Error creating node table directory: {:?}", e);
-                return;
-            }
+        if let Some(snapshot) = self.snapshot_for_save() {
+            snapshot.write();
         }
+    }
 
+    /// Snapshot the table in memory for asynchronous serialization/persistence.
+    pub fn snapshot_for_save(&self) -> Option<NodeTableSaveSnapshot> {
+        let path = self.path.clone()?;
         let node_ids = self.nodes(&IpFilter::default());
         let nodes = node_ids
             .into_iter()
@@ -850,11 +846,33 @@ impl NodeTable {
             .take(MAX_NODES)
             .map(Into::into)
             .collect();
-        let table = json::NodeTable { nodes };
+        Some(NodeTableSaveSnapshot {
+            path,
+            table: json::NodeTable { nodes },
+        })
+    }
 
-        match fs::File::create(path) {
+    pub fn all(&self) -> Vec<NodeId> {
+        self.node_index.keys().copied().collect()
+    }
+}
+
+pub struct NodeTableSaveSnapshot {
+    path: PathBuf,
+    table: json::NodeTable,
+}
+
+impl NodeTableSaveSnapshot {
+    pub fn write(self) {
+        if let Some(dir) = self.path.parent() {
+            if let Err(e) = fs::create_dir_all(dir) {
+                warn!("Error creating node table directory: {:?}", e);
+                return;
+            }
+        }
+        match fs::File::create(&self.path) {
             Ok(file) => {
-                if let Err(e) = serde_json::to_writer_pretty(file, &table) {
+                if let Err(e) = serde_json::to_writer_pretty(file, &self.table) {
                     warn!("Error writing node table file: {:?}", e);
                 }
             }
@@ -862,10 +880,6 @@ impl NodeTable {
                 warn!("Error creating node table file: {:?}", e);
             }
         }
-    }
-
-    pub fn all(&self) -> Vec<NodeId> {
-        self.node_index.keys().copied().collect()
     }
 }
 

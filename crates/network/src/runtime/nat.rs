@@ -10,7 +10,7 @@ use crate::{
 use log::info;
 use parking_lot::RwLock;
 use std::sync::Arc;
-use tokio::runtime::Handle;
+use tokio::{runtime::Handle, sync::watch};
 
 /// Compute the initial public endpoint without blocking the event loop on
 /// UPnP/NAT-PMP discovery.
@@ -34,15 +34,19 @@ pub fn resolve_initial_public_endpoint(
 }
 
 /// Spawn a non-blocking background task to attempt NAT port mapping when
-/// enabled and no explicit `public_address` is configured.
+/// enabled and no explicit `public_address` is configured. Returns a watch
+/// receiver that flips to `true` once mapping finishes (or immediately if
+/// disabled).
 pub fn spawn_nat_mapping(
     rt: &Handle, config: &NetworkConfiguration, local_endpoint: NodeEndpoint,
     public_endpoint: Arc<RwLock<NodeEndpoint>>,
-) {
+) -> watch::Receiver<bool> {
     if !config.nat_enabled || config.public_address.is_some() {
-        return;
+        let (_tx, rx) = watch::channel(true);
+        return rx;
     }
 
+    let (ready_tx, ready_rx) = watch::channel(false);
     rt.spawn(async move {
         let mapped = tokio::task::spawn_blocking(move || {
             map_external_address(&local_endpoint, &NatType::Any)
@@ -52,5 +56,7 @@ pub fn spawn_nat_mapping(
             info!("NAT mapped to external address {}", endpoint.address);
             *public_endpoint.write() = endpoint;
         }
+        let _ = ready_tx.send(true);
     });
+    ready_rx
 }

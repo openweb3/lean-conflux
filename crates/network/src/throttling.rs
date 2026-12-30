@@ -8,12 +8,9 @@ use cfx_util_macros::bail;
 use lazy_static::lazy_static;
 use log::{debug, error, info, trace};
 use metrics::{Gauge, GaugeUsize};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::sync::{
-    atomic::{AtomicUsize, Ordering},
-    Arc,
-};
+use std::sync::Arc;
 
 lazy_static! {
     pub static ref THROTTLING_SERVICE: RwLock<Service> =
@@ -47,6 +44,13 @@ lazy_static! {
 ///
 /// 2. On the other hand, synchronization layer will also refuse to respond any
 ///    size sensitive message, e.g. blocks.
+#[derive(Debug, Default, Clone, Copy)]
+struct QueueCounters {
+    cur: usize,
+    high: usize,
+    low: usize,
+}
+
 #[derive(Debug)]
 pub struct Service {
     /// Maximum queue size.
@@ -65,10 +69,9 @@ pub struct Service {
     /// throttling not only works in ratio manner, but also blocks any
     /// message size sensitive operations.
     max_throttle_queue_size: usize,
-    /// Current queue size (updated lock-free via atomics).
-    cur_queue_size: AtomicUsize,
-    high_queue_size: AtomicUsize,
-    low_queue_size: AtomicUsize,
+    /// Current queue counters guarded by a single mutex so snapshots and
+    /// gauge publications are always consistent and ordered.
+    counters: Mutex<QueueCounters>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -84,13 +87,14 @@ struct ServiceSnapshot {
 
 impl Service {
     fn snapshot(&self) -> ServiceSnapshot {
+        let c = *self.counters.lock();
         ServiceSnapshot {
             queue_capacity: self.queue_capacity,
             min_throttle_queue_size: self.min_throttle_queue_size,
             max_throttle_queue_size: self.max_throttle_queue_size,
-            cur_queue_size: self.cur_queue_size.load(Ordering::Relaxed),
-            high_queue_size: self.high_queue_size.load(Ordering::Relaxed),
-            low_queue_size: self.low_queue_size.load(Ordering::Relaxed),
+            cur_queue_size: c.cur,
+            high_queue_size: c.high,
+            low_queue_size: c.low,
         }
     }
 }
@@ -102,9 +106,11 @@ impl Clone for Service {
             queue_capacity: s.queue_capacity,
             min_throttle_queue_size: s.min_throttle_queue_size,
             max_throttle_queue_size: s.max_throttle_queue_size,
-            cur_queue_size: AtomicUsize::new(s.cur_queue_size),
-            high_queue_size: AtomicUsize::new(s.high_queue_size),
-            low_queue_size: AtomicUsize::new(s.low_queue_size),
+            counters: Mutex::new(QueueCounters {
+                cur: s.cur_queue_size,
+                high: s.high_queue_size,
+                low: s.low_queue_size,
+            }),
         }
     }
 }
@@ -124,9 +130,11 @@ impl<'de> Deserialize<'de> for Service {
             queue_capacity: s.queue_capacity,
             min_throttle_queue_size: s.min_throttle_queue_size,
             max_throttle_queue_size: s.max_throttle_queue_size,
-            cur_queue_size: AtomicUsize::new(s.cur_queue_size),
-            high_queue_size: AtomicUsize::new(s.high_queue_size),
-            low_queue_size: AtomicUsize::new(s.low_queue_size),
+            counters: Mutex::new(QueueCounters {
+                cur: s.cur_queue_size,
+                high: s.high_queue_size,
+                low: s.low_queue_size,
+            }),
         })
     }
 }
@@ -137,9 +145,7 @@ impl Service {
             queue_capacity: n_mb_bytes!(256) as usize,
             min_throttle_queue_size: n_mb_bytes!(10) as usize,
             max_throttle_queue_size: n_mb_bytes!(64) as usize,
-            cur_queue_size: AtomicUsize::new(0),
-            high_queue_size: AtomicUsize::new(0),
-            low_queue_size: AtomicUsize::new(0),
+            counters: Mutex::new(QueueCounters::default()),
         }
     }
 
@@ -159,7 +165,7 @@ impl Service {
 
         // ensure the current queue size will not exceed the capacity.
         let cap = cap_mb * mb;
-        assert!(self.cur_queue_size.load(Ordering::Acquire) <= cap);
+        assert!(self.counters.lock().cur <= cap);
 
         self.queue_capacity = cap;
         self.min_throttle_queue_size = min_throttle_mb * mb;
@@ -182,40 +188,24 @@ impl Service {
         }
 
         let max_before = self.queue_capacity - data_size;
-        let mut cur = self.cur_queue_size.load(Ordering::Relaxed);
-        let new_total = loop {
-            if cur > max_before {
-                debug!("throttling.on_enqueue: queue size not enough, data size = {}, queue size = {}", data_size, cur);
-                bail!(Error::Throttling(ThrottlingReason::QueueFull));
-            }
-            let next = cur + data_size;
-            match self.cur_queue_size.compare_exchange_weak(
-                cur,
-                next,
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => break next,
-                Err(actual) => cur = actual,
-            }
-        };
-
-        if is_high_priority {
-            let new_high = self
-                .high_queue_size
-                .fetch_add(data_size, Ordering::Relaxed)
-                + data_size;
-            HIGH_QUEUE_SIZE_GAUGE.update(new_high);
-        } else {
-            let new_low = self
-                .low_queue_size
-                .fetch_add(data_size, Ordering::Relaxed)
-                + data_size;
-            LOW_QUEUE_SIZE_GAUGE.update(new_low);
+        let mut c = self.counters.lock();
+        if c.cur > max_before {
+            debug!("throttling.on_enqueue: queue size not enough, data size = {}, queue size = {}", data_size, c.cur);
+            bail!(Error::Throttling(ThrottlingReason::QueueFull));
         }
-        trace!("throttling.on_enqueue: queue size = {}", new_total);
+        c.cur += data_size;
+        if is_high_priority {
+            c.high += data_size;
+            HIGH_QUEUE_SIZE_GAUGE.update(c.high);
+        } else {
+            c.low += data_size;
+            LOW_QUEUE_SIZE_GAUGE.update(c.low);
+        }
+        let new_total = c.cur;
         QUEUE_SIZE_GAUGE.update(new_total);
+        drop(c);
 
+        trace!("throttling.on_enqueue: queue size = {}", new_total);
         Ok(new_total)
     }
 
@@ -224,69 +214,48 @@ impl Service {
     pub(crate) fn on_dequeue(
         &self, data_size: usize, is_high_priority: bool,
     ) -> usize {
-        let mut underflowed = false;
-        let prev = self
-            .cur_queue_size
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                if data_size > cur {
-                    underflowed = true;
-                    Some(0)
-                } else {
-                    underflowed = false;
-                    Some(cur - data_size)
-                }
-            })
-            .unwrap_or(0);
-
-        let new_total = if underflowed {
+        let mut c = self.counters.lock();
+        let new_total = if data_size > c.cur {
             error!(
                 "throttling.on_dequeue: dequeue too much data, data size = {}, queue size = {}",
-                data_size, prev
+                data_size, c.cur
             );
-            self.high_queue_size.store(0, Ordering::Relaxed);
-            self.low_queue_size.store(0, Ordering::Relaxed);
+            c.cur = 0;
+            c.high = 0;
+            c.low = 0;
             HIGH_QUEUE_SIZE_GAUGE.update(0);
             LOW_QUEUE_SIZE_GAUGE.update(0);
+            QUEUE_SIZE_GAUGE.update(0);
             0
         } else {
+            c.cur -= data_size;
             if is_high_priority {
-                let new_high = self
-                    .high_queue_size
-                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-                        Some(cur.saturating_sub(data_size))
-                    })
-                    .unwrap_or(0)
-                    .saturating_sub(data_size);
-                HIGH_QUEUE_SIZE_GAUGE.update(new_high);
+                c.high = c.high.saturating_sub(data_size);
+                HIGH_QUEUE_SIZE_GAUGE.update(c.high);
             } else {
-                let new_low = self
-                    .low_queue_size
-                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-                        Some(cur.saturating_sub(data_size))
-                    })
-                    .unwrap_or(0)
-                    .saturating_sub(data_size);
-                LOW_QUEUE_SIZE_GAUGE.update(new_low);
+                c.low = c.low.saturating_sub(data_size);
+                LOW_QUEUE_SIZE_GAUGE.update(c.low);
             }
-            prev - data_size
+            let total = c.cur;
+            QUEUE_SIZE_GAUGE.update(total);
+            total
         };
+        drop(c);
 
         trace!("throttling.on_dequeue: queue size = {}", new_total);
-        QUEUE_SIZE_GAUGE.update(new_total);
-
         new_total
     }
 
     #[cfg(test)]
     pub(crate) fn current_queue_size(&self) -> usize {
-        self.cur_queue_size.load(Ordering::Acquire)
+        self.counters.lock().cur
     }
 
     /// Validate the throttling queue size for any data size sensitive
     /// operations. If the queue size exceeds the `max_throttle_queue_size`,
     /// return error with concrete reason.
     pub fn check_throttling(&self) -> Result<(), Error> {
-        let cur = self.cur_queue_size.load(Ordering::Relaxed);
+        let cur = self.counters.lock().cur;
         if cur > self.max_throttle_queue_size {
             debug!("throttling.check_throttling: throttled, queue size = {}, max throttling size = {}", cur, self.max_throttle_queue_size);
             bail!(Error::Throttling(ThrottlingReason::Throttled));
@@ -307,7 +276,7 @@ impl Service {
     /// Otherwise, the throttling works in manner of linear ratio (0, 1), in
     /// which case it allows to broadcast messages to partial peers.
     pub fn get_throttling_ratio(&self) -> f64 {
-        let cur = self.cur_queue_size.load(Ordering::Relaxed);
+        let cur = self.counters.lock().cur;
         if cur <= self.min_throttle_queue_size {
             return 1.0;
         }
@@ -470,8 +439,8 @@ mod tests {
 
         let decoded: Service = serde_json::from_value(json).unwrap();
         assert_eq!(decoded.current_queue_size(), 579);
-        assert_eq!(decoded.high_queue_size.load(Ordering::Relaxed), 123);
-        assert_eq!(decoded.low_queue_size.load(Ordering::Relaxed), 456);
+        assert_eq!(decoded.counters.lock().high, 123);
+        assert_eq!(decoded.counters.lock().low, 456);
     }
 
     #[test]
@@ -492,8 +461,9 @@ mod tests {
             h.join().unwrap();
         }
         assert_eq!(service.current_queue_size(), 0);
-        assert_eq!(service.high_queue_size.load(Ordering::Relaxed), 0);
-        assert_eq!(service.low_queue_size.load(Ordering::Relaxed), 0);
+        let c = *service.counters.lock();
+        assert_eq!(c.high, 0);
+        assert_eq!(c.low, 0);
     }
 
     #[test]

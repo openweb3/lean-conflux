@@ -4,29 +4,28 @@
 
 use crate::{
     node_table::NodeId,
-    runtime::session_router::{ActiveSessionHandle, OutboundFrame},
+    runtime::session_router::{OutboundFrame, ReservedOutboundSlot},
     Error,
 };
 use parking_lot::RwLock;
-use priority_send_queue::SendQueuePriority;
 use std::{
     cmp::Reverse,
     collections::{BinaryHeap, HashMap},
-    sync::Arc,
     time::Duration,
 };
 use tokio::{
     runtime::Handle,
     sync::{mpsc, watch},
-    time::Instant,
+    time::{Instant, MissedTickBehavior},
 };
+
+const EXPIRED_CLEANUP_INTERVAL: Duration = Duration::from_millis(250);
 
 struct DelayedEntry {
     due: Instant,
     seq: u64,
-    handle: Arc<ActiveSessionHandle>,
+    slot: ReservedOutboundSlot,
     frame: OutboundFrame,
-    priority: SendQueuePriority,
 }
 
 impl PartialEq for DelayedEntry {
@@ -62,19 +61,33 @@ impl DelayScheduler {
         let (tx, mut rx) = mpsc::unbounded_channel::<DelayedEntry>();
         rt.spawn(async move {
             let mut heap: BinaryHeap<Reverse<DelayedEntry>> = BinaryHeap::new();
+            let mut cleanup = tokio::time::interval_at(
+                Instant::now() + EXPIRED_CLEANUP_INTERVAL,
+                EXPIRED_CLEANUP_INTERVAL,
+            );
+            cleanup.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
             loop {
+                // Always flush due entries before selecting so a busy sender
+                // cannot starve ready deadlines or hold ThrottleGuards.
+                let now = Instant::now();
+                while let Some(peek) = heap.peek() {
+                    if peek.0.due <= now {
+                        let entry = heap.pop().unwrap().0;
+                        if !entry.slot.is_expired() {
+                            let _ = entry.slot.send(entry.frame);
+                        }
+                    } else {
+                        break;
+                    }
+                }
+
                 let next_due = heap.peek().map(|entry| entry.0.due);
                 tokio::select! {
                     biased;
-                    _ = shutdown_rx.changed() => {
-                        if *shutdown_rx.borrow() {
+                    res = shutdown_rx.changed() => {
+                        if res.is_err() || *shutdown_rx.borrow() {
                             break;
-                        }
-                    }
-                    maybe_entry = rx.recv() => {
-                        match maybe_entry {
-                            Some(entry) => heap.push(Reverse(entry)),
-                            None => break,
                         }
                     }
                     _ = async {
@@ -84,21 +97,24 @@ impl DelayScheduler {
                             std::future::pending::<()>().await;
                         }
                     }, if next_due.is_some() => {
-                        let now = Instant::now();
-                        while let Some(peek) = heap.peek() {
-                            if peek.0.due <= now {
-                                let entry = heap.pop().unwrap().0;
-                                if !entry.handle.is_expired() {
-                                    let _ = entry.handle.try_send_frame(entry.frame, entry.priority);
+                        // Next loop iteration drains all due entries.
+                    }
+                    _ = cleanup.tick(), if !heap.is_empty() => {
+                        heap.retain(|entry| !entry.0.slot.is_expired());
+                    }
+                    maybe_entry = rx.recv() => {
+                        match maybe_entry {
+                            Some(entry) => {
+                                if !entry.slot.is_expired() {
+                                    heap.push(Reverse(entry));
                                 }
-                            } else {
-                                break;
                             }
+                            None => break,
                         }
                     }
                 }
             }
-            // Dropping `heap` releases all remaining ThrottleGuards.
+            // Dropping `heap` releases all remaining permits & ThrottleGuards.
         });
 
         Self {
@@ -119,8 +135,8 @@ impl DelayScheduler {
     }
 
     pub fn schedule(
-        &self, delay: Duration, handle: Arc<ActiveSessionHandle>,
-        frame: OutboundFrame, priority: SendQueuePriority,
+        &self, delay: Duration, slot: ReservedOutboundSlot,
+        frame: OutboundFrame,
     ) -> Result<(), Error> {
         let seq = self
             .next_seq
@@ -128,9 +144,8 @@ impl DelayScheduler {
         let entry = DelayedEntry {
             due: Instant::now() + delay,
             seq,
-            handle,
+            slot,
             frame,
-            priority,
         };
         self.tx.send(entry).map_err(|_| Error::Expired)
     }

@@ -9,7 +9,7 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     str::FromStr,
-    sync::{atomic::Ordering as AtomicOrdering, Arc},
+    sync::Arc,
     time::Duration,
 };
 
@@ -30,7 +30,6 @@ use crate::{
     keylib::{KeyPair, Secret},
     node_table::{Node, NodeEntry, NodeId},
     runtime::{TokioNetworkContext, TokioNetworkService},
-    wire::handshake::BYPASS_CRYPTOGRAPHY,
     Error, HandlerWorkType, NetworkConfiguration,
     NetworkContext as NetworkContextTrait, NetworkProtocolHandler, PeerInfo,
     ProtocolId, SessionId, StreamToken, TimerToken, UpdateNodeOperation,
@@ -159,10 +158,6 @@ impl NetworkService {
     pub fn initialize(
         &mut self, pos_pub_keys: (ConsensusPublicKey, ConsensusVRFPublicKey),
     ) -> Result<(), Error> {
-        if self.config.test_mode {
-            BYPASS_CRYPTOGRAPHY.store(true, AtomicOrdering::Relaxed);
-        }
-
         if self.tokio.is_none() {
             let service = TokioNetworkService::new(&self.config, pos_pub_keys)?;
             self.tokio = Some(service);

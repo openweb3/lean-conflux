@@ -123,6 +123,7 @@ impl DiscoveryService {
         mut shutdown_rx: watch::Receiver<bool>,
     ) {
         let mut buf = [0u8; MAX_DATAGRAM_SIZE];
+        let round_timeout = round_timeout.max(std::time::Duration::from_millis(1));
         let mut round_interval = tokio::time::interval_at(
             tokio::time::Instant::now() + round_timeout,
             round_timeout,
@@ -132,8 +133,8 @@ impl DiscoveryService {
         loop {
             tokio::select! {
                 biased;
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow() {
                         break;
                     }
                 }
@@ -158,6 +159,9 @@ impl DiscoveryService {
                         None => break,
                     }
                 }
+                _ = round_interval.tick() => {
+                    self.round().await;
+                }
                 recv = self.udp_socket.recv_from(&mut buf) => {
                     match recv {
                         Ok((len, from)) => {
@@ -169,9 +173,6 @@ impl DiscoveryService {
                             debug!("Error reading UDP socket: {:?}", e);
                         }
                     }
-                }
-                _ = round_interval.tick() => {
-                    self.round().await;
                 }
             }
         }

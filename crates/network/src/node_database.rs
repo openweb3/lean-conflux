@@ -368,13 +368,31 @@ impl NodeDatabase {
 
     /// Persist trust and untrusted node tables and clear all useless nodes.
     pub fn save(&mut self) {
-        self.trusted_nodes.save();
+        for snapshot in self.prepare_save() {
+            snapshot.write();
+        }
+    }
+
+    /// Snapshot all node tables in memory and clear useless entries so disk
+    /// I/O can run on a blocking worker without holding the database lock.
+    pub fn prepare_save(
+        &mut self,
+    ) -> Vec<crate::node_table::NodeTableSaveSnapshot> {
+        let mut snapshots = Vec::with_capacity(3);
+        if let Some(s) = self.trusted_nodes.snapshot_for_save() {
+            snapshots.push(s);
+        }
         self.trusted_nodes.clear_useless();
 
-        self.untrusted_nodes.save();
+        if let Some(s) = self.untrusted_nodes.snapshot_for_save() {
+            snapshots.push(s);
+        }
         self.untrusted_nodes.clear_useless();
 
-        self.blacklisted_nodes.save();
+        if let Some(s) = self.blacklisted_nodes.snapshot_for_save() {
+            snapshots.push(s);
+        }
+        snapshots
     }
 
     /// Promote untrusted nodes to trusted with the given duration.

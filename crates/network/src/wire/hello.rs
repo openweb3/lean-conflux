@@ -114,13 +114,15 @@ impl HelloMessage {
         let pos_public_key = match rlp.item_count()? {
             3 => None,
             4 => {
-                let pos_public_key_bytes: Vec<u8> = rlp.val_at(3)?;
-                trace!("pos_public_key_bytes: {:?}", pos_public_key_bytes);
-                if pos_public_key_bytes.len() < BLS_PUBLIC_KEY_LENGTH {
+                let pos_public_key_bytes = rlp.at(3)?.data()?;
+                if pos_public_key_bytes.len() < BLS_PUBLIC_KEY_LENGTH
+                    || pos_public_key_bytes.len() > BLS_PUBLIC_KEY_LENGTH + 256
+                {
                     return Err(HelloValidationError::Protocol(Error::Msg(
-                        "pos public key bytes is too short!".into(),
+                        "pos public key bytes has invalid length!".into(),
                     )));
                 }
+                trace!("pos_public_key_bytes: {:?}", pos_public_key_bytes);
                 let bls_pub_key = ConsensusPublicKey::try_from(
                     &pos_public_key_bytes[..BLS_PUBLIC_KEY_LENGTH],
                 )

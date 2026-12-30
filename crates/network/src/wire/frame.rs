@@ -111,7 +111,7 @@ impl ConfluxFrameCodec {
 
         let total_len = n + data_size;
         if src.len() < total_len {
-            src.reserve(total_len - src.len());
+            src.reserve((total_len - src.len()).min(64 * 1024));
             return Ok(None);
         }
 

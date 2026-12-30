@@ -11,16 +11,13 @@ use crate::{
 use bytes::BytesMut;
 use cfx_types::{Public, H256};
 use log::{debug, trace};
-use std::{sync::atomic::AtomicBool, time::Duration};
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 pub const AUTH_PACKET_SIZE: usize = 209;
 pub const ACK_OF_AUTH_PACKET_SIZE: usize = 177;
 pub const ACK_OF_ACK_PACKET_SIZE: usize = 145;
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Test-only switch to bypass ECIES cryptography during handshake.
-pub static BYPASS_CRYPTOGRAPHY: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HandshakeRole {
@@ -58,38 +55,6 @@ pub struct HandshakeMachine {
 }
 
 impl HandshakeMachine {
-    pub fn new(
-        role: HandshakeRole, local_public: Public, local_secret: Secret,
-        bypass_crypto: bool,
-    ) -> (Self, Option<Vec<u8>>) {
-        let nonce = H256::random();
-        match role {
-            HandshakeRole::Outbound { remote_id } => {
-                let machine = Self {
-                    state: HandshakeState::ReadingAckOfAuth,
-                    remote_id,
-                    nonce,
-                    local_public,
-                    local_secret,
-                    bypass_crypto,
-                };
-                let auth = Self::build_auth(&remote_id, &local_public, &nonce);
-                (machine, auth.ok())
-            }
-            HandshakeRole::Inbound => (
-                Self {
-                    state: HandshakeState::ReadingAuth,
-                    remote_id: NodeId::default(),
-                    nonce,
-                    local_public,
-                    local_secret,
-                    bypass_crypto,
-                },
-                None,
-            ),
-        }
-    }
-
     pub fn try_new(
         role: HandshakeRole, local_public: Public, local_secret: Secret,
         bypass_crypto: bool,

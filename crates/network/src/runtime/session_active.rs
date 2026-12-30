@@ -26,7 +26,10 @@ use bytes::BytesMut;
 use diem_types::validator_config::{ConsensusPublicKey, ConsensusVRFPublicKey};
 use log::{debug, trace, warn};
 use std::{
-    sync::{atomic::Ordering, Arc},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 use tokio::{
@@ -36,6 +39,7 @@ use tokio::{
 };
 
 const WRITER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
+const WRITE_FRAME_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[allow(clippy::too_many_arguments)]
 pub async fn run_active_session(
@@ -43,6 +47,7 @@ pub async fn run_active_session(
     handle: Arc<ActiveSessionHandle>,
     mut high_rx: mpsc::Receiver<OutboundFrame>,
     mut normal_rx: mpsc::Receiver<OutboundFrame>,
+    mut low_rx: mpsc::Receiver<OutboundFrame>,
     disconnect_rx: watch::Receiver<Option<DisconnectReason>>,
     shard_tx: mpsc::Sender<SessionCallback>,
     swarm_tx: mpsc::UnboundedSender<SwarmEvent>,
@@ -97,35 +102,64 @@ pub async fn run_active_session(
     }
 
     // 1. Emit Connected strictly before entering the reader loop so
-    //    `on_peer_connected` always precedes `on_message`.
-    if shard_tx
-        .send(SessionCallback::Connected {
-            session_id: session_id.clone(),
-            node_id,
-            peer_protocols: peer_protocols.clone(),
-            pos_public_key,
-        })
-        .await
-        .is_err()
-    {
+    //    `on_peer_connected` always precedes `on_message`. Interrupt if
+    //    disconnected while waiting for a full dispatch shard.
+    let mut reader_stop_rx = disconnect_rx.clone();
+    let connect_cb = SessionCallback::Connected {
+        session_id: session_id.clone(),
+        node_id,
+        peer_protocols: peer_protocols.clone(),
+        pos_public_key,
+    };
+    let cancelled_during_connect = tokio::select! {
+        biased;
+        res = wait_disconnect(&mut reader_stop_rx) => Some(res),
+        sent = shard_tx.send(connect_cb) => {
+            if sent.is_err() {
+                drop(done_guard);
+                let _ = swarm_tx.send(SwarmEvent::SessionClosed {
+                    peer_id,
+                    node_id,
+                    op: None,
+                    reason: "dispatch closed".to_string(),
+                });
+                return;
+            }
+            None
+        }
+    };
+    if let Some(maybe_reason) = cancelled_during_connect {
+        handle.mark_expired();
+        let reason = maybe_reason
+            .unwrap_or_else(|| DisconnectReason::Custom("disconnect requested".into()));
+        let codec = ConfluxFrameCodec::default();
+        let disc =
+            SessionPacket::encode_disconnect(&reason, peer_header_version);
+        let _ = tokio::time::timeout(
+            Duration::from_millis(500),
+            write_frame(&mut stream, &codec, disc),
+        )
+        .await;
+        let _ = stream.shutdown().await;
         drop(done_guard);
         let _ = swarm_tx.send(SwarmEvent::SessionClosed {
             peer_id,
             node_id,
             op: None,
-            reason: "dispatch closed".to_string(),
+            reason: reason.to_string(),
         });
         return;
     }
 
     let (mut reader, mut writer) = stream.into_split();
     let codec = ConfluxFrameCodec::default();
-    let mut reader_stop_rx = disconnect_rx.clone();
     let mut writer_stop_rx = disconnect_rx;
     let writer_handle = handle.clone();
+    let writer_failed = Arc::new(AtomicBool::new(false));
+    let writer_failed_tx = writer_failed.clone();
 
     // 2. Writer task: `write_frame` always runs outside `select!` so frames
-    //    are never truncated mid-write.
+    //    are never truncated mid-write, and polls High > Normal > Low.
     let writer_task = tokio::spawn(async move {
         let mut disconnect_reason: Option<DisconnectReason> = None;
         loop {
@@ -133,6 +167,7 @@ pub async fn run_active_session(
                 Disconnect(DisconnectReason),
                 High(OutboundFrame),
                 Normal(OutboundFrame),
+                Low(OutboundFrame),
                 Stop,
             }
 
@@ -156,100 +191,73 @@ pub async fn run_active_session(
                         None => WriteAction::Stop,
                     }
                 }
+                frame = low_rx.recv() => {
+                    match frame {
+                        Some(f) => WriteAction::Low(f),
+                        None => WriteAction::Stop,
+                    }
+                }
             };
 
-            match action {
+            let (frame, counter, label) = match action {
                 WriteAction::Disconnect(reason) => {
                     disconnect_reason = Some(reason);
                     break;
                 }
                 WriteAction::Stop => break,
-                WriteAction::High(frame) => {
-                    writer_handle
-                        .stats
-                        .high_queue_len
-                        .fetch_sub(1, Ordering::Relaxed);
-                    let qlen = writer_handle
-                        .stats
-                        .high_queue_len
-                        .load(Ordering::Relaxed)
-                        + writer_handle
-                            .stats
-                            .normal_queue_len
-                            .load(Ordering::Relaxed);
-                    NETWORK_SEND_QUEUE_SIZE.update(qlen);
-                    let OutboundFrame {
-                        bytes,
-                        created_at,
-                        is_high_priority,
-                        _guard,
-                    } = frame;
-                    let len = bytes.len();
-                    writer_handle.record_write(len);
-                    let res = write_frame(&mut writer, &codec, bytes).await;
-                    if is_high_priority {
-                        HIGH_PACKET_SEND_TO_WRITE_ELAPSED_TIME
-                            .update_since(created_at);
-                    } else {
-                        LOW_PACKET_SEND_TO_WRITE_ELAPSED_TIME
-                            .update_since(created_at);
-                    }
-                    drop(_guard); // release ThrottleGuard
-                    if res.is_ok() {
-                        WRITE_METER.mark(len);
-                    }
-                    writer_handle.record_write(0);
-                    if let Err(e) = res {
-                        trace!("Session write error (high): peer={}, err={:?}", peer_id, e);
-                        writer_handle.trigger_disconnect(DisconnectReason::Custom(
-                            "write error".into(),
-                        ));
-                        break;
-                    }
+                WriteAction::High(f) => {
+                    (f, &writer_handle.stats.high_queue_len, "high")
                 }
-                WriteAction::Normal(frame) => {
-                    writer_handle
-                        .stats
-                        .normal_queue_len
-                        .fetch_sub(1, Ordering::Relaxed);
-                    let qlen = writer_handle
-                        .stats
-                        .high_queue_len
-                        .load(Ordering::Relaxed)
-                        + writer_handle
-                            .stats
-                            .normal_queue_len
-                            .load(Ordering::Relaxed);
-                    NETWORK_SEND_QUEUE_SIZE.update(qlen);
-                    let OutboundFrame {
-                        bytes,
-                        created_at,
-                        is_high_priority,
-                        _guard,
-                    } = frame;
-                    let len = bytes.len();
-                    writer_handle.record_write(len);
-                    let res = write_frame(&mut writer, &codec, bytes).await;
-                    if is_high_priority {
-                        HIGH_PACKET_SEND_TO_WRITE_ELAPSED_TIME
-                            .update_since(created_at);
-                    } else {
-                        LOW_PACKET_SEND_TO_WRITE_ELAPSED_TIME
-                            .update_since(created_at);
-                    }
-                    drop(_guard); // release ThrottleGuard
-                    if res.is_ok() {
-                        WRITE_METER.mark(len);
-                    }
-                    writer_handle.record_write(0);
-                    if let Err(e) = res {
-                        trace!("Session write error (normal): peer={}, err={:?}", peer_id, e);
-                        writer_handle.trigger_disconnect(DisconnectReason::Custom(
-                            "write error".into(),
-                        ));
-                        break;
-                    }
+                WriteAction::Normal(f) => {
+                    (f, &writer_handle.stats.normal_queue_len, "normal")
                 }
+                WriteAction::Low(f) => {
+                    (f, &writer_handle.stats.low_queue_len, "low")
+                }
+            };
+
+            counter.fetch_sub(1, Ordering::Relaxed);
+            NETWORK_SEND_QUEUE_SIZE.update(writer_handle.total_queue_len());
+            let OutboundFrame {
+                bytes,
+                created_at,
+                is_high_priority,
+                _guard,
+            } = frame;
+            let len = bytes.len();
+            writer_handle.record_write(len);
+            let res = tokio::time::timeout(
+                WRITE_FRAME_TIMEOUT,
+                write_frame(&mut writer, &codec, bytes),
+            )
+            .await;
+            if is_high_priority {
+                HIGH_PACKET_SEND_TO_WRITE_ELAPSED_TIME.update_since(created_at);
+            } else {
+                LOW_PACKET_SEND_TO_WRITE_ELAPSED_TIME.update_since(created_at);
+            }
+            drop(_guard); // release ThrottleGuard
+            let write_ok = matches!(res, Ok(Ok(())));
+            if write_ok {
+                WRITE_METER.mark(len);
+            }
+            writer_handle.record_write(0);
+            if !write_ok {
+                trace!(
+                    "Session write error ({}): peer={}, err={:?}",
+                    label,
+                    peer_id,
+                    res
+                );
+                writer_failed_tx.store(true, Ordering::Release);
+                let reason = if res.is_err() {
+                    "write timeout"
+                } else {
+                    "write error"
+                };
+                writer_handle
+                    .trigger_disconnect(DisconnectReason::Custom(reason.into()));
+                break;
             }
         }
 
@@ -263,7 +271,7 @@ pub async fn run_active_session(
             .await;
         }
         let _ = writer.shutdown().await;
-        // Dropping `high_rx` and `normal_rx` releases all remaining
+        // Dropping `high_rx`, `normal_rx`, and `low_rx` releases all remaining
         // ThrottleGuards immediately.
     });
 
@@ -275,7 +283,12 @@ pub async fn run_active_session(
                 let reason = res
                     .map(|r| r.to_string())
                     .unwrap_or_else(|| "disconnect requested".to_string());
-                break (None, reason);
+                let op = if writer_failed.load(Ordering::Acquire) {
+                    Some(UpdateNodeOperation::Failure)
+                } else {
+                    None
+                };
+                break (op, reason);
             }
             frame_res = read_frame(&mut reader, &mut read_buf, &codec) => frame_res,
         };
@@ -327,7 +340,9 @@ pub async fn run_active_session(
                         "session readable error".to_string(),
                     );
                 };
-                if shared.handlers.read().contains_key(&protocol) {
+                let negotiated =
+                    peer_protocols.iter().any(|p| p.protocol == protocol);
+                if negotiated && shared.handlers.read().contains_key(&protocol) {
                     let msg = SessionCallback::Message {
                         protocol,
                         session_id: session_id.clone(),
@@ -340,13 +355,23 @@ pub async fn run_active_session(
                             let reason = res
                                 .map(|r| r.to_string())
                                 .unwrap_or_else(|| "disconnect requested".to_string());
-                            break (None, reason);
+                            let op = if writer_failed.load(Ordering::Acquire) {
+                                Some(UpdateNodeOperation::Failure)
+                            } else {
+                                None
+                            };
+                            break (op, reason);
                         }
                         sent = shard_tx.send(msg) => sent.is_ok(),
                     };
                     if !send_ok {
                         break (None, "dispatch closed".to_string());
                     }
+                } else if !negotiated {
+                    debug!(
+                        "Ignoring message for unnegotiated protocol {:?} from peer={}",
+                        protocol, peer_id
+                    );
                 } else {
                     warn!("No handler found for protocol: {:?}", protocol);
                 }

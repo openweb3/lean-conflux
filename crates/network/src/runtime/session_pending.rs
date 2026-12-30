@@ -7,10 +7,7 @@ use crate::{
     runtime::{swarm::SwarmEvent, TokioSharedState},
     wire::{
         frame::{read_frame, write_frame, ConfluxFrameCodec},
-        handshake::{
-            run_handshake, HandshakeRole, BYPASS_CRYPTOGRAPHY,
-            HANDSHAKE_TIMEOUT,
-        },
+        handshake::{run_handshake, HandshakeRole, HANDSHAKE_TIMEOUT},
         hello::{HelloMessage, HelloValidationError},
         packet::{SessionPacket, PACKET_HEADER_VERSION, PACKET_HELLO, PACKET_DISCONNECT},
     },
@@ -19,7 +16,7 @@ use crate::{
 use bytes::BytesMut;
 use diem_types::validator_config::{ConsensusPublicKey, ConsensusVRFPublicKey};
 use log::{debug, trace};
-use std::{net::SocketAddr, sync::{atomic::Ordering, Arc}, time::Duration};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     net::TcpStream,
     sync::{mpsc, watch},
@@ -148,7 +145,7 @@ async fn pending_outbound_inner(
 
     let codec = ConfluxFrameCodec::default();
     let mut read_buf = BytesMut::new();
-    let bypass = BYPASS_CRYPTOGRAPHY.load(Ordering::Relaxed);
+    let bypass = shared.config.test_mode;
 
     let handshaked_id = tokio::time::timeout(
         HANDSHAKE_TIMEOUT,
@@ -186,7 +183,7 @@ async fn pending_inbound_inner(
     let _ = stream.set_nodelay(true);
     let codec = ConfluxFrameCodec::default();
     let mut read_buf = BytesMut::new();
-    let bypass = BYPASS_CRYPTOGRAPHY.load(Ordering::Relaxed);
+    let bypass = shared.config.test_mode;
 
     let remote_id = tokio::time::timeout(
         HANDSHAKE_TIMEOUT,
@@ -234,6 +231,17 @@ async fn complete_hello_exchange(
     codec: ConfluxFrameCodec, remote_id: NodeId, remote_addr: SocketAddr,
     originated: bool, shared: &TokioSharedState,
 ) -> Result<PendingReadyInfo, (Error, Option<UpdateNodeOperation>)> {
+    let mut nat_ready = shared.nat_ready.clone();
+    if !*nat_ready.borrow() {
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            while !*nat_ready.borrow() {
+                if nat_ready.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await;
+    }
     let public_endpoint: NodeEndpoint = shared.public_endpoint.read().clone();
     let hello = HelloMessage {
         network_id: shared.network_id,

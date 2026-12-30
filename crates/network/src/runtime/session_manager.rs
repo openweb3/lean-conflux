@@ -119,6 +119,22 @@ impl RuntimeSessionManager {
 
     pub fn pending_count(&self) -> usize { self.pending_by_conn.len() }
 
+    pub fn pending_outbound_count(&self) -> usize {
+        self.pending_outbound_by_node.len()
+    }
+
+    pub fn cancel_pending_outbound(&mut self, node_id: &NodeId) -> bool {
+        let Some(conn_id) = self.pending_outbound_by_node.remove(node_id) else {
+            return false;
+        };
+        if let Some(rec) = self.pending_by_conn.remove(&conn_id) {
+            let _ = self.ip_limit.remove(&rec.remote_addr.ip());
+            let _ = rec.cancel_tx.send(true);
+            return true;
+        }
+        false
+    }
+
     pub fn egress_count(&self) -> usize {
         self.active_node_to_peer
             .values()
@@ -197,6 +213,9 @@ impl RuntimeSessionManager {
     ) -> Result<(usize, watch::Receiver<bool>), String> {
         if self.cur_ingress >= self.max_ingress {
             return Err("maximum ingress sessions reached".to_string());
+        }
+        if self.pending_by_conn.len() >= self.max_handshakes {
+            return Err("maximum pending handshakes reached".to_string());
         }
         let ip = remote_addr.ip();
         if !self.ip_limit.is_allowed(&ip) {
@@ -441,5 +460,34 @@ impl SessionTagIndex {
             .and_then(|m| m.get(value))
             .map(|s| s.len())
             .unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn inbound_enforces_max_handshakes_and_cancel_pending_outbound() {
+        let own = NodeId::from_low_u64_be(1);
+        let remote = NodeId::from_low_u64_be(2);
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 32323);
+        let mut mgr = RuntimeSessionManager::new(
+            own,
+            4,
+            1,
+            &SessionIpLimitConfig::default(),
+        );
+
+        let (_conn_id, cancel_rx) = mgr.try_begin_outbound(remote, addr).unwrap();
+        assert_eq!(mgr.pending_outbound_count(), 1);
+        assert!(mgr.try_begin_inbound(addr).is_err());
+
+        assert!(mgr.cancel_pending_outbound(&remote));
+        assert_eq!(mgr.pending_outbound_count(), 0);
+        assert_eq!(mgr.pending_count(), 0);
+        assert!(*cancel_rx.borrow());
+        assert!(mgr.try_begin_inbound(addr).is_ok());
     }
 }
