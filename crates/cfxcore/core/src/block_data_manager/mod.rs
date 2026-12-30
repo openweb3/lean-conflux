@@ -1930,17 +1930,21 @@ impl BlockDataManager {
                 .batch_insert_block_header(&mut batch, &self.true_genesis.block_header);
             self.db_manager
                 .batch_insert_block_body(&mut batch, &self.true_genesis);
-            for (index, tx) in self.true_genesis.transactions.iter().enumerate() {
-                self.db_manager.batch_insert_transaction_index(
-                    &mut batch,
-                    &tx.hash,
-                    &TransactionIndex {
-                        block_hash: true_genesis_hash,
-                        real_index: index,
-                        is_phantom: false,
-                        rpc_index: Some(index),
-                    },
-                );
+            if self.config.persist_tx_index {
+                for (index, tx) in
+                    self.true_genesis.transactions.iter().enumerate()
+                {
+                    self.db_manager.batch_insert_transaction_index(
+                        &mut batch,
+                        &tx.hash,
+                        &TransactionIndex {
+                            block_hash: true_genesis_hash,
+                            real_index: index,
+                            is_phantom: false,
+                            rpc_index: Some(index),
+                        },
+                    );
+                }
             }
             self.db_manager.batch_insert_execution_context(
                 &mut batch,
@@ -3450,5 +3454,224 @@ mod tests {
         // Reopen static file store and confirm cursor persists at 12.
         let reopened = static_files::StaticFileStore::open(&static_dir).unwrap();
         assert_eq!(reopened.next_era_to_freeze(), 12);
+    }
+
+    #[test]
+    fn test_freshness_check_rejects_nonempty_static_files() {
+        let dir = TempDir::new("cfx_static_freshness_test");
+        let db_dir = dir.0.join("db");
+        let storage_dir = dir.0.join("storage");
+        let static_dir = dir.0.join("static_files");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        std::fs::create_dir_all(&storage_dir).unwrap();
+        std::fs::create_dir_all(&static_dir).unwrap();
+
+        let ledger_db = db::open_database(
+            db_dir.to_str().unwrap(),
+            &db::db_config(
+                &db_dir,
+                Some(32),
+                db::DatabaseCompactionProfile::default(),
+                crate::db::NUM_COLUMNS,
+                false,
+            ),
+        )
+        .unwrap();
+        let storage_manager = Arc::new(
+            StorageManager::new(StorageConfiguration::new_default(
+                storage_dir.to_str().unwrap(),
+                10,
+                4,
+            ))
+            .unwrap(),
+        );
+        let worker_pool = Arc::new(Mutex::new(ThreadPool::with_name(
+            "test_static_freshness".into(),
+            1,
+        )));
+        let machine =
+            Arc::new(cfx_executor::machine::Machine::new_with_builtin(
+                Default::default(),
+                cfx_executor::machine::VmFactory::default(),
+            ));
+        let genesis = Arc::new(crate::genesis_block::genesis_block(
+            &storage_manager,
+            Default::default(),
+            cfx_types::Address::zero(),
+            cfx_types::U256::from(10),
+            machine,
+            false,
+            None,
+            &Some(crate::genesis_block::GenesisPosState {
+                initial_nodes: vec![],
+                initial_committee: vec![],
+                initial_seed: Default::default(),
+            }),
+        ));
+        let mut config = DataManagerConfiguration::new(
+            false,
+            false,
+            Duration::from_secs(60),
+            DbType::Rocksdb,
+        );
+        config.enable_static_files = true;
+        config.static_files_dir = Some(static_dir.clone());
+        let dm = BlockDataManager::new(
+            CacheConfig::default(),
+            genesis.clone(),
+            ledger_db,
+            storage_manager,
+            worker_pool,
+            config,
+            Arc::new(PowComputer::new(true)),
+        );
+
+        assert!(!dm
+            .db_manager
+            .has_any_non_genesis_bootstrap_state(&genesis)
+            .unwrap());
+
+        let store = dm.db_manager.static_files().unwrap();
+        store.mark_era_frozen(0).unwrap();
+        assert!(dm
+            .db_manager
+            .has_any_non_genesis_bootstrap_state(&genesis)
+            .unwrap());
+        let err = dm
+            .db_manager
+            .commit_checkpoint_bootstrap_exclusive(
+                &genesis,
+                &[],
+                H256::from_low_u64_be(99),
+                &[1],
+                EpochDbBatch::new(),
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            err.contains("non-genesis state"),
+            "unexpected error: {}",
+            err
+        );
+
+        // Also check a segment file on disk with cursor reset.
+        let seg_dir = dir.0.join("static_files_seg");
+        let seg_store = static_files::StaticFileStore::open(&seg_dir).unwrap();
+        assert!(!seg_store.has_any_state().unwrap());
+        seg_store
+            .write_era_segment(
+                StaticFileKind::Headers,
+                0,
+                vec![([1u8; 32], b"hdr".to_vec())],
+            )
+            .unwrap();
+        assert!(seg_store.has_any_state().unwrap());
+    }
+
+    #[test]
+    fn test_checkpoint_bootstrap_respects_persist_tx_index_false() {
+        let dir = TempDir::new("cfx_ckpt_no_tx_index_test");
+        let db_dir = dir.0.join("db");
+        let storage_dir = dir.0.join("storage");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        std::fs::create_dir_all(&storage_dir).unwrap();
+
+        let ledger_db = db::open_database(
+            db_dir.to_str().unwrap(),
+            &db::db_config(
+                &db_dir,
+                Some(32),
+                db::DatabaseCompactionProfile::default(),
+                crate::db::NUM_COLUMNS,
+                false,
+            ),
+        )
+        .unwrap();
+        let storage_manager = Arc::new(
+            StorageManager::new(StorageConfiguration::new_default(
+                storage_dir.to_str().unwrap(),
+                10,
+                4,
+            ))
+            .unwrap(),
+        );
+        let worker_pool = Arc::new(Mutex::new(ThreadPool::with_name(
+            "test_ckpt_no_tx_index".into(),
+            1,
+        )));
+        let machine =
+            Arc::new(cfx_executor::machine::Machine::new_with_builtin(
+                Default::default(),
+                cfx_executor::machine::VmFactory::default(),
+            ));
+        let mut genesis_block = crate::genesis_block::genesis_block(
+            &storage_manager,
+            Default::default(),
+            cfx_types::Address::zero(),
+            cfx_types::U256::from(10),
+            machine,
+            false,
+            None,
+            &Some(crate::genesis_block::GenesisPosState {
+                initial_nodes: vec![],
+                initial_committee: vec![],
+                initial_seed: Default::default(),
+            }),
+        );
+        // Attach a dummy signed transaction so genesis has a tx index entry to
+        // guard against persisting.
+        use crate::keylib::{Generator, Random};
+        use primitives::transaction::native_transaction::NativeTransaction;
+        let dummy_kp = Random.generate().unwrap();
+        let dummy_tx =
+            primitives::Transaction::from(NativeTransaction::default())
+                .sign(dummy_kp.secret());
+        let dummy_tx_hash = dummy_tx.hash();
+        genesis_block.transactions.push(Arc::new(dummy_tx));
+        let genesis = Arc::new(genesis_block);
+
+        let config = DataManagerConfiguration::new(
+            false,
+            false,
+            Duration::from_secs(60),
+            DbType::Rocksdb,
+        );
+        let dm = BlockDataManager::new(
+            CacheConfig::default(),
+            genesis,
+            ledger_db,
+            storage_manager,
+            worker_pool,
+            config,
+            Arc::new(PowComputer::new(true)),
+        );
+        assert!(dm
+            .db_manager
+            .transaction_index_from_db(&dummy_tx_hash)
+            .is_none());
+
+        let era_header = BlockHeaderBuilder::new()
+            .with_parent_hash(dm.true_genesis.hash())
+            .with_height(1)
+            .build();
+        let era_hash = era_header.hash();
+        let mut executed = std::collections::BTreeMap::new();
+        executed.insert(1, vec![era_hash]);
+        dm.commit_checkpoint_bootstrap(
+            &[],
+            era_hash,
+            era_header,
+            LocalBlockInfo::new(BlockStatus::Valid, 1, dm.get_instance_id()),
+            EpochExecutionContext {
+                start_block_number: 1,
+            },
+            &executed,
+        )
+        .unwrap();
+
+        assert!(dm
+            .db_manager
+            .transaction_index_from_db(&dummy_tx_hash)
+            .is_none());
     }
 }

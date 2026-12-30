@@ -69,6 +69,10 @@ impl BlockAssembler {
         }
     }
 
+    pub(crate) fn txpool_best_block_hash(&self) -> H256 {
+        self.txpool.best_block_hash()
+    }
+
     fn consensus_graph(&self) -> &ConsensusGraph { &self.graph.consensus }
 
     // TODO: should not hold and pass write lock to consensus.

@@ -47,19 +47,29 @@ impl MineState {
         self.last_failed_assemble
     }
 
-    pub fn record_failed_assemble(&mut self, failed_tip: H256) {
-        self.last_failed_assemble = Some((failed_tip, Instant::now()));
-        // If the active mining job targets a different parent than the tip that
-        // just failed assembly, clear it so the 60s Stratum heartbeat does not
-        // re-broadcast stale work, while keeping `job_history` intact for
-        // in-flight solutions. Do not reset `last_assemble_at`.
+    /// Clear the active mining job if its parent differs from the live
+    /// consensus tip, keeping `job_history` intact for in-flight solutions and
+    /// leaving `last_assemble_at` unchanged.
+    pub fn invalidate_stale_job(&mut self, current_consensus_tip: H256) {
         if self
             .mining_job
             .as_ref()
-            .is_some_and(|job| *job.block.block_header.parent_hash() != failed_tip)
+            .is_some_and(|job| {
+                *job.block.block_header.parent_hash() != current_consensus_tip
+            })
         {
             self.mining_job = None;
         }
+    }
+
+    pub fn record_failed_assemble(
+        &mut self, failed_txpool_tip: H256, current_consensus_tip: H256,
+    ) {
+        self.last_failed_assemble = Some((failed_txpool_tip, Instant::now()));
+        // Invalidate the active job against the live consensus tip rather than
+        // a potentially lagging txpool snapshot, keeping `job_history` intact
+        // for in-flight solutions and leaving `last_assemble_at` unchanged.
+        self.invalidate_stale_job(current_consensus_tip);
     }
 
     #[cfg(test)]

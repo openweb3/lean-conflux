@@ -714,16 +714,34 @@ impl ConsensusGraphInner {
         let genesis_epoch_size = inner
             .data_man
             .executed_epoch_set_hashes_from_db(cur_era_genesis_height)
-            .expect("Genesis epoch set should be in data manager.")
+            .ok_or_else(|| {
+                format!(
+                    "Cannot initialize ConsensusGraphInner at era genesis {:?} (height {}): \
+                     missing executed epoch set in DB",
+                    cur_era_genesis_block_hash, cur_era_genesis_height
+                )
+            })?
             .len();
+        if genesis_epoch_size == 0 {
+            return Err(format!(
+                "Cannot initialize ConsensusGraphInner at era genesis {:?} (height {}): \
+                 executed epoch set in DB is empty",
+                cur_era_genesis_block_hash, cur_era_genesis_height
+            ));
+        }
+        let genesis_start_block_number = inner
+            .data_man
+            .get_epoch_execution_context(cur_era_genesis_block_hash)
+            .ok_or_else(|| {
+                format!(
+                    "Cannot initialize ConsensusGraphInner at era genesis {:?} (height {}): \
+                     missing execution context in DB",
+                    cur_era_genesis_block_hash, cur_era_genesis_height
+                )
+            })?
+            .start_block_number;
         inner.arena[inner.cur_era_genesis_block_arena_index].past_num_blocks =
-            inner
-                .data_man
-                .get_epoch_execution_context(cur_era_genesis_block_hash)
-                .expect("ExecutionContext for cur_era_genesis exists")
-                .start_block_number
-                + genesis_epoch_size as u64
-                - 1;
+            genesis_start_block_number + genesis_epoch_size as u64 - 1;
         inner.arena[inner.cur_era_genesis_block_arena_index]
             .data
             .last_pivot_in_past = cur_era_genesis_height;

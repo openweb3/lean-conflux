@@ -63,11 +63,13 @@ impl<'a> MiningSession<'a> {
     }
 
     /// Check if we need to mine on a new block
-    fn is_mining_block_outdated(&self) -> bool {
+    fn is_mining_block_outdated(&mut self) -> bool {
         // TODO: update the logic here.
 
-        let best_block_hash = self.consensus.best_block_hash();
-        if Self::should_backoff_failed_assemble(&self.state, best_block_hash) {
+        let consensus_tip = self.consensus.best_block_hash();
+        let txpool_tip = self.assembler.txpool_best_block_hash();
+        if Self::should_backoff_failed_assemble(&self.state, txpool_tip) {
+            self.state.invalidate_stale_job(consensus_tip);
             return false;
         }
 
@@ -76,7 +78,7 @@ impl<'a> MiningSession<'a> {
         };
 
         // 1st Check: if the parent block changed
-        if best_block_hash != *block.block_header.parent_hash() {
+        if consensus_tip != *block.block_header.parent_hash() {
             return true;
         }
 
@@ -89,10 +91,10 @@ impl<'a> MiningSession<'a> {
     }
 
     fn should_backoff_failed_assemble(
-        state: &MineState, best_block_hash: cfx_types::H256,
+        state: &MineState, txpool_tip: cfx_types::H256,
     ) -> bool {
         if let Some((failed_hash, failed_at)) = state.last_failed_assemble() {
-            if failed_hash == best_block_hash
+            if failed_hash == txpool_tip
                 && failed_at.elapsed() < BLOCK_FORCE_UPDATE_INTERVAL
             {
                 return true;
@@ -109,7 +111,9 @@ impl<'a> MiningSession<'a> {
             Ok(block) => block,
             Err(e) => {
                 warn!("Deferring mining task assembly: {}", e);
-                self.state.record_failed_assemble(e.best_block_hash);
+                let consensus_tip = self.consensus.best_block_hash();
+                self.state
+                    .record_failed_assemble(e.best_block_hash, consensus_tip);
                 return;
             }
         };
@@ -194,7 +198,10 @@ mod tests {
 
         assert!(!MiningSession::should_backoff_failed_assemble(&state, tip_a));
 
-        state.record_failed_assemble(tip_a);
+        // Failure assembled on lagging txpool snapshot A while live consensus
+        // is already B still backs off as long as txpool remains on A, and
+        // immediately stops backing off once txpool catches up to B.
+        state.record_failed_assemble(tip_a, tip_b);
         assert!(MiningSession::should_backoff_failed_assemble(&state, tip_a));
         assert!(!MiningSession::should_backoff_failed_assemble(&state, tip_b));
 
@@ -227,14 +234,16 @@ mod tests {
         state.set_last_assemble_at_for_test(old_assemble);
         state.set_last_notify_at_for_test(old_notify);
 
-        // Failure on the same parent keeps the active job intact.
-        state.record_failed_assemble(tip_a);
+        // Failure on a lagging txpool tip B while live consensus is still A
+        // keeps the valid job on A intact without resetting its age.
+        state.record_failed_assemble(tip_b, tip_a);
         assert!(state.mining_block().is_some());
         assert!(state.last_assemble_elapsed() >= Duration::from_secs(30));
 
-        // Failure on a new parent invalidates the stale active job and stops
-        // heartbeat re-broadcast, while preserving job_history for solutions.
-        state.record_failed_assemble(tip_b);
+        // Failure when live consensus has moved to B invalidates stale job A
+        // (even if the failed txpool snapshot was still A) and stops heartbeat
+        // re-broadcast, while preserving job_history for in-flight solutions.
+        state.record_failed_assemble(tip_a, tip_b);
         assert!(state.mining_block().is_none());
         assert!(state.check_for_renotification().is_none());
         assert!(state.last_assemble_elapsed() >= Duration::from_secs(30));

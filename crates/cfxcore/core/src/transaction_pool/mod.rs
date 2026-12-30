@@ -1010,6 +1010,10 @@ impl TransactionPool {
         Ok(())
     }
 
+    pub fn best_block_hash(&self) -> H256 {
+        self.consensus_best_info.lock().best_block_hash
+    }
+
     // For RPC use only
     pub fn get_best_info_with_parent_base_price(
         &self,

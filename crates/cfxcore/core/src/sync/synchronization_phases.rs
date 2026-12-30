@@ -392,16 +392,26 @@ impl SynchronizationPhaseTrait for CatchUpCheckpointPhase {
     }
 }
 
+const RESET_RETRY_INITIAL_BACKOFF: std::time::Duration =
+    std::time::Duration::from_secs(5);
+const RESET_RETRY_MAX_BACKOFF: std::time::Duration =
+    std::time::Duration::from_secs(60);
+
+struct ResetRetryBackoff {
+    last_attempt: std::time::Instant,
+    backoff: std::time::Duration,
+}
+
 pub struct CatchUpFillBlockBodyPhase {
     pub graph: SharedSynchronizationGraph,
-    reset_failed: parking_lot::Mutex<Option<String>>,
+    reset_backoff: parking_lot::Mutex<Option<ResetRetryBackoff>>,
 }
 
 impl CatchUpFillBlockBodyPhase {
     pub fn new(graph: SharedSynchronizationGraph) -> Self {
         CatchUpFillBlockBodyPhase {
             graph,
-            reset_failed: parking_lot::Mutex::new(None),
+            reset_backoff: parking_lot::Mutex::new(None),
         }
     }
 }
@@ -417,24 +427,42 @@ impl SynchronizationPhaseTrait for CatchUpFillBlockBodyPhase {
         &self, io: &dyn NetworkContext,
         sync_handler: &SynchronizationProtocolHandler,
     ) -> SyncPhaseType {
-        if self.reset_failed.lock().is_some() {
-            return self.phase_type();
+        if let Some(state) = self.reset_backoff.lock().as_ref() {
+            if state.last_attempt.elapsed() < state.backoff {
+                return self.phase_type();
+            }
         }
         if self.graph.is_fill_block_completed() {
             match self.graph.complete_filling_block_bodies() {
-                Ok(true) => return SyncPhaseType::CatchUpSyncBlock,
+                Ok(true) => {
+                    *self.reset_backoff.lock() = None;
+                    return SyncPhaseType::CatchUpSyncBlock;
+                }
                 Ok(false) => {
+                    *self.reset_backoff.lock() = None;
                     // consensus graph is reconstructed and we need to request
                     // more bodies
                     sync_handler.request_block_bodies(io)
                 }
                 Err(err) => {
+                    let mut backoff_guard = self.reset_backoff.lock();
+                    let next_backoff = backoff_guard
+                        .as_ref()
+                        .map(|prev| {
+                            prev.backoff
+                                .saturating_mul(2)
+                                .min(RESET_RETRY_MAX_BACKOFF)
+                        })
+                        .unwrap_or(RESET_RETRY_INITIAL_BACKOFF);
+                    *backoff_guard = Some(ResetRetryBackoff {
+                        last_attempt: std::time::Instant::now(),
+                        backoff: next_backoff,
+                    });
                     error!(
-                        "CatchUpFillBlockBodyPhase halted: failed to reset consensus graph ({}). \
+                        "CatchUpFillBlockBodyPhase: failed to reset consensus graph ({}); retrying in {:?}. \
                          Required difficulty adjustment history is missing; restore missing history or resync from a complete checkpoint.",
-                        err
+                        err, next_backoff
                     );
-                    *self.reset_failed.lock() = Some(err);
                 }
             }
         }
@@ -445,7 +473,7 @@ impl SynchronizationPhaseTrait for CatchUpFillBlockBodyPhase {
         &self, io: &dyn NetworkContext,
         sync_handler: &SynchronizationProtocolHandler,
     ) {
-        *self.reset_failed.lock() = None;
+        *self.reset_backoff.lock() = None;
         info!("start phase {:?}", self.name());
         {
             let full_state_start_height = self

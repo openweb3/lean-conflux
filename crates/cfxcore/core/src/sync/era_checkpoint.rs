@@ -19,7 +19,10 @@ use primitives::BlockHeader;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
 };
 
 pub const CHECKPOINT_BUNDLE_VERSION: u32 = 1;
@@ -28,11 +31,12 @@ pub const MAX_PRE_CHECKPOINT_PIVOT_DEPTH: u64 = 5120;
 pub const MAX_BOUNDARY_HEADERS: usize = 32_768;
 
 /// Error returned by [`EraCheckpointBundle::extract_from_data_manager_for_era`]
-/// so callers can distinguish a concurrent era advance (safe to retry) from a
-/// hard extraction failure.
+/// so callers can distinguish a concurrent era advance (safe to retry) or
+/// shutdown cancellation from a hard extraction failure.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExtractCheckpointError {
     EraChanged,
+    Cancelled,
     Failed(String),
 }
 
@@ -46,8 +50,25 @@ impl std::fmt::Display for ExtractCheckpointError {
             Self::EraChanged => {
                 write!(f, "current consensus era changed during extraction")
             }
+            Self::Cancelled => {
+                write!(f, "checkpoint extraction cancelled")
+            }
             Self::Failed(msg) => write!(f, "{}", msg),
         }
+    }
+}
+
+#[inline]
+fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|c| c.load(Ordering::Acquire))
+}
+
+#[inline]
+fn check_cancelled_str(cancel: Option<&AtomicBool>) -> Result<(), String> {
+    if is_cancelled(cancel) {
+        Err("checkpoint extraction cancelled".into())
+    } else {
+        Ok(())
     }
 }
 
@@ -452,7 +473,8 @@ impl CheckpointStatus {
             ) {
                 Ok(status) => return status,
                 Err(ExtractCheckpointError::EraChanged) => continue,
-                Err(ExtractCheckpointError::Failed(_)) => {
+                Err(ExtractCheckpointError::Cancelled)
+                | Err(ExtractCheckpointError::Failed(_)) => {
                     return Self::unavailable(data_man, era_epoch_count);
                 }
             }
@@ -512,6 +534,9 @@ impl CheckpointStatus {
                 }
                 Err(ExtractCheckpointError::EraChanged) => {
                     return Err(ExtractCheckpointError::EraChanged);
+                }
+                Err(ExtractCheckpointError::Cancelled) => {
+                    return Err(ExtractCheckpointError::Cancelled);
                 }
                 Err(ExtractCheckpointError::Failed(_)) => {}
             }
@@ -635,6 +660,29 @@ impl EraCheckpointBundle {
         pow_config: &ProofOfWorkConfig, trusted_blame_block: Option<H256>,
         min_pivot_epoch: Option<u64>, expected_era_pivot_hash: Option<H256>,
     ) -> Result<Self, ExtractCheckpointError> {
+        Self::extract_from_data_manager_for_era_with_cancel(
+            data_man,
+            era_epoch_count,
+            pow_config,
+            trusted_blame_block,
+            min_pivot_epoch,
+            expected_era_pivot_hash,
+            None,
+        )
+    }
+
+    /// Same as [`Self::extract_from_data_manager_for_era`], cooperatively
+    /// aborting with [`ExtractCheckpointError::Cancelled`] when `cancel` is
+    /// observed as `true`.
+    pub fn extract_from_data_manager_for_era_with_cancel(
+        data_man: &BlockDataManager, era_epoch_count: u64,
+        pow_config: &ProofOfWorkConfig, trusted_blame_block: Option<H256>,
+        min_pivot_epoch: Option<u64>, expected_era_pivot_hash: Option<H256>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Self, ExtractCheckpointError> {
+        if is_cancelled(cancel) {
+            return Err(ExtractCheckpointError::Cancelled);
+        }
         if era_epoch_count == 0 {
             return Err("era_epoch_count must be > 0".to_string().into());
         }
@@ -780,6 +828,7 @@ impl EraCheckpointBundle {
             let mut expected_height = era_epoch - 1;
             while expected_height >= pivot_floor && cur_hash != true_genesis_hash
             {
+                check_cancelled_str(cancel)?;
                 let header = data_man
                     .block_header_by_hash(&cur_hash)
                     .ok_or_else(|| {
@@ -824,7 +873,8 @@ impl EraCheckpointBundle {
                         header_rlp: rlp::encode(header.as_ref()).to_vec(),
                         local_info: CheckpointLocalBlockInfo::from(local_info),
                     });
-                    if expected_height >= boundary_start {
+                    if expected_height >= boundary_start || expected_height == 1
+                    {
                         bfs_queue.push_back(header.clone());
                     }
                 }
@@ -846,6 +896,7 @@ impl EraCheckpointBundle {
         // `required_epoch_set_start..=era_epoch` (never post-era epochs).
         let mut epoch_sets_map: BTreeMap<u64, Vec<H256>> = BTreeMap::new();
         for epoch in required_epoch_set_start..=era_epoch {
+            check_cancelled_str(cancel)?;
             let expected_pivot =
                 parent_pivot_chain.get(&epoch).ok_or_else(|| {
                     format!(
@@ -890,6 +941,7 @@ impl EraCheckpointBundle {
             }
         }
         for (epoch, hashes) in &executed_epoch_sets {
+            check_cancelled_str(cancel)?;
             let pivot_hash = parent_pivot_chain[epoch];
             let pivot_hdr = data_man
                 .block_header_by_hash(&pivot_hash)
@@ -952,6 +1004,7 @@ impl EraCheckpointBundle {
                 search_q.push_back((pivot_hash, pivot_hdr.clone()));
 
                 while let Some((cur_h, cur_hdr)) = search_q.pop_front() {
+                    check_cancelled_str(cancel)?;
                     if remaining.is_empty() {
                         break;
                     }
@@ -1011,6 +1064,7 @@ impl EraCheckpointBundle {
                 // Materialize every target and its connecting path into
                 // `boundary_headers`.
                 for h in hashes {
+                    check_cancelled_str(cancel)?;
                     if *h == pivot_hash {
                         continue;
                     }
@@ -1047,7 +1101,9 @@ impl EraCheckpointBundle {
                                     c_info,
                                 ),
                             });
-                            if c_hdr.height() >= boundary_start {
+                            if c_hdr.height() >= boundary_start
+                                || c_hdr.height() == 1
+                            {
                                 bfs_queue.push_back(c_hdr);
                             }
                         }
@@ -1066,76 +1122,107 @@ impl EraCheckpointBundle {
 
         // Collect additional referee/DAG boundary headers strictly reachable in
         // `Past(era_genesis)` within `boundary_start..=era_epoch`.
-        // Parent edges within `(boundary_start, era_epoch]` are required by
-        // the verifier, so fail loudly instead of silently omitting them.
+        // Parent edges within `(boundary_start, era_epoch]` (and all
+        // non-genesis referees when `boundary_start <= 1` or at height 1) are
+        // required by the verifier, so fail loudly instead of silently
+        // omitting them.
         while let Some(hdr) = bfs_queue.pop_front() {
+            check_cancelled_str(cancel)?;
             let parent_hash = *hdr.parent_hash();
             let parent_required =
                 hdr.height() > boundary_start && parent_hash != true_genesis_hash;
-            if !seen_hashes.contains(&parent_hash) {
-                let (Some(child_hdr), Some(local_info)) = (
+            if parent_hash != true_genesis_hash
+                && !seen_hashes.contains(&parent_hash)
+            {
+                match (
                     data_man.block_header_by_hash(&parent_hash),
                     data_man.local_block_info_by_hash(&parent_hash),
-                ) else {
-                    if parent_required {
-                        return Err(format!(
-                            "missing required parent header/local_info {:?} for boundary header {:?} at height {}",
-                            parent_hash,
-                            hdr.hash(),
-                            hdr.height()
-                        ));
+                ) {
+                    (Some(child_hdr), Some(local_info)) => {
+                        if child_hdr.height() < boundary_start
+                            || !matches!(
+                                local_info.get_status(),
+                                BlockStatus::Valid | BlockStatus::PartialInvalid
+                            )
+                            || local_info.get_seq_num() >= era_seq_num
+                        {
+                            if parent_required {
+                                return Err(format!(
+                                    "required parent header {:?} for boundary header {:?} (height {}) cannot be included in boundary window",
+                                    parent_hash,
+                                    hdr.hash(),
+                                    hdr.height()
+                                ));
+                            }
+                        } else {
+                            if boundary_headers.len() >= MAX_BOUNDARY_HEADERS {
+                                return Err(format!(
+                                    "boundary_headers exceeded MAX_BOUNDARY_HEADERS ({}) during DAG traversal",
+                                    MAX_BOUNDARY_HEADERS
+                                ));
+                            }
+                            seen_hashes.insert(parent_hash);
+                            boundary_headers.push(CheckpointBoundaryHeader {
+                                hash: parent_hash,
+                                header_rlp: rlp::encode(child_hdr.as_ref())
+                                    .to_vec(),
+                                local_info: CheckpointLocalBlockInfo::from(
+                                    local_info,
+                                ),
+                            });
+                            bfs_queue.push_back(child_hdr);
+                        }
                     }
-                    continue;
-                };
-                if child_hdr.height() < boundary_start
-                    || !matches!(
-                        local_info.get_status(),
-                        BlockStatus::Valid | BlockStatus::PartialInvalid
-                    )
-                    || local_info.get_seq_num() >= era_seq_num
-                {
-                    if parent_required {
-                        return Err(format!(
-                            "required parent header {:?} for boundary header {:?} (height {}) cannot be included in boundary window",
-                            parent_hash,
-                            hdr.hash(),
-                            hdr.height()
-                        ));
+                    _ => {
+                        if parent_required {
+                            return Err(format!(
+                                "missing required parent header/local_info {:?} for boundary header {:?} at height {}",
+                                parent_hash,
+                                hdr.hash(),
+                                hdr.height()
+                            ));
+                        }
+                        // Parent is optional at boundary_start; fall through so
+                        // all in-window referees of `hdr` are still traversed.
                     }
-                } else {
-                    if boundary_headers.len() >= MAX_BOUNDARY_HEADERS {
-                        return Err(format!(
-                            "boundary_headers exceeded MAX_BOUNDARY_HEADERS ({}) during DAG traversal",
-                            MAX_BOUNDARY_HEADERS
-                        ));
-                    }
-                    seen_hashes.insert(parent_hash);
-                    boundary_headers.push(CheckpointBoundaryHeader {
-                        hash: parent_hash,
-                        header_rlp: rlp::encode(child_hdr.as_ref()).to_vec(),
-                        local_info: CheckpointLocalBlockInfo::from(local_info),
-                    });
-                    bfs_queue.push_back(child_hdr);
                 }
             }
 
+            let referee_required = hdr.height() == 1 || boundary_start <= 1;
             for h in hdr.referee_hashes().iter().copied() {
-                if seen_hashes.contains(&h) {
+                if h == true_genesis_hash || seen_hashes.contains(&h) {
                     continue;
                 }
                 let (Some(child_hdr), Some(local_info)) = (
                     data_man.block_header_by_hash(&h),
                     data_man.local_block_info_by_hash(&h),
                 ) else {
+                    if referee_required {
+                        return Err(format!(
+                            "missing required referee header/local_info {:?} for boundary header {:?} at height {}",
+                            h,
+                            hdr.hash(),
+                            hdr.height()
+                        ));
+                    }
                     continue;
                 };
-                if child_hdr.height() < boundary_start
-                    || !matches!(
-                        local_info.get_status(),
-                        BlockStatus::Valid | BlockStatus::PartialInvalid
-                    )
-                    || local_info.get_seq_num() >= era_seq_num
-                {
+                let height_ok =
+                    child_hdr.height() >= boundary_start || referee_required;
+                let status_ok = matches!(
+                    local_info.get_status(),
+                    BlockStatus::Valid | BlockStatus::PartialInvalid
+                );
+                let seq_ok = local_info.get_seq_num() < era_seq_num;
+                if !height_ok || !status_ok || !seq_ok {
+                    if referee_required {
+                        return Err(format!(
+                            "required referee header {:?} for boundary header {:?} (height {}) cannot be included in boundary window",
+                            h,
+                            hdr.hash(),
+                            hdr.height()
+                        ));
+                    }
                     continue;
                 }
                 if boundary_headers.len() >= MAX_BOUNDARY_HEADERS {
@@ -1155,10 +1242,17 @@ impl EraCheckpointBundle {
         }
 
         // Defense-in-depth: ensure every included boundary header and era
-        // genesis has its parent present whenever height > boundary_start.
+        // genesis has its required parent and required referees present in
+        // `boundary_headers`.
+        let is_in_boundary = |h: &H256| {
+            seen_hashes.contains(h)
+                && *h != true_genesis_hash
+                && *h != era_pivot_hash
+                && *h != stable_hash
+        };
         if era_genesis_header.height() > boundary_start
             && *era_genesis_header.parent_hash() != true_genesis_hash
-            && !seen_hashes.contains(era_genesis_header.parent_hash())
+            && !is_in_boundary(era_genesis_header.parent_hash())
         {
             return Err(format!(
                 "era genesis {:?} at height {} omits required parent {:?} inside boundary window (start {})",
@@ -1168,18 +1262,31 @@ impl EraCheckpointBundle {
                 boundary_start
             ));
         }
+        if era_genesis_header.height() == 1 || boundary_start <= 1 {
+            for ref_hash in era_genesis_header.referee_hashes() {
+                if *ref_hash != true_genesis_hash && !is_in_boundary(ref_hash) {
+                    return Err(format!(
+                        "era genesis {:?} at height {} omits required non-genesis referee {:?}",
+                        era_pivot_hash,
+                        era_genesis_header.height(),
+                        ref_hash
+                    ));
+                }
+            }
+        }
         for entry in &boundary_headers {
+            check_cancelled_str(cancel)?;
             let hdr = data_man
                 .block_header_by_hash(&entry.hash)
                 .ok_or_else(|| {
                     format!(
-                        "missing boundary header {:?} during parent completeness check",
+                        "missing boundary header {:?} during completeness check",
                         entry.hash
                     )
                 })?;
             if hdr.height() > boundary_start
                 && *hdr.parent_hash() != true_genesis_hash
-                && !seen_hashes.contains(hdr.parent_hash())
+                && !is_in_boundary(hdr.parent_hash())
             {
                 return Err(format!(
                     "boundary header {:?} at height {} omits required parent {:?} inside boundary window (start {})",
@@ -1188,6 +1295,20 @@ impl EraCheckpointBundle {
                     hdr.parent_hash(),
                     boundary_start
                 ));
+            }
+            if hdr.height() == 1 || boundary_start <= 1 {
+                for ref_hash in hdr.referee_hashes() {
+                    if *ref_hash != true_genesis_hash
+                        && !is_in_boundary(ref_hash)
+                    {
+                        return Err(format!(
+                            "boundary header {:?} at height {} omits required non-genesis referee {:?}",
+                            entry.hash,
+                            hdr.height(),
+                            ref_hash
+                        ));
+                    }
+                }
             }
         }
 
@@ -1241,6 +1362,9 @@ impl EraCheckpointBundle {
         })
         })();
 
+        if is_cancelled(cancel) {
+            return Err(ExtractCheckpointError::Cancelled);
+        }
         if let Some(expected) = expected_era_pivot_hash {
             if data_man.get_cur_consensus_era_genesis_hash() != expected
                 || data_man.get_cur_consensus_era_stable_hash() != stable_hash
@@ -6354,5 +6478,269 @@ mod tests {
             "unexpected error: {}",
             err
         );
+    }
+
+    #[test]
+    fn test_boundary_start_header_with_missing_parent_still_traverses_referees() {
+        let dir = TempDir::new();
+        let pow_cfg = make_pow_config();
+        let pow = make_pow();
+        let vc = make_verification_config();
+        let era_epoch = 80u64;
+        let boundary_start = era_epoch - DEFAULT_BOUNDARY_HEADER_WINDOW; // 16
+        let (dm, _bundle) =
+            build_sample_checkpoint_source(dir.path(), era_epoch);
+        let era_hash = dm.get_cur_consensus_era_genesis_hash();
+        let era_hdr = dm.block_header_by_hash(&era_hash).unwrap();
+        let era_parent = *era_hdr.parent_hash();
+
+        // Attach a referee block at height `boundary_start` reachable only
+        // from a side block at height `boundary_start` whose parent header is
+        // missing (simulating pruning below boundary_start).
+        let (ref_hash, ref_block) = mine_simple_block(
+            &pow,
+            &vc,
+            dm.true_genesis.hash(),
+            vec![],
+            boundary_start,
+            600_000,
+            U256::from(10),
+        );
+        dm.insert_block_header(
+            ref_hash,
+            Arc::new(ref_block.block_header.clone()),
+            true,
+        );
+        dm.insert_local_block_info(
+            &ref_hash,
+            LocalBlockInfo::new(
+                BlockStatus::Valid,
+                boundary_start,
+                dm.get_instance_id(),
+            ),
+        );
+
+        let missing_parent_hash = H256::from_low_u64_be(0xdead_beef);
+        let (side_at_floor_hash, side_at_floor) = mine_simple_block(
+            &pow,
+            &vc,
+            missing_parent_hash,
+            vec![ref_hash],
+            boundary_start,
+            600_000,
+            U256::from(10),
+        );
+        dm.insert_block_header(
+            side_at_floor_hash,
+            Arc::new(side_at_floor.block_header.clone()),
+            true,
+        );
+        dm.insert_local_block_info(
+            &side_at_floor_hash,
+            LocalBlockInfo::new(
+                BlockStatus::Valid,
+                boundary_start + 1,
+                dm.get_instance_id(),
+            ),
+        );
+
+        let (new_era_hash, new_era_block) = mine_simple_block(
+            &pow,
+            &vc,
+            era_parent,
+            vec![side_at_floor_hash],
+            era_epoch,
+            600_000,
+            U256::from(10),
+        );
+        dm.insert_block_header(
+            new_era_hash,
+            Arc::new(new_era_block.block_header.clone()),
+            true,
+        );
+        dm.insert_local_block_info(
+            &new_era_hash,
+            LocalBlockInfo::new(
+                BlockStatus::Valid,
+                era_epoch + 10,
+                dm.get_instance_id(),
+            ),
+        );
+        dm.insert_epoch_execution_context(
+            new_era_hash,
+            EpochExecutionContext {
+                start_block_number: era_epoch,
+            },
+            true,
+        );
+        dm.insert_executed_epoch_set_hashes_to_db(
+            era_epoch,
+            &vec![new_era_hash],
+        );
+        dm.set_cur_consensus_era_genesis_hash(&new_era_hash, &new_era_hash);
+
+        let bundle = EraCheckpointBundle::extract_from_data_manager(
+            &dm,
+            era_epoch,
+            &pow_cfg,
+            None,
+            None,
+        )
+        .expect("extraction should succeed when optional parent at boundary_start is missing");
+        assert!(
+            bundle.boundary_headers.iter().any(|h| h.hash == ref_hash),
+            "in-window referee must still be included when boundary_start parent is missing"
+        );
+    }
+
+    #[test]
+    fn test_extraction_rejects_missing_required_referee_when_boundary_starts_at_one() {
+        let dir = TempDir::new();
+        let pow_cfg = make_pow_config();
+        let pow = make_pow();
+        let vc = make_verification_config();
+        let era_epoch = 40u64; // boundary_start == 1
+        let (dm, _bundle) =
+            build_sample_checkpoint_source(dir.path(), era_epoch);
+        let era_hash = dm.get_cur_consensus_era_genesis_hash();
+        let era_hdr = dm.block_header_by_hash(&era_hash).unwrap();
+        let era_parent = *era_hdr.parent_hash();
+
+        let missing_ref = H256::from_low_u64_be(0xfeed_face);
+        let (new_era_hash, new_era_block) = mine_simple_block(
+            &pow,
+            &vc,
+            era_parent,
+            vec![missing_ref],
+            era_epoch,
+            600_000,
+            U256::from(10),
+        );
+        dm.insert_block_header(
+            new_era_hash,
+            Arc::new(new_era_block.block_header.clone()),
+            true,
+        );
+        dm.insert_local_block_info(
+            &new_era_hash,
+            LocalBlockInfo::new(
+                BlockStatus::Valid,
+                era_epoch + 10,
+                dm.get_instance_id(),
+            ),
+        );
+        dm.insert_epoch_execution_context(
+            new_era_hash,
+            EpochExecutionContext {
+                start_block_number: era_epoch,
+            },
+            true,
+        );
+        dm.insert_executed_epoch_set_hashes_to_db(
+            era_epoch,
+            &vec![new_era_hash],
+        );
+        dm.set_cur_consensus_era_genesis_hash(&new_era_hash, &new_era_hash);
+
+        let err = EraCheckpointBundle::extract_from_data_manager(
+            &dm,
+            era_epoch,
+            &pow_cfg,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("missing required referee"),
+            "unexpected error: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_extraction_respects_cancellation_flag() {
+        let dir = TempDir::new();
+        let pow_cfg = make_pow_config();
+        let era_epoch = 40u64;
+        let dm = make_data_man(dir.path());
+        let cancel = AtomicBool::new(true);
+
+        let res = EraCheckpointBundle::extract_from_data_manager_for_era_with_cancel(
+            &dm,
+            era_epoch,
+            &pow_cfg,
+            None,
+            None,
+            None,
+            Some(&cancel),
+        );
+        assert_eq!(res.unwrap_err(), ExtractCheckpointError::Cancelled);
+    }
+
+    #[test]
+    fn test_consensus_graph_inner_returns_err_on_missing_era_epoch_set() {
+        let dir = TempDir::new();
+        let pow_cfg = make_pow_config();
+        let era_epoch = 40u64;
+        let dm = make_data_man(dir.path());
+        let pow = make_pow();
+        let vc = make_verification_config();
+        let (era_hash, era_block) = mine_simple_block(
+            &pow,
+            &vc,
+            dm.true_genesis.hash(),
+            vec![],
+            era_epoch,
+            600_000,
+            U256::from(10),
+        );
+        dm.insert_block_header(
+            era_hash,
+            Arc::new(era_block.block_header.clone()),
+            true,
+        );
+        dm.insert_epoch_execution_context(
+            era_hash,
+            EpochExecutionContext {
+                start_block_number: era_epoch,
+            },
+            true,
+        );
+        dm.set_cur_consensus_era_genesis_hash(&era_hash, &era_hash);
+
+        let pos_verifier = make_dummy_pos_verifier();
+        let res = crate::consensus::ConsensusGraphInner::try_with_era_genesis(
+            pow_cfg,
+            pow,
+            pos_verifier,
+            dm,
+            crate::consensus::ConsensusInnerConfig {
+                adaptive_weight_beta: 1,
+                heavy_block_difficulty_ratio: 1000,
+                timer_chain_block_difficulty_ratio: 20,
+                timer_chain_beta: 180,
+                era_epoch_count: era_epoch,
+                enable_optimistic_execution: false,
+                enable_state_expose: false,
+                pos_pivot_decision_defer_epoch_count: 50,
+                cip113_pivot_decision_defer_epoch_count: 50,
+                cip113_transition_height: u64::MAX,
+                debug_dump_dir_invalid_state_root: None,
+                debug_invalid_state_root_epoch: None,
+                force_recompute_height_during_construct_pivot: None,
+                recovery_latest_mpt_snapshot: false,
+                use_isolated_db_for_mpt_table: false,
+            },
+            &era_hash,
+            &era_hash,
+        );
+        match res {
+            Ok(_) => panic!("expected Err when executed epoch set is missing"),
+            Err(err) => assert!(
+                err.contains("missing executed epoch set"),
+                "unexpected error: {}",
+                err
+            ),
+        }
     }
 }

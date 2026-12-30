@@ -1023,6 +1023,11 @@ impl DBManager {
                 return Ok(true);
             }
         }
+        if let Some(store) = &self.static_files {
+            if store.has_any_state()? {
+                return Ok(true);
+            }
+        }
         Ok(false)
     }
 

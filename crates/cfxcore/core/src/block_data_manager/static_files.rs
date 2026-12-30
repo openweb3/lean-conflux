@@ -449,6 +449,40 @@ impl StaticFileStore {
         self.next_era_to_freeze.load(Ordering::Acquire)
     }
 
+    /// Returns `true` if this static store contains any frozen metadata,
+    /// loaded segments, or non-temporary files on disk.
+    pub fn has_any_state(&self) -> Result<bool, String> {
+        if self.next_era_to_freeze() > 0 {
+            return Ok(true);
+        }
+        if self.segments.read().values().any(|v| !v.is_empty()) {
+            return Ok(true);
+        }
+        for entry in fs::read_dir(&self.dir).map_err(|e| {
+            format!(
+                "failed to inspect static files directory {:?}: {}",
+                self.dir, e
+            )
+        })? {
+            let entry = entry.map_err(|e| {
+                format!(
+                    "failed to read entry in static files directory {:?}: {}",
+                    self.dir, e
+                )
+            })?;
+            let path = entry.path();
+            if path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|name| name.ends_with(".tmp"))
+            {
+                continue;
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     pub fn mark_era_frozen(&self, era_id: u64) -> io::Result<()> {
         let next_era = era_id + 1;
         let current = self.next_era_to_freeze.load(Ordering::Acquire);

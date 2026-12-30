@@ -260,10 +260,17 @@ impl ConsensusGraph {
                 self.ready_for_mining.load(Ordering::SeqCst);
             self.update_best_info(ready_for_mining);
             if ready_for_mining {
-                self.txpool
-                    .notify_new_best_info(self.best_info.read().clone())
-                    // FIXME: propogate error.
-                    .expect(&concat!(file!(), ":", line!(), ":", column!()));
+                let best_info = self.best_info.read().clone();
+                if let Err(err) =
+                    self.txpool.notify_new_best_info(best_info.clone())
+                {
+                    error!(
+                        "Failed to notify txpool of new best info after deferred preactivation retry (best_block_hash={:?}, best_epoch_number={}): {:?}",
+                        best_info.best_block_hash,
+                        best_info.best_epoch_number,
+                        err
+                    );
+                }
             }
         }
     }

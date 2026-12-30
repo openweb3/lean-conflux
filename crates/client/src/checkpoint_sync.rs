@@ -27,7 +27,10 @@ use log::{info, warn};
 use reqwest::{redirect, Url};
 use std::{
     net::SocketAddr,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 use tokio::runtime::Runtime as TokioRuntime;
@@ -86,6 +89,7 @@ struct CheckpointServerState {
     in_flight_requests: Arc<tokio::sync::Semaphore>,
     blocking_permits: Arc<tokio::sync::Semaphore>,
     active_builds: Arc<parking_lot::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    shutdown_cancel: Arc<AtomicBool>,
 }
 
 /// Read a bearer auth token from `path`, stripping trailing `\r`/`\n` line
@@ -146,9 +150,13 @@ fn authorize_request(
     let Ok(val) = raw.to_str() else {
         return false;
     };
-    let Some(provided) = val.strip_prefix("Bearer ") else {
+    let Some((scheme, provided)) = val.split_once(' ') else {
         return false;
     };
+    if !scheme.eq_ignore_ascii_case("Bearer") {
+        return false;
+    }
+    let provided = provided.trim_start_matches(' ');
     constant_time_eq(provided.as_bytes(), expected)
 }
 
@@ -174,6 +182,7 @@ pub struct CheckpointSyncServerHandle {
     local_addr: SocketAddr,
     runtime_handle: tokio::runtime::Handle,
     shutdown_timeout: Duration,
+    shutdown_cancel: Arc<AtomicBool>,
     shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
     join_handle: Option<tokio::task::JoinHandle<Result<(), String>>>,
 }
@@ -188,6 +197,7 @@ impl CheckpointSyncServerHandle {
     }
 
     pub async fn shutdown(mut self) -> Result<(), String> {
+        self.shutdown_cancel.store(true, Ordering::Release);
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
@@ -227,6 +237,7 @@ impl CheckpointSyncServerHandle {
 
 impl Drop for CheckpointSyncServerHandle {
     fn drop(&mut self) {
+        self.shutdown_cancel.store(true, Ordering::Release);
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
@@ -671,6 +682,7 @@ fn build_checkpoint_sync_state(
             MAX_CONCURRENT_BLOCKING_TASKS,
         )),
         active_builds: Arc::new(parking_lot::Mutex::new(Vec::new())),
+        shutdown_cancel: Arc::new(AtomicBool::new(false)),
     }
 }
 
@@ -727,22 +739,30 @@ fn lookup_pos_min_pivot_epoch(
     Ok(Some(height))
 }
 
-struct LimitedVecWriter {
+struct LimitedVecWriter<'a> {
     buf: Vec<u8>,
     limit: usize,
+    cancel: Option<&'a AtomicBool>,
 }
 
-impl LimitedVecWriter {
-    fn new(limit: usize) -> Self {
+impl<'a> LimitedVecWriter<'a> {
+    fn new_with_cancel(limit: usize, cancel: Option<&'a AtomicBool>) -> Self {
         Self {
             buf: Vec::new(),
             limit,
+            cancel,
         }
     }
 }
 
-impl std::io::Write for LimitedVecWriter {
+impl std::io::Write for LimitedVecWriter<'_> {
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "checkpoint serialization cancelled",
+            ));
+        }
         let next_len = self.buf.len().checked_add(data.len()).ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -762,13 +782,34 @@ impl std::io::Write for LimitedVecWriter {
     fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
 }
 
+#[cfg(test)]
 fn extract_and_serialize_latest_bundle(
     data_man: &BlockDataManager, pos_verifier: Option<&PosVerifier>,
     era_epoch_count: u64, pow_config: &ProofOfWorkConfig,
     max_bundle_bytes: usize,
 ) -> Result<(EraCheckpointBundle, Bytes), BundleBuildError> {
+    extract_and_serialize_latest_bundle_with_cancel(
+        data_man,
+        pos_verifier,
+        era_epoch_count,
+        pow_config,
+        max_bundle_bytes,
+        None,
+    )
+}
+
+fn extract_and_serialize_latest_bundle_with_cancel(
+    data_man: &BlockDataManager, pos_verifier: Option<&PosVerifier>,
+    era_epoch_count: u64, pow_config: &ProofOfWorkConfig,
+    max_bundle_bytes: usize, cancel: Option<&AtomicBool>,
+) -> Result<(EraCheckpointBundle, Bytes), BundleBuildError> {
     let true_genesis_hash = data_man.true_genesis.hash();
     for _ in 0..MAX_ERA_CHANGE_RETRIES {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(BundleBuildError::Transient(
+                "checkpoint server is shutting down".into(),
+            ));
+        }
         let era_pivot_hash = data_man.get_cur_consensus_era_genesis_hash();
         let stable_hash = data_man.get_cur_consensus_era_stable_hash();
         if era_pivot_hash == true_genesis_hash {
@@ -808,13 +849,14 @@ fn extract_and_serialize_latest_bundle(
             }
         };
 
-        match EraCheckpointBundle::extract_from_data_manager_for_era(
+        match EraCheckpointBundle::extract_from_data_manager_for_era_with_cancel(
             data_man,
             era_epoch_count,
             pow_config,
             None,
             min_pivot_epoch,
             Some(era_pivot_hash),
+            cancel,
         ) {
             Ok(bundle) => {
                 if bundle.stable_state_root.is_none() {
@@ -823,8 +865,16 @@ fn extract_and_serialize_latest_bundle(
                             .into(),
                     ));
                 }
-                let mut writer = LimitedVecWriter::new(max_bundle_bytes);
+                let mut writer =
+                    LimitedVecWriter::new_with_cancel(max_bundle_bytes, cancel);
                 if let Err(err) = serde_json::to_writer(&mut writer, &bundle) {
+                    if err.io_error_kind()
+                        == Some(std::io::ErrorKind::Interrupted)
+                    {
+                        return Err(BundleBuildError::Transient(
+                            "checkpoint server is shutting down".into(),
+                        ));
+                    }
                     if err.io_error_kind()
                         == Some(std::io::ErrorKind::InvalidData)
                     {
@@ -841,6 +891,11 @@ fn extract_and_serialize_latest_bundle(
                 return Ok((bundle, Bytes::from(writer.buf)));
             }
             Err(ExtractCheckpointError::EraChanged) => continue,
+            Err(ExtractCheckpointError::Cancelled) => {
+                return Err(BundleBuildError::Transient(
+                    "checkpoint server is shutting down".into(),
+                ));
+            }
             Err(ExtractCheckpointError::Failed(err)) => {
                 return Err(BundleBuildError::Transient(err));
             }
@@ -1022,16 +1077,18 @@ async fn get_or_build_snapshot(
     let pow_config = state.pow_config.clone();
     let max_bundle_bytes = state.max_bundle_bytes;
     let snapshot_cache = state.snapshot_cache.clone();
+    let shutdown_cancel = state.shutdown_cancel.clone();
     let (res_tx, res_rx) = tokio::sync::oneshot::channel();
     let handle = tokio::task::spawn_blocking(move || {
         let _single_flight = single_flight;
         let _blocking_permit = blocking_permit;
-        let result = match extract_and_serialize_latest_bundle(
+        let result = match extract_and_serialize_latest_bundle_with_cancel(
             &data_man,
             pos_verifier.as_deref(),
             era_epoch_count,
             &pow_config,
             max_bundle_bytes,
+            Some(shutdown_cancel.as_ref()),
         ) {
             Ok((bundle, payload)) => {
                 let status = CheckpointStatus::from_bundle(&bundle);
@@ -1210,6 +1267,7 @@ async fn start_checkpoint_sync_server_with_options(
     );
     let blocking_permits = state.blocking_permits.clone();
     let active_builds = state.active_builds.clone();
+    let shutdown_cancel = state.shutdown_cancel.clone();
     let router = build_checkpoint_sync_router_from_state(state);
     let listener = tokio::net::TcpListener::bind(resolved.as_slice())
         .await
@@ -1235,6 +1293,7 @@ async fn start_checkpoint_sync_server_with_options(
     let (conn_shutdown_tx, _) = tokio::sync::watch::channel(false);
     let conn_permits = Arc::new(tokio::sync::Semaphore::new(max_connections));
     let runtime_handle = tokio::runtime::Handle::current();
+    let task_shutdown_cancel = shutdown_cancel.clone();
     let join_handle = tokio::spawn(async move {
         let mut conn_tasks = tokio::task::JoinSet::new();
         loop {
@@ -1283,6 +1342,7 @@ async fn start_checkpoint_sync_server_with_options(
                 }
             }
         }
+        task_shutdown_cancel.store(true, Ordering::Release);
         blocking_permits.close();
         drop(listener);
         let _ = conn_shutdown_tx.send(true);
@@ -1314,6 +1374,7 @@ async fn start_checkpoint_sync_server_with_options(
         local_addr,
         runtime_handle,
         shutdown_timeout,
+        shutdown_cancel,
         shutdown_tx: Some(shutdown_tx),
         join_handle: Some(join_handle),
     })
@@ -1864,6 +1925,7 @@ mod tests {
             in_flight_requests: exhausted_sem,
             blocking_permits: Arc::new(tokio::sync::Semaphore::new(1)),
             active_builds: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            shutdown_cancel: Arc::new(AtomicBool::new(false)),
         };
         let router = Router::new()
             .route(CHECKPOINT_STATUS_PATH, get(handle_status))
@@ -1916,6 +1978,7 @@ mod tests {
             in_flight_requests: Arc::new(tokio::sync::Semaphore::new(4)),
             blocking_permits: Arc::new(tokio::sync::Semaphore::new(1)),
             active_builds: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            shutdown_cancel: Arc::new(AtomicBool::new(false)),
         };
         let cached_router = Router::new()
             .route(CHECKPOINT_STATUS_PATH, get(handle_status))
@@ -2087,6 +2150,7 @@ mod tests {
             in_flight_requests: Arc::new(tokio::sync::Semaphore::new(4)),
             blocking_permits: Arc::new(tokio::sync::Semaphore::new(1)),
             active_builds: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            shutdown_cancel: Arc::new(AtomicBool::new(false)),
         };
         let router = Router::new()
             .route(CHECKPOINT_STATUS_PATH, get(handle_status))
@@ -2339,6 +2403,7 @@ mod tests {
                 local_addr,
                 runtime_handle,
                 shutdown_timeout: SERVER_SHUTDOWN_TIMEOUT,
+                shutdown_cancel: Arc::new(AtomicBool::new(false)),
                 shutdown_tx: Some(shutdown_tx),
                 join_handle: Some(join_handle),
             };
@@ -2568,6 +2633,7 @@ mod tests {
             in_flight_requests: Arc::new(tokio::sync::Semaphore::new(4)),
             blocking_permits: Arc::new(tokio::sync::Semaphore::new(0)),
             active_builds: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            shutdown_cancel: Arc::new(AtomicBool::new(false)),
         };
 
         let router = Router::new()
@@ -2768,6 +2834,7 @@ mod tests {
             in_flight_requests: Arc::new(tokio::sync::Semaphore::new(1)),
             blocking_permits: Arc::new(tokio::sync::Semaphore::new(0)),
             active_builds: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            shutdown_cancel: Arc::new(AtomicBool::new(false)),
         };
         let router = Router::new()
             .route(CHECKPOINT_LATEST_PATH, get(handle_latest))
@@ -2921,6 +2988,7 @@ mod tests {
             in_flight_requests: Arc::new(tokio::sync::Semaphore::new(4)),
             blocking_permits: Arc::new(tokio::sync::Semaphore::new(1)),
             active_builds: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            shutdown_cancel: Arc::new(AtomicBool::new(false)),
         };
 
         runtime.block_on(async {
@@ -3090,6 +3158,50 @@ mod tests {
                     .await
                     .expect("wrong token request");
                 assert_eq!(r2.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+                // Wrong scheme must fail.
+                let r_basic = http_client
+                    .get(format!("{}{}", base_url, path))
+                    .header(header::AUTHORIZATION, format!("Basic {}", token))
+                    .send()
+                    .await
+                    .expect("basic scheme request");
+                assert_eq!(r_basic.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+                // Direct check confirms `authorize_request` keeps the token
+                // comparison byte-exact (no trailing-space trimming; note that
+                // HTTP wire parsing strips optional trailing whitespace per RFC).
+                let mut trailing_headers = HeaderMap::new();
+                trailing_headers.insert(
+                    header::AUTHORIZATION,
+                    header::HeaderValue::from_str(&format!("Bearer {} ", token))
+                        .unwrap(),
+                );
+                assert!(!authorize_request(
+                    &trailing_headers,
+                    Some(token.as_bytes()),
+                ));
+
+                // Case-insensitive Bearer scheme and multiple separating spaces
+                // must succeed.
+                let r_lower = http_client
+                    .get(format!("{}{}", base_url, path))
+                    .header(header::AUTHORIZATION, format!("bearer {}", token))
+                    .send()
+                    .await
+                    .expect("lowercase bearer request");
+                assert_eq!(r_lower.status(), reqwest::StatusCode::OK);
+
+                let r_multi = http_client
+                    .get(format!("{}{}", base_url, path))
+                    .header(
+                        header::AUTHORIZATION,
+                        format!("BEARER   {}", token),
+                    )
+                    .send()
+                    .await
+                    .expect("multi-space uppercase bearer request");
+                assert_eq!(r_multi.status(), reqwest::StatusCode::OK);
             }
         });
 
@@ -3302,6 +3414,38 @@ mod tests {
                 );
             }
             Ok(_) => panic!("expected Transient error"),
+            Err(BundleBuildError::Oversized(msg)) => {
+                panic!("expected Transient error, got Oversized: {}", msg)
+            }
+        }
+    }
+
+    #[test]
+    fn test_cancellation_aborts_extraction_and_writer_as_transient() {
+        use std::io::Write;
+        let era_epoch_count = 20;
+        let dir = TempDir::new();
+        let dm = make_data_man(dir.path());
+        let pow_cfg = make_test_pow_config();
+        let cancel = AtomicBool::new(true);
+
+        let mut writer =
+            LimitedVecWriter::new_with_cancel(1024, Some(&cancel));
+        let write_err = writer.write(b"hello").unwrap_err();
+        assert_eq!(write_err.kind(), std::io::ErrorKind::Interrupted);
+
+        match extract_and_serialize_latest_bundle_with_cancel(
+            &dm,
+            None,
+            era_epoch_count,
+            &pow_cfg,
+            MAX_CHECKPOINT_BUNDLE_BYTES,
+            Some(&cancel),
+        ) {
+            Err(BundleBuildError::Transient(msg)) => {
+                assert!(msg.contains("shutting down"), "unexpected: {}", msg);
+            }
+            Ok(_) => panic!("expected Transient cancellation error"),
             Err(BundleBuildError::Oversized(msg)) => {
                 panic!("expected Transient error, got Oversized: {}", msg)
             }
