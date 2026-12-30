@@ -47,6 +47,7 @@ use tokio::{
 const WRITER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 const WRITE_FRAME_TIMEOUT: Duration = Duration::from_secs(30);
 const READ_FRAME_HEADER_TIMEOUT: Duration = Duration::from_secs(60);
+const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(30);
 const READ_FRAME_BODY_TIMEOUT: Duration = Duration::from_secs(60);
 const HIGH_BURST_LIMIT: usize = 8;
 const NORMAL_BURST_LIMIT: usize = 8;
@@ -345,11 +346,17 @@ pub async fn run_active_session(
 
     // 3. Reader loop.
     let mut read_buf_slab_cap: usize = read_buf.capacity();
+    let mut received_first_frame = false;
     let (close_op, close_reason): (Option<UpdateNodeOperation>, String) = loop {
         if read_buf.is_empty() && read_buf_slab_cap > 64 * 1024 {
             read_buf = BytesMut::new();
             read_buf_slab_cap = 0;
         }
+        let idle_timeout = if !received_first_frame {
+            Some(FIRST_FRAME_TIMEOUT)
+        } else {
+            None
+        };
         let declared_len = tokio::select! {
             biased;
             res = wait_disconnect(&mut reader_stop_rx) => {
@@ -367,18 +374,24 @@ pub async fn run_active_session(
                 &mut reader,
                 &mut read_buf,
                 &codec,
+                idle_timeout,
                 READ_FRAME_HEADER_TIMEOUT,
                 |buf_len| handle.record_read(buf_len),
             ) => match hdr_res {
                 Ok(result) => Ok(result),
                 Err(HeaderReadError::Timeout) => {
+                    let reason = if !received_first_frame {
+                        "first frame timeout"
+                    } else {
+                        "read frame header timeout"
+                    };
                     debug!(
-                        "Timed out reading session frame header: peer={}, node={:?}",
-                        peer_id, node_id
+                        "Timed out reading session frame header ({}): peer={}, node={:?}",
+                        reason, peer_id, node_id
                     );
                     break (
                         Some(UpdateNodeOperation::Failure),
-                        "read frame header timeout".to_string(),
+                        reason.to_string(),
                     );
                 }
                 Err(HeaderReadError::Io(e)) => Err(e),
@@ -466,6 +479,7 @@ pub async fn run_active_session(
 
         let frame = match maybe_frame {
             Ok(Ok(Some(f))) => {
+                received_first_frame = true;
                 read_buf_slab_cap =
                     read_buf_slab_cap.max(read_buf.capacity()).max(f.len());
                 handle.set_recv_buf_bytes(read_buf.len());
@@ -749,25 +763,35 @@ async fn wait_done(rx: &mut watch::Receiver<bool>) {
 }
 
 /// Read the next frame header length in two phases:
-/// 1. When `read_buf` is empty, wait for the first byte without applying
-///    `header_timeout` so quiet idle connections are governed by protocol
-///    heartbeat/idle policy rather than the partial-header timeout.
+/// 1. When `read_buf` is empty, wait for the first byte with optional
+///    `idle_timeout` (used to bound the post-HELLO wait for the first frame;
+///    `None` afterwards so quiet established connections are governed by
+///    protocol heartbeat/idle policy rather than the partial-header timeout).
 /// 2. Once at least 1 header byte is buffered (and fewer than
 ///    `codec.data_len_bytes()`), apply `header_timeout` to the remaining bytes.
 async fn read_next_frame_header<R, F>(
     reader: &mut R, read_buf: &mut BytesMut, codec: &ConfluxFrameCodec,
-    header_timeout: Duration, mut on_read: F,
+    idle_timeout: Option<Duration>, header_timeout: Duration, mut on_read: F,
 ) -> Result<Option<usize>, HeaderReadError>
 where
     R: tokio::io::AsyncRead + Unpin,
     F: FnMut(usize),
 {
     if read_buf.is_empty() {
-        let n = reader
-            .take(codec.data_len_bytes() as u64)
-            .read_buf(read_buf)
+        let mut limited = reader.take(codec.data_len_bytes() as u64);
+        let n = match idle_timeout {
+            Some(timeout) => tokio::time::timeout(
+                timeout,
+                limited.read_buf(read_buf),
+            )
             .await
-            .map_err(|e| HeaderReadError::Io(crate::Error::Io(e)))?;
+            .map_err(|_| HeaderReadError::Timeout)?
+            .map_err(|e| HeaderReadError::Io(crate::Error::Io(e)))?,
+            None => limited
+                .read_buf(read_buf)
+                .await
+                .map_err(|e| HeaderReadError::Io(crate::Error::Io(e)))?,
+        };
         if n == 0 {
             return Ok(None);
         }
@@ -1124,6 +1148,7 @@ mod tests {
             &mut reader,
             &mut read_buf,
             &codec,
+            None,
             short_timeout,
             |_| {},
         ));
@@ -1142,7 +1167,25 @@ mod tests {
             &mut reader,
             &mut read_buf,
             &codec,
+            None,
             short_timeout,
+            |_| {},
+        )
+        .await;
+        assert!(matches!(err, Err(HeaderReadError::Timeout)));
+    }
+
+    #[tokio::test]
+    async fn first_frame_idle_timeout_triggers_on_silent_stream() {
+        let codec = ConfluxFrameCodec::default();
+        let (_writer, mut reader) = tokio::io::duplex(64);
+        let mut read_buf = BytesMut::new();
+        let err = read_next_frame_header(
+            &mut reader,
+            &mut read_buf,
+            &codec,
+            Some(Duration::from_millis(80)),
+            Duration::from_secs(5),
             |_| {},
         )
         .await;

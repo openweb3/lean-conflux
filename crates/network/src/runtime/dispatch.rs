@@ -49,6 +49,7 @@ struct GeneralQueueState {
     in_flight: HashSet<ProtocolId>,
     pending_timeouts: HashSet<(ProtocolId, TimerToken, u64)>,
     closed: bool,
+    aborted: bool,
 }
 
 #[derive(Clone)]
@@ -65,6 +66,13 @@ impl Drop for ProtocolLease {
     fn drop(&mut self) {
         let mut state = self.queue.inner.0.lock();
         state.in_flight.remove(&self.protocol);
+        if state.aborted {
+            if state.in_flight.is_empty() {
+                drop(state);
+                self.queue.inner.1.notify_all();
+            }
+            return;
+        }
         let has_more = state
             .per_protocol
             .get(&self.protocol)
@@ -96,6 +104,7 @@ impl GeneralQueue {
                     in_flight: HashSet::new(),
                     pending_timeouts: HashSet::new(),
                     closed: false,
+                    aborted: false,
                 }),
                 Condvar::new(),
             )),
@@ -137,6 +146,9 @@ impl GeneralQueue {
     fn pop(&self) -> Option<(GeneralCallback, ProtocolLease)> {
         let mut state = self.inner.0.lock();
         loop {
+            if state.aborted {
+                return None;
+            }
             if let Some(protocol) = state.ready_order.pop_front() {
                 let cb = state
                     .per_protocol
@@ -174,6 +186,17 @@ impl GeneralQueue {
     fn close(&self) {
         let mut state = self.inner.0.lock();
         state.closed = true;
+        drop(state);
+        self.inner.1.notify_all();
+    }
+
+    fn force_abort(&self) {
+        let mut state = self.inner.0.lock();
+        state.closed = true;
+        state.aborted = true;
+        state.per_protocol.clear();
+        state.ready_order.clear();
+        state.pending_timeouts.clear();
         drop(state);
         self.inner.1.notify_all();
     }
@@ -261,24 +284,32 @@ pub struct DispatchPool {
     general_queue: GeneralQueue,
     threads: Mutex<Vec<(JoinHandle<()>, Arc<AtomicBool>)>>,
     active_workers: Arc<(Mutex<usize>, Condvar)>,
+    force_stop: Arc<AtomicBool>,
 }
 
-fn join_workers(
+fn join_workers_with_timeout(
     threads: Vec<(JoinHandle<()>, Arc<AtomicBool>)>,
-    active_workers: &Arc<(Mutex<usize>, Condvar)>,
+    active_workers: &Arc<(Mutex<usize>, Condvar)>, force_stop: &AtomicBool,
+    general_queue: &GeneralQueue, timeout: Duration,
 ) {
     let cur = thread::current().id();
     let expected_remaining =
         usize::from(threads.iter().any(|(h, _)| h.thread().id() == cur));
-    let deadline = Instant::now() + SHUTDOWN_JOIN_TIMEOUT;
+    let deadline = Instant::now() + timeout;
+    let mut timed_out = false;
     {
         let (lock, cvar) = &**active_workers;
         let mut active = lock.lock();
         while *active > expected_remaining {
             if cvar.wait_until(&mut active, deadline).timed_out() {
+                timed_out = true;
                 break;
             }
         }
+    }
+    if timed_out {
+        force_stop.store(true, Ordering::Release);
+        general_queue.force_abort();
     }
     for (handle, finished) in threads {
         if handle.thread().id() == cur {
@@ -290,7 +321,7 @@ fn join_workers(
             warn!(
                 "Dispatch worker {:?} did not exit within {:?}; detaching",
                 handle.thread().name(),
-                SHUTDOWN_JOIN_TIMEOUT
+                timeout
             );
         }
     }
@@ -304,6 +335,7 @@ impl DispatchPool {
 
         let total_workers = num_shards + GENERAL_WORKERS;
         let active_workers = Arc::new((Mutex::new(0), Condvar::new()));
+        let force_stop = Arc::new(AtomicBool::new(false));
         let mut shard_senders = Vec::with_capacity(num_shards);
         let mut threads = Vec::with_capacity(total_workers);
         let general_queue = GeneralQueue::new();
@@ -323,6 +355,7 @@ impl DispatchPool {
                 )),
             });
             let state = shared.clone();
+            let shard_stop = force_stop.clone();
             let finished = Arc::new(AtomicBool::new(false));
             let guard_finished = finished.clone();
             let guard_active = active_workers.clone();
@@ -337,6 +370,9 @@ impl DispatchPool {
                         active_workers: guard_active,
                     };
                     while let Some(cb) = rx.blocking_recv() {
+                        if shard_stop.load(Ordering::Acquire) {
+                            break;
+                        }
                         handle_session_callback_guarded(&state, cb);
                     }
                 }) {
@@ -347,7 +383,13 @@ impl DispatchPool {
                     drop(active);
                     drop(shard_senders);
                     general_queue.close();
-                    join_workers(threads, &active_workers);
+                    join_workers_with_timeout(
+                        threads,
+                        &active_workers,
+                        &force_stop,
+                        &general_queue,
+                        SHUTDOWN_JOIN_TIMEOUT,
+                    );
                     return Err(e);
                 }
             }
@@ -356,6 +398,7 @@ impl DispatchPool {
         for idx in 0..GENERAL_WORKERS {
             let queue = general_queue.clone();
             let state = shared.clone();
+            let worker_stop = force_stop.clone();
             let finished = Arc::new(AtomicBool::new(false));
             let guard_finished = finished.clone();
             let guard_active = active_workers.clone();
@@ -370,6 +413,9 @@ impl DispatchPool {
                         active_workers: guard_active,
                     };
                     while let Some((cb, _lease)) = queue.pop() {
+                        if worker_stop.load(Ordering::Acquire) {
+                            break;
+                        }
                         handle_general_callback_guarded(&state, cb);
                     }
                 }) {
@@ -380,7 +426,13 @@ impl DispatchPool {
                     drop(active);
                     drop(shard_senders);
                     general_queue.close();
-                    join_workers(threads, &active_workers);
+                    join_workers_with_timeout(
+                        threads,
+                        &active_workers,
+                        &force_stop,
+                        &general_queue,
+                        SHUTDOWN_JOIN_TIMEOUT,
+                    );
                     return Err(e);
                 }
             }
@@ -391,6 +443,7 @@ impl DispatchPool {
             general_queue,
             threads: Mutex::new(threads),
             active_workers,
+            force_stop,
         })
     }
 
@@ -446,10 +499,20 @@ impl DispatchPool {
     }
 
     pub fn shutdown(&self) {
+        self.shutdown_with_timeout(SHUTDOWN_JOIN_TIMEOUT);
+    }
+
+    fn shutdown_with_timeout(&self, timeout: Duration) {
         self.shard_senders.lock().take();
         self.general_queue.close();
         let threads: Vec<_> = self.threads.lock().drain(..).collect();
-        join_workers(threads, &self.active_workers);
+        join_workers_with_timeout(
+            threads,
+            &self.active_workers,
+            &self.force_stop,
+            &self.general_queue,
+            timeout,
+        );
     }
 }
 
@@ -839,6 +902,7 @@ mod tests {
             general_queue: GeneralQueue::new(),
             threads: Mutex::new(Vec::new()),
             active_workers: Arc::new((Mutex::new(0), Condvar::new())),
+            force_stop: Arc::new(AtomicBool::new(false)),
         };
 
         let node_id = NodeId::from_low_u64_be(42);
@@ -874,6 +938,7 @@ mod tests {
             general_queue: GeneralQueue::new(),
             threads: Mutex::new(vec![(handle, finished)]),
             active_workers,
+            force_stop: Arc::new(AtomicBool::new(false)),
         });
         tx.send(pool.clone()).unwrap();
         done_rx
@@ -1752,5 +1817,148 @@ mod tests {
             !work_called.load(Ordering::Acquire),
             "queued work must not run after initialize panicked"
         );
+    }
+
+    #[test]
+    fn shutdown_timeout_stops_detached_workers_from_starting_queued_callbacks() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct GateHandler {
+            gate: Arc<(Mutex<bool>, Condvar)>,
+            msg_entered_tx: std::sync::mpsc::SyncSender<()>,
+            work_entered_tx: std::sync::mpsc::SyncSender<()>,
+            msg_calls: Arc<AtomicUsize>,
+            work_calls: Arc<AtomicUsize>,
+        }
+        impl NetworkProtocolHandler for GateHandler {
+            fn minimum_supported_version(&self) -> ProtocolVersion {
+                ProtocolVersion(1)
+            }
+            fn initialize(&self, _io: &dyn NetworkContext) {}
+            fn on_message(
+                &self, _io: &dyn NetworkContext, _node: &NodeId, _data: &[u8],
+            ) {
+                let n = self.msg_calls.fetch_add(1, Ordering::AcqRel);
+                if n == 0 {
+                    let _ = self.msg_entered_tx.send(());
+                    let (lock, cvar) = &*self.gate;
+                    let mut open = lock.lock();
+                    while !*open {
+                        cvar.wait(&mut open);
+                    }
+                }
+            }
+            fn on_peer_connected(
+                &self, _io: &dyn NetworkContext, _node: &NodeId,
+                _peer_protocol_version: ProtocolVersion,
+                _pos_public_key: Option<(ConsensusPublicKey, ConsensusVRFPublicKey)>,
+            ) {
+            }
+            fn on_peer_disconnected(
+                &self, _io: &dyn NetworkContext, _node: &NodeId,
+            ) {
+            }
+            fn on_timeout(&self, _io: &dyn NetworkContext, _token: TimerToken) {}
+            fn send_local_message(
+                &self, _io: &dyn NetworkContext, _message: Vec<u8>,
+            ) {
+            }
+            fn on_work_dispatch(
+                &self, _io: &dyn NetworkContext, _work_type: HandlerWorkType,
+            ) {
+                let n = self.work_calls.fetch_add(1, Ordering::AcqRel);
+                if n == 0 {
+                    let _ = self.work_entered_tx.send(());
+                    let (lock, cvar) = &*self.gate;
+                    let mut open = lock.lock();
+                    while !*open {
+                        cvar.wait(&mut open);
+                    }
+                }
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (shared, _swarm_rx) = make_test_shared(rt.handle().clone());
+        let pool = Arc::new(DispatchPool::start(shared.clone()).unwrap());
+        let _ = shared.dispatch.set(pool.clone());
+
+        let proto = *b"stp";
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let (msg_entered_tx, msg_entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (work_entered_tx, work_entered_rx) =
+            std::sync::mpsc::sync_channel(1);
+        let msg_calls = Arc::new(AtomicUsize::new(0));
+        let work_calls = Arc::new(AtomicUsize::new(0));
+        let handler: Arc<dyn NetworkProtocolHandler + Sync> =
+            Arc::new(GateHandler {
+                gate: gate.clone(),
+                msg_entered_tx,
+                work_entered_tx,
+                msg_calls: msg_calls.clone(),
+                work_calls: work_calls.clone(),
+            });
+        let reg = Arc::new(HandlerRegistration::new(1));
+        shared.handlers.write().insert(proto, handler);
+        shared.handler_regs.write().insert(proto, reg.clone());
+
+        let node_id = NodeId::from_low_u64_be(99);
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 32323);
+        let sid = SessionId::default();
+        let (handle, ..) = ActiveSessionHandle::new(
+            1,
+            sid.clone(),
+            node_id,
+            addr,
+            true,
+            vec![ProtocolInfo {
+                protocol: proto,
+                version: ProtocolVersion(1),
+            }],
+            0,
+        );
+        shared.router.insert_if_live(handle);
+
+        let shard = pool.shard_sender(&node_id).unwrap();
+        for _ in 0..2 {
+            shard
+                .tx
+                .try_send(SessionCallback::Message {
+                    protocol: proto,
+                    peer_id: 1,
+                    session_id: sid.clone(),
+                    node_id,
+                    data: Bytes::from_static(b"x"),
+                    _byte_permit: None,
+                })
+                .unwrap();
+            assert!(pool.send_general(GeneralCallback::Work {
+                protocol: proto,
+                work_type: 1,
+                reg: Some(reg.clone()),
+            }));
+        }
+
+        // Wait until both first callbacks are blocked inside the handler.
+        msg_entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        work_entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // Shutdown times out while workers are blocked; must set force_stop and
+        // abort queued callbacks.
+        pool.shutdown_with_timeout(Duration::from_millis(80));
+
+        // Release the blocked workers and let them exit.
+        {
+            let (lock, cvar) = &*gate;
+            *lock.lock() = true;
+            cvar.notify_all();
+        }
+        std::thread::sleep(Duration::from_millis(80));
+
+        assert_eq!(msg_calls.load(Ordering::Acquire), 1);
+        assert_eq!(work_calls.load(Ordering::Acquire), 1);
     }
 }

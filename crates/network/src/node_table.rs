@@ -959,16 +959,24 @@ fn write_snapshot_with_tmp(
         match fs::metadata(target) {
             Ok(meta) => {
                 use std::os::unix::{fs::MetadataExt, io::AsRawFd};
+                let target_uid = meta.uid();
                 let target_gid = meta.gid();
-                let tmp_gid = file.metadata()?.gid();
-                if target_gid != tmp_gid {
-                    let rc = unsafe {
-                        libc::fchown(
-                            file.as_raw_fd(),
-                            u32::MAX as libc::uid_t,
-                            target_gid as libc::gid_t,
-                        )
+                let tmp_meta = file.metadata()?;
+                let tmp_uid = tmp_meta.uid();
+                let tmp_gid = tmp_meta.gid();
+                if target_uid != tmp_uid || target_gid != tmp_gid {
+                    let uid = if target_uid != tmp_uid {
+                        target_uid as libc::uid_t
+                    } else {
+                        u32::MAX as libc::uid_t
                     };
+                    let gid = if target_gid != tmp_gid {
+                        target_gid as libc::gid_t
+                    } else {
+                        u32::MAX as libc::gid_t
+                    };
+                    let rc =
+                        unsafe { libc::fchown(file.as_raw_fd(), uid, gid) };
                     if rc != 0 {
                         return Err(std::io::Error::last_os_error());
                     }
@@ -1004,6 +1012,38 @@ fn write_snapshot_with_tmp(
     res
 }
 
+const MAX_TMP_RETRIES: usize = 64;
+
+fn write_snapshot_with_retry(
+    target: &Path, table: &json::NodeTable, next_seq: &mut impl FnMut() -> u64,
+) -> std::io::Result<Option<std::io::Error>> {
+    let Some(file_name) = target.file_name() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("Invalid node table path without file name: {:?}", target),
+        ));
+    };
+    let pid = std::process::id();
+    for attempt in 0..MAX_TMP_RETRIES {
+        let seq = next_seq();
+        let tmp_name =
+            format!("{}.tmp.{}.{}", file_name.to_string_lossy(), pid, seq);
+        let tmp_path = target.with_file_name(tmp_name);
+
+        match write_snapshot_with_tmp(target, &tmp_path, table) {
+            Ok(dir_sync_err) => return Ok(dir_sync_err),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::AlreadyExists
+                    && attempt + 1 < MAX_TMP_RETRIES =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!("MAX_TMP_RETRIES is non-zero")
+}
+
 impl NodeTableSaveSnapshot {
     pub fn write(self) {
         let target = match resolve_save_target(&self.path) {
@@ -1024,10 +1064,10 @@ impl NodeTableSaveSnapshot {
                 }
             }
         }
-        let Some(file_name) = target.file_name() else {
+        if target.file_name().is_none() {
             warn!("Invalid node table path without file name: {:?}", target);
             return;
-        };
+        }
 
         let lock_key = normalize_lock_key(&target);
         let path_lock = lock_for_path(&lock_key);
@@ -1036,40 +1076,22 @@ impl NodeTableSaveSnapshot {
             return;
         }
 
-        const MAX_TMP_RETRIES: usize = 64;
-        for attempt in 0..MAX_TMP_RETRIES {
-            let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-            let tmp_name = format!(
-                "{}.tmp.{}.{}",
-                file_name.to_string_lossy(),
-                std::process::id(),
-                seq
-            );
-            let tmp_path = target.with_file_name(tmp_name);
-
-            match write_snapshot_with_tmp(&target, &tmp_path, &self.table) {
-                Ok(dir_sync_err) => {
-                    // Rename succeeded, so the replacement is already visible;
-                    // advance generation even if parent-directory sync failed.
-                    *last_gen = self.generation;
-                    if let Some(e) = dir_sync_err {
-                        warn!(
-                            "Error syncing node table parent directory for {:?}: {:?}",
-                            target, e
-                        );
-                    }
-                    return;
+        match write_snapshot_with_retry(&target, &self.table, &mut || {
+            TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
+        }) {
+            Ok(dir_sync_err) => {
+                // Rename succeeded, so the replacement is already visible;
+                // advance generation even if parent-directory sync failed.
+                *last_gen = self.generation;
+                if let Some(e) = dir_sync_err {
+                    warn!(
+                        "Error syncing node table parent directory for {:?}: {:?}",
+                        target, e
+                    );
                 }
-                Err(e)
-                    if e.kind() == std::io::ErrorKind::AlreadyExists
-                        && attempt + 1 < MAX_TMP_RETRIES =>
-                {
-                    continue;
-                }
-                Err(e) => {
-                    warn!("Error writing node table file {:?}: {:?}", target, e);
-                    return;
-                }
+            }
+            Err(e) => {
+                warn!("Error writing node table file {:?}: {:?}", target, e);
             }
         }
     }
@@ -1313,13 +1335,12 @@ mod unix_perm_tests {
         fs::create_dir_all(&dir).unwrap();
         let target = dir.join("nodes.json");
 
-        // Pre-create the next several temp filenames matching the PID/seq pattern.
-        let base_seq = TMP_FILE_SEQ.load(Ordering::Relaxed);
+        // Pre-create temp filenames 0..4 for a deterministic local sequence.
         for offset in 0..4u64 {
             let stale = dir.join(format!(
                 "nodes.json.tmp.{}.{}",
                 std::process::id(),
-                base_seq + offset
+                offset
             ));
             fs::write(&stale, "stale-tmp").unwrap();
         }
@@ -1339,7 +1360,15 @@ mod unix_perm_tests {
             ),
             false,
         );
-        table.snapshot_for_save().unwrap().write();
+        let snap = table.snapshot_for_save().unwrap();
+        let mut seq = 0u64;
+        let res = write_snapshot_with_retry(&target, &snap.table, &mut || {
+            let s = seq;
+            seq += 1;
+            s
+        });
+        assert!(res.is_ok());
+        assert_eq!(seq, 5, "must collide 4 times and succeed on attempt 5");
 
         // Save succeeded via retry, and stale temp files were left untouched.
         assert!(fs::read_to_string(&target)
@@ -1349,7 +1378,7 @@ mod unix_perm_tests {
             let stale = dir.join(format!(
                 "nodes.json.tmp.{}.{}",
                 std::process::id(),
-                base_seq + offset
+                offset
             ));
             assert_eq!(fs::read_to_string(&stale).unwrap(), "stale-tmp");
         }
@@ -1372,7 +1401,9 @@ mod unix_perm_tests {
 
         // If the current process belongs to a supplementary group distinct from
         // its default gid, assign the file to it and verify save preserves it.
-        let default_gid = fs::metadata(&target).unwrap().gid();
+        let orig_meta = fs::metadata(&target).unwrap();
+        let expected_uid = orig_meta.uid();
+        let default_gid = orig_meta.gid();
         let mut groups = vec![0 as libc::gid_t; 64];
         let ngroups = unsafe {
             libc::getgroups(groups.len() as libc::c_int, groups.as_mut_ptr())
@@ -1401,10 +1432,27 @@ mod unix_perm_tests {
             "nodes.json",
         );
         table.set_save_on_drop(false);
+        table.add_node(
+            Node::new(
+                NodeId::from_low_u64_be(56),
+                NodeEndpoint {
+                    address: "127.0.0.1:32326".parse().unwrap(),
+                    udp_port: 32326,
+                },
+            ),
+            false,
+        );
         table.snapshot_for_save().unwrap().write();
 
+        assert!(
+            fs::read_to_string(&target)
+                .unwrap()
+                .contains("127.0.0.1:32326"),
+            "save must replace target file with new node entry"
+        );
         let meta = fs::metadata(&target).unwrap();
         assert_eq!(meta.mode() & 0o777, 0o640);
+        assert_eq!(meta.uid(), expected_uid);
         assert_eq!(meta.gid(), expected_gid);
         let _ = fs::remove_dir_all(&dir);
     }
