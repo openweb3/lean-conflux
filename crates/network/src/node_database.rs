@@ -153,7 +153,12 @@ impl NodeDatabase {
         let ip = node.endpoint.address.ip();
 
         if self.trusted_nodes.contains(&node.id) {
+            let old_trusted = self.trusted_nodes.get(&node.id).cloned();
             if self.insert_ip_limit(node.id, ip, true /* trusted */) {
+                if let Some(old) = old_trusted {
+                    self.trusted_node_tag_index.remove_node(&old);
+                }
+                self.trusted_node_tag_index.add_node(&node);
                 self.trusted_nodes
                     .add_node(node, false /* preserve_last_contact */);
             }
@@ -918,6 +923,62 @@ mod tests {
         assert_eq!(
             db.sample_trusted_node_ids_with_tag(4, &key, &full),
             [id].into_iter().collect()
+        );
+
+        // Same-subnet IP change with quota=1 evicts the peer itself; tags must
+        // be reindexed for the replacement record.
+        let mut db_q1 = NodeDatabase::new(None, 1);
+        let entry_a = new_entry("10.0.1.1:32323");
+        let id_q1 = entry_a.id;
+        let entry_a_same_subnet = NodeEntry {
+            id: id_q1,
+            endpoint: NodeEndpoint {
+                address: "10.0.1.2:32323".parse().unwrap(),
+                udp_port: 32323,
+            },
+        };
+        db_q1.insert_trusted(entry_a);
+        db_q1.set_tag(id_q1, &key, &archive);
+        db_q1.insert_with_token(entry_a_same_subnet, 7);
+        assert_eq!(
+            db_q1.sample_trusted_node_ids_with_tag(4, &key, &archive),
+            [id_q1].into_iter().collect()
+        );
+        db_q1.set_tag(id_q1, &key, &full);
+        assert!(db_q1
+            .sample_trusted_node_ids_with_tag(4, &key, &archive)
+            .is_empty());
+        assert_eq!(
+            db_q1.sample_trusted_node_ids_with_tag(4, &key, &full),
+            [id_q1].into_iter().collect()
+        );
+
+        // Cross-subnet IP change must remove the old subnet bucket entry so a
+        // later set_tag leaves no stale archive index entry.
+        let mut db_cross = NodeDatabase::new(None, 2);
+        let entry_b = new_entry("10.0.1.1:32323");
+        let id_cross = entry_b.id;
+        let entry_b_new_subnet = NodeEntry {
+            id: id_cross,
+            endpoint: NodeEndpoint {
+                address: "10.0.2.1:32323".parse().unwrap(),
+                udp_port: 32323,
+            },
+        };
+        db_cross.insert_trusted(entry_b);
+        db_cross.set_tag(id_cross, &key, &archive);
+        db_cross.insert_with_token(entry_b_new_subnet, 8);
+        assert_eq!(
+            db_cross.sample_trusted_node_ids_with_tag(4, &key, &archive),
+            [id_cross].into_iter().collect()
+        );
+        db_cross.set_tag(id_cross, &key, &full);
+        assert!(db_cross
+            .sample_trusted_node_ids_with_tag(4, &key, &archive)
+            .is_empty());
+        assert_eq!(
+            db_cross.sample_trusted_node_ids_with_tag(4, &key, &full),
+            [id_cross].into_iter().collect()
         );
     }
 }

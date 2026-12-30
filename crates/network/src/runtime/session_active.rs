@@ -49,6 +49,19 @@ const WRITE_FRAME_TIMEOUT: Duration = Duration::from_secs(30);
 const READ_FRAME_HEADER_TIMEOUT: Duration = Duration::from_secs(60);
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(30);
 const READ_FRAME_BODY_TIMEOUT: Duration = Duration::from_secs(60);
+// Protocols whose peers are expected to transmit an initial status frame
+// immediately after HELLO. Quiet consensus-only sessions (e.g. `hsb`) are
+// excluded so idle peers are not disconnected.
+const PROTOCOLS_REQUIRING_FIRST_FRAME: [crate::ProtocolId; 2] =
+    [*b"cfx", *b"clp"];
+
+fn session_requires_first_frame(
+    peer_protocols: &[crate::ProtocolInfo],
+) -> bool {
+    peer_protocols
+        .iter()
+        .any(|p| PROTOCOLS_REQUIRING_FIRST_FRAME.contains(&p.protocol))
+}
 const HIGH_BURST_LIMIT: usize = 8;
 const NORMAL_BURST_LIMIT: usize = 8;
 
@@ -346,13 +359,15 @@ pub async fn run_active_session(
 
     // 3. Reader loop.
     let mut read_buf_slab_cap: usize = read_buf.capacity();
+    let requires_first_frame =
+        session_requires_first_frame(&handle.peer_protocols);
     let mut received_first_frame = false;
     let (close_op, close_reason): (Option<UpdateNodeOperation>, String) = loop {
         if read_buf.is_empty() && read_buf_slab_cap > 64 * 1024 {
             read_buf = BytesMut::new();
             read_buf_slab_cap = 0;
         }
-        let idle_timeout = if !received_first_frame {
+        let idle_timeout = if requires_first_frame && !received_first_frame {
             Some(FIRST_FRAME_TIMEOUT)
         } else {
             None
@@ -1190,5 +1205,17 @@ mod tests {
         )
         .await;
         assert!(matches!(err, Err(HeaderReadError::Timeout)));
+    }
+
+    #[test]
+    fn session_requires_first_frame_filters_quiet_protocols() {
+        let info = |p: crate::ProtocolId| ProtocolInfo {
+            protocol: p,
+            version: ProtocolVersion(1),
+        };
+        assert!(session_requires_first_frame(&[info(*b"clp")]));
+        assert!(session_requires_first_frame(&[info(*b"cfx"), info(*b"hsb")]));
+        assert!(!session_requires_first_frame(&[info(*b"hsb")]));
+        assert!(!session_requires_first_frame(&[]));
     }
 }

@@ -567,12 +567,19 @@ impl Swarm {
                     // `insert_if_live`.
                     let newly_expired = handle.mark_expired();
                     self.shared.router.remove_if_peer_id(&node_id, pid);
-                    if let Some(op) =
-                        self.sessions.mark_reputation_applied(pid, op)
-                    {
-                        self.apply_reputation(&node_id, op);
+                    // Only apply reputation/disconnect for an unscoped request
+                    // if it actually expired a live handle; explicit peer_id
+                    // requests still apply late callback penalties.
+                    if newly_expired || peer_id.is_some() {
+                        if let Some(op) =
+                            self.sessions.mark_reputation_applied(pid, op)
+                        {
+                            self.apply_reputation(&node_id, op);
+                        }
+                        handle.trigger_disconnect(DisconnectReason::Custom(
+                            reason,
+                        ));
                     }
-                    handle.trigger_disconnect(DisconnectReason::Custom(reason));
                     newly_expired
                 } else if peer_id.is_none()
                     && self.sessions.cancel_pending_outbound(&node_id)
@@ -788,19 +795,28 @@ impl Swarm {
                 continue;
             }
             if remaining_non_reserved == 0 {
-                // Only dial past `max_outgoing_peers` when an ordinary outgoing
-                // peer is currently evictable. Defer the actual eviction until
-                // this archive dial passes admission in `on_pending_ready` so
-                // offline archive candidates never drop healthy peers.
-                let has_evictable = self
+                // Only dial past `max_outgoing_peers` when distinct evictable
+                // ordinary outgoing peers outnumber outstanding excess archive
+                // candidates. Defer actual eviction until admission in
+                // `on_pending_ready` so offline archive candidates never drop
+                // healthy peers.
+                let evictable_count = self
                     .sessions
-                    .find_evictable_ordinary_egress(
+                    .count_evictable_ordinary_egress(
                         &reserved_set,
                         &archive_key,
                         &archive_val,
-                    )
-                    .is_some();
-                if !has_evictable {
+                    );
+                let outstanding_excess_archive = (self
+                    .sessions
+                    .provisional_archive_egress_count()
+                    + self.sessions.pending_archive_outbound_count())
+                .min(
+                    (self.sessions.egress_count()
+                        + self.sessions.pending_outbound_count())
+                    .saturating_sub(self.shared.config.max_outgoing_peers),
+                );
+                if outstanding_excess_archive >= evictable_count {
                     break;
                 }
                 if self.connect_peer(&id, true) {
@@ -908,15 +924,16 @@ impl Swarm {
                 op,
                 ..
             } => {
-                if self.sessions.finish_pending_failed(conn_id).is_some() {
-                    if originated {
+                if let Some(rec) = self.sessions.finish_pending_failed(conn_id) {
+                    if rec.originated {
                         if let Some(id) = remote_id {
+                            let now = tokio::time::Instant::now();
                             if self.shared.reserved_nodes.read().contains(&id) {
-                                self.reserved_backoff.insert(
-                                    id,
-                                    tokio::time::Instant::now()
-                                        + Duration::from_secs(30),
-                                );
+                                self.reserved_backoff
+                                    .insert(id, now + Duration::from_secs(30));
+                            } else if rec.is_archive_dial {
+                                self.archive_retry_backoff
+                                    .insert(id, now + ARCHIVE_RETRY_COOLDOWN);
                             }
                         }
                     }
@@ -1271,13 +1288,12 @@ impl Swarm {
             return false;
         }
         let reserved_set = self.shared.reserved_nodes.read().clone();
-        self.sessions
-            .find_evictable_ordinary_egress(
+        self.sessions.provisional_archive_egress_count()
+            < self.sessions.count_evictable_ordinary_egress(
                 &reserved_set,
                 &archive_key,
                 &archive_val,
             )
-            .is_some()
     }
 
     fn resolve_provisional_archive(
@@ -1843,7 +1859,7 @@ mod tests {
                 &self, io: &dyn NetworkContext, _node: &NodeId, _data: &[u8],
             ) {
                 let _ = self.started_tx.send(());
-                std::thread::sleep(Duration::from_millis(80));
+                std::thread::sleep(Duration::from_millis(120));
                 io.disconnect_peer(
                     &self.target,
                     Some(UpdateNodeOperation::Remove),
@@ -1904,7 +1920,7 @@ mod tests {
         assert!(shared.node_db.read().get(&target_id, false).is_some());
         assert!(!shared.node_db.write().evaluate_blacklisted(&target_id));
 
-        let (handle, ..) = ActiveSessionHandle::new(
+        let (handle, _, _, _, mut disconnect_rx) = ActiveSessionHandle::new(
             9,
             sid.clone(),
             target_id,
@@ -1918,6 +1934,26 @@ mod tests {
         );
         shared.router.insert_if_live(handle.clone());
         swarm.sessions.insert_active(handle);
+        let event_tx = swarm.event_tx.clone();
+        // Simulate the session task emitting SessionClosed immediately on
+        // disconnect so Swarm exits the 1.2s session drain right away and
+        // must rely on the dispatch barrier for the 120ms callback.
+        tokio::spawn(async move {
+            loop {
+                if disconnect_rx.borrow().is_some() {
+                    break;
+                }
+                if disconnect_rx.changed().await.is_err() {
+                    return;
+                }
+            }
+            let _ = event_tx.send(SwarmEvent::SessionClosed {
+                peer_id: 9,
+                node_id: target_id,
+                op: None,
+                reason: "shutdown".into(),
+            });
+        });
 
         // Start Swarm on a task and synchronize on Phase 2 command loop entry.
         let swarm_task = tokio::spawn(swarm.run());
@@ -1934,7 +1970,9 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        // Wait until the shard callback is actively executing, then trigger Shutdown.
+        // Wait until the shard callback is actively executing, drop shard
+        // sender so pool.shutdown() does not wait for the 5s join timeout,
+        // then trigger Shutdown.
         let shard = pool.shard_sender(&target_id).unwrap();
         shard
             .tx
@@ -1948,17 +1986,24 @@ mod tests {
             })
             .await
             .unwrap();
+        drop(shard);
         tokio::task::spawn_blocking(move || {
             started_rx.recv_timeout(Duration::from_secs(2))
         })
         .await
         .unwrap()
         .unwrap();
+        let shutdown_started = std::time::Instant::now();
         swarm_tx.send(SwarmCommand::Shutdown).unwrap();
         shutdown_tx.send(true).unwrap();
 
         swarm_task.await.unwrap();
         pool.shutdown();
+        assert!(
+            shutdown_started.elapsed() < Duration::from_secs(1),
+            "shutdown should finish via SessionClosed + barrier without hitting drain/join timeouts (took {:?})",
+            shutdown_started.elapsed()
+        );
 
         assert!(
             shared.node_db.read().get(&target_id, false).is_none(),
@@ -1968,6 +2013,189 @@ mod tests {
             shared.node_db.write().evaluate_blacklisted(&target_id),
             "late Disconnect(Remove) from dispatch shard must blacklist target before Swarm exits"
         );
+    }
+
+    #[tokio::test]
+    async fn failed_non_reserved_archive_dial_enters_cooldown() {
+        use crate::node_table::{NodeEndpoint, NodeEntry};
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let (mut swarm, _, _, shared) = make_test_swarm(1, 1).await;
+        let self_id = *shared.keys.public();
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 32323);
+        let cand_id = NodeId::from_low_u64_be(70);
+
+        {
+            let mut db = shared.node_db.write();
+            db.insert_trusted(NodeEntry {
+                id: cand_id,
+                endpoint: NodeEndpoint {
+                    address: addr,
+                    udp_port: addr.port(),
+                },
+            });
+            db.set_tag(cand_id, NODE_TAG_NODE_TYPE, NODE_TAG_ARCHIVE);
+        }
+
+        let (conn_id, _, _) = swarm
+            .sessions
+            .try_begin_outbound(cand_id, addr, true)
+            .unwrap();
+        swarm.handle_event(SwarmEvent::PendingFailed {
+            conn_id,
+            remote_id: Some(cand_id),
+            originated: true,
+            op: Some(UpdateNodeOperation::Failure),
+        });
+
+        assert!(swarm.archive_retry_backoff.contains_key(&cand_id));
+        assert!(!swarm.sample_archive_nodes(&self_id).contains(&cand_id));
+    }
+
+    #[tokio::test]
+    async fn excess_archive_dials_and_provisional_admission_bounded_by_evictable_peers()
+    {
+        use crate::node_table::{NodeEndpoint, NodeEntry};
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let (mut swarm, _, _, shared) = make_test_swarm(2, 2).await;
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 32323);
+        let ord_id = NodeId::from_low_u64_be(80);
+        let res_id = NodeId::from_low_u64_be(81);
+        let cand1_id = NodeId::from_low_u64_be(82);
+        let cand2_id = NodeId::from_low_u64_be(83);
+
+        shared
+            .minimum_peer_protocol_version
+            .write()
+            .push(crate::ProtocolInfo {
+                protocol: *b"cfx",
+                version: crate::ProtocolVersion(1),
+            });
+        shared.reserved_nodes.write().insert(res_id);
+        {
+            let mut db = shared.node_db.write();
+            for (cid, port) in [(cand1_id, 32331), (cand2_id, 32332)] {
+                let caddr =
+                    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 1, 0, (port - 32330) as u8)), port);
+                db.insert_trusted(NodeEntry {
+                    id: cid,
+                    endpoint: NodeEndpoint {
+                        address: caddr,
+                        udp_port: port,
+                    },
+                });
+                db.set_tag(cid, NODE_TAG_NODE_TYPE, NODE_TAG_ARCHIVE);
+            }
+        }
+
+        let (ord_h, ..) = ActiveSessionHandle::new(
+            1,
+            SessionId::default(),
+            ord_id,
+            addr,
+            true,
+            vec![],
+            0,
+        );
+        let (res_h, ..) = ActiveSessionHandle::new(
+            2,
+            SessionId::default(),
+            res_id,
+            addr,
+            true,
+            vec![],
+            0,
+        );
+        swarm.sessions.insert_active(ord_h);
+        swarm.sessions.insert_active(res_h);
+
+        // Only 1 ordinary peer is evictable, so housekeeping may start at most
+        // 1 excess archive dial even though 2 archive candidates are available.
+        swarm.on_housekeeping();
+        assert_eq!(swarm.sessions.pending_archive_outbound_count(), 1);
+        assert!(swarm.sessions.cancel_pending_outbound(&cand1_id)
+            || swarm.sessions.cancel_pending_outbound(&cand2_id));
+
+        // With 1 provisional archive peer already active and only 1 evictable
+        // ordinary peer, a second provisional admission is rejected.
+        let (prov_h, ..) = ActiveSessionHandle::new(
+            3,
+            SessionId::default(),
+            cand1_id,
+            addr,
+            true,
+            vec![],
+            0,
+        );
+        swarm.sessions.insert_active(prov_h);
+        swarm
+            .sessions
+            .mark_provisional_archive(3, tokio::time::Instant::now());
+        assert!(!swarm.can_admit_provisional_archive());
+    }
+
+    #[tokio::test]
+    async fn unscoped_second_disconnect_during_teardown_returns_false_without_blacklisting()
+    {
+        use crate::node_table::{NodeEndpoint, NodeEntry};
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let (mut swarm, _, _, shared) = make_test_swarm(1, 1).await;
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 32323);
+        let target_id = NodeId::from_low_u64_be(90);
+        shared.node_db.write().insert_trusted(NodeEntry {
+            id: target_id,
+            endpoint: NodeEndpoint {
+                address: addr,
+                udp_port: addr.port(),
+            },
+        });
+        let (handle, ..) = ActiveSessionHandle::new(
+            55,
+            SessionId::default(),
+            target_id,
+            addr,
+            true,
+            vec![],
+            0,
+        );
+        shared.router.insert_if_live(handle.clone());
+        swarm.sessions.insert_active(handle);
+
+        let (ack1_tx, ack1_rx) = std::sync::mpsc::sync_channel(1);
+        swarm.handle_command(SwarmCommand::Disconnect {
+            peer_id: None,
+            node_id: target_id,
+            op: Some(UpdateNodeOperation::Failure),
+            reason: "first".into(),
+            ack: Some(ack1_tx),
+        });
+        assert!(ack1_rx.recv().unwrap());
+
+        // Second unscoped Remove during teardown must return false and not blacklist.
+        let (ack2_tx, ack2_rx) = std::sync::mpsc::sync_channel(1);
+        swarm.handle_command(SwarmCommand::Disconnect {
+            peer_id: None,
+            node_id: target_id,
+            op: Some(UpdateNodeOperation::Remove),
+            reason: "second-unscoped".into(),
+            ack: Some(ack2_tx),
+        });
+        assert!(!ack2_rx.recv().unwrap());
+        assert!(!shared.node_db.write().evaluate_blacklisted(&target_id));
+
+        // Explicit peer_id Remove still escalates reputation and blacklists.
+        let (ack3_tx, ack3_rx) = std::sync::mpsc::sync_channel(1);
+        swarm.handle_command(SwarmCommand::Disconnect {
+            peer_id: Some(55),
+            node_id: target_id,
+            op: Some(UpdateNodeOperation::Remove),
+            reason: "explicit-ban".into(),
+            ack: Some(ack3_tx),
+        });
+        assert!(!ack3_rx.recv().unwrap());
+        assert!(shared.node_db.write().evaluate_blacklisted(&target_id));
     }
 
     #[test]

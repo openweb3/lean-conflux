@@ -12,7 +12,7 @@ use bytes::BytesMut;
 use cfx_types::{Public, H256};
 use log::{debug, trace};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
 pub const AUTH_PACKET_SIZE: usize = 209;
 pub const ACK_OF_AUTH_PACKET_SIZE: usize = 177;
@@ -226,6 +226,7 @@ pub async fn run_handshake<S: AsyncRead + AsyncWrite + Unpin>(
 
     if let Some(frame) = initial_frame {
         write_frame(stream, codec, frame).await?;
+        stream.flush().await.map_err(Error::Io)?;
     }
 
     loop {
@@ -235,9 +236,11 @@ pub async fn run_handshake<S: AsyncRead + AsyncWrite + Unpin>(
         match machine.on_frame(&frame)? {
             HandshakeStep::SendAndContinue(reply) => {
                 write_frame(stream, codec, reply).await?;
+                stream.flush().await.map_err(Error::Io)?;
             }
             HandshakeStep::SendAndComplete { frame, remote_id } => {
                 write_frame(stream, codec, frame).await?;
+                stream.flush().await.map_err(Error::Io)?;
                 return Ok(remote_id);
             }
             HandshakeStep::Complete { remote_id } => {
@@ -513,5 +516,56 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(err, Error::OversizedPacket));
+    }
+
+    #[tokio::test]
+    async fn run_handshake_flushes_buffered_streams() {
+        let a_keys = Random.generate().unwrap();
+        let b_keys = Random.generate().unwrap();
+        let codec = ConfluxFrameCodec::default();
+        let (a, b) = tokio::io::duplex(2048);
+        let mut a_buf = tokio::io::BufStream::new(a);
+        let mut b_buf = tokio::io::BufStream::new(b);
+
+        let a_pub = *a_keys.public();
+        let a_sec = a_keys.secret().clone();
+        let b_pub = *b_keys.public();
+        let b_sec = b_keys.secret().clone();
+
+        let outbound = tokio::spawn(async move {
+            let mut buf = BytesMut::new();
+            run_handshake(
+                &mut a_buf,
+                &mut buf,
+                &codec,
+                HandshakeRole::Outbound { remote_id: b_pub },
+                a_pub,
+                &a_sec,
+                false,
+            )
+            .await
+        });
+        let inbound = async move {
+            let mut buf = BytesMut::new();
+            run_handshake(
+                &mut b_buf,
+                &mut buf,
+                &codec,
+                HandshakeRole::Inbound,
+                b_pub,
+                &b_sec,
+                false,
+            )
+            .await
+        };
+
+        let (remote_a, remote_b) = tokio::time::timeout(
+            Duration::from_secs(2),
+            async { (inbound.await.unwrap(), outbound.await.unwrap().unwrap()) },
+        )
+        .await
+        .expect("handshake over BufStream must flush and complete without stalling");
+        assert_eq!(remote_a, a_pub);
+        assert_eq!(remote_b, b_pub);
     }
 }

@@ -424,6 +424,25 @@ impl RuntimeSessionManager {
             .map(|(pid, r)| (pid, r.handle.clone()))
     }
 
+    pub fn count_evictable_ordinary_egress(
+        &self, reserved: &HashSet<NodeId>, archive_key: &String,
+        archive_value: &String,
+    ) -> usize {
+        let archive_sessions =
+            self.tag_index.sessions_with_tag(archive_key, archive_value);
+        self.active_node_to_peer
+            .values()
+            .filter_map(|pid| self.active_by_peer.get(pid).map(|r| (*pid, r)))
+            .filter(|(pid, r)| {
+                r.originated
+                    && !r.handle.is_expired()
+                    && !reserved.contains(&r.node_id)
+                    && r.provisional_archive_since.is_none()
+                    && archive_sessions.is_none_or(|s| !s.contains(pid))
+            })
+            .count()
+    }
+
     fn can_admit_provisional_sim_dial_inbound(&self, ip: IpAddr) -> bool {
         let eligible_outbound_for_ip = self
             .pending_by_conn

@@ -105,6 +105,17 @@ struct PingRequest {
     sent_at: Instant,
     node: NodeEntry,
     echo_hash: H256,
+    confirm_liveness: bool,
+}
+
+fn canonical_socket_addr(addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
+            Some(v4) => SocketAddr::new(std::net::IpAddr::V4(v4), v6.port()),
+            None => SocketAddr::V6(v6),
+        },
+        SocketAddr::V4(v4) => SocketAddr::V4(v4),
+    }
 }
 
 struct FindNodeRequest {
@@ -128,7 +139,7 @@ impl FindNodeRequest {
         &mut self, from: SocketAddr, neighbors_len: usize, num_chunks: usize,
         chunk_index: usize,
     ) -> Result<bool, Error> {
-        if from != self.endpoint
+        if canonical_socket_addr(from) != canonical_socket_addr(self.endpoint)
             || neighbors_len == 0
             || num_chunks == 0
             || num_chunks > MAX_NEIGHBORS_CHUNKS
@@ -374,7 +385,10 @@ impl DiscoveryService {
                 let expected_node = match self.in_flight_pings.entry(sender_id) {
                     Entry::Occupied(entry) => {
                         let matched = if entry.get().echo_hash == echo_hash {
-                            Some(entry.get().node.clone())
+                            Some((
+                                entry.get().node.clone(),
+                                entry.get().confirm_liveness,
+                            ))
                         } else {
                             None
                         };
@@ -386,8 +400,24 @@ impl DiscoveryService {
                     Entry::Vacant(_) => None,
                 };
 
-                if let Some(node) = expected_node {
-                    self.node_db.write().insert_with_conditional_promotion(node);
+                if let Some((node, confirm_liveness)) = expected_node {
+                    if confirm_liveness {
+                        let mut db = self.node_db.write();
+                        if db.get(&sender_id, true).is_some_and(|n| {
+                            canonical_socket_addr(n.endpoint.udp_address())
+                                == canonical_socket_addr(
+                                    node.endpoint.udp_address(),
+                                )
+                        }) {
+                            db.note_success(
+                                &sender_id, None, true, /* trusted_only */
+                            );
+                        }
+                    } else {
+                        self.node_db
+                            .write()
+                            .insert_with_conditional_promotion(node);
+                    }
                 }
             }
             DiscoveryPacket::FindNode {
@@ -478,7 +508,7 @@ impl DiscoveryService {
         }
 
         if self.in_flight_pings.len() < self.config.max_nodes_ping {
-            self.send_ping(node).await;
+            self.send_ping(node, false).await;
         } else {
             self.adding_nodes.push(node);
         }
@@ -494,13 +524,13 @@ impl DiscoveryService {
         }
 
         if self.in_flight_pings.len() < self.config.max_nodes_ping {
-            self.send_ping(node).await;
+            self.send_ping(node, true).await;
         } else {
             self.confirm_liveness_pings.push(node);
         }
     }
 
-    async fn send_ping(&mut self, node: NodeEntry) {
+    async fn send_ping(&mut self, node: NodeEntry, confirm_liveness: bool) {
         let from_ep = self.public_endpoint.read().clone();
         let ping = DiscoveryPacket::Ping {
             version: DISCOVER_PROTOCOL_VERSION,
@@ -516,6 +546,7 @@ impl DiscoveryService {
                         sent_at: Instant::now(),
                         node,
                         echo_hash: hash,
+                        confirm_liveness,
                     },
                 );
             }
@@ -600,7 +631,7 @@ impl DiscoveryService {
                     && !self.in_flight_pings.contains_key(&confirm.id)
                     && !self.in_flight_find_nodes.contains_key(&confirm.id)
                 {
-                    self.send_ping(confirm).await;
+                    self.send_ping(confirm, true).await;
                 }
                 continue;
             }
@@ -989,10 +1020,94 @@ mod tests {
                 sent_at: Instant::now(),
                 node: peer_entry,
                 echo_hash: H256::zero(),
+                confirm_liveness: false,
             },
         );
         assert_eq!(svc.discover_general().await, (0, true));
         assert_eq!(svc.discover_archive().await, (0, true));
         assert!(svc.in_flight_find_nodes.is_empty());
+    }
+
+    #[test]
+    fn record_chunk_accepts_ipv4_mapped_ipv6_sender_with_matching_port() {
+        let expected: SocketAddr = "127.0.0.1:32323".parse().unwrap();
+        let mapped_match: SocketAddr = "[::ffff:127.0.0.1]:32323".parse().unwrap();
+        let mapped_wrong_port: SocketAddr =
+            "[::ffff:127.0.0.1]:32324".parse().unwrap();
+
+        let mut req = FindNodeRequest::new(expected);
+        assert!(req.record_chunk(mapped_match, 1, 2, 0).unwrap());
+        assert!(req.record_chunk(mapped_wrong_port, 1, 2, 1).is_err());
+    }
+
+    #[tokio::test]
+    async fn confirm_liveness_pong_does_not_rollback_newer_tcp_endpoint() {
+        use crate::keylib::{Generator, Random};
+        use crate::wire::discovery::encode_discovery_packet;
+        use crate::NetworkConfiguration;
+
+        let local_keys = Random.generate().unwrap();
+        let peer_keys = Random.generate().unwrap();
+        let peer_id = *peer_keys.public();
+        let old_ep = NodeEndpoint {
+            address: "127.0.0.1:32323".parse().unwrap(),
+            udp_port: 32323,
+        };
+        let new_ep = NodeEndpoint {
+            address: "127.0.0.1:33333".parse().unwrap(),
+            udp_port: 32323,
+        };
+        let mut net_cfg =
+            NetworkConfiguration::new(1, DiscoveryConfiguration::default());
+        net_cfg.discovery_enabled = true;
+        let db = Arc::new(RwLock::new(NodeDatabase::new(None, 2)));
+        db.write().insert_trusted(NodeEntry {
+            id: peer_id,
+            endpoint: old_ep.clone(),
+        });
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let local_ep = Arc::new(RwLock::new(NodeEndpoint {
+            address: udp.local_addr().unwrap(),
+            udp_port: udp.local_addr().unwrap().port(),
+        }));
+        let mut svc =
+            DiscoveryService::new(&local_keys, local_ep.clone(), &net_cfg, db.clone(), udp);
+
+        let echo_hash = H256::from_low_u64_be(42);
+        svc.in_flight_pings.insert(
+            peer_id,
+            PingRequest {
+                sent_at: Instant::now(),
+                node: NodeEntry {
+                    id: peer_id,
+                    endpoint: old_ep.clone(),
+                },
+                echo_hash,
+                confirm_liveness: true,
+            },
+        );
+
+        // Session updates peer's TCP endpoint while UDP port stays the same.
+        db.write().insert_with_token(
+            NodeEntry {
+                id: peer_id,
+                endpoint: new_ep.clone(),
+            },
+            7,
+        );
+
+        let pong = DiscoveryPacket::Pong {
+            to: local_ep.read().clone(),
+            echo_hash,
+            expire_timestamp: svc.config.expire_timestamp(),
+        };
+        let (raw, _hash) =
+            encode_discovery_packet(&pong, peer_keys.secret()).unwrap();
+        svc.on_datagram(&raw, old_ep.udp_address()).await.unwrap();
+
+        let stored = db.read().get(&peer_id, true).unwrap().clone();
+        assert_eq!(stored.endpoint.address, new_ep.address);
+        assert_eq!(stored.endpoint.udp_port, new_ep.udp_port);
+        assert!(stored.last_contact.is_some());
     }
 }

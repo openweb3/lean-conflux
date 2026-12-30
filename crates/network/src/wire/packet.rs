@@ -45,6 +45,9 @@ impl SessionPacket {
             debug!("unsupported header_version {}", header_version);
             return Err(Error::BadProtocol);
         }
+        if (id == PACKET_USER) != protocol.is_some() {
+            return Err(Error::BadProtocol);
+        }
         let mut protocol_flag = 0;
         if let Some(protocol) = protocol {
             data.extend_from_slice(&protocol);
@@ -396,5 +399,22 @@ mod tests {
         );
         let parsed = SessionPacket::parse(Bytes::from(disc)).unwrap();
         assert_eq!(parsed.header_version, HEADER_VERSION_WITH_EXTENSION);
+    }
+
+    #[test]
+    fn assemble_rejects_mismatched_packet_id_and_protocol() {
+        assert!(matches!(
+            SessionPacket::assemble(PACKET_USER, 0, None, vec![1, 2, 3]),
+            Err(Error::BadProtocol)
+        ));
+        assert!(matches!(
+            SessionPacket::assemble(
+                PACKET_HELLO,
+                0,
+                Some(*b"cfx"),
+                vec![1, 2, 3],
+            ),
+            Err(Error::BadProtocol)
+        ));
     }
 }

@@ -20,7 +20,7 @@ use std::{
     fmt::{self, Display, Formatter},
     fs,
     hash::{Hash, Hasher},
-    io::{BufWriter, Write},
+    io::{BufWriter, Seek, SeekFrom, Write},
     net::{
         Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6,
         ToSocketAddrs,
@@ -935,9 +935,41 @@ fn normalize_lock_key(target: &Path) -> PathBuf {
     target.to_path_buf()
 }
 
+fn write_snapshot_in_place(
+    file: &mut fs::File, table: &json::NodeTable,
+) -> std::io::Result<()> {
+    let buf = serde_json::to_vec_pretty(table)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(&buf)?;
+    file.set_len(buf.len() as u64)?;
+    file.sync_all()?;
+    Ok(())
+}
+
 fn write_snapshot_with_tmp(
     target: &Path, tmp_path: &Path, table: &json::NodeTable,
 ) -> std::io::Result<Option<std::io::Error>> {
+    #[cfg(unix)]
+    let mut existing_target = match fs::OpenOptions::new().write(true).open(target)
+    {
+        Ok(f) => {
+            let meta = f.metadata()?;
+            if !meta.is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "node table target is not a regular file: {:?}",
+                        target
+                    ),
+                ));
+            }
+            Some((f, meta))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+
     let mut created_tmp = false;
     let res = (|| -> std::io::Result<Option<std::io::Error>> {
         #[cfg(unix)]
@@ -956,36 +988,44 @@ fn write_snapshot_with_tmp(
             .open(tmp_path)?;
         created_tmp = true;
         #[cfg(unix)]
-        match fs::metadata(target) {
-            Ok(meta) => {
-                use std::os::unix::{fs::MetadataExt, io::AsRawFd};
-                let target_uid = meta.uid();
-                let target_gid = meta.gid();
-                let tmp_meta = file.metadata()?;
-                let tmp_uid = tmp_meta.uid();
-                let tmp_gid = tmp_meta.gid();
-                if target_uid != tmp_uid || target_gid != tmp_gid {
-                    let uid = if target_uid != tmp_uid {
-                        target_uid as libc::uid_t
-                    } else {
-                        u32::MAX as libc::uid_t
-                    };
-                    let gid = if target_gid != tmp_gid {
-                        target_gid as libc::gid_t
-                    } else {
-                        u32::MAX as libc::gid_t
-                    };
-                    let rc =
-                        unsafe { libc::fchown(file.as_raw_fd(), uid, gid) };
-                    if rc != 0 {
-                        return Err(std::io::Error::last_os_error());
+        if let Some((ref mut existing_file, ref meta)) = existing_target {
+            use std::os::unix::{fs::MetadataExt, io::AsRawFd};
+            let target_uid = meta.uid();
+            let target_gid = meta.gid();
+            let tmp_meta = file.metadata()?;
+            let tmp_uid = tmp_meta.uid();
+            let tmp_gid = tmp_meta.gid();
+            if target_uid != tmp_uid || target_gid != tmp_gid {
+                let uid = if target_uid != tmp_uid {
+                    target_uid as libc::uid_t
+                } else {
+                    u32::MAX as libc::uid_t
+                };
+                let gid = if target_gid != tmp_gid {
+                    target_gid as libc::gid_t
+                } else {
+                    u32::MAX as libc::gid_t
+                };
+                let rc = unsafe { libc::fchown(file.as_raw_fd(), uid, gid) };
+                if rc != 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::PermissionDenied {
+                        // Target is writable (e.g. group-writable file owned by
+                        // another user such as root:conflux 0660); update it in
+                        // place under the path lock instead of discarding saves.
+                        drop(file);
+                        let _ = fs::remove_file(tmp_path);
+                        created_tmp = false;
+                        write_snapshot_in_place(existing_file, table)?;
+                        return Ok(None);
                     }
+                    return Err(err);
                 }
-                file.set_permissions(meta.permissions())?;
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
+            file.set_permissions(meta.permissions())?;
         }
+        #[cfg(unix)]
+        drop(existing_target);
         let mut writer = BufWriter::new(&file);
         serde_json::to_writer_pretty(&mut writer, table)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
@@ -1454,6 +1494,95 @@ mod unix_perm_tests {
         assert_eq!(meta.mode() & 0o777, 0o640);
         assert_eq!(meta.uid(), expected_uid);
         assert_eq!(meta.gid(), expected_gid);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn node_table_save_does_not_replace_readonly_file() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/cfx-node-table-readonly-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("nodes.json");
+        let tmp = dir.join("nodes.json.tmp.ro");
+        fs::write(&target, r#"{"nodes":[]}"#).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o444))
+            .unwrap();
+
+        let mut table = NodeTable::new(
+            Some(dir.to_string_lossy().to_string()),
+            "nodes.json",
+        );
+        table.set_save_on_drop(false);
+        table.add_node(
+            Node::new(
+                NodeId::from_low_u64_be(57),
+                NodeEndpoint {
+                    address: "127.0.0.1:32327".parse().unwrap(),
+                    udp_port: 32327,
+                },
+            ),
+            false,
+        );
+        let snap = table.snapshot_for_save().unwrap();
+        let err = write_snapshot_with_tmp(&target, &tmp, &snap.table)
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(!tmp.exists());
+
+        snap.write();
+        assert_eq!(fs::read_to_string(&target).unwrap(), r#"{"nodes":[]}"#);
+        assert_eq!(fs::metadata(&target).unwrap().mode() & 0o777, 0o444);
+
+        let _ = fs::set_permissions(&target, fs::Permissions::from_mode(0o644));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_snapshot_in_place_replaces_and_truncates_longer_file() {
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/cfx-node-table-inplace-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("nodes.json");
+        let padded = format!("{{\"nodes\":[]}}\n{}", " ".repeat(512));
+        fs::write(&target, &padded).unwrap();
+
+        let mut table = NodeTable::new(
+            Some(dir.to_string_lossy().to_string()),
+            "nodes.json",
+        );
+        table.set_save_on_drop(false);
+        table.add_node(
+            Node::new(
+                NodeId::from_low_u64_be(58),
+                NodeEndpoint {
+                    address: "127.0.0.1:32328".parse().unwrap(),
+                    udp_port: 32328,
+                },
+            ),
+            false,
+        );
+        let snap = table.snapshot_for_save().unwrap();
+        let expected = serde_json::to_vec_pretty(&snap.table).unwrap();
+
+        let mut file = fs::OpenOptions::new().write(true).open(&target).unwrap();
+        write_snapshot_in_place(&mut file, &snap.table).unwrap();
+        drop(file);
+
+        let actual = fs::read(&target).unwrap();
+        assert_eq!(actual, expected);
+        assert!(actual.len() < padded.len());
+        let _: json::NodeTable = serde_json::from_slice(&actual).unwrap();
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
