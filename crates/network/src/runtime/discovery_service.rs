@@ -673,6 +673,12 @@ impl DiscoveryService {
         }
     }
 
+    fn has_pending_or_in_flight_ping(&self, id: &NodeId) -> bool {
+        self.in_flight_pings.contains_key(id)
+            || self.confirm_liveness_pings.contains(id)
+            || self.adding_nodes.contains(id)
+    }
+
     async fn discover_general(&mut self) -> (usize, bool) {
         let mut skipped_in_flight = false;
         let sampled: Vec<NodeEntry> = self
@@ -687,7 +693,9 @@ impl DiscoveryService {
                 if self.general_discovery_nodes.contains(&n.id) {
                     return false;
                 }
-                if self.in_flight_find_nodes.contains_key(&n.id) {
+                if self.in_flight_find_nodes.contains_key(&n.id)
+                    || self.has_pending_or_in_flight_ping(&n.id)
+                {
                     skipped_in_flight = true;
                     return false;
                 }
@@ -718,7 +726,9 @@ impl DiscoveryService {
                     if self.archive_discovery_nodes.contains(id) {
                         return false;
                     }
-                    if self.in_flight_find_nodes.contains_key(id) {
+                    if self.in_flight_find_nodes.contains_key(id)
+                        || self.has_pending_or_in_flight_ping(id)
+                    {
                         skipped_in_flight = true;
                         return false;
                     }
@@ -742,6 +752,7 @@ impl DiscoveryService {
         for node in nodes {
             if !self.is_allowed(&node)
                 || self.in_flight_find_nodes.contains_key(&node.id)
+                || self.has_pending_or_in_flight_ping(&node.id)
             {
                 continue;
             }
@@ -935,5 +946,53 @@ mod tests {
         let mut partial = FindNodeRequest::new(expected);
         assert!(partial.record_chunk(expected, 1, 2, 0).unwrap());
         assert!(partial.should_penalize_timeout());
+    }
+
+    #[tokio::test]
+    async fn discover_defers_find_node_while_ping_active_or_queued() {
+        use crate::keylib::{Generator, Random};
+        use crate::NetworkConfiguration;
+
+        let keys = Random.generate().unwrap();
+        let peer_id = NodeId::from_low_u64_be(77);
+        let peer_entry = NodeEntry {
+            id: peer_id,
+            endpoint: NodeEndpoint {
+                address: "127.0.0.1:32323".parse().unwrap(),
+                udp_port: 32323,
+            },
+        };
+        let mut net_cfg =
+            NetworkConfiguration::new(1, DiscoveryConfiguration::default());
+        net_cfg.discovery_enabled = true;
+        net_cfg.discovery_config.discover_node_count = 4;
+        let db = Arc::new(RwLock::new(NodeDatabase::new(None, 2)));
+        db.write().insert_trusted(peer_entry.clone());
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let ep = Arc::new(RwLock::new(NodeEndpoint {
+            address: udp.local_addr().unwrap(),
+            udp_port: udp.local_addr().unwrap().port(),
+        }));
+        let mut svc = DiscoveryService::new(&keys, ep, &net_cfg, db, udp);
+
+        // Queued confirmation ping blocks both general and archive lookups.
+        svc.confirm_liveness_pings.push(peer_entry.clone());
+        assert_eq!(svc.discover_general().await, (0, true));
+        assert_eq!(svc.discover_archive().await, (0, true));
+        assert!(svc.in_flight_find_nodes.is_empty());
+
+        // Move to in_flight_pings: still blocks both classes.
+        svc.confirm_liveness_pings.pop();
+        svc.in_flight_pings.insert(
+            peer_id,
+            PingRequest {
+                sent_at: Instant::now(),
+                node: peer_entry,
+                echo_hash: H256::zero(),
+            },
+        );
+        assert_eq!(svc.discover_general().await, (0, true));
+        assert_eq!(svc.discover_archive().await, (0, true));
+        assert!(svc.in_flight_find_nodes.is_empty());
     }
 }

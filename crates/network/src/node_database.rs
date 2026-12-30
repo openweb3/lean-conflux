@@ -141,6 +141,14 @@ impl NodeDatabase {
         node.last_contact = Some(NodeContact::success());
         node.last_connected = Some(NodeContact::success());
         node.stream_token = Some(stream_token);
+        if let Some(existing_tags) = self
+            .trusted_nodes
+            .get(&entry.id)
+            .or_else(|| self.untrusted_nodes.get(&entry.id))
+            .map(|n| n.tags.clone())
+        {
+            node.tags = existing_tags;
+        }
 
         let ip = node.endpoint.address.ip();
 
@@ -882,5 +890,34 @@ mod tests {
 
         assert_eq!(db.evaluate_blacklisted(&n.id), false);
         assert_eq!(db.get(&n.id, false), None);
+    }
+
+    #[test]
+    fn insert_with_token_preserves_tags_and_updates_tag_index_on_change() {
+        let mut db = NodeDatabase::new(None, 2);
+        let entry = new_entry("127.0.0.1:32323");
+        let id = entry.id;
+        let key: String = "node_type".into();
+        let archive: String = "archive".into();
+        let full: String = "full".into();
+
+        db.insert_trusted(entry.clone());
+        db.set_tag(id, &key, &archive);
+        assert_eq!(
+            db.sample_trusted_node_ids_with_tag(4, &key, &archive),
+            [id].into_iter().collect()
+        );
+
+        // Refreshing the connection record must preserve existing tags so a
+        // later tag change removes the stale archive index entry.
+        db.insert_with_token(entry, 42);
+        db.set_tag(id, &key, &full);
+        assert!(db
+            .sample_trusted_node_ids_with_tag(4, &key, &archive)
+            .is_empty());
+        assert_eq!(
+            db.sample_trusted_node_ids_with_tag(4, &key, &full),
+            [id].into_iter().collect()
+        );
     }
 }

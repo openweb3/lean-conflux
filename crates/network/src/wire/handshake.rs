@@ -438,6 +438,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ecies_outbound_succeeds_against_bypass_inbound() {
+        let a_keys = Random.generate().unwrap();
+        let b_keys = Random.generate().unwrap();
+        let codec = ConfluxFrameCodec::default();
+        let (mut a, mut b) = tokio::io::duplex(2048);
+
+        let a_pub = *a_keys.public();
+        let a_sec = a_keys.secret().clone();
+        let b_pub = *b_keys.public();
+        let b_sec = b_keys.secret().clone();
+
+        let outbound = tokio::spawn(async move {
+            let mut buf = BytesMut::new();
+            run_handshake(
+                &mut a,
+                &mut buf,
+                &codec,
+                HandshakeRole::Outbound { remote_id: b_pub },
+                a_pub,
+                &a_sec,
+                false,
+            )
+            .await
+        });
+
+        let mut b_buf = BytesMut::new();
+        let remote_a = run_handshake(
+            &mut b,
+            &mut b_buf,
+            &codec,
+            HandshakeRole::Inbound,
+            b_pub,
+            &b_sec,
+            true,
+        )
+        .await
+        .unwrap();
+        let remote_b = outbound.await.unwrap().unwrap();
+        assert_eq!(remote_a, a_pub);
+        assert_eq!(remote_b, b_pub);
+    }
+
+    #[tokio::test]
     async fn handshake_codec_rejects_oversized_frame() {
         use crate::wire::frame::DATA_LEN_BYTES;
         use tokio::io::AsyncWriteExt;

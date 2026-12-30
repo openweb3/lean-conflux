@@ -30,6 +30,9 @@ use tokio::{
 };
 
 pub const HELLO_TIMEOUT: Duration = Duration::from_secs(15);
+/// Upper bound on a framed HELLO/pre-session DISCONNECT payload (covers up to
+/// `MAX_PEER_PROTOCOLS_IN_HELLO`, endpoint, optional PoS keys, and extensions).
+pub const MAX_HELLO_FRAME_SIZE: usize = 16 * 1024;
 
 pub struct PendingReadyInfo {
     pub conn_id: usize,
@@ -155,8 +158,9 @@ async fn pending_outbound_inner(
         Some(DATA_LEN_BYTES + AUTH_PACKET_SIZE),
     );
     let mut read_buf = BytesMut::new();
-    let bypass = shared.config.test_mode;
-
+    // Outbound connections default to ECIES AUTH so `test_mode` nodes remain
+    // compatible with normal inbound peers (both normal and `test_mode`
+    // inbound nodes accept ECIES AUTH).
     let handshaked_id = tokio::time::timeout(
         HANDSHAKE_TIMEOUT,
         run_handshake(
@@ -166,7 +170,7 @@ async fn pending_outbound_inner(
             HandshakeRole::Outbound { remote_id },
             *shared.keys.public(),
             shared.keys.secret(),
-            bypass,
+            false,
         ),
     )
     .await
@@ -175,12 +179,15 @@ async fn pending_outbound_inner(
 
     progress.record_read();
     progress.record_write();
-    let codec = ConfluxFrameCodec::default();
+    let hello_codec = ConfluxFrameCodec::new(
+        DATA_LEN_BYTES,
+        Some(DATA_LEN_BYTES + MAX_HELLO_FRAME_SIZE),
+    );
     complete_hello_exchange(
         conn_id,
         stream,
         read_buf,
-        codec,
+        hello_codec,
         handshaked_id,
         remote_addr,
         true,
@@ -223,13 +230,16 @@ async fn pending_inbound_inner(
     progress.record_read();
     progress.record_write();
 
-    let codec = ConfluxFrameCodec::default();
+    let hello_codec = ConfluxFrameCodec::new(
+        DATA_LEN_BYTES,
+        Some(DATA_LEN_BYTES + MAX_HELLO_FRAME_SIZE),
+    );
     if shared.node_db.write().evaluate_blacklisted(&remote_id) {
         let disc = SessionPacket::encode_disconnect(
             &DisconnectReason::Blacklisted,
             PACKET_HEADER_VERSION,
         );
-        let _ = write_frame(&mut stream, &codec, disc).await;
+        let _ = write_frame(&mut stream, &hello_codec, disc).await;
         return Err((Error::Disconnect(DisconnectReason::Blacklisted), None));
     }
 
@@ -237,7 +247,7 @@ async fn pending_inbound_inner(
         conn_id,
         stream,
         read_buf,
-        codec,
+        hello_codec,
         remote_id,
         remote_addr,
         false,
@@ -406,4 +416,28 @@ pub async fn send_disconnect_best_effort(
         write_frame(stream, codec, disc),
     )
     .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hello_codec_rejects_oversized_frame_at_header() {
+        let hello_codec = ConfluxFrameCodec::new(
+            DATA_LEN_BYTES,
+            Some(DATA_LEN_BYTES + MAX_HELLO_FRAME_SIZE),
+        );
+        assert_eq!(hello_codec.max_data_len(), MAX_HELLO_FRAME_SIZE);
+        let mut hdr = ((MAX_HELLO_FRAME_SIZE + 1) as u32).to_le_bytes();
+        assert!(matches!(
+            hello_codec.peek_frame_len(&hdr[..DATA_LEN_BYTES]),
+            Err(Error::OversizedPacket)
+        ));
+        hdr = (MAX_HELLO_FRAME_SIZE as u32).to_le_bytes();
+        assert_eq!(
+            hello_codec.peek_frame_len(&hdr[..DATA_LEN_BYTES]).unwrap(),
+            Some(MAX_HELLO_FRAME_SIZE)
+        );
+    }
 }

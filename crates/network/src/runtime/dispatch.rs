@@ -215,6 +215,7 @@ pub enum SessionCallback {
         node_id: NodeId,
         peer_protocols: Vec<ProtocolInfo>,
     },
+    Barrier(tokio::sync::oneshot::Sender<()>),
 }
 
 pub enum GeneralCallback {
@@ -408,6 +409,37 @@ impl DispatchPool {
         self.general_queue.push(cb)
     }
 
+    /// Wait until every dispatch shard finishes all callbacks queued before
+    /// this call (bounded by `timeout`).
+    pub async fn wait_shards_barrier(&self, timeout: Duration) {
+        let senders: Vec<ShardHandle> = {
+            let guard = self.shard_senders.lock();
+            match guard.as_ref() {
+                Some(s) => s.clone(),
+                None => return,
+            }
+        };
+        let mut rxs = Vec::with_capacity(senders.len());
+        let deadline = tokio::time::Instant::now() + timeout;
+        for shard in senders {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            if tokio::time::timeout_at(
+                deadline,
+                shard.tx.send(SessionCallback::Barrier(tx)),
+            )
+            .await
+            .is_ok_and(|r| r.is_ok())
+            {
+                rxs.push(rx);
+            }
+        }
+        for rx in rxs {
+            if tokio::time::timeout_at(deadline, rx).await.is_err() {
+                break;
+            }
+        }
+    }
+
     pub fn is_pool_thread(&self) -> bool {
         let cur = thread::current().id();
         self.threads.lock().iter().any(|(h, _)| h.thread().id() == cur)
@@ -451,6 +483,10 @@ fn retire_panicked_session(
 fn handle_session_callback_guarded(
     state: &Arc<TokioSharedState>, cb: SessionCallback,
 ) {
+    if let SessionCallback::Barrier(tx) = cb {
+        let _ = tx.send(());
+        return;
+    }
     let (node_id, session_id, connected_handle) = match &cb {
         SessionCallback::Connected {
             handle,
@@ -468,6 +504,7 @@ fn handle_session_callback_guarded(
             node_id,
             ..
         } => (*node_id, session_id.clone(), None),
+        SessionCallback::Barrier(_) => unreachable!(),
     };
 
     if let Err(payload) =
@@ -627,6 +664,9 @@ fn handle_session_callback(state: &Arc<TokioSharedState>, cb: SessionCallback) {
                     }
                 }
             }
+        }
+        SessionCallback::Barrier(tx) => {
+            let _ = tx.send(());
         }
     }
 }

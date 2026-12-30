@@ -285,7 +285,7 @@ pub async fn run_active_session(
             drop(_queue_guard);
             let len = bytes.len();
             let encoded_len = len + DATA_LEN_BYTES;
-            writer_handle.record_write(encoded_len);
+            writer_handle.set_sending_buf_bytes(encoded_len);
             let res = tokio::time::timeout(
                 WRITE_FRAME_TIMEOUT,
                 write_frame_with_progress(
@@ -306,7 +306,7 @@ pub async fn run_active_session(
             if write_ok {
                 WRITE_METER.mark(len);
             }
-            writer_handle.record_write(0);
+            writer_handle.set_sending_buf_bytes(0);
             if !write_ok {
                 trace!(
                     "Session write error ({}): peer={}, err={:?}",

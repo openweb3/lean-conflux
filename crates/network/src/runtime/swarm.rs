@@ -164,7 +164,7 @@ pub enum SwarmCommand {
     SaveNodeDb {
         ack: std::sync::mpsc::SyncSender<()>,
     },
-    GetPendingSessions {
+    GetDetailedSessions {
         node_id: Option<NodeId>,
         reply: std::sync::mpsc::SyncSender<Vec<SessionDetails>>,
     },
@@ -239,6 +239,15 @@ impl Swarm {
         while let Ok(cmd) = self.cmd_rx.try_recv() {
             match cmd {
                 SwarmCommand::Shutdown => break,
+                other => self.handle_command(other),
+            }
+        }
+    }
+
+    fn drain_all_remaining_commands(&mut self) {
+        while let Ok(cmd) = self.cmd_rx.try_recv() {
+            match cmd {
+                SwarmCommand::Start | SwarmCommand::Shutdown => {}
                 other => self.handle_command(other),
             }
         }
@@ -424,19 +433,39 @@ impl Swarm {
         let drain_deadline =
             tokio::time::Instant::now() + Duration::from_millis(1200);
         while self.sessions.active_count() > 0 {
-            match tokio::time::timeout_at(drain_deadline, self.event_rx.recv())
-                .await
-            {
-                Ok(Some(SwarmEvent::SessionClosed {
-                    peer_id, node_id, ..
-                })) => {
-                    self.shared.router.remove_if_peer_id(&node_id, peer_id);
-                    let _ = self.sessions.on_session_closed(peer_id);
+            let sleep = tokio::time::sleep_until(drain_deadline);
+            tokio::pin!(sleep);
+            tokio::select! {
+                ev = self.event_rx.recv() => {
+                    match ev {
+                        Some(SwarmEvent::SessionClosed {
+                            peer_id, node_id, ..
+                        }) => {
+                            self.shared.router.remove_if_peer_id(&node_id, peer_id);
+                            let _ = self.sessions.on_session_closed(peer_id);
+                        }
+                        Some(_) => {}
+                        None => break,
+                    }
                 }
-                Ok(Some(_)) => {}
-                Ok(None) | Err(_) => break,
+                cmd = self.cmd_rx.recv() => {
+                    match cmd {
+                        Some(SwarmCommand::Start | SwarmCommand::Shutdown) => {}
+                        Some(other) => self.handle_command(other),
+                        None => {}
+                    }
+                }
+                _ = &mut sleep => break,
             }
         }
+
+        // Wait for dispatch shards to finish callbacks that may emit final
+        // reputation commands (Remove/Demotion), then drain all remaining
+        // commands before persisting the final node-table snapshot.
+        if let Some(dispatch) = self.shared.dispatch.get() {
+            dispatch.wait_shards_barrier(Duration::from_millis(500)).await;
+        }
+        self.drain_all_remaining_commands();
 
         // Flush any final and queued node-table snapshots before Swarm exits.
         // The dedicated OS save thread joins in `Drop for TokioNetworkService`.
@@ -511,9 +540,9 @@ impl Swarm {
                 let snapshots = self.shared.node_db.write().prepare_save();
                 self.save_queue.enqueue(snapshots, Some(ack));
             }
-            SwarmCommand::GetPendingSessions { node_id, reply } => {
+            SwarmCommand::GetDetailedSessions { node_id, reply } => {
                 let _ = reply.try_send(
-                    self.sessions.pending_session_details(node_id),
+                    self.sessions.detailed_sessions(node_id),
                 );
             }
             SwarmCommand::Disconnect {
@@ -1508,6 +1537,130 @@ mod tests {
         assert!(
             shared.node_db.read().get(&target_id, true).is_none(),
             "queued Remove must be applied before Swarm exits on shutdown"
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_waits_for_dispatch_barrier_and_applies_remove_after_shutdown_cmd() {
+        use crate::{
+            node_table::{NodeEndpoint, NodeEntry},
+            runtime::dispatch::{DispatchPool, SessionCallback},
+            NetworkContext, NetworkProtocolHandler, ProtocolVersion,
+            TimerToken, HandlerWorkType,
+        };
+        use bytes::Bytes;
+        use diem_types::validator_config::{
+            ConsensusPublicKey, ConsensusVRFPublicKey,
+        };
+        use std::net::{IpAddr, Ipv4Addr};
+
+        struct RemoveOnMessage {
+            target: NodeId,
+        }
+        impl NetworkProtocolHandler for RemoveOnMessage {
+            fn minimum_supported_version(&self) -> ProtocolVersion {
+                ProtocolVersion(1)
+            }
+            fn initialize(&self, _io: &dyn NetworkContext) {}
+            fn on_message(
+                &self, io: &dyn NetworkContext, _node: &NodeId, _data: &[u8],
+            ) {
+                std::thread::sleep(Duration::from_millis(40));
+                io.disconnect_peer(
+                    &self.target,
+                    Some(UpdateNodeOperation::Remove),
+                    "late-ban",
+                );
+            }
+            fn on_peer_connected(
+                &self, _io: &dyn NetworkContext, _node: &NodeId,
+                _peer_protocol_version: ProtocolVersion,
+                _pos_public_key: Option<(
+                    ConsensusPublicKey,
+                    ConsensusVRFPublicKey,
+                )>,
+            ) {
+            }
+            fn on_peer_disconnected(
+                &self, _io: &dyn NetworkContext, _node: &NodeId,
+            ) {
+            }
+            fn on_timeout(&self, _io: &dyn NetworkContext, _token: TimerToken) {}
+            fn send_local_message(
+                &self, _io: &dyn NetworkContext, _message: Vec<u8>,
+            ) {
+            }
+            fn on_work_dispatch(
+                &self, _io: &dyn NetworkContext, _work_type: HandlerWorkType,
+            ) {
+            }
+        }
+
+        let (mut swarm, swarm_tx, shutdown_tx, shared) =
+            make_test_swarm(1, 1).await;
+        let pool = Arc::new(DispatchPool::start(shared.clone()).unwrap());
+        let _ = shared.dispatch.set(pool.clone());
+
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 32323);
+        let target_id = NodeId::from_low_u64_be(40);
+        let sid = SessionId::default();
+        let proto = *b"ban";
+        shared.handlers.write().insert(
+            proto,
+            Arc::new(RemoveOnMessage {
+                target: target_id,
+            }),
+        );
+        shared.node_db.write().insert_with_token(
+            NodeEntry {
+                id: target_id,
+                endpoint: NodeEndpoint {
+                    address: addr,
+                    udp_port: addr.port(),
+                },
+            },
+            9,
+        );
+        let (handle, ..) = ActiveSessionHandle::new(
+            9,
+            sid.clone(),
+            target_id,
+            addr,
+            true,
+            vec![crate::ProtocolInfo {
+                protocol: proto,
+                version: ProtocolVersion(1),
+            }],
+            0,
+        );
+        shared.router.insert_if_live(handle.clone());
+        swarm.sessions.insert_active(handle);
+
+        // Start Swarm, enqueue a message that takes 40ms before issuing
+        // Disconnect(Remove), then immediately trigger Shutdown.
+        swarm_tx.send(SwarmCommand::Start).unwrap();
+        let shard = pool.shard_sender(&target_id).unwrap();
+        shard
+            .tx
+            .send(SessionCallback::Message {
+                protocol: proto,
+                peer_id: 9,
+                session_id: sid,
+                node_id: target_id,
+                data: Bytes::from_static(b"x"),
+                _byte_permit: None,
+            })
+            .await
+            .unwrap();
+        swarm_tx.send(SwarmCommand::Shutdown).unwrap();
+        shutdown_tx.send(true).unwrap();
+
+        swarm.run().await;
+        pool.shutdown();
+
+        assert!(
+            shared.node_db.read().get(&target_id, true).is_none(),
+            "late Disconnect(Remove) from dispatch shard must be applied before Swarm exits"
         );
     }
 

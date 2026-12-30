@@ -523,7 +523,35 @@ impl TokioNetworkService {
     pub fn get_detailed_sessions(
         &self, node_id: Option<NodeId>,
     ) -> Option<Vec<SessionDetails>> {
-        let mut details: Vec<SessionDetails> = match node_id {
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        let details = if self
+            .shared
+            .swarm_tx
+            .send(SwarmCommand::GetDetailedSessions {
+                node_id,
+                reply: reply_tx,
+            })
+            .is_ok()
+        {
+            match reply_rx.recv_timeout(Duration::from_secs(1)) {
+                Ok(snapshot) => snapshot,
+                Err(_) => self.router_session_details(node_id),
+            }
+        } else {
+            self.router_session_details(node_id)
+        };
+
+        if node_id.is_some() && details.is_empty() {
+            None
+        } else {
+            Some(details)
+        }
+    }
+
+    fn router_session_details(
+        &self, node_id: Option<NodeId>,
+    ) -> Vec<SessionDetails> {
+        match node_id {
             None => self
                 .shared
                 .router
@@ -537,28 +565,6 @@ impl TokioNetworkService {
                 .get_by_id(&id)
                 .map(|h| vec![h.details()])
                 .unwrap_or_default(),
-        };
-
-        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
-        if self
-            .shared
-            .swarm_tx
-            .send(SwarmCommand::GetPendingSessions {
-                node_id,
-                reply: reply_tx,
-            })
-            .is_ok()
-        {
-            if let Ok(mut pending) = reply_rx.recv_timeout(Duration::from_secs(1))
-            {
-                details.append(&mut pending);
-            }
-        }
-
-        if node_id.is_some() && details.is_empty() {
-            None
-        } else {
-            Some(details)
         }
     }
 
@@ -847,6 +853,14 @@ impl<'a> NetworkContextTrait for TokioNetworkContext<'a> {
 
         let handle = match expected {
             Some(id) => Some(self.shared.router.get_by_session(node_id, id)?),
+            None if self.callback_node_id == Some(*node_id) => {
+                match self.session_id {
+                    Some(cb_sid) => Some(
+                        self.shared.router.get_by_session(node_id, cb_sid)?,
+                    ),
+                    None => self.resolve_session_handle(node_id),
+                }
+            }
             None => self.resolve_session_handle(node_id),
         };
 
@@ -1146,6 +1160,8 @@ mod tests {
         let mut cfg =
             NetworkConfiguration::new(1, DiscoveryConfiguration::default());
         cfg.discovery_enabled = false;
+        cfg.config_path = None;
+        cfg.nat_enabled = false;
         cfg.udp_port = Some(0);
         cfg.listen_address = Some("127.0.0.1:0".parse().unwrap());
         cfg.public_address = None;
@@ -1168,5 +1184,82 @@ mod tests {
         assert!(matches!(err, Error::Msg(msg) if msg.contains("already registered")));
         assert_eq!(svc.shared.protocols.read().len(), 1);
         assert_eq!(svc.shared.protocols.read()[0].version, ProtocolVersion(2));
+    }
+
+    #[test]
+    fn send_to_expired_callback_peer_returns_expired_error() {
+        use crate::runtime::session_router::ActiveSessionHandle;
+        use crate::DiscoveryConfiguration;
+        use diem_crypto::{PrivateKey, Uniform};
+        use diem_types::validator_config::{
+            ConsensusPrivateKey, ConsensusVRFPrivateKey,
+        };
+        let keys = Random.generate().unwrap();
+        let mut cfg =
+            NetworkConfiguration::new(1, DiscoveryConfiguration::default());
+        cfg.discovery_enabled = false;
+        cfg.config_path = None;
+        cfg.nat_enabled = false;
+        cfg.udp_port = Some(0);
+        cfg.listen_address = Some("127.0.0.1:0".parse().unwrap());
+        cfg.public_address = None;
+        cfg.use_secret = Some(keys.secret().clone());
+        let mut rng =
+            <rand_08::rngs::StdRng as rand_08::SeedableRng>::seed_from_u64(78);
+        let bls = ConsensusPrivateKey::generate(&mut rng);
+        let vrf = ConsensusVRFPrivateKey::generate(&mut rng);
+        let svc =
+            TokioNetworkService::new(&cfg, (bls.public_key(), vrf.public_key()))
+                .unwrap();
+
+        let cb_node = NodeId::from_low_u64_be(10);
+        let other_node = NodeId::from_low_u64_be(11);
+        let cb_sid = SessionId::default();
+        let addr: SocketAddr = "127.0.0.1:32323".parse().unwrap();
+        let (handle, ..) = ActiveSessionHandle::new(
+            1,
+            cb_sid.clone(),
+            cb_node,
+            addr,
+            true,
+            vec![ProtocolInfo {
+                protocol: *b"cfx",
+                version: ProtocolVersion(1),
+            }],
+            0,
+        );
+        handle.mark_expired();
+        svc.shared.router.insert_if_live(handle);
+
+        let handler: Arc<dyn NetworkProtocolHandler + Sync> =
+            Arc::new(NoopHandler);
+        let ctx = TokioNetworkContext::new(
+            &svc.shared,
+            handler,
+            *b"cfx",
+            Some(&cb_sid),
+            Some(cb_node),
+            Some(1),
+        );
+        let res = ctx.send(
+            &cb_node,
+            None,
+            vec![0x01],
+            ProtocolVersion(1),
+            ProtocolVersion(1),
+            SendQueuePriority::Normal,
+        );
+        assert!(matches!(res, Err(Error::Expired)));
+
+        // Unrelated missing peer preserves Ok(()) behavior.
+        let other_res = ctx.send(
+            &other_node,
+            None,
+            vec![0x01],
+            ProtocolVersion(1),
+            ProtocolVersion(1),
+            SendQueuePriority::Normal,
+        );
+        assert!(other_res.is_ok());
     }
 }

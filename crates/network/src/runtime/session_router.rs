@@ -394,6 +394,12 @@ impl ActiveSessionHandle {
         );
     }
 
+    pub fn set_sending_buf_bytes(&self, remaining_bytes: usize) {
+        self.stats
+            .sending_buf_bytes
+            .store(remaining_bytes, Ordering::Relaxed);
+    }
+
     pub fn record_write(&self, remaining_bytes: usize) {
         self.stats
             .sending_buf_bytes
@@ -649,5 +655,28 @@ mod tests {
             Err(Error::Expired)
         ));
         assert_eq!(handle.total_queue_len(), 0);
+    }
+
+    #[test]
+    fn set_sending_buf_bytes_does_not_bump_last_write_ms() {
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 32323);
+        let (handle, ..) = ActiveSessionHandle::new(
+            5,
+            SessionId::default(),
+            NodeId::default(),
+            addr,
+            true,
+            vec![],
+            0,
+        );
+        let before = handle.stats.last_write_ms.load(Ordering::Relaxed);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        handle.set_sending_buf_bytes(128);
+        assert_eq!(handle.stats.sending_buf_bytes.load(Ordering::Relaxed), 128);
+        assert_eq!(handle.stats.last_write_ms.load(Ordering::Relaxed), before);
+
+        handle.record_write(64);
+        assert_eq!(handle.stats.sending_buf_bytes.load(Ordering::Relaxed), 64);
+        assert!(handle.stats.last_write_ms.load(Ordering::Relaxed) > before);
     }
 }
