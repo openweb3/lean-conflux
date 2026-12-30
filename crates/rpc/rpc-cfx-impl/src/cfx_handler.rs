@@ -1056,13 +1056,22 @@ impl CfxRpcServer for CfxHandler {
         if r.is_ok() && self.config.dev_pack_tx_immediately {
             // Try to pack and execute this new tx.
             for _ in 0..DEFERRED_STATE_EPOCH_COUNT {
-                let generated = self.generate_one_block(
+                let generated = match self.generate_one_block(
                     1, /* num_txs */
                     self.sync
                         .get_synchronization_graph()
                         .verification_config
                         .max_block_size_in_bytes,
-                )?;
+                ) {
+                    Ok(hash) => hash,
+                    Err(err) => {
+                        warn!(
+                            "Failed to immediately pack dev-mode transaction {:?}: {:?}",
+                            r, err
+                        );
+                        break;
+                    }
+                };
                 loop {
                     // Wait for the new block to be fully processed, so all
                     // generated blocks form a chain for

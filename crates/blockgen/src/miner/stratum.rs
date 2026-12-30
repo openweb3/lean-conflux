@@ -40,7 +40,10 @@ use std::{
     fmt,
     net::{AddrParseError, SocketAddr},
     sync::{mpsc, Arc},
+    time::{Duration, Instant},
 };
+
+const IN_FLIGHT_SOLUTION_GRACE_PERIOD: Duration = Duration::from_secs(2);
 
 /// Configures stratum server options.
 #[derive(Debug, PartialEq, Clone)]
@@ -109,7 +112,8 @@ impl fmt::Display for PayloadError {
 
 /// Job dispatcher for stratum service
 pub struct StratumJobDispatcher {
-    recent_problems: Mutex<Vec<(ProofOfWorkProblem, HashSet<U256>)>>,
+    recent_problems:
+        Mutex<Vec<(ProofOfWorkProblem, HashSet<U256>, Option<Instant>)>>,
     solution_sender: Mutex<mpsc::Sender<ProofOfWorkSolution>>,
     pow: Arc<PowComputer>,
     window_size: usize,
@@ -139,8 +143,12 @@ impl JobDispatcher for StratumJobDispatcher {
         }
         {
             let mut probs = self.recent_problems.lock();
+            let now = Instant::now();
+            probs.retain(|(_, _, expires_at)| {
+                expires_at.is_none_or(|deadline| now < deadline)
+            });
             let mut found = false;
-            for (pow_prob, solved_nonce) in probs.iter_mut() {
+            for (pow_prob, solved_nonce, _) in probs.iter_mut() {
                 if pow_prob.block_hash == payload.pow_hash {
                     if solved_nonce.contains(&sol.nonce) {
                         return Err(StratumServiceError::InvalidSolution(
@@ -204,7 +212,32 @@ impl StratumJobDispatcher {
         if probs.len() == self.window_size {
             probs.remove(0);
         }
-        probs.push((*current_problem, HashSet::new()));
+        probs.push((*current_problem, HashSet::new(), None));
+    }
+
+    fn clear_active_problem(&self) {
+        self.clear_active_problem_with_grace(IN_FLIGHT_SOLUTION_GRACE_PERIOD);
+    }
+
+    fn clear_active_problem_with_grace(&self, grace: Duration) {
+        let mut probs = self.recent_problems.lock();
+        let now = Instant::now();
+        probs.retain(|(_, _, expires_at)| {
+            expires_at.is_none_or(|deadline| now < deadline)
+        });
+        let deadline = now + grace;
+        for (_, _, expires_at) in probs.iter_mut() {
+            if expires_at.is_none() {
+                *expires_at = Some(deadline);
+            }
+        }
+    }
+
+    fn pause_payload(&self) -> String {
+        // Zero target boundary is not inserted into `recent_problems`, so
+        // connected workers drop obsolete work and any share submitted against
+        // this placeholder hash is rejected as stale.
+        self.payload(0, H256::zero(), U256::zero())
     }
 
     /// Serializes payload for stratum service
@@ -257,6 +290,16 @@ impl MineWorker for Stratum {
         ).unwrap_or_else(
             |e| warn!(target: "stratum", "Error while pushing work: {:?}", e)
         );
+    }
+
+    fn clear_problem(&self) {
+        trace!(target: "stratum", "Pause/cancel work");
+        self.dispatcher.clear_active_problem();
+        self.service
+            .push_work_all(self.dispatcher.pause_payload())
+            .unwrap_or_else(|e| {
+                warn!(target: "stratum", "Error while pushing pause work: {:?}", e)
+            });
     }
 }
 
@@ -337,5 +380,72 @@ mod tests {
             other => panic!("unexpected error: {:?}", other),
         }
         assert!(solution_receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn clear_problem_keeps_grace_window_then_expires_stale_jobs() {
+        let (solution_sender, solution_receiver) = mpsc::channel();
+        let dispatcher = StratumJobDispatcher::new(
+            solution_sender,
+            Arc::new(PowComputer::new(false)),
+            4,
+        );
+        let prob = ProofOfWorkProblem {
+            block_height: 10,
+            block_hash: H256::from_low_u64_be(0x1234),
+            difficulty: U256::one(),
+            boundary: U256::MAX,
+        };
+        dispatcher.notify_new_problem(&prob);
+
+        // Within the grace window, an in-flight solution is still accepted.
+        dispatcher.clear_active_problem_with_grace(Duration::from_secs(5));
+        let valid_payload = |nonce: u64, hash: H256| {
+            vec![
+                "worker".into(),
+                String::new(),
+                format!("0x{:x}", nonce),
+                format!("0x{:x}", hash),
+            ]
+        };
+        dispatcher
+            .submit(valid_payload(1, prob.block_hash))
+            .expect("in-flight solution should be accepted during grace");
+        assert!(solution_receiver.try_recv().is_ok());
+
+        // Zero-hash pause payload is never accepted.
+        let pause_err = dispatcher
+            .submit(valid_payload(2, H256::zero()))
+            .unwrap_err();
+        match pause_err {
+            StratumServiceError::InvalidSolution(msg) => {
+                assert!(msg.contains("stale job"), "unexpected: {}", msg);
+            }
+            other => panic!("unexpected error: {:?}", other),
+        }
+
+        // Once grace expires, the cleared job is pruned and rejected.
+        let prob2 = ProofOfWorkProblem {
+            block_height: 11,
+            block_hash: H256::from_low_u64_be(0x5678),
+            difficulty: U256::one(),
+            boundary: U256::MAX,
+        };
+        dispatcher.notify_new_problem(&prob2);
+        dispatcher.clear_active_problem_with_grace(Duration::ZERO);
+        let expired_err = dispatcher
+            .submit(valid_payload(3, prob2.block_hash))
+            .unwrap_err();
+        match expired_err {
+            StratumServiceError::InvalidSolution(msg) => {
+                assert!(msg.contains("stale job"), "unexpected: {}", msg);
+            }
+            other => panic!("unexpected error: {:?}", other),
+        }
+        assert!(dispatcher
+            .recent_problems
+            .lock()
+            .iter()
+            .all(|(p, _, _)| p.block_hash != prob2.block_hash));
     }
 }

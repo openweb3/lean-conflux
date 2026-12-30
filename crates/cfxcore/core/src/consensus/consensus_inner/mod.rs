@@ -881,11 +881,17 @@ impl ConsensusGraphInner {
         &mut self, new_stable_height: u64,
     ) {
         self.cur_era_stable_height = new_stable_height;
+        self.initial_stable_future = None;
     }
 
     #[cfg(test)]
     pub(crate) fn test_is_activated(&self, idx: usize) -> bool {
         self.arena[idx].data.activated
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_is_pending(&self, idx: usize) -> bool {
+        self.arena[idx].data.pending
     }
 
     #[inline]
@@ -2184,14 +2190,9 @@ impl ConsensusGraphInner {
         let new_best_hash = self.arena[new_best_arena_index].hash.clone();
         let new_best_difficulty = self.arena[new_best_arena_index].difficulty;
         let old_best_arena_index = *self.pivot_chain.last().expect("not empty");
-        if self.current_difficulty_deferred {
-            let old_best_hash = self.arena[old_best_arena_index].hash;
-            if let Some(diff) = self.try_expected_difficulty(&old_best_hash) {
-                self.current_difficulty = diff;
-                self.current_difficulty_deferred = false;
-            }
-        }
-        if old_best_arena_index == self.arena[new_best_arena_index].parent {
+        if !self.current_difficulty_deferred
+            && old_best_arena_index == self.arena[new_best_arena_index].parent
+        {
             // Pivot chain prolonged
             assert!(self.current_difficulty == new_best_difficulty);
         }

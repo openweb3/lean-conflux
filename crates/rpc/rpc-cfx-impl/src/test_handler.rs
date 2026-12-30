@@ -203,20 +203,25 @@ impl TestRpcServer for TestHandler {
                 None::<()>,
             )),
             Some(direct_txgen) => {
-                let generated_transactions =
-                    direct_txgen.lock().generate_transactions(
+                let mut direct_txgen = direct_txgen.lock();
+                let (generated_transactions, rollback) =
+                    direct_txgen.generate_transactions_staged(
                         &mut block_size_limit,
                         num_txs_simple,
                         num_txs_erc20,
                         self.common.consensus.best_chain_id().in_native_space(),
                     );
-                self.block_gen
-                    .generate_block(
-                        num_txs,
-                        block_size_limit,
-                        generated_transactions,
-                    )
-                    .map_err(internal_error_with_data)
+                match self.block_gen.generate_block(
+                    num_txs,
+                    block_size_limit,
+                    generated_transactions,
+                ) {
+                    Ok(hash) => Ok(hash),
+                    Err(err) => {
+                        direct_txgen.rollback(rollback);
+                        Err(internal_error_with_data(err))
+                    }
+                }
             }
         }
     }

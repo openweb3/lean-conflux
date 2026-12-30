@@ -5830,6 +5830,265 @@ mod tests {
     }
 
     #[test]
+    fn test_catchup_body_fill_completes_for_imported_header_only_checkpoint() {
+        let pow = make_pow();
+        let pow_cfg = make_pow_config();
+        let vc = make_verification_config();
+        let era_epoch_count = 20u64;
+        let src_dir = TempDir::new();
+        let (_, bundle) =
+            build_sample_checkpoint_source(src_dir.path(), era_epoch_count);
+        let era_hash = bundle.era_pivot_hash;
+
+        let dst_dir = TempDir::new();
+        let dst_dm = make_data_man(dst_dir.path());
+        assert!(bundle
+            .apply_to_fresh_db(
+                &dst_dm,
+                era_epoch_count,
+                bundle.checkpoint_commitment,
+                &vc,
+                &pow_cfg,
+                &pow,
+                false,
+            )
+            .expect("apply bundle"));
+
+        let (sync, consensus) =
+            initialize_synchronization_graph_with_data_manager(
+                dst_dm.clone(),
+                50,
+                20000,
+                500,
+                50,
+                era_epoch_count,
+                make_pow(),
+                VmFactory::new(1024 * 32),
+            );
+
+        let needed = consensus.get_blocks_needing_bodies();
+        assert!(
+            needed.contains(&era_hash),
+            "header-only era pivot must be requested"
+        );
+        assert!(
+            needed.len() > 1,
+            "pre-era reward window boundary headers must be requested"
+        );
+        {
+            let mut inner = sync.inner.write();
+            inner.locked_for_catchup = true;
+            inner.block_to_fill_set = needed.clone();
+        }
+        *dst_dm.state_availability_boundary.write() =
+            cfx_internal_common::StateAvailabilityBoundary::new(
+                era_hash,
+                era_epoch_count,
+                dst_dm.storage_manager.config().full_state_start_height(),
+                dst_dm.storage_manager.config().single_mpt_space,
+            );
+        dst_dm.insert_epoch_execution_commitment(
+            era_hash,
+            cfx_internal_common::StateRootWithAuxInfo::genesis(&era_hash),
+            *dst_dm
+                .block_header_by_hash(&era_hash)
+                .unwrap()
+                .deferred_receipts_root(),
+            *dst_dm
+                .block_header_by_hash(&era_hash)
+                .unwrap()
+                .deferred_logs_bloom_hash(),
+        );
+
+        // Rejecting a bad body returns RequestAgain without clearing
+        // `block_to_fill_set` or marking the imported header invalid.
+        let era_header = dst_dm.block_header_by_hash(&era_hash).unwrap();
+        let kp = cfxkey::Generator::generate(&mut cfxkey::Random).unwrap();
+        let raw_tx: primitives::Transaction =
+            primitives::transaction::native_transaction::NativeTransaction {
+                nonce: U256::zero(),
+                gas_price: U256::one(),
+                gas: U256::from(21_000),
+                action: primitives::Action::Call(cfx_types::Address::zero()),
+                value: U256::zero(),
+                storage_limit: 0,
+                epoch_height: era_epoch_count,
+                chain_id: 0,
+                data: vec![],
+            }
+            .into();
+        let mismatch_block = primitives::Block::new(
+            (*era_header).clone(),
+            vec![Arc::new(raw_tx.sign(kp.secret()))],
+        );
+        assert!(matches!(
+            sync.insert_catchup_imported_block_body(
+                mismatch_block,
+                true,
+                true,
+            ),
+            crate::sync::synchronization_graph::BlockInsertionResult::RequestAgain
+        ));
+        assert!(sync.inner.read().block_to_fill_set.contains(&era_hash));
+        assert!(!dst_dm.verified_invalid(&era_hash).0);
+
+        // Serving valid bodies for the era pivot (already `block_ready` in
+        // sync arena) and all reward-window boundary headers (absent from sync
+        // arena) clears `block_to_fill_set` and allows body catch-up to finish.
+        for hash in &needed {
+            let header = sync
+                .catchup_body_fill_header(hash)
+                .expect("imported header must be returned for body fill");
+            let full_block = primitives::Block::new(header, vec![]);
+            let res = sync.insert_catchup_imported_block_body(
+                full_block, true, true,
+            );
+            assert!(res.is_valid());
+            assert!(!res.should_relay());
+            assert!(dst_dm.block_by_hash(hash, false).is_some());
+        }
+
+        assert!(sync.is_fill_block_completed());
+        assert!(consensus.get_blocks_needing_bodies().is_empty());
+        assert_eq!(sync.complete_filling_block_bodies(), Ok(true));
+    }
+
+    #[test]
+    fn test_reset_with_empty_replay_refreshes_best_info() {
+        let pow = make_pow();
+        let pow_cfg = make_pow_config();
+        let vc = make_verification_config();
+        let era_epoch_count = 20u64;
+        let src_dir = TempDir::new();
+        let (_, bundle) =
+            build_sample_checkpoint_source(src_dir.path(), era_epoch_count);
+        let era_hash = bundle.era_pivot_hash;
+
+        let dst_dir = TempDir::new();
+        let dst_dm = make_data_man(dst_dir.path());
+        assert!(bundle
+            .apply_to_fresh_db(
+                &dst_dm,
+                era_epoch_count,
+                bundle.checkpoint_commitment,
+                &vc,
+                &pow_cfg,
+                &pow,
+                false,
+            )
+            .expect("apply bundle"));
+        // Populate reward window bodies so complete_filling_block_bodies can
+        // return Ok(true) after resetting.
+        for entry in &bundle.boundary_headers {
+            if entry.hash == dst_dm.true_genesis.hash() {
+                continue;
+            }
+            if let Some(hdr) = dst_dm.block_header_by_hash(&entry.hash) {
+                dst_dm.insert_block(
+                    Arc::new(primitives::Block::new((*hdr).clone(), vec![])),
+                    true,
+                );
+            }
+        }
+        if let Some(hdr) = dst_dm.block_header_by_hash(&era_hash) {
+            dst_dm.insert_block(
+                Arc::new(primitives::Block::new((*hdr).clone(), vec![])),
+                true,
+            );
+        }
+
+        let (sync, consensus) =
+            initialize_synchronization_graph_with_data_manager(
+                dst_dm.clone(),
+                50,
+                20000,
+                500,
+                50,
+                era_epoch_count,
+                make_pow(),
+                VmFactory::new(1024 * 32),
+            );
+        let expected_diff = consensus
+            .try_expected_difficulty(&era_hash)
+            .expect("expected difficulty available");
+        // Build a child whose gas_limit fails `verify_graph_ready_block` so
+        // `complete_filling_block_bodies` invalidates it and resets consensus
+        // with empty replay.
+        let mut bad_child_header = primitives::BlockHeaderBuilder::new()
+            .with_parent_hash(era_hash)
+            .with_height(era_epoch_count + 1)
+            .with_gas_limit(1.into())
+            .with_difficulty(expected_diff)
+            .with_timestamp(90_000)
+            .build();
+        let bad_child_hash = bad_child_header.hash();
+        let (res, _) = sync.insert_block_header(
+            &mut bad_child_header,
+            false,
+            true,
+            false,
+            true,
+        );
+        assert!(matches!(
+            res,
+            crate::sync::synchronization_graph::BlockHeaderInsertionResult::NewValid
+        ));
+        let kp = cfxkey::Generator::generate(&mut cfxkey::Random).unwrap();
+        let raw_tx: primitives::Transaction =
+            primitives::transaction::native_transaction::NativeTransaction {
+                nonce: U256::zero(),
+                gas_price: U256::one(),
+                gas: U256::from(21_000),
+                action: primitives::Action::Call(cfx_types::Address::zero()),
+                value: U256::zero(),
+                storage_limit: 0,
+                epoch_height: era_epoch_count + 1,
+                chain_id: 0,
+                data: vec![],
+            }
+            .into();
+        let bad_child_tx = Arc::new(raw_tx.sign(kp.secret()));
+        let bad_child_block = Arc::new(primitives::Block::new(
+            bad_child_header,
+            vec![bad_child_tx],
+        ));
+        dst_dm.insert_block(bad_child_block, true);
+        {
+            let mut inner = sync.inner.write();
+            let idx = *inner.hash_to_arena_indices.get(&bad_child_hash).unwrap();
+            inner.arena[idx].block_ready = true;
+            inner.arena[idx].graph_status =
+                crate::sync::synchronization_graph::BLOCK_HEADER_GRAPH_READY;
+        }
+        // Seed best_info with the child hash to verify reset refreshes it.
+        *dst_dm.state_availability_boundary.write() =
+            cfx_internal_common::StateAvailabilityBoundary::new(
+                era_hash,
+                era_epoch_count,
+                dst_dm.storage_manager.config().full_state_start_height(),
+                dst_dm.storage_manager.config().single_mpt_space,
+            );
+        dst_dm.insert_epoch_execution_commitment(
+            era_hash,
+            cfx_internal_common::StateRootWithAuxInfo::genesis(&era_hash),
+            *dst_dm
+                .block_header_by_hash(&era_hash)
+                .unwrap()
+                .deferred_receipts_root(),
+            *dst_dm
+                .block_header_by_hash(&era_hash)
+                .unwrap()
+                .deferred_logs_bloom_hash(),
+        );
+        consensus.on_new_block(&bad_child_hash);
+        let _ = consensus.best_info();
+
+        assert_eq!(sync.complete_filling_block_bodies(), Ok(true));
+        assert_eq!(consensus.best_block_hash(), era_hash);
+        assert_eq!(consensus.best_epoch_number(), era_epoch_count);
+    }
+
+    #[test]
     fn test_get_parent_epochs_for_stops_at_checkpoint_era_genesis() {
         let pow = make_pow();
         let pow_cfg = make_pow_config();
@@ -6493,6 +6752,7 @@ mod tests {
         consensus.retry_deferred_preactivations();
         let inner = consensus.inner.read();
         assert!(inner.test_is_activated(idx_side));
+        assert!(inner.test_is_pending(idx_side));
         assert_eq!(inner.test_deferred_preactivation_len(), 0);
     }
 

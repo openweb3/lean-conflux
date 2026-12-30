@@ -265,6 +265,34 @@ impl TransactionGenerator {
     }
 }
 
+enum DirectTxGenIndexOp {
+    Push,
+    SwapRemove(usize, Address),
+}
+
+pub struct DirectTxGenRollback {
+    saved_accounts: HashMap<Address, Option<(KeyPair, Account, U256)>>,
+    index_ops: Vec<DirectTxGenIndexOp>,
+}
+
+impl DirectTxGenRollback {
+    fn new() -> Self {
+        Self {
+            saved_accounts: HashMap::new(),
+            index_ops: Vec::new(),
+        }
+    }
+
+    fn save_account(
+        &mut self, address: Address,
+        accounts: &HashMap<Address, (KeyPair, Account, U256)>,
+    ) {
+        self.saved_accounts
+            .entry(address)
+            .or_insert_with(|| accounts.get(&address).cloned());
+    }
+}
+
 /// This tx generator directly push simple transactions and erc20 transactions
 /// into blocks. It's used in Ethereum e2d replay test.
 pub struct DirectTransactionGenerator {
@@ -321,10 +349,24 @@ impl DirectTransactionGenerator {
     }
 
     pub fn generate_transactions(
+        &mut self, block_size_limit: &mut usize, num_txs_simple: usize,
+        num_txs_erc20: usize, chain_id: u32,
+    ) -> Vec<Arc<SignedTransaction>> {
+        self.generate_transactions_staged(
+            block_size_limit,
+            num_txs_simple,
+            num_txs_erc20,
+            chain_id,
+        )
+        .0
+    }
+
+    pub fn generate_transactions_staged(
         &mut self, block_size_limit: &mut usize, mut num_txs_simple: usize,
         mut num_txs_erc20: usize, chain_id: u32,
-    ) -> Vec<Arc<SignedTransaction>> {
+    ) -> (Vec<Arc<SignedTransaction>>, DirectTxGenRollback) {
         let mut result = vec![];
+        let mut rollback = DirectTxGenRollback::new();
         // Generate new address with 10% probability
         while num_txs_simple > 0 {
             let number_of_accounts = self.address_by_index.len();
@@ -347,6 +389,13 @@ impl DirectTransactionGenerator {
             let transaction_fee = U256::from(100_000u64);
 
             if sender_balance <= transaction_fee {
+                rollback.save_account(sender_address, &self.accounts);
+                rollback
+                    .index_ops
+                    .push(DirectTxGenIndexOp::SwapRemove(
+                        sender_index,
+                        sender_address,
+                    ));
                 self.accounts.remove(&sender_address);
                 self.address_by_index.swap_remove(sender_index);
                 continue;
@@ -374,6 +423,11 @@ impl DirectTransactionGenerator {
                     if let std::collections::hash_map::Entry::Vacant(e) =
                         self.accounts.entry(address)
                     {
+                        rollback
+                            .saved_accounts
+                            .entry(address)
+                            .or_insert(None);
+                        rollback.index_ops.push(DirectTxGenIndexOp::Push);
                         e.insert((
                             kp,
                             Account::new_empty_with_balance(
@@ -412,6 +466,8 @@ impl DirectTransactionGenerator {
             }
             *block_size_limit -= rlp_size;
 
+            rollback.save_account(sender_address, &self.accounts);
+            rollback.save_account(receiver_address, &self.accounts);
             self.accounts.get_mut(&sender_address).unwrap().1.balance -=
                 balance_to_transfer;
             self.accounts.get_mut(&sender_address).unwrap().1.nonce += 1.into();
@@ -446,6 +502,13 @@ impl DirectTransactionGenerator {
             let transaction_fee = U256::from(100_000u64);
 
             if sender_balance <= transaction_fee {
+                rollback.save_account(sender_address, &self.accounts);
+                rollback
+                    .index_ops
+                    .push(DirectTxGenIndexOp::SwapRemove(
+                        sender_index,
+                        sender_address,
+                    ));
                 self.accounts.remove(&sender_address);
                 self.address_by_index.swap_remove(sender_index);
                 continue;
@@ -503,6 +566,8 @@ impl DirectTransactionGenerator {
             }
             *block_size_limit -= rlp_size;
 
+            rollback.save_account(sender_address, &self.accounts);
+            rollback.save_account(receiver_address, &self.accounts);
             self.accounts.get_mut(&sender_address).unwrap().2 -=
                 balance_to_transfer;
             self.accounts.get_mut(&sender_address).unwrap().1.nonce += 1.into();
@@ -514,6 +579,68 @@ impl DirectTransactionGenerator {
             num_txs_erc20 -= 1;
         }
 
-        result
+        (result, rollback)
+    }
+
+    pub fn rollback(&mut self, rollback: DirectTxGenRollback) {
+        for op in rollback.index_ops.into_iter().rev() {
+            match op {
+                DirectTxGenIndexOp::Push => {
+                    self.address_by_index.pop();
+                }
+                DirectTxGenIndexOp::SwapRemove(idx, addr) => {
+                    self.address_by_index.push(addr);
+                    let last = self.address_by_index.len() - 1;
+                    self.address_by_index.swap(idx, last);
+                }
+            }
+        }
+        for (addr, maybe_entry) in rollback.saved_accounts {
+            match maybe_entry {
+                Some(entry) => {
+                    self.accounts.insert(addr, entry);
+                }
+                None => {
+                    self.accounts.remove(&addr);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_txgen_rollback_restores_accounts_and_index() {
+        let kp = Random.generate().unwrap();
+        let contract_creator = Address::zero();
+        let mut txgen = DirectTransactionGenerator::new(
+            kp,
+            &contract_creator,
+            U256::from(1_000_000_000_000u64),
+            U256::from(1_000_000_000_000u64),
+        );
+        let initial_index = txgen.address_by_index.clone();
+        let initial_accounts: HashMap<Address, (U256, U256, U256)> = txgen
+            .accounts
+            .iter()
+            .map(|(a, (_, acc, erc20))| (*a, (acc.balance, acc.nonce, *erc20)))
+            .collect();
+
+        let mut limit = 1024 * 1024;
+        let (txs, rollback) =
+            txgen.generate_transactions_staged(&mut limit, 8, 2, 1);
+        assert_eq!(txs.len(), 10);
+        txgen.rollback(rollback);
+
+        assert_eq!(txgen.address_by_index, initial_index);
+        let restored_accounts: HashMap<Address, (U256, U256, U256)> = txgen
+            .accounts
+            .iter()
+            .map(|(a, (_, acc, erc20))| (*a, (acc.balance, acc.nonce, *erc20)))
+            .collect();
+        assert_eq!(restored_accounts, initial_accounts);
     }
 }

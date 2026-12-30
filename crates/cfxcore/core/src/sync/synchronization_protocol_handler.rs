@@ -1096,7 +1096,11 @@ impl SynchronizationProtocolHandler {
         let mut candidate_meta = Vec::with_capacity(task.blocks.len());
         for block in task.blocks {
             let hash = block.hash();
-            if self.graph.contains_block(&hash) {
+            let catchup_imported_header =
+                self.graph.catchup_body_fill_header(&hash);
+            if catchup_imported_header.is_none()
+                && self.graph.contains_block(&hash)
+            {
                 // A block might be loaded from db and sent to the local queue
                 // multiple times, but we should only process it and request its
                 // dependence once.
@@ -1107,7 +1111,9 @@ impl SynchronizationProtocolHandler {
                 warn!("Response has not requested block {:?}", hash);
                 continue;
             }
-            let known_header = self.graph.admitted_block_header(&hash);
+            let is_catchup_imported = catchup_imported_header.is_some();
+            let known_header = catchup_imported_header
+                .or_else(|| self.graph.admitted_block_header(&hash));
             if known_header.is_none()
                 && self.graph.verification_config.verify_timestamp
                 && block.block_header.timestamp()
@@ -1117,17 +1123,18 @@ impl SynchronizationProtocolHandler {
                 // backoff.
                 continue;
             }
-            candidate_meta.push((hash, known_header));
+            candidate_meta.push((hash, known_header, is_catchup_imported));
             batch_blocks.push(block);
         }
 
         let recover_results =
             self.graph.data_man.recover_blocks_batch(&mut batch_blocks);
 
-        for (((hash, known_header), mut block), recover_res) in candidate_meta
-            .into_iter()
-            .zip(batch_blocks.into_iter())
-            .zip(recover_results.into_iter())
+        for (((hash, known_header, is_catchup_imported), mut block), recover_res)
+            in candidate_meta
+                .into_iter()
+                .zip(batch_blocks.into_iter())
+                .zip(recover_results.into_iter())
         {
             if let Err(e) = recover_res {
                 warn!("Recover block {:?} with error {:?}", hash, e);
@@ -1178,11 +1185,16 @@ impl SynchronizationProtocolHandler {
                     }
                 }
             }
-            let insert_result = self.graph.insert_block(
-                block, true,  /* need_to_verify */
-                true,  /* persistent */
-                false, /* recover_from_db */
-            );
+            let insert_result = if is_catchup_imported {
+                self.graph
+                    .insert_catchup_imported_block_body(block, true, true)
+            } else {
+                self.graph.insert_block(
+                    block, true,  /* need_to_verify */
+                    true,  /* persistent */
+                    false, /* recover_from_db */
+                )
+            };
             if insert_result.is_valid() {
                 // The requested block is correctly received
                 received_blocks.insert(hash);

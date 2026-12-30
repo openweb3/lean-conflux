@@ -62,7 +62,7 @@ struct CachedSnapshot {
 
 enum CachedSnapshotEntry {
     Ready(CachedSnapshot),
-    Oversized {
+    Failed {
         era_pivot_hash: H256,
         stable_hash: H256,
         fetched_at: Instant,
@@ -73,6 +73,7 @@ enum CachedSnapshotEntry {
 
 enum BundleBuildError {
     Oversized(String),
+    ExtractFailed(String),
     Transient(String),
     Cancelled,
 }
@@ -897,7 +898,7 @@ fn extract_and_serialize_latest_bundle_with_cancel(
                             max_bundle_bytes
                         )));
                     }
-                    return Err(BundleBuildError::Transient(format!(
+                    return Err(BundleBuildError::ExtractFailed(format!(
                         "failed to serialize checkpoint bundle: {}",
                         err
                     )));
@@ -909,7 +910,7 @@ fn extract_and_serialize_latest_bundle_with_cancel(
                 return Err(BundleBuildError::Cancelled);
             }
             Err(ExtractCheckpointError::Failed(err)) => {
-                return Err(BundleBuildError::Transient(err));
+                return Err(BundleBuildError::ExtractFailed(err));
             }
         }
     }
@@ -1026,7 +1027,7 @@ fn try_get_cached_snapshot(
                 None
             }
         }
-        CachedSnapshotEntry::Oversized {
+        CachedSnapshotEntry::Failed {
             era_pivot_hash,
             stable_hash,
             fetched_at,
@@ -1118,11 +1119,14 @@ async fn get_or_build_snapshot(
                     }));
                 Ok((status, payload))
             }
-            Err(BundleBuildError::Oversized(err)) => {
+            Err(
+                BundleBuildError::Oversized(err)
+                | BundleBuildError::ExtractFailed(err),
+            ) => {
                 let status =
                     CheckpointStatus::unavailable(&data_man, era_epoch_count);
                 *snapshot_cache.write() =
-                    Some(CachedSnapshotEntry::Oversized {
+                    Some(CachedSnapshotEntry::Failed {
                         era_pivot_hash: cur_era,
                         stable_hash: cur_stable,
                         fetched_at: Instant::now(),
@@ -2606,6 +2610,9 @@ mod tests {
             Err(BundleBuildError::Oversized(msg)) => {
                 panic!("expected Transient error, got Oversized: {}", msg)
             }
+            Err(BundleBuildError::ExtractFailed(msg)) => {
+                panic!("expected Transient error, got ExtractFailed: {}", msg)
+            }
             Err(BundleBuildError::Cancelled) => {
                 panic!("expected Transient error, got Cancelled")
             }
@@ -3027,7 +3034,7 @@ mod tests {
             let e1 = get_or_build_snapshot(&state).await;
             assert!(matches!(e1, Err(SnapshotFetchError::Unavailable(_, _))));
             let cached_time = match state.snapshot_cache.read().as_ref() {
-                Some(CachedSnapshotEntry::Oversized {
+                Some(CachedSnapshotEntry::Failed {
                     era_pivot_hash,
                     stable_hash: cached_stable,
                     fetched_at,
@@ -3051,11 +3058,103 @@ mod tests {
             let e2 = get_or_build_snapshot(&state).await;
             assert!(matches!(e2, Err(SnapshotFetchError::Unavailable(_, _))));
             match state.snapshot_cache.read().as_ref() {
-                Some(CachedSnapshotEntry::Oversized { fetched_at, .. }) => {
+                Some(CachedSnapshotEntry::Failed { fetched_at, .. }) => {
                     assert_eq!(*fetched_at, cached_time);
                 }
-                _ => panic!("expected cached oversized entry"),
+                _ => panic!("expected cached failure entry"),
             }
+        });
+    }
+
+    #[test]
+    fn test_extract_failure_is_cached_while_readiness_stays_uncached() {
+        let era_epoch_count = 20;
+        let runtime = TokioRuntime::new().expect("tokio runtime");
+        let base_conf = make_test_conf(era_epoch_count);
+        let vc = make_test_verification_config(&base_conf);
+        let pow = make_test_pow();
+
+        let src_dir = TempDir::new();
+        let src_dm = make_data_man(src_dir.path());
+        let (era_hash, stable_hash) =
+            anchor_sample_source(&src_dm, era_epoch_count, &vc, &pow);
+        // Break extraction while keeping `stable_commitment` intact so the
+        // failure comes from `ExtractCheckpointError::Failed`.
+        src_dm
+            .db_manager
+            .remove_all_epoch_set_hashes_from_db(era_epoch_count);
+        let pow_cfg = make_test_pow_config();
+
+        let state = CheckpointServerState {
+            data_man: src_dm,
+            pos_verifier: None,
+            era_epoch_count,
+            pow_config: pow_cfg,
+            max_bundle_bytes: MAX_CHECKPOINT_BUNDLE_BYTES,
+            auth_token: None,
+            snapshot_cache: Arc::new(parking_lot::RwLock::new(None)),
+            snapshot_build_lock: Arc::new(tokio::sync::Mutex::new(())),
+            in_flight_requests: Arc::new(tokio::sync::Semaphore::new(4)),
+            blocking_permits: Arc::new(tokio::sync::Semaphore::new(1)),
+            active_builds: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            shutdown_cancel: Arc::new(AtomicBool::new(false)),
+        };
+
+        runtime.block_on(async {
+            let e1 = get_or_build_snapshot(&state).await;
+            assert!(matches!(e1, Err(SnapshotFetchError::Unavailable(_, _))));
+            let cached_time = match state.snapshot_cache.read().as_ref() {
+                Some(CachedSnapshotEntry::Failed {
+                    era_pivot_hash,
+                    stable_hash: cached_stable,
+                    fetched_at,
+                    ..
+                }) => {
+                    assert_eq!(*era_pivot_hash, era_hash);
+                    assert_eq!(*cached_stable, stable_hash);
+                    *fetched_at
+                }
+                _ => panic!("expected extraction failure to be cached"),
+            };
+
+            let _held = state
+                .blocking_permits
+                .clone()
+                .acquire_owned()
+                .await
+                .unwrap();
+            let e2 = get_or_build_snapshot(&state).await;
+            assert!(matches!(e2, Err(SnapshotFetchError::Unavailable(_, _))));
+            match state.snapshot_cache.read().as_ref() {
+                Some(CachedSnapshotEntry::Failed { fetched_at, .. }) => {
+                    assert_eq!(*fetched_at, cached_time);
+                }
+                _ => panic!("expected cached failure entry"),
+            }
+        });
+
+        // Cheap readiness failure (missing stable commitment) must NOT populate
+        // the cache.
+        let unready_dir = TempDir::new();
+        let unready_dm = make_data_man(unready_dir.path());
+        let unready_state = CheckpointServerState {
+            data_man: unready_dm,
+            pos_verifier: None,
+            era_epoch_count,
+            pow_config: make_test_pow_config(),
+            max_bundle_bytes: MAX_CHECKPOINT_BUNDLE_BYTES,
+            auth_token: None,
+            snapshot_cache: Arc::new(parking_lot::RwLock::new(None)),
+            snapshot_build_lock: Arc::new(tokio::sync::Mutex::new(())),
+            in_flight_requests: Arc::new(tokio::sync::Semaphore::new(4)),
+            blocking_permits: Arc::new(tokio::sync::Semaphore::new(1)),
+            active_builds: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            shutdown_cancel: Arc::new(AtomicBool::new(false)),
+        };
+        runtime.block_on(async {
+            let e = get_or_build_snapshot(&unready_state).await;
+            assert!(matches!(e, Err(SnapshotFetchError::Unavailable(_, _))));
+            assert!(unready_state.snapshot_cache.read().is_none());
         });
     }
 
@@ -3449,6 +3548,9 @@ mod tests {
             Err(BundleBuildError::Oversized(msg)) => {
                 panic!("expected Transient error, got Oversized: {}", msg)
             }
+            Err(BundleBuildError::ExtractFailed(msg)) => {
+                panic!("expected Transient error, got ExtractFailed: {}", msg)
+            }
             Err(BundleBuildError::Cancelled) => {
                 panic!("expected Transient error, got Cancelled")
             }
@@ -3487,6 +3589,9 @@ mod tests {
             }
             Err(BundleBuildError::Oversized(msg)) => {
                 panic!("expected Cancelled error, got Oversized: {}", msg)
+            }
+            Err(BundleBuildError::ExtractFailed(msg)) => {
+                panic!("expected Cancelled error, got ExtractFailed: {}", msg)
             }
         }
     }

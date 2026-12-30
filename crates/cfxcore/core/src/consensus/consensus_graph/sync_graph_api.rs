@@ -91,6 +91,9 @@ impl ConsensusGraph {
                 drop(old_consensus_inner);
                 debug!("Build new consensus graph for sync-recovery with identified genesis {} stable block {}", cur_era_genesis_hash, cur_era_stable_hash);
                 self.confirmation_meter.clear();
+                self.update_best_info(
+                    self.ready_for_mining.load(Ordering::SeqCst),
+                );
                 return Ok(());
             }
             drop(old_consensus_inner);

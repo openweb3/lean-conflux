@@ -59,6 +59,9 @@ lazy_static! {
 const NULL: usize = !0;
 const BLOCK_INVALID: u8 = 0;
 const BLOCK_HEADER_ONLY: u8 = 1;
+#[cfg(test)]
+pub(crate) const BLOCK_HEADER_GRAPH_READY: u8 = 2;
+#[cfg(not(test))]
 const BLOCK_HEADER_GRAPH_READY: u8 = 2;
 const BLOCK_GRAPH_READY: u8 = 3;
 /// Interval of progress logs while recovering block headers from db.
@@ -1875,6 +1878,70 @@ impl SynchronizationGraph {
         }
 
         invalid_set
+    }
+
+    pub(super) fn catchup_body_fill_header(
+        &self, hash: &H256,
+    ) -> Option<BlockHeader> {
+        let inner = self.inner.read();
+        if !inner.locked_for_catchup || !inner.block_to_fill_set.contains(hash)
+        {
+            return None;
+        }
+        if let Some(index) = inner.hash_to_arena_indices.get(hash) {
+            if !inner.arena[*index].block_ready {
+                return None;
+            }
+        }
+        self.data_man.block_header_by_hash(hash).map(|h| (*h).clone())
+    }
+
+    pub(super) fn insert_catchup_imported_block_body(
+        &self, block: Block, need_to_verify: bool, persistent: bool,
+    ) -> BlockInsertionResult {
+        let hash = block.hash();
+        {
+            let inner = self.inner.read();
+            if !inner.locked_for_catchup
+                || !inner.block_to_fill_set.contains(&hash)
+            {
+                return BlockInsertionResult::AlreadyProcessed;
+            }
+        }
+
+        if self.data_man.block_by_hash(&hash, false).is_some() {
+            let mut inner = self.inner.write();
+            inner.block_to_fill_set.remove(&hash);
+            return BlockInsertionResult::AlreadyProcessed;
+        }
+
+        if need_to_verify {
+            if let Err(e) = self.verification_config.verify_sync_graph_block_basic(
+                &block,
+                self.consensus.best_chain_id(),
+            ) {
+                warn!(
+                    "Discarding body for catch-up imported header {:?}: {:?}",
+                    hash, e
+                );
+                return BlockInsertionResult::RequestAgain;
+            }
+        }
+
+        let compact = block.to_compact();
+        let encoded_body =
+            persistent.then(|| block.encode_body_with_tx_public());
+
+        let mut inner = self.inner.write();
+        if !inner.locked_for_catchup || !inner.block_to_fill_set.contains(&hash)
+        {
+            return BlockInsertionResult::AlreadyProcessed;
+        }
+        self.data_man.insert_compact_block(compact);
+        self.data_man
+            .insert_block_body_encoded(hash, Arc::new(block), encoded_body);
+        inner.block_to_fill_set.remove(&hash);
+        BlockInsertionResult::AlreadyProcessed
     }
 
     pub fn insert_block(

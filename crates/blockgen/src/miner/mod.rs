@@ -20,7 +20,7 @@ pub(crate) fn has_zero_high_nonce(solution: &ProofOfWorkSolution) -> bool {
 pub trait MineWorker {
     fn receive_problem(&self, problem: ProofOfWorkProblem);
 
-    fn clear_problem(&self) {}
+    fn clear_problem(&self);
 }
 
 pub enum MinerType {
