@@ -13,7 +13,8 @@ use crate::{
             ConfluxFrameCodec, DATA_LEN_BYTES,
         },
         handshake::{
-            run_handshake, HandshakeRole, AUTH_PACKET_SIZE, HANDSHAKE_TIMEOUT,
+            is_loopback_ip, run_handshake, run_handshake_inbound_with_test_mode,
+            HandshakeRole, AUTH_PACKET_SIZE, HANDSHAKE_TIMEOUT,
         },
         hello::{HelloMessage, HelloValidationError},
         packet::{SessionPacket, PACKET_HEADER_VERSION, PACKET_HELLO, PACKET_DISCONNECT},
@@ -170,7 +171,6 @@ async fn pending_outbound_inner(
             HandshakeRole::Outbound { remote_id },
             *shared.keys.public(),
             shared.keys.secret(),
-            false,
         ),
     )
     .await
@@ -208,18 +208,23 @@ async fn pending_inbound_inner(
         Some(DATA_LEN_BYTES + AUTH_PACKET_SIZE),
     );
     let mut read_buf = BytesMut::new();
-    let bypass = shared.config.test_mode;
+    let local_socket_is_loopback = stream
+        .local_addr()
+        .ok()
+        .is_some_and(|addr| is_loopback_ip(addr.ip()));
+    let allow_test_bypass = shared.config.test_mode && local_socket_is_loopback;
 
     let remote_id = tokio::time::timeout(
         HANDSHAKE_TIMEOUT,
-        run_handshake(
+        run_handshake_inbound_with_test_mode(
             &mut stream,
             &mut read_buf,
             &handshake_codec,
-            HandshakeRole::Inbound,
             *shared.keys.public(),
             shared.keys.secret(),
-            bypass,
+            allow_test_bypass,
+            shared.local_address,
+            remote_addr,
         ),
     )
     .await

@@ -264,6 +264,21 @@ impl Swarm {
         self.save_queue.close();
     }
 
+    async fn drain_dispatch_and_finish(&mut self) {
+        // Wait for dispatch shards and general workers (Timeout/Work/Initialize)
+        // to finish callbacks that may emit final reputation commands
+        // (Remove/Demotion), then drain all remaining commands before
+        // persisting the final node-table snapshot.
+        if let Some(dispatch) = self.shared.dispatch.get() {
+            tokio::join!(
+                dispatch.wait_shards_barrier(Duration::from_millis(500)),
+                dispatch.close_and_wait_general(Duration::from_millis(500)),
+            );
+        }
+        self.drain_all_remaining_commands();
+        self.finish_save_queue();
+    }
+
     pub async fn run(mut self) {
         // Phase 1: Wait for `Start` (or `Shutdown`) before accepting TCP or
         // starting discovery/housekeeping, matching legacy startup order.
@@ -273,7 +288,7 @@ impl Swarm {
                 res = self.shutdown_rx.changed() => {
                     if res.is_err() || *self.shutdown_rx.borrow() {
                         self.drain_commands_before_shutdown();
-                        self.finish_save_queue();
+                        self.drain_dispatch_and_finish().await;
                         return;
                     }
                 }
@@ -283,7 +298,7 @@ impl Swarm {
                             self.on_start();
                         }
                         Some(SwarmCommand::Shutdown) | None => {
-                            self.finish_save_queue();
+                            self.drain_dispatch_and_finish().await;
                             return;
                         }
                         Some(other) => self.handle_command(other),
@@ -462,17 +477,7 @@ impl Swarm {
             }
         }
 
-        // Wait for dispatch shards to finish callbacks that may emit final
-        // reputation commands (Remove/Demotion), then drain all remaining
-        // commands before persisting the final node-table snapshot.
-        if let Some(dispatch) = self.shared.dispatch.get() {
-            dispatch.wait_shards_barrier(Duration::from_millis(500)).await;
-        }
-        self.drain_all_remaining_commands();
-
-        // Flush any final and queued node-table snapshots before Swarm exits.
-        // The dedicated OS save thread joins in `Drop for TokioNetworkService`.
-        self.finish_save_queue();
+        self.drain_dispatch_and_finish().await;
     }
 
     fn on_start(&mut self) {
@@ -2231,5 +2236,117 @@ mod tests {
         ack2_rx.recv().unwrap();
         assert!(queue.take_next().is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn shutdown_waits_for_general_worker_reputation_mutation_before_saving() {
+        use crate::{
+            node_table::{NodeEndpoint, NodeEntry},
+            runtime::dispatch::{DispatchPool, GeneralCallback},
+            HandlerWorkType, NetworkContext, NetworkProtocolHandler,
+            ProtocolVersion, TimerToken,
+        };
+        use diem_types::validator_config::{
+            ConsensusPublicKey, ConsensusVRFPublicKey,
+        };
+        use std::net::{IpAddr, Ipv4Addr};
+
+        struct DelayedRemoveHandler {
+            target_id: NodeId,
+            started_tx: std::sync::mpsc::SyncSender<()>,
+        }
+        impl NetworkProtocolHandler for DelayedRemoveHandler {
+            fn minimum_supported_version(&self) -> ProtocolVersion {
+                ProtocolVersion(1)
+            }
+            fn initialize(&self, _io: &dyn NetworkContext) {}
+            fn on_message(
+                &self, _io: &dyn NetworkContext, _node: &NodeId, _data: &[u8],
+            ) {
+            }
+            fn on_peer_connected(
+                &self, _io: &dyn NetworkContext, _node: &NodeId,
+                _peer_protocol_version: ProtocolVersion,
+                _pos_public_key: Option<(
+                    ConsensusPublicKey,
+                    ConsensusVRFPublicKey,
+                )>,
+            ) {
+            }
+            fn on_peer_disconnected(
+                &self, _io: &dyn NetworkContext, _node: &NodeId,
+            ) {
+            }
+            fn on_timeout(&self, _io: &dyn NetworkContext, _token: TimerToken) {}
+            fn send_local_message(
+                &self, _io: &dyn NetworkContext, _message: Vec<u8>,
+            ) {
+            }
+            fn on_work_dispatch(
+                &self, io: &dyn NetworkContext, _work_type: HandlerWorkType,
+            ) {
+                let _ = self.started_tx.send(());
+                std::thread::sleep(Duration::from_millis(100));
+                io.disconnect_peer(
+                    &self.target_id,
+                    Some(UpdateNodeOperation::Remove),
+                    "late-general-worker-ban",
+                );
+            }
+        }
+
+        let (mut swarm, cmd_tx, shutdown_tx, shared) =
+            make_test_swarm(1, 1).await;
+        let dispatch = Arc::new(DispatchPool::start(shared.clone()).unwrap());
+        let _ = shared.dispatch.set(dispatch.clone());
+
+        let target_id = NodeId::from_low_u64_be(91);
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 32323);
+        shared.node_db.write().insert_trusted(NodeEntry {
+            id: target_id,
+            endpoint: NodeEndpoint {
+                address: addr,
+                udp_port: addr.port(),
+            },
+        });
+        let (handle, ..) = ActiveSessionHandle::new(
+            91,
+            SessionId::default(),
+            target_id,
+            addr,
+            true,
+            vec![],
+            0,
+        );
+        shared.router.insert_if_live(handle.clone());
+        swarm.sessions.insert_active(handle);
+        let (started_tx, started_rx) = std::sync::mpsc::sync_channel(1);
+        let proto = *b"tst";
+        shared.handlers.write().insert(
+            proto,
+            Arc::new(DelayedRemoveHandler {
+                target_id,
+                started_tx,
+            }),
+        );
+
+        let _ = cmd_tx.send(SwarmCommand::Start);
+        let swarm_task = tokio::spawn(swarm.run());
+
+        assert!(dispatch.send_general(GeneralCallback::Work {
+            protocol: proto,
+            work_type: 1,
+            reg: None,
+        }));
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // Trigger shutdown while the general worker is still sleeping before
+        // issuing `disconnect_peer(..., Some(UpdateNodeOperation::Remove))`.
+        let _ = shutdown_tx.send(true);
+        let _ = cmd_tx.send(SwarmCommand::Shutdown);
+        swarm_task.await.unwrap();
+
+        assert!(shared.node_db.write().evaluate_blacklisted(&target_id));
+        dispatch.shutdown();
     }
 }

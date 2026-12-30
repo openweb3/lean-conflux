@@ -11,8 +11,21 @@ use crate::{
 use bytes::BytesMut;
 use cfx_types::{Public, H256};
 use log::{debug, trace};
-use std::time::Duration;
+use std::{
+    net::{IpAddr, SocketAddr},
+    time::Duration,
+};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+
+pub(crate) fn is_loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    }
+}
 
 pub const AUTH_PACKET_SIZE: usize = 209;
 pub const ACK_OF_AUTH_PACKET_SIZE: usize = 177;
@@ -35,6 +48,7 @@ pub enum HandshakeStep {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HandshakeState {
     ReadingAuth,
+    #[cfg(test)]
     ReadingBypassAck,
     ReadingAckOfAuth,
     ReadingAckOfAck,
@@ -56,36 +70,24 @@ pub struct HandshakeMachine {
 }
 
 impl HandshakeMachine {
+    /// Construct a handshake state machine that always enforces full 3-way
+    /// ECIES authentication.
     pub fn try_new(
         role: HandshakeRole, local_public: Public, local_secret: Secret,
-        bypass_crypto: bool,
     ) -> Result<(Self, Option<Vec<u8>>), Error> {
         let nonce = H256::random();
         match role {
             HandshakeRole::Outbound { remote_id } => {
-                if bypass_crypto {
-                    let machine = Self {
-                        state: HandshakeState::ReadingBypassAck,
-                        remote_id,
-                        nonce,
-                        local_public,
-                        local_secret,
-                        bypass_crypto,
-                    };
-                    Ok((machine, Some(local_public.as_bytes().to_vec())))
-                } else {
-                    let auth =
-                        Self::build_auth(&remote_id, &local_public, &nonce)?;
-                    let machine = Self {
-                        state: HandshakeState::ReadingAckOfAuth,
-                        remote_id,
-                        nonce,
-                        local_public,
-                        local_secret,
-                        bypass_crypto,
-                    };
-                    Ok((machine, Some(auth)))
-                }
+                let auth = Self::build_auth(&remote_id, &local_public, &nonce)?;
+                let machine = Self {
+                    state: HandshakeState::ReadingAckOfAuth,
+                    remote_id,
+                    nonce,
+                    local_public,
+                    local_secret,
+                    bypass_crypto: false,
+                };
+                Ok((machine, Some(auth)))
             }
             HandshakeRole::Inbound => Ok((
                 Self {
@@ -94,11 +96,55 @@ impl HandshakeMachine {
                     nonce,
                     local_public,
                     local_secret,
-                    bypass_crypto,
+                    bypass_crypto: false,
                 },
                 None,
             )),
         }
+    }
+
+    /// Construct an inbound handshake state machine that only allows raw
+    /// public-key bypass when `test_mode` is enabled and both the local bind
+    /// address and peer address are strictly loopback.
+    pub(crate) fn try_new_inbound_with_test_mode(
+        local_public: Public, local_secret: Secret, test_mode: bool,
+        local_bind_addr: SocketAddr, peer_addr: SocketAddr,
+    ) -> Result<(Self, Option<Vec<u8>>), Error> {
+        let bypass_crypto = test_mode
+            && is_loopback_ip(local_bind_addr.ip())
+            && is_loopback_ip(peer_addr.ip());
+        if !bypass_crypto && test_mode {
+            debug!(
+                "Disabling test_mode crypto bypass for non-loopback peer/bind (local={}, peer={})",
+                local_bind_addr, peer_addr
+            );
+        }
+        Ok((
+            Self {
+                state: HandshakeState::ReadingAuth,
+                remote_id: NodeId::default(),
+                nonce: H256::random(),
+                local_public,
+                local_secret,
+                bypass_crypto,
+            },
+            None,
+        ))
+    }
+
+    #[cfg(test)]
+    fn try_new_outbound_bypass_for_test(
+        remote_id: NodeId, local_public: Public, local_secret: Secret,
+    ) -> (Self, Option<Vec<u8>>) {
+        let machine = Self {
+            state: HandshakeState::ReadingBypassAck,
+            remote_id,
+            nonce: H256::random(),
+            local_public,
+            local_secret,
+            bypass_crypto: true,
+        };
+        (machine, Some(local_public.as_bytes().to_vec()))
     }
 
     pub fn on_frame(&mut self, data: &[u8]) -> Result<HandshakeStep, Error> {
@@ -137,6 +183,7 @@ impl HandshakeMachine {
                 trace!("built ACK_OF_AUTH for {:?}", self.remote_id);
                 Ok(HandshakeStep::SendAndContinue(encrypted))
             }
+            #[cfg(test)]
             HandshakeState::ReadingBypassAck => {
                 if data.len() != Public::len_bytes()
                     || data != self.remote_id.as_bytes()
@@ -215,15 +262,37 @@ impl HandshakeMachine {
 pub async fn run_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S, read_buf: &mut BytesMut, codec: &ConfluxFrameCodec,
     role: HandshakeRole, local_public: NodeId, local_secret: &Secret,
-    bypass_crypto: bool,
 ) -> Result<NodeId, Error> {
-    let (mut machine, initial_frame) = HandshakeMachine::try_new(
-        role,
-        local_public,
-        local_secret.clone(),
-        bypass_crypto,
-    )?;
+    let (machine, initial_frame) =
+        HandshakeMachine::try_new(role, local_public, local_secret.clone())?;
+    run_handshake_machine(stream, read_buf, codec, machine, initial_frame).await
+}
 
+/// Execute an inbound handshake, allowing raw public-key bypass only when
+/// `test_mode` is enabled and both `local_bind_addr` and `peer_addr` are
+/// loopback addresses.
+pub(crate) async fn run_handshake_inbound_with_test_mode<
+    S: AsyncRead + AsyncWrite + Unpin,
+>(
+    stream: &mut S, read_buf: &mut BytesMut, codec: &ConfluxFrameCodec,
+    local_public: NodeId, local_secret: &Secret, test_mode: bool,
+    local_bind_addr: SocketAddr, peer_addr: SocketAddr,
+) -> Result<NodeId, Error> {
+    let (machine, initial_frame) =
+        HandshakeMachine::try_new_inbound_with_test_mode(
+            local_public,
+            local_secret.clone(),
+            test_mode,
+            local_bind_addr,
+            peer_addr,
+        )?;
+    run_handshake_machine(stream, read_buf, codec, machine, initial_frame).await
+}
+
+async fn run_handshake_machine<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S, read_buf: &mut BytesMut, codec: &ConfluxFrameCodec,
+    mut machine: HandshakeMachine, initial_frame: Option<Vec<u8>>,
+) -> Result<NodeId, Error> {
     if let Some(frame) = initial_frame {
         write_frame(stream, codec, frame).await?;
         stream.flush().await.map_err(Error::Io)?;
@@ -255,6 +324,20 @@ mod tests {
     use super::*;
     use crate::keylib::{Generator, Random};
 
+    async fn run_outbound_bypass_for_test<S: AsyncRead + AsyncWrite + Unpin>(
+        stream: &mut S, read_buf: &mut BytesMut, codec: &ConfluxFrameCodec,
+        remote_id: NodeId, local_public: NodeId, local_secret: &Secret,
+    ) -> Result<NodeId, Error> {
+        let (machine, initial_frame) =
+            HandshakeMachine::try_new_outbound_bypass_for_test(
+                remote_id,
+                local_public,
+                local_secret.clone(),
+            );
+        run_handshake_machine(stream, read_buf, codec, machine, initial_frame)
+            .await
+    }
+
     #[tokio::test]
     async fn full_three_way_ecies_handshake() {
         let a_keys = Random.generate().unwrap();
@@ -276,7 +359,6 @@ mod tests {
                 HandshakeRole::Outbound { remote_id: b_pub },
                 a_pub,
                 &a_sec,
-                false,
             )
             .await
         });
@@ -289,7 +371,6 @@ mod tests {
             HandshakeRole::Inbound,
             b_pub,
             &b_sec,
-            false,
         )
         .await
         .unwrap();
@@ -310,14 +391,12 @@ mod tests {
             },
             *a_keys.public(),
             a_keys.secret().clone(),
-            false,
         )
         .unwrap();
         let (mut in_m, _) = HandshakeMachine::try_new(
             HandshakeRole::Inbound,
             *b_keys.public(),
             b_keys.secret().clone(),
-            false,
         )
         .unwrap();
 
@@ -344,55 +423,89 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bypass_cryptography_inbound_mode() {
+    async fn bypass_cryptography_inbound_mode_allows_loopback_only() {
         let a_keys = Random.generate().unwrap();
         let b_keys = Random.generate().unwrap();
         let codec = ConfluxFrameCodec::default();
+        let loopback: SocketAddr = "127.0.0.1:32323".parse().unwrap();
+        let v6_mapped_loopback: SocketAddr =
+            "[::ffff:127.0.0.1]:32323".parse().unwrap();
+        let v6_loopback: SocketAddr = "[::1]:32323".parse().unwrap();
+        let wildcard: SocketAddr = "0.0.0.0:32323".parse().unwrap();
+        let remote_lan: SocketAddr = "192.168.1.5:32323".parse().unwrap();
+
+        // Loopback local + loopback peer allowed in test_mode.
+        for (local_addr, peer_addr) in [
+            (loopback, loopback),
+            (v6_loopback, v6_loopback),
+            (v6_mapped_loopback, v6_mapped_loopback),
+        ] {
+            let (mut a, mut b) = tokio::io::duplex(2048);
+            let a_pub = *a_keys.public();
+            let b_pub = *b_keys.public();
+            let b_sec = b_keys.secret().clone();
+            let client = tokio::spawn(async move {
+                write_frame(&mut a, &codec, a_pub.as_bytes().to_vec())
+                    .await
+                    .unwrap();
+                let mut buf = BytesMut::new();
+                read_frame(&mut a, &mut buf, &codec).await.unwrap().unwrap()
+            });
+            let mut b_buf = BytesMut::new();
+            let seen_a = run_handshake_inbound_with_test_mode(
+                &mut b,
+                &mut b_buf,
+                &codec,
+                b_pub,
+                &b_sec,
+                true,
+                local_addr,
+                peer_addr,
+            )
+            .await
+            .unwrap();
+            let seen_b = client.await.unwrap();
+            assert_eq!(seen_a, a_pub);
+            assert_eq!(&seen_b[..], b_pub.as_bytes());
+        }
+
+        // Non-loopback bind (0.0.0.0) or non-loopback peer must reject raw pubkey
+        // even when test_mode is true.
+        for (local_addr, peer_addr) in
+            [(wildcard, loopback), (loopback, remote_lan)]
+        {
+            let (mut a, mut b) = tokio::io::duplex(2048);
+            let a_pub = *a_keys.public();
+            let b_pub = *b_keys.public();
+            let b_sec = b_keys.secret().clone();
+            let client = tokio::spawn(async move {
+                write_frame(&mut a, &codec, a_pub.as_bytes().to_vec())
+                    .await
+                    .unwrap();
+            });
+            let mut b_buf = BytesMut::new();
+            let err = run_handshake_inbound_with_test_mode(
+                &mut b,
+                &mut b_buf,
+                &codec,
+                b_pub,
+                &b_sec,
+                true,
+                local_addr,
+                peer_addr,
+            )
+            .await
+            .unwrap_err();
+            client.await.unwrap();
+            assert!(matches!(err, Error::BadProtocol));
+        }
+
+        // Non-loopback bind still accepts full ECIES auth when test_mode is true.
         let (mut a, mut b) = tokio::io::duplex(2048);
-
-        let a_pub = *a_keys.public();
-        let b_pub = *b_keys.public();
-        let b_sec = b_keys.secret().clone();
-
-        let client = tokio::spawn(async move {
-            write_frame(&mut a, &codec, a_pub.as_bytes().to_vec())
-                .await
-                .unwrap();
-            let mut buf = BytesMut::new();
-            read_frame(&mut a, &mut buf, &codec).await.unwrap().unwrap()
-        });
-
-        let mut b_buf = BytesMut::new();
-        let seen_a = run_handshake(
-            &mut b,
-            &mut b_buf,
-            &codec,
-            HandshakeRole::Inbound,
-            b_pub,
-            &b_sec,
-            true,
-        )
-        .await
-        .unwrap();
-
-        let seen_b = client.await.unwrap();
-        assert_eq!(seen_a, a_pub);
-        assert_eq!(&seen_b[..], b_pub.as_bytes());
-    }
-
-    #[tokio::test]
-    async fn bypass_cryptography_outbound_and_inbound_roundtrip() {
-        let a_keys = Random.generate().unwrap();
-        let b_keys = Random.generate().unwrap();
-        let wrong_keys = Random.generate().unwrap();
-        let codec = ConfluxFrameCodec::default();
-        let (mut a, mut b) = tokio::io::duplex(2048);
-
         let a_pub = *a_keys.public();
         let a_sec = a_keys.secret().clone();
         let b_pub = *b_keys.public();
         let b_sec = b_keys.secret().clone();
-
         let outbound = tokio::spawn(async move {
             let mut buf = BytesMut::new();
             run_handshake(
@@ -402,20 +515,58 @@ mod tests {
                 HandshakeRole::Outbound { remote_id: b_pub },
                 a_pub,
                 &a_sec,
-                true,
+            )
+            .await
+        });
+        let mut b_buf = BytesMut::new();
+        let remote_a = run_handshake_inbound_with_test_mode(
+            &mut b,
+            &mut b_buf,
+            &codec,
+            b_pub,
+            &b_sec,
+            true,
+            wildcard,
+            remote_lan,
+        )
+        .await
+        .unwrap();
+        assert_eq!(remote_a, a_pub);
+        assert_eq!(outbound.await.unwrap().unwrap(), b_pub);
+    }
+
+    #[tokio::test]
+    async fn bypass_cryptography_outbound_and_inbound_roundtrip() {
+        let a_keys = Random.generate().unwrap();
+        let b_keys = Random.generate().unwrap();
+        let wrong_keys = Random.generate().unwrap();
+        let codec = ConfluxFrameCodec::default();
+        let loopback: SocketAddr = "127.0.0.1:32323".parse().unwrap();
+        let (mut a, mut b) = tokio::io::duplex(2048);
+
+        let a_pub = *a_keys.public();
+        let a_sec = a_keys.secret().clone();
+        let b_pub = *b_keys.public();
+        let b_sec = b_keys.secret().clone();
+
+        let outbound = tokio::spawn(async move {
+            let mut buf = BytesMut::new();
+            run_outbound_bypass_for_test(
+                &mut a, &mut buf, &codec, b_pub, a_pub, &a_sec,
             )
             .await
         });
 
         let mut b_buf = BytesMut::new();
-        let remote_a = run_handshake(
+        let remote_a = run_handshake_inbound_with_test_mode(
             &mut b,
             &mut b_buf,
             &codec,
-            HandshakeRole::Inbound,
             b_pub,
             &b_sec,
             true,
+            loopback,
+            loopback,
         )
         .await
         .unwrap();
@@ -424,15 +575,11 @@ mod tests {
         assert_eq!(remote_b, b_pub);
 
         // Mismatched peer public key must fail in ReadingBypassAck.
-        let (mut out_m, init) = HandshakeMachine::try_new(
-            HandshakeRole::Outbound {
-                remote_id: *b_keys.public(),
-            },
+        let (mut out_m, init) = HandshakeMachine::try_new_outbound_bypass_for_test(
+            *b_keys.public(),
             a_pub,
             a_keys.secret().clone(),
-            true,
-        )
-        .unwrap();
+        );
         assert_eq!(init.unwrap().as_slice(), a_pub.as_bytes());
         assert!(matches!(
             out_m.on_frame(wrong_keys.public().as_bytes()),
@@ -445,6 +592,7 @@ mod tests {
         let a_keys = Random.generate().unwrap();
         let b_keys = Random.generate().unwrap();
         let codec = ConfluxFrameCodec::default();
+        let loopback: SocketAddr = "127.0.0.1:32323".parse().unwrap();
         let (mut a, mut b) = tokio::io::duplex(2048);
 
         let a_pub = *a_keys.public();
@@ -461,20 +609,20 @@ mod tests {
                 HandshakeRole::Outbound { remote_id: b_pub },
                 a_pub,
                 &a_sec,
-                false,
             )
             .await
         });
 
         let mut b_buf = BytesMut::new();
-        let remote_a = run_handshake(
+        let remote_a = run_handshake_inbound_with_test_mode(
             &mut b,
             &mut b_buf,
             &codec,
-            HandshakeRole::Inbound,
             b_pub,
             &b_sec,
             true,
+            loopback,
+            loopback,
         )
         .await
         .unwrap();
@@ -511,7 +659,6 @@ mod tests {
             HandshakeRole::Inbound,
             pub_key,
             &secret,
-            false,
         )
         .await
         .unwrap_err();
@@ -541,7 +688,6 @@ mod tests {
                 HandshakeRole::Outbound { remote_id: b_pub },
                 a_pub,
                 &a_sec,
-                false,
             )
             .await
         });
@@ -554,7 +700,6 @@ mod tests {
                 HandshakeRole::Inbound,
                 b_pub,
                 &b_sec,
-                false,
             )
             .await
         };

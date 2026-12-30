@@ -268,8 +268,13 @@ impl TokioNetworkService {
             }
         }
 
-        let nat_ready =
-            spawn_nat_mapping(&rt_handle, config, local_endpoint, public_endpoint.clone());
+        let nat_ready = spawn_nat_mapping(
+            &rt_handle,
+            config,
+            local_endpoint,
+            public_endpoint.clone(),
+            shutdown_rx.clone(),
+        );
 
         let shared = Arc::new(TokioSharedState {
             network_id: config.id,
@@ -632,6 +637,56 @@ impl TokioNetworkService {
     }
 }
 
+struct ShutdownHandoff {
+    rt: Runtime,
+    swarm_done_rx: Option<std::sync::mpsc::Receiver<()>>,
+    dispatch: Arc<DispatchPool>,
+    save_queue: SaveQueue,
+    save_thread: Option<std::thread::JoinHandle<()>>,
+    shared: Arc<TokioSharedState>,
+}
+
+fn finish_saves(
+    save_queue: SaveQueue, save_thread: Option<std::thread::JoinHandle<()>>,
+    shared: Arc<TokioSharedState>,
+) {
+    if !save_queue.is_closed() {
+        let final_snapshots = shared.node_db.write().prepare_save();
+        if !final_snapshots.is_empty() {
+            save_queue.enqueue(final_snapshots, None);
+        }
+        save_queue.close();
+    }
+    if let Some(handle) = save_thread {
+        let _ = handle.join();
+    }
+}
+
+fn shutdown_runtime_fallback(in_tokio: bool, handoff: ShutdownHandoff) {
+    if in_tokio {
+        handoff.rt.shutdown_background();
+    } else {
+        if let Some(rx) = handoff.swarm_done_rx {
+            let _ = rx.recv_timeout(Duration::from_millis(3500));
+        }
+        handoff.rt.shutdown_timeout(Duration::from_secs(2));
+    }
+    handoff.dispatch.shutdown();
+    finish_saves(handoff.save_queue, handoff.save_thread, handoff.shared);
+}
+
+fn handoff_runtime_or_fallback(
+    in_tokio: bool, tx: std::sync::mpsc::SyncSender<ShutdownHandoff>,
+    handoff: ShutdownHandoff,
+) {
+    if let Err(std::sync::mpsc::SendError(handoff)) = tx.send(handoff) {
+        warn!(
+            "p2p-rt-shutdown thread exited before receiving runtime; falling back to inline shutdown"
+        );
+        shutdown_runtime_fallback(in_tokio, handoff);
+    }
+}
+
 impl Drop for TokioNetworkService {
     fn drop(&mut self) {
         let _ = self.shared.swarm_tx.send(SwarmCommand::Shutdown);
@@ -640,20 +695,6 @@ impl Drop for TokioNetworkService {
         let save_queue = self.save_queue.clone();
         let save_thread = self.save_thread.lock().take();
         let shared = self.shared.clone();
-        let finish_saves = |save_queue: SaveQueue,
-                            save_thread: Option<std::thread::JoinHandle<()>>,
-                            shared: Arc<TokioSharedState>| {
-            if !save_queue.is_closed() {
-                let final_snapshots = shared.node_db.write().prepare_save();
-                if !final_snapshots.is_empty() {
-                    save_queue.enqueue(final_snapshots, None);
-                }
-                save_queue.close();
-            }
-            if let Some(handle) = save_thread {
-                let _ = handle.join();
-            }
-        };
 
         if let Some(rt) = self.runtime.take() {
             let in_tokio = tokio::runtime::Handle::try_current().is_ok();
@@ -662,57 +703,39 @@ impl Drop for TokioNetworkService {
                 // Dropping a Tokio Runtime from inside another Tokio runtime
                 // or from a DispatchPool worker thread panics / deadlocks.
                 // Hand off shutdown to a dedicated OS thread, passing `rt` via
-                // a channel so a spawn failure never drops `rt` in the closure.
-                let (handoff_tx, handoff_rx) = std::sync::mpsc::sync_channel(1);
+                // a channel so a spawn or send failure never drops `rt` on the
+                // caller thread.
+                let handoff = ShutdownHandoff {
+                    rt,
+                    swarm_done_rx,
+                    dispatch: self.dispatch.clone(),
+                    save_queue,
+                    save_thread,
+                    shared,
+                };
+                let (handoff_tx, handoff_rx) =
+                    std::sync::mpsc::sync_channel::<ShutdownHandoff>(1);
                 match std::thread::Builder::new()
                     .name("p2p-rt-shutdown".into())
                     .spawn(move || {
-                        let Ok((
-                            rt,
-                            swarm_done_rx,
-                            dispatch,
-                            save_queue,
-                            save_thread,
-                            shared,
-                        )): Result<
-                            (
-                                Runtime,
-                                Option<std::sync::mpsc::Receiver<()>>,
-                                Arc<DispatchPool>,
-                                SaveQueue,
-                                Option<std::thread::JoinHandle<()>>,
-                                Arc<TokioSharedState>,
-                            ),
-                            _,
-                        > = handoff_rx.recv() else {
+                        let Ok(handoff) = handoff_rx.recv() else {
                             return;
                         };
-                        if let Some(rx) = swarm_done_rx {
+                        if let Some(rx) = handoff.swarm_done_rx {
                             let _ = rx.recv_timeout(Duration::from_millis(3500));
                         }
-                        rt.shutdown_timeout(Duration::from_secs(2));
-                        dispatch.shutdown();
-                        if !save_queue.is_closed() {
-                            let final_snapshots =
-                                shared.node_db.write().prepare_save();
-                            if !final_snapshots.is_empty() {
-                                save_queue.enqueue(final_snapshots, None);
-                            }
-                            save_queue.close();
-                        }
-                        if let Some(handle) = save_thread {
-                            let _ = handle.join();
-                        }
+                        handoff.rt.shutdown_timeout(Duration::from_secs(2));
+                        handoff.dispatch.shutdown();
+                        finish_saves(
+                            handoff.save_queue,
+                            handoff.save_thread,
+                            handoff.shared,
+                        );
                     }) {
                     Ok(_) => {
-                        let _ = handoff_tx.send((
-                            rt,
-                            swarm_done_rx,
-                            self.dispatch.clone(),
-                            save_queue,
-                            save_thread,
-                            shared,
-                        ));
+                        handoff_runtime_or_fallback(
+                            in_tokio, handoff_tx, handoff,
+                        );
                         return;
                     }
                     Err(e) => {
@@ -720,17 +743,7 @@ impl Drop for TokioNetworkService {
                             "Failed to spawn p2p-rt-shutdown thread ({:?}); falling back to inline shutdown",
                             e
                         );
-                        if in_tokio {
-                            rt.shutdown_background();
-                        } else {
-                            if let Some(rx) = swarm_done_rx {
-                                let _ =
-                                    rx.recv_timeout(Duration::from_millis(3500));
-                            }
-                            rt.shutdown_timeout(Duration::from_secs(2));
-                        }
-                        self.dispatch.shutdown();
-                        finish_saves(save_queue, save_thread, shared);
+                        shutdown_runtime_fallback(in_tokio, handoff);
                         return;
                     }
                 }
@@ -1261,5 +1274,48 @@ mod tests {
             SendQueuePriority::Normal,
         );
         assert!(other_res.is_ok());
+    }
+
+    #[tokio::test]
+    async fn failed_handoff_send_inside_tokio_shuts_down_without_panic() {
+        use crate::DiscoveryConfiguration;
+        use diem_crypto::{PrivateKey, Uniform};
+        use diem_types::validator_config::{
+            ConsensusPrivateKey, ConsensusVRFPrivateKey,
+        };
+        let keys = Random.generate().unwrap();
+        let mut cfg =
+            NetworkConfiguration::new(1, DiscoveryConfiguration::default());
+        cfg.discovery_enabled = false;
+        cfg.config_path = None;
+        cfg.nat_enabled = false;
+        cfg.udp_port = Some(0);
+        cfg.listen_address = Some("127.0.0.1:0".parse().unwrap());
+        cfg.public_address = None;
+        cfg.use_secret = Some(keys.secret().clone());
+        let mut rng =
+            <rand_08::rngs::StdRng as rand_08::SeedableRng>::seed_from_u64(79);
+        let bls = ConsensusPrivateKey::generate(&mut rng);
+        let vrf = ConsensusVRFPrivateKey::generate(&mut rng);
+        let mut svc =
+            TokioNetworkService::new(&cfg, (bls.public_key(), vrf.public_key()))
+                .unwrap();
+
+        let _ = svc.shared.swarm_tx.send(SwarmCommand::Shutdown);
+        let _ = svc.shutdown_tx.send(true);
+        let rt = svc.runtime.take().expect("runtime present");
+        let handoff = ShutdownHandoff {
+            rt,
+            swarm_done_rx: svc.swarm_done_rx.lock().take(),
+            dispatch: svc.dispatch.clone(),
+            save_queue: svc.save_queue.clone(),
+            save_thread: svc.save_thread.lock().take(),
+            shared: svc.shared.clone(),
+        };
+        let (handoff_tx, handoff_rx) =
+            std::sync::mpsc::sync_channel::<ShutdownHandoff>(1);
+        drop(handoff_rx);
+        handoff_runtime_or_fallback(true, handoff_tx, handoff);
+        assert!(svc.save_queue.is_closed());
     }
 }

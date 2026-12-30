@@ -25,7 +25,7 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
-use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, Notify, OwnedSemaphorePermit, Semaphore};
 
 pub const DISPATCH_SHARD_CAPACITY: usize = 4096;
 pub const DISPATCH_SHARD_BYTE_BUDGET: usize = 64 * 1024 * 1024;
@@ -52,9 +52,16 @@ struct GeneralQueueState {
     aborted: bool,
 }
 
+impl GeneralQueueState {
+    fn is_drained(&self) -> bool {
+        self.in_flight.is_empty() && (self.aborted || self.ready_order.is_empty())
+    }
+}
+
 #[derive(Clone)]
 struct GeneralQueue {
     inner: Arc<(Mutex<GeneralQueueState>, Condvar)>,
+    idle_notify: Arc<Notify>,
 }
 
 struct ProtocolLease {
@@ -70,6 +77,7 @@ impl Drop for ProtocolLease {
             if state.in_flight.is_empty() {
                 drop(state);
                 self.queue.inner.1.notify_all();
+                self.queue.idle_notify.notify_waiters();
             }
             return;
         }
@@ -83,12 +91,10 @@ impl Drop for ProtocolLease {
             self.queue.inner.1.notify_one();
         } else {
             state.per_protocol.remove(&self.protocol);
-            if state.closed
-                && state.in_flight.is_empty()
-                && state.ready_order.is_empty()
-            {
+            if state.closed && state.is_drained() {
                 drop(state);
                 self.queue.inner.1.notify_all();
+                self.queue.idle_notify.notify_waiters();
             }
         }
     }
@@ -108,6 +114,7 @@ impl GeneralQueue {
                 }),
                 Condvar::new(),
             )),
+            idle_notify: Arc::new(Notify::new()),
         }
     }
 
@@ -186,8 +193,17 @@ impl GeneralQueue {
     fn close(&self) {
         let mut state = self.inner.0.lock();
         state.closed = true;
+        let drained = state.is_drained();
         drop(state);
         self.inner.1.notify_all();
+        if drained {
+            self.idle_notify.notify_waiters();
+        }
+    }
+
+    fn is_closed_and_drained(&self) -> bool {
+        let state = self.inner.0.lock();
+        state.closed && state.is_drained()
     }
 
     fn force_abort(&self) {
@@ -197,8 +213,12 @@ impl GeneralQueue {
         state.per_protocol.clear();
         state.ready_order.clear();
         state.pending_timeouts.clear();
+        let drained = state.in_flight.is_empty();
         drop(state);
         self.inner.1.notify_all();
+        if drained {
+            self.idle_notify.notify_waiters();
+        }
     }
 }
 
@@ -489,6 +509,24 @@ impl DispatchPool {
         for rx in rxs {
             if tokio::time::timeout_at(deadline, rx).await.is_err() {
                 break;
+            }
+        }
+    }
+
+    /// Stop accepting new general callbacks and wait until all queued and
+    /// in-flight general worker callbacks finish (bounded by `timeout`).
+    pub async fn close_and_wait_general(&self, timeout: Duration) {
+        let deadline = tokio::time::Instant::now() + timeout;
+        self.general_queue.close();
+        loop {
+            let notified = self.general_queue.idle_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.general_queue.is_closed_and_drained() {
+                return;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return;
             }
         }
     }

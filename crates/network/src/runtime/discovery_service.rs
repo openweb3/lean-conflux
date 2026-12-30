@@ -33,6 +33,7 @@ use tokio::{
 const DISCOVERY_MAX_STEPS: u16 = 4;
 const MAX_PENDING_PINGS: usize = 1024;
 const MAX_BLOCKED_RETRIES_PER_ROUND: u16 = 8;
+const MAX_CLOCK_SKEW_SECS: u64 = 60;
 
 #[derive(Default)]
 struct PendingPingQueue {
@@ -308,6 +309,16 @@ impl DiscoveryService {
             .as_secs();
         if timestamp < secs_since_epoch {
             debug!("Expired discovery packet");
+            return Err(Error::Expired);
+        }
+        let max_timestamp = secs_since_epoch
+            .saturating_add(self.config.expire_time.as_secs())
+            .saturating_add(MAX_CLOCK_SKEW_SECS);
+        if timestamp > max_timestamp {
+            debug!(
+                "Discovery packet expiry {} exceeds allowed window {}",
+                timestamp, max_timestamp
+            );
             return Err(Error::Expired);
         }
         Ok(())
@@ -1109,5 +1120,33 @@ mod tests {
         assert_eq!(stored.endpoint.address, new_ep.address);
         assert_eq!(stored.endpoint.udp_port, new_ep.udp_port);
         assert!(stored.last_contact.is_some());
+    }
+
+    #[tokio::test]
+    async fn check_timestamp_rejects_past_and_far_future() {
+        use crate::keylib::{Generator, Random};
+        use crate::NetworkConfiguration;
+        use std::time::Duration;
+
+        let local_keys = Random.generate().unwrap();
+        let mut disc_cfg = DiscoveryConfiguration::default();
+        disc_cfg.expire_time = Duration::from_secs(20);
+        let net_cfg = NetworkConfiguration::new(1, disc_cfg);
+        let db = Arc::new(RwLock::new(NodeDatabase::new(None, 2)));
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let local_ep = Arc::new(RwLock::new(NodeEndpoint {
+            address: udp.local_addr().unwrap(),
+            udp_port: udp.local_addr().unwrap().port(),
+        }));
+        let svc = DiscoveryService::new(&local_keys, local_ep, &net_cfg, db, udp);
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert!(matches!(svc.check_timestamp(now.saturating_sub(10)), Err(Error::Expired)));
+        assert!(svc.check_timestamp(now.saturating_add(10)).is_ok());
+        assert!(matches!(svc.check_timestamp(now.saturating_add(3600)), Err(Error::Expired)));
+        assert!(matches!(svc.check_timestamp(u64::MAX), Err(Error::Expired)));
     }
 }

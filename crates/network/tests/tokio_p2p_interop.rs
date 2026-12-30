@@ -281,7 +281,7 @@ fn raw_handshake(
     codec: &ConfluxFrameCodec, role: HandshakeRole, keys: &KeyPair,
 ) -> NodeId {
     let (mut machine, initial) =
-        HandshakeMachine::try_new(role, *keys.public(), keys.secret().clone(), false)
+        HandshakeMachine::try_new(role, *keys.public(), keys.secret().clone())
             .unwrap();
     if let Some(frame) = initial {
         write_raw_frame(stream, codec, frame);
