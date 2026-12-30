@@ -647,6 +647,7 @@ impl ConsensusNewBlockHandler {
     fn check_block_full_validity(
         &self, new: usize, inner: &mut ConsensusGraphInner, adaptive: bool,
         anticone_barrier: &BitSet, weight_tuple: Option<&Vec<i128>>,
+        expected_difficulty: cfx_types::U256,
     ) -> bool {
         let parent = inner.arena[new].parent;
         let force_confirm = inner.arena[new].data.force_confirm;
@@ -671,23 +672,12 @@ impl ConsensusNewBlockHandler {
         }
 
         // Check whether difficulty is set correctly
-        match inner.try_expected_difficulty(&inner.arena[parent].hash) {
-            Some(expected_diff)
-                if inner.arena[new].difficulty == expected_diff => {}
-            Some(_) => {
-                warn!(
-                    "Partially invalid due to wrong difficulty. {:?}",
-                    inner.arena[new].hash
-                );
-                return false;
-            }
-            None => {
-                warn!(
-                    "Partially invalid due to missing difficulty history for parent {:?} of {:?}",
-                    inner.arena[parent].hash, inner.arena[new].hash
-                );
-                return false;
-            }
+        if inner.arena[new].difficulty != expected_difficulty {
+            warn!(
+                "Partially invalid due to wrong difficulty. {:?}",
+                inner.arena[new].hash
+            );
+            return false;
         }
 
         // Check adaptivity match. Note that in bench mode we do not check
@@ -980,14 +970,14 @@ impl ConsensusNewBlockHandler {
 
     fn preactivate_block(
         &self, inner: &mut ConsensusGraphInner, me: usize,
-    ) -> BlockStatus {
+    ) -> Option<BlockStatus> {
         debug!(
             "Start to preactivate block {} index = {}",
             inner.arena[me].hash, me
         );
         let parent = inner.arena[me].parent;
-        let mut pending = {
-            if let Some(f) = inner.initial_stable_future.as_mut() {
+        let (mut pending, in_future) = {
+            if let Some(f) = inner.initial_stable_future.as_ref() {
                 let mut in_future = false;
                 if inner.arena[me].hash == inner.cur_era_stable_block_hash {
                     in_future = true;
@@ -1003,10 +993,7 @@ impl ConsensusNewBlockHandler {
                         }
                     }
                 }
-                if in_future {
-                    f.add(me as u32);
-                }
-                !in_future
+                (!in_future, in_future)
             } else {
                 let mut last_pivot_in_past = if parent != NULL {
                     inner.arena[parent].data.last_pivot_in_past
@@ -1019,9 +1006,32 @@ impl ConsensusNewBlockHandler {
                         inner.arena[*referee].data.last_pivot_in_past,
                     );
                 }
-                last_pivot_in_past < inner.cur_era_stable_height
+                (last_pivot_in_past < inner.cur_era_stable_height, false)
             }
         };
+
+        // Ensure difficulty adjustment history exists BEFORE mutating
+        // `initial_stable_future`, anticone state, or persisting block status.
+        let expected_difficulty = if !pending {
+            let Some(diff) =
+                inner.try_expected_difficulty(&inner.arena[parent].hash)
+            else {
+                error!(
+                    "Deferring preactivation of block {:?} (index {}): missing difficulty adjustment history for parent {:?}; leaving block unactivated without marking PartialInvalid",
+                    inner.arena[me].hash, me, inner.arena[parent].hash
+                );
+                return None;
+            };
+            Some(diff)
+        } else {
+            None
+        };
+
+        if let Some(f) = inner.initial_stable_future.as_mut() {
+            if in_future {
+                f.add(me as u32);
+            }
+        }
 
         // Because the following computation relies on all previous blocks being
         // active, We have to delay it till now
@@ -1046,7 +1056,7 @@ impl ConsensusNewBlockHandler {
         let (anticone, anticone_barrier) =
             ConsensusNewBlockHandler::compute_and_update_anticone(inner, me);
 
-        if !pending {
+        if let Some(expected_difficulty) = expected_difficulty {
             let timer_chain_tuple =
                 ConsensusNewBlockHandler::compute_timer_chain_tuple(
                     inner, me, &anticone,
@@ -1084,6 +1094,7 @@ impl ConsensusNewBlockHandler {
                 adaptive,
                 &anticone_barrier,
                 weight_tuple.as_ref(),
+                expected_difficulty,
             );
 
             if self.conf.bench_mode && fully_valid {
@@ -1116,7 +1127,7 @@ impl ConsensusNewBlockHandler {
         };
         self.persist_block_info(inner, me, block_status);
 
-        block_status
+        Some(block_status)
     }
 
     fn activate_block(
@@ -1834,14 +1845,14 @@ impl ConsensusNewBlockHandler {
                 // For out-of-era blocks, we just fetch the results from the
                 // already filled field. We do not run
                 // preactivate_block() on them.
-                let block_status = if inner.arena[me].era_block != NULL {
+                let Some(block_status) = (if inner.arena[me].era_block != NULL {
                     self.preactivate_block(inner, me)
+                } else if inner.arena[me].data.partial_invalid {
+                    Some(BlockStatus::PartialInvalid)
                 } else {
-                    if inner.arena[me].data.partial_invalid {
-                        BlockStatus::PartialInvalid
-                    } else {
-                        BlockStatus::Pending
-                    }
+                    Some(BlockStatus::Pending)
+                }) else {
+                    continue;
                 };
 
                 if block_status == BlockStatus::PartialInvalid {

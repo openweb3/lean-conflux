@@ -54,6 +54,22 @@ struct CachedSnapshot {
     payload: Bytes,
 }
 
+enum CachedSnapshotEntry {
+    Ready(CachedSnapshot),
+    Oversized {
+        era_pivot_hash: H256,
+        stable_hash: H256,
+        fetched_at: Instant,
+        status: CheckpointStatus,
+        err: String,
+    },
+}
+
+enum BundleBuildError {
+    Oversized(String),
+    Transient(String),
+}
+
 #[derive(Clone)]
 struct CheckpointServerState {
     data_man: Arc<BlockDataManager>,
@@ -61,7 +77,7 @@ struct CheckpointServerState {
     era_epoch_count: u64,
     pow_config: ProofOfWorkConfig,
     max_bundle_bytes: usize,
-    snapshot_cache: Arc<parking_lot::RwLock<Option<CachedSnapshot>>>,
+    snapshot_cache: Arc<parking_lot::RwLock<Option<CachedSnapshotEntry>>>,
     snapshot_build_lock: Arc<tokio::sync::Mutex<()>>,
     in_flight_requests: Arc<tokio::sync::Semaphore>,
     blocking_permits: Arc<tokio::sync::Semaphore>,
@@ -75,6 +91,7 @@ struct CheckpointServerState {
 pub struct CheckpointSyncServerHandle {
     local_addr: SocketAddr,
     runtime_handle: tokio::runtime::Handle,
+    shutdown_timeout: Duration,
     shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
     join_handle: Option<tokio::task::JoinHandle<Result<(), String>>>,
 }
@@ -92,13 +109,30 @@ impl CheckpointSyncServerHandle {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
-        if let Some(handle) = self.join_handle.take() {
-            match handle.await {
-                Ok(res) => res,
-                Err(join_err) => Err(format!(
-                    "checkpoint sync HTTP server task failed: {}",
-                    join_err
-                )),
+        let deadline = self.shutdown_timeout + Duration::from_secs(1);
+        if let Some(handle) = self.join_handle.as_mut() {
+            match tokio::time::timeout(deadline, handle).await {
+                Ok(Ok(res)) => {
+                    self.join_handle = None;
+                    res
+                }
+                Ok(Err(join_err)) => {
+                    self.join_handle = None;
+                    Err(format!(
+                        "checkpoint sync HTTP server task failed: {}",
+                        join_err
+                    ))
+                }
+                Err(_) => {
+                    warn!(
+                        "Checkpoint sync HTTP server shutdown timed out after {:?}; aborting",
+                        deadline
+                    );
+                    if let Some(handle) = self.join_handle.take() {
+                        handle.abort();
+                    }
+                    Ok(())
+                }
             }
         } else {
             Ok(())
@@ -111,11 +145,11 @@ impl Drop for CheckpointSyncServerHandle {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
+        let shutdown_timeout = self.shutdown_timeout;
         if let Some(mut handle) = self.join_handle.take() {
             if tokio::runtime::Handle::try_current().is_err() {
                 let res = self.runtime_handle.block_on(async {
-                    tokio::time::timeout(SERVER_SHUTDOWN_TIMEOUT, &mut handle)
-                        .await
+                    tokio::time::timeout(shutdown_timeout, &mut handle).await
                 });
                 match res {
                     Ok(Ok(Ok(()))) => {}
@@ -134,18 +168,15 @@ impl Drop for CheckpointSyncServerHandle {
                     Err(_) => {
                         warn!(
                             "Checkpoint sync HTTP server shutdown timed out after {:?}; aborting",
-                            SERVER_SHUTDOWN_TIMEOUT
+                            shutdown_timeout
                         );
                         handle.abort();
                     }
                 }
             } else {
                 self.runtime_handle.spawn(async move {
-                    match tokio::time::timeout(
-                        SERVER_SHUTDOWN_TIMEOUT,
-                        &mut handle,
-                    )
-                    .await
+                    match tokio::time::timeout(shutdown_timeout, &mut handle)
+                        .await
                     {
                         Ok(Ok(Ok(()))) => {}
                         Ok(Ok(Err(err))) => {
@@ -163,7 +194,7 @@ impl Drop for CheckpointSyncServerHandle {
                         Err(_) => {
                             warn!(
                                 "Checkpoint sync HTTP server shutdown timed out after {:?}; aborting",
-                                SERVER_SHUTDOWN_TIMEOUT
+                                shutdown_timeout
                             );
                             handle.abort();
                         }
@@ -373,8 +404,11 @@ async fn fetch_checkpoint_bundle_with_limit(
         })?;
     serde_json::from_slice::<EraCheckpointBundle>(&body).map_err(|e| {
         format!(
-            "failed to decode checkpoint bundle JSON from {}: {}",
-            safe_origin, e
+            "failed to decode checkpoint bundle JSON from {}: {:?} at line {} column {}",
+            safe_origin,
+            e.classify(),
+            e.line(),
+            e.column()
         )
     })
 }
@@ -575,12 +609,14 @@ fn extract_and_serialize_latest_bundle(
     data_man: &BlockDataManager, pos_verifier: Option<&PosVerifier>,
     era_epoch_count: u64, pow_config: &ProofOfWorkConfig,
     max_bundle_bytes: usize,
-) -> Result<(EraCheckpointBundle, Bytes), String> {
+) -> Result<(EraCheckpointBundle, Bytes), BundleBuildError> {
     let true_genesis_hash = data_man.true_genesis.hash();
     for _ in 0..MAX_ERA_CHANGE_RETRIES {
         let era_pivot_hash = data_man.get_cur_consensus_era_genesis_hash();
         if era_pivot_hash == true_genesis_hash {
-            return Err("No non-zero era checkpoint is available yet".into());
+            return Err(BundleBuildError::Transient(
+                "No non-zero era checkpoint is available yet".into(),
+            ));
         }
         let min_pivot_epoch = match lookup_pos_min_pivot_epoch(
             data_man,
@@ -594,7 +630,7 @@ fn extract_and_serialize_latest_bundle(
                 {
                     continue;
                 }
-                return Err(err);
+                return Err(BundleBuildError::Transient(err));
             }
         };
 
@@ -612,24 +648,28 @@ fn extract_and_serialize_latest_bundle(
                     if err.io_error_kind()
                         == Some(std::io::ErrorKind::InvalidData)
                     {
-                        return Err(format!(
+                        return Err(BundleBuildError::Oversized(format!(
                             "serialized checkpoint bundle exceeds maximum allowed size ({} bytes)",
                             max_bundle_bytes
-                        ));
+                        )));
                     }
-                    return Err(format!(
+                    return Err(BundleBuildError::Transient(format!(
                         "failed to serialize checkpoint bundle: {}",
                         err
-                    ));
+                    )));
                 }
                 return Ok((bundle, Bytes::from(writer.buf)));
             }
             Err(ExtractCheckpointError::EraChanged) => continue,
-            Err(ExtractCheckpointError::Failed(err)) => return Err(err),
+            Err(ExtractCheckpointError::Failed(err)) => {
+                return Err(BundleBuildError::Transient(err));
+            }
         }
     }
-    Err("consensus era advanced repeatedly during checkpoint bundle extraction"
-        .into())
+    Err(BundleBuildError::Transient(
+        "consensus era advanced repeatedly during checkpoint bundle extraction"
+            .into(),
+    ))
 }
 
 struct PermitBytesStream {
@@ -721,35 +761,55 @@ fn build_checkpoint_status_with_limit(
 }
 
 fn try_get_cached_snapshot(
-    cache: &parking_lot::RwLock<Option<CachedSnapshot>>, cur_era: H256,
+    cache: &parking_lot::RwLock<Option<CachedSnapshotEntry>>, cur_era: H256,
     cur_stable: H256,
-) -> Option<(CheckpointStatus, Bytes)> {
+) -> Option<Result<(CheckpointStatus, Bytes), (CheckpointStatus, String)>> {
     let guard = cache.read();
-    let cached = guard.as_ref()?;
-    if cached.era_pivot_hash == cur_era
-        && cached.stable_hash == cur_stable
-        && cached.status.ready
-        && cached.status.checkpoint_commitment.is_some()
-        && (cached.status.stable_state_root.is_some()
-            || cached.fetched_at.elapsed() < STATUS_CACHE_TTL)
-    {
-        Some((cached.status.clone(), cached.payload.clone()))
-    } else {
-        None
+    match guard.as_ref()? {
+        CachedSnapshotEntry::Ready(cached) => {
+            if cached.era_pivot_hash == cur_era
+                && cached.stable_hash == cur_stable
+                && cached.status.ready
+                && cached.status.checkpoint_commitment.is_some()
+                && (cached.status.stable_state_root.is_some()
+                    || cached.fetched_at.elapsed() < STATUS_CACHE_TTL)
+            {
+                Some(Ok((cached.status.clone(), cached.payload.clone())))
+            } else {
+                None
+            }
+        }
+        CachedSnapshotEntry::Oversized {
+            era_pivot_hash,
+            stable_hash,
+            fetched_at,
+            status,
+            err,
+        } => {
+            if *era_pivot_hash == cur_era
+                && *stable_hash == cur_stable
+                && fetched_at.elapsed() < STATUS_CACHE_TTL
+            {
+                Some(Err((status.clone(), err.clone())))
+            } else {
+                None
+            }
+        }
     }
 }
 
 async fn get_or_build_snapshot(
     state: &CheckpointServerState,
 ) -> Result<(CheckpointStatus, Bytes), SnapshotFetchError> {
-    // Fast path: serve cache hits without waiting for any in-flight build or
-    // blocking permit.
+    // Fast path: serve cache hits (including deterministic oversized failures)
+    // without waiting for any in-flight build or blocking permit.
     let cur_era = state.data_man.get_cur_consensus_era_genesis_hash();
     let cur_stable = state.data_man.get_cur_consensus_era_stable_hash();
-    if let Some(snapshot) =
+    if let Some(cached) =
         try_get_cached_snapshot(&state.snapshot_cache, cur_era, cur_stable)
     {
-        return Ok(snapshot);
+        return cached
+            .map_err(|(status, err)| SnapshotFetchError::Unavailable(status, err));
     }
 
     // Single-flight rebuild shared by `/status` and `/latest`. Move the owned
@@ -758,10 +818,11 @@ async fn get_or_build_snapshot(
     let single_flight = state.snapshot_build_lock.clone().lock_owned().await;
     let cur_era = state.data_man.get_cur_consensus_era_genesis_hash();
     let cur_stable = state.data_man.get_cur_consensus_era_stable_hash();
-    if let Some(snapshot) =
+    if let Some(cached) =
         try_get_cached_snapshot(&state.snapshot_cache, cur_era, cur_stable)
     {
-        return Ok(snapshot);
+        return cached
+            .map_err(|(status, err)| SnapshotFetchError::Unavailable(status, err));
     }
 
     let Ok(blocking_permit) =
@@ -794,16 +855,30 @@ async fn get_or_build_snapshot(
         ) {
             Ok((bundle, payload)) => {
                 let status = CheckpointStatus::from_bundle(&bundle);
-                *snapshot_cache.write() = Some(CachedSnapshot {
-                    era_pivot_hash: status.era_pivot_hash,
-                    stable_hash: status.stable_hash,
-                    fetched_at: Instant::now(),
-                    status: status.clone(),
-                    payload: payload.clone(),
-                });
+                *snapshot_cache.write() =
+                    Some(CachedSnapshotEntry::Ready(CachedSnapshot {
+                        era_pivot_hash: status.era_pivot_hash,
+                        stable_hash: status.stable_hash,
+                        fetched_at: Instant::now(),
+                        status: status.clone(),
+                        payload: payload.clone(),
+                    }));
                 Ok((status, payload))
             }
-            Err(err) => Err((
+            Err(BundleBuildError::Oversized(err)) => {
+                let status =
+                    CheckpointStatus::unavailable(&data_man, era_epoch_count);
+                *snapshot_cache.write() =
+                    Some(CachedSnapshotEntry::Oversized {
+                        era_pivot_hash: cur_era,
+                        stable_hash: cur_stable,
+                        fetched_at: Instant::now(),
+                        status: status.clone(),
+                        err: err.clone(),
+                    });
+                Err((status, err))
+            }
+            Err(BundleBuildError::Transient(err)) => Err((
                 CheckpointStatus::unavailable(&data_man, era_epoch_count),
                 err,
             )),
@@ -882,6 +957,23 @@ pub async fn start_checkpoint_sync_server(
     pos_verifier: Option<Arc<PosVerifier>>, era_epoch_count: u64,
     pow_config: ProofOfWorkConfig,
 ) -> Result<CheckpointSyncServerHandle, String> {
+    start_checkpoint_sync_server_with_shutdown_timeout(
+        addr,
+        allow_public_listen,
+        data_man,
+        pos_verifier,
+        era_epoch_count,
+        pow_config,
+        SERVER_SHUTDOWN_TIMEOUT,
+    )
+    .await
+}
+
+async fn start_checkpoint_sync_server_with_shutdown_timeout(
+    addr: &str, allow_public_listen: bool, data_man: Arc<BlockDataManager>,
+    pos_verifier: Option<Arc<PosVerifier>>, era_epoch_count: u64,
+    pow_config: ProofOfWorkConfig, shutdown_timeout: Duration,
+) -> Result<CheckpointSyncServerHandle, String> {
     let resolved: Vec<SocketAddr> = tokio::net::lookup_host(addr)
         .await
         .map_err(|e| {
@@ -936,20 +1028,61 @@ pub async fn start_checkpoint_sync_server(
         );
     }
 
-    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel();
+    let (conn_shutdown_tx, _) = tokio::sync::watch::channel(false);
     let runtime_handle = tokio::runtime::Handle::current();
     let join_handle = tokio::spawn(async move {
-        axum::serve(listener, router)
-            .with_graceful_shutdown(async move {
-                let _ = shutdown_rx.await;
-            })
-            .await
-            .map_err(|e| e.to_string())
+        let mut conn_tasks = tokio::task::JoinSet::new();
+        loop {
+            while conn_tasks.try_join_next().is_some() {}
+            tokio::select! {
+                _ = &mut shutdown_rx => break,
+                accept_res = listener.accept() => {
+                    let (stream, _remote) = match accept_res {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            warn!(
+                                "Checkpoint sync HTTP server accept error: {}",
+                                err
+                            );
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            continue;
+                        }
+                    };
+                    let svc = hyper_util::service::TowerToHyperService::new(
+                        router.clone(),
+                    );
+                    let io = hyper_util::rt::TokioIo::new(stream);
+                    let mut conn_shutdown = conn_shutdown_tx.subscribe();
+                    conn_tasks.spawn(async move {
+                        let conn = hyper::server::conn::http1::Builder::new()
+                            .serve_connection(io, svc);
+                        tokio::pin!(conn);
+                        tokio::select! {
+                            _ = conn.as_mut() => {}
+                            _ = conn_shutdown.changed() => {
+                                conn.as_mut().graceful_shutdown();
+                                let _ = conn.await;
+                            }
+                        }
+                    });
+                }
+            }
+        }
+        drop(listener);
+        let _ = conn_shutdown_tx.send(true);
+        let _ = tokio::time::timeout(shutdown_timeout, async {
+            while conn_tasks.join_next().await.is_some() {}
+        })
+        .await;
+        conn_tasks.abort_all();
+        Ok(())
     });
 
     Ok(CheckpointSyncServerHandle {
         local_addr,
         runtime_handle,
+        shutdown_timeout,
         shutdown_tx: Some(shutdown_tx),
         join_handle: Some(join_handle),
     })
@@ -1549,31 +1682,21 @@ mod tests {
                 format!("http://{}{}", c_addr, CHECKPOINT_LATEST_PATH);
             let r1 = http_client.get(&status_url).send().await.expect("r1");
             assert_eq!(r1.status(), reqwest::StatusCode::OK);
-            let t1 = cached_state
-                .snapshot_cache
-                .read()
-                .as_ref()
-                .expect("snapshot cached")
-                .fetched_at;
-            assert_eq!(
-                cached_state
-                    .snapshot_cache
-                    .read()
-                    .as_ref()
-                    .unwrap()
-                    .era_pivot_hash,
-                era_hash
-            );
+            let t1 = match cached_state.snapshot_cache.read().as_ref() {
+                Some(CachedSnapshotEntry::Ready(snap)) => {
+                    assert_eq!(snap.era_pivot_hash, era_hash);
+                    snap.fetched_at
+                }
+                _ => panic!("expected ready snapshot cached"),
+            };
             let r2 = http_client.get(&status_url).send().await.expect("r2");
             assert_eq!(r2.status(), reqwest::StatusCode::OK);
             let r3 = http_client.get(&latest_url).send().await.expect("r3");
             assert_eq!(r3.status(), reqwest::StatusCode::OK);
-            let t3 = cached_state
-                .snapshot_cache
-                .read()
-                .as_ref()
-                .unwrap()
-                .fetched_at;
+            let t3 = match cached_state.snapshot_cache.read().as_ref() {
+                Some(CachedSnapshotEntry::Ready(snap)) => snap.fetched_at,
+                _ => panic!("expected ready snapshot cached"),
+            };
             assert_eq!(
                 t1, t3,
                 "subsequent status and latest calls should reuse shared snapshot cache"
@@ -1741,8 +1864,14 @@ mod tests {
         );
         runtime.block_on(async {
             let mut guard = state.snapshot_cache.write();
-            guard.as_mut().unwrap().fetched_at =
-                Instant::now() - STATUS_CACHE_TTL - Duration::from_millis(50);
+            match guard.as_mut() {
+                Some(CachedSnapshotEntry::Ready(snap)) => {
+                    snap.fetched_at = Instant::now()
+                        - STATUS_CACHE_TTL
+                        - Duration::from_millis(50);
+                }
+                _ => panic!("expected ready snapshot cached"),
+            }
         });
 
         let b2: EraCheckpointBundle = runtime.block_on(async {
@@ -1935,6 +2064,7 @@ mod tests {
             let handle = CheckpointSyncServerHandle {
                 local_addr,
                 runtime_handle,
+                shutdown_timeout: SERVER_SHUTDOWN_TIMEOUT,
                 shutdown_tx: Some(shutdown_tx),
                 join_handle: Some(join_handle),
             };
@@ -2126,13 +2256,13 @@ mod tests {
             pow_config: pow_cfg,
             max_bundle_bytes: MAX_CHECKPOINT_BUNDLE_BYTES,
             snapshot_cache: Arc::new(parking_lot::RwLock::new(Some(
-                CachedSnapshot {
+                CachedSnapshotEntry::Ready(CachedSnapshot {
                     era_pivot_hash: era_hash,
                     stable_hash,
                     fetched_at: Instant::now(),
                     status,
                     payload: Bytes::from_static(b"{\"cached\":true}"),
-                },
+                }),
             ))),
             snapshot_build_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_requests: Arc::new(tokio::sync::Semaphore::new(4)),
@@ -2324,13 +2454,13 @@ mod tests {
             pow_config: pow_cfg,
             max_bundle_bytes: MAX_CHECKPOINT_BUNDLE_BYTES,
             snapshot_cache: Arc::new(parking_lot::RwLock::new(Some(
-                CachedSnapshot {
+                CachedSnapshotEntry::Ready(CachedSnapshot {
                     era_pivot_hash: era_hash,
                     stable_hash,
                     fetched_at: Instant::now(),
                     status,
                     payload: large_payload,
-                },
+                }),
             ))),
             snapshot_build_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_requests: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -2420,6 +2550,153 @@ mod tests {
             );
 
             server_handle.abort();
+        });
+    }
+
+    #[test]
+    fn test_json_decode_error_omits_untrusted_values() {
+        let runtime = TokioRuntime::new().expect("tokio runtime");
+        let secret_token = "UNTRUSTED_SECRET_PAYLOAD_98765";
+        let router = Router::new().route(
+            CHECKPOINT_LATEST_PATH,
+            get(move || async move {
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    format!("{{\"version\":\"{}\"}}", secret_token),
+                )
+            }),
+        );
+        let (addr, server_handle) = runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let handle = tokio::spawn(async move {
+                let _ = axum::serve(listener, router).await;
+            });
+            (addr, handle)
+        });
+        let err = runtime
+            .block_on(fetch_checkpoint_bundle(
+                &format!("http://{}{}", addr, CHECKPOINT_LATEST_PATH),
+                Duration::from_secs(5),
+            ))
+            .expect_err("invalid JSON should fail");
+        server_handle.abort();
+        assert!(
+            !err.contains(secret_token),
+            "error leaked untrusted JSON payload: {}",
+            err
+        );
+        assert!(err.contains("line 1 column"), "unexpected error: {}", err);
+    }
+
+    #[test]
+    fn test_oversized_bundle_failure_is_cached() {
+        let era_epoch_count = 20;
+        let runtime = TokioRuntime::new().expect("tokio runtime");
+        let base_conf = make_test_conf(era_epoch_count);
+        let vc = make_test_verification_config(&base_conf);
+        let pow = make_test_pow();
+
+        let src_dir = TempDir::new();
+        let src_dm = make_data_man(src_dir.path());
+        let (era_hash, stable_hash) =
+            anchor_sample_source(&src_dm, era_epoch_count, &vc, &pow);
+        let pow_cfg = make_test_pow_config();
+
+        let state = CheckpointServerState {
+            data_man: src_dm,
+            pos_verifier: None,
+            era_epoch_count,
+            pow_config: pow_cfg,
+            max_bundle_bytes: 16,
+            snapshot_cache: Arc::new(parking_lot::RwLock::new(None)),
+            snapshot_build_lock: Arc::new(tokio::sync::Mutex::new(())),
+            in_flight_requests: Arc::new(tokio::sync::Semaphore::new(4)),
+            blocking_permits: Arc::new(tokio::sync::Semaphore::new(1)),
+        };
+
+        runtime.block_on(async {
+            let e1 = get_or_build_snapshot(&state).await;
+            assert!(matches!(e1, Err(SnapshotFetchError::Unavailable(_, _))));
+            let cached_time = match state.snapshot_cache.read().as_ref() {
+                Some(CachedSnapshotEntry::Oversized {
+                    era_pivot_hash,
+                    stable_hash: cached_stable,
+                    fetched_at,
+                    ..
+                }) => {
+                    assert_eq!(*era_pivot_hash, era_hash);
+                    assert_eq!(*cached_stable, stable_hash);
+                    *fetched_at
+                }
+                _ => panic!("expected oversized failure to be cached"),
+            };
+
+            // Even with zero blocking permits available, repeat callers hit
+            // the cached failure without re-extracting.
+            let _held = state
+                .blocking_permits
+                .clone()
+                .acquire_owned()
+                .await
+                .unwrap();
+            let e2 = get_or_build_snapshot(&state).await;
+            assert!(matches!(e2, Err(SnapshotFetchError::Unavailable(_, _))));
+            match state.snapshot_cache.read().as_ref() {
+                Some(CachedSnapshotEntry::Oversized { fetched_at, .. }) => {
+                    assert_eq!(*fetched_at, cached_time);
+                }
+                _ => panic!("expected cached oversized entry"),
+            }
+        });
+    }
+
+    #[test]
+    fn test_server_shutdown_bounds_stalled_connection() {
+        use tokio::io::AsyncWriteExt;
+        let era_epoch_count = 20;
+        let runtime = TokioRuntime::new().expect("tokio runtime");
+        let src_dir = TempDir::new();
+        let src_dm = make_data_man(src_dir.path());
+        let pow_cfg = make_test_pow_config();
+
+        runtime.block_on(async {
+            let server_handle =
+                start_checkpoint_sync_server_with_shutdown_timeout(
+                    "127.0.0.1:0",
+                    false,
+                    src_dm,
+                    None,
+                    era_epoch_count,
+                    pow_cfg,
+                    Duration::from_millis(200),
+                )
+                .await
+                .expect("start server");
+            let addr = server_handle.local_addr();
+
+            // Open a TCP connection and send a partial HTTP request without
+            // finishing headers or closing the socket.
+            let mut stalled = tokio::net::TcpStream::connect(addr)
+                .await
+                .expect("connect");
+            stalled
+                .write_all(b"GET /v1/checkpoint/status HTTP/1.1\r\n")
+                .await
+                .expect("partial write");
+
+            let start = Instant::now();
+            server_handle.shutdown().await.expect("shutdown completes");
+            let elapsed = start.elapsed();
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "shutdown hung on stalled connection: {:?}",
+                elapsed
+            );
+            drop(stalled);
         });
     }
 }

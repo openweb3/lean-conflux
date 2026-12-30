@@ -142,6 +142,19 @@ impl TableDb {
         }
     }
 
+    fn try_any_key<F>(&self, pred: F) -> Result<bool, String>
+    where F: FnMut(&[u8]) -> bool {
+        match self {
+            TableDb::Rocksdb(db) => db
+                .kvdb
+                .any_key_matching(db.col, pred)
+                .map_err(|e| format!("rocksdb scan failure: {}", e)),
+            TableDb::Sqlite(db) => db
+                .any_key_matching(pred)
+                .map_err(|e| format!("sqlite scan failure: {}", e)),
+        }
+    }
+
     fn try_put_batch_tx(
         &self, ops: &[(Vec<u8>, Vec<u8>)],
     ) -> Result<(), String> {
@@ -927,6 +940,51 @@ impl DBManager {
                     e
                 )
             })
+    }
+
+    /// Returns `true` if any ledger table contains state beyond the entries
+    /// written for `true_genesis` and the local `instance` identifier by
+    /// `BlockDataManager::new`.
+    pub fn has_any_non_genesis_bootstrap_state(
+        &self, true_genesis: &Block,
+    ) -> Result<bool, String> {
+        let genesis_hash = true_genesis.hash();
+        let allowed_block_keys = [
+            genesis_hash.as_bytes().to_vec(),
+            local_block_info_key(&genesis_hash),
+            block_body_key(&genesis_hash),
+            block_execution_result_key(&genesis_hash),
+            epoch_execution_context_key(&genesis_hash),
+            epoch_consensus_epoch_execution_commitment_key(&genesis_hash),
+            block_reward_result_key(&genesis_hash),
+        ];
+        let allowed_tx_keys: std::collections::HashSet<Vec<u8>> = true_genesis
+            .transactions
+            .iter()
+            .map(|tx| tx.hash().as_bytes().to_vec())
+            .collect();
+
+        for table in DBTable::iter() {
+            let db = self.table_db.get(&table).unwrap();
+            let has_extra = match table {
+                DBTable::Misc => db.try_any_key(|k| k != b"instance")?,
+                DBTable::Blocks => db.try_any_key(|k| {
+                    !allowed_block_keys.iter().any(|allowed| allowed == k)
+                })?,
+                DBTable::Transactions => {
+                    db.try_any_key(|k| !allowed_tx_keys.contains(k))?
+                }
+                DBTable::EpochNumbers
+                | DBTable::BlamedHeaderVerifiedRoots
+                | DBTable::BlockTraces
+                | DBTable::HashByBlockNumber
+                | DBTable::RewardByPosEpoch => db.try_any_key(|_| true)?,
+            };
+            if has_extra {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Ensure none of the keys a checkpoint bootstrap will write already exist

@@ -65,7 +65,7 @@ impl BlockAssembler {
         transactions: Vec<Arc<SignedTransaction>>, difficulty: u64,
         adaptive_opt: Option<bool>, maybe_pos_reference: Option<PosBlockId>,
         maybe_base_price: Option<SpaceMap<U256>>,
-    ) -> Block {
+    ) -> Result<Block, String> {
         trace!("{} txs packed", transactions.len());
         let consensus_graph = self.consensus_graph();
         if adaptive_opt.is_none() {
@@ -83,8 +83,14 @@ impl BlockAssembler {
         // checkpoint making that happens before we acquire the inner lock
         referees
             .retain(|h| consensus_inner.hash_to_arena_indices.contains_key(h));
-        let mut expected_difficulty =
-            consensus_inner.expected_difficulty(&parent_hash);
+        let mut expected_difficulty = consensus_inner
+            .try_expected_difficulty(&parent_hash)
+            .ok_or_else(|| {
+                format!(
+                    "cannot compute expected difficulty for parent {:?}: missing difficulty adjustment history",
+                    parent_hash
+                )
+            })?;
         let adaptive = if let Some(x) = adaptive_opt {
             x
         } else {
@@ -145,7 +151,7 @@ impl BlockAssembler {
             .with_base_price(maybe_base_price)
             .build();
 
-        Block::new(block_header, transactions)
+        Ok(Block::new(block_header, transactions))
     }
 
     /// Assemble a new block with specified parent and referee, this is for test
@@ -212,7 +218,7 @@ impl BlockAssembler {
             (txs, Some(base_price))
         };
 
-        Ok(self.assemble_new_block_impl(
+        self.assemble_new_block_impl(
             parent_hash,
             referee,
             state_blame_info,
@@ -222,14 +228,15 @@ impl BlockAssembler {
             Some(adaptive),
             pos_reference.or_else(|| self.get_pos_reference(&parent_hash)),
             maybe_base_price,
-        ))
+        )
     }
 
-    /// Assemble a new block without nonce
-    pub fn assemble_new_block(
+    /// Assemble a new block without nonce, returning an error if difficulty
+    /// adjustment history is unavailable for the selected parent.
+    pub fn try_assemble_new_block(
         &self, num_txs: usize, block_size_limit: usize,
         additional_transactions: Vec<Arc<SignedTransaction>>,
-    ) -> Block {
+    ) -> Result<Block, String> {
         let consensus_graph = self.consensus_graph();
 
         let (best_info, block_gas_limit, transactions, maybe_base_price) =
@@ -283,11 +290,34 @@ impl BlockAssembler {
         )
     }
 
-    pub fn assemble_new_mining_block(&self, num_txs: Option<usize>) -> Block {
-        self.assemble_new_block(
+    /// Assemble a new block without nonce
+    pub fn assemble_new_block(
+        &self, num_txs: usize, block_size_limit: usize,
+        additional_transactions: Vec<Arc<SignedTransaction>>,
+    ) -> Block {
+        self.try_assemble_new_block(
+            num_txs,
+            block_size_limit,
+            additional_transactions,
+        )
+        .expect(
+            "failed to assemble block: missing difficulty adjustment history",
+        )
+    }
+
+    pub fn try_assemble_new_mining_block(
+        &self, num_txs: Option<usize>,
+    ) -> Result<Block, String> {
+        self.try_assemble_new_block(
             num_txs.unwrap_or(MAX_TRANSACTION_COUNT_PER_BLOCK),
             self.max_consensus_block_size_in_bytes,
             vec![],
+        )
+    }
+
+    pub fn assemble_new_mining_block(&self, num_txs: Option<usize>) -> Block {
+        self.try_assemble_new_mining_block(num_txs).expect(
+            "failed to assemble block: missing difficulty adjustment history",
         )
     }
 
@@ -345,6 +375,9 @@ impl BlockAssembler {
             self.get_pos_reference(&best_block_hash),
             maybe_base_price,
         )
+        .expect(
+            "failed to assemble block: missing difficulty adjustment history",
+        )
     }
 
     pub fn assemble_custom_block(
@@ -394,6 +427,9 @@ impl BlockAssembler {
             self.get_pos_reference(&best_block_hash),
             maybe_base_price,
         )
+        .expect(
+            "failed to assemble block: missing difficulty adjustment history",
+        )
     }
 
     pub fn assemble_custom_block_with_parent(
@@ -432,7 +468,7 @@ impl BlockAssembler {
             Some(adaptive),
             self.get_pos_reference(&parent_hash),
             maybe_base_price,
-        );
+        )?;
         if let Some(custom) = maybe_custom {
             block.block_header.set_custom(custom);
         }
@@ -476,7 +512,7 @@ impl BlockAssembler {
             Some(adaptive),
             self.get_pos_reference(&parent_hash),
             maybe_base_price,
-        );
+        )?;
         block.block_header.set_nonce(nonce);
         block.block_header.set_timestamp(timestamp);
         block.block_header.compute_hash();

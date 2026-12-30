@@ -85,7 +85,17 @@ impl<'a> MiningSession<'a> {
     }
 
     fn update_mining_task(&mut self) {
-        let next_mining_block = self.assembler.assemble_new_mining_block(None);
+        let next_mining_block = match self
+            .assembler
+            .try_assemble_new_mining_block(None)
+        {
+            Ok(block) => block,
+            Err(e) => {
+                warn!("Deferring mining task assembly: {}", e);
+                self.state.touch_last_assemble();
+                return;
+            }
+        };
         self.state.touch_last_assemble();
 
         let problem = ProofOfWorkProblem::from_block_header(

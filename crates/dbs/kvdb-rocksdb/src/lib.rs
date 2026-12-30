@@ -30,7 +30,7 @@ use std::{
 use parking_lot::{Mutex, MutexGuard, RwLock};
 use rocksdb::{
     BlockBasedOptions, CFHandle, ColumnFamilyOptions, DBCompressionType,
-    DBOptions, ReadOptions, Writable, WriteBatch, WriteOptions, DB,
+    DBOptions, ReadOptions, SeekKey, Writable, WriteBatch, WriteOptions, DB,
 };
 
 use fs_swap::{swap, swap_nonatomic};
@@ -621,6 +621,51 @@ impl Database {
                     &self.path,
                     cfs.db.write_opt(&batch, &self.write_opts),
                 )
+            }
+            None => Err(other_io_err("Database is closed")),
+        }
+    }
+
+    /// Scan all live keys in `col` (including buffered `overlay` and
+    /// `flushing` layers) and return `true` as soon as `pred(key)` matches.
+    pub fn any_key_matching<F>(&self, col: u32, mut pred: F) -> io::Result<bool>
+    where F: FnMut(&[u8]) -> bool {
+        match *self.db.read() {
+            Some(ref cfs) => {
+                let mut shadowed = std::collections::HashSet::new();
+                if self.has_overlay.load(Ordering::Acquire) {
+                    for (key, state) in &self.overlay.read()[col as usize] {
+                        shadowed.insert(key.to_vec());
+                        if let KeyState::Insert(_) = state {
+                            if pred(key) {
+                                return Ok(true);
+                            }
+                        }
+                    }
+                }
+                for (key, state) in &self.flushing.read()[col as usize] {
+                    if shadowed.contains(key.as_ref()) {
+                        continue;
+                    }
+                    shadowed.insert(key.to_vec());
+                    if let KeyState::Insert(_) = state {
+                        if pred(key) {
+                            return Ok(true);
+                        }
+                    }
+                }
+                let cf = cfs.get_cf(col as usize);
+                let mut iter = cfs.db.iter_cf(cf);
+                let mut valid =
+                    iter.seek(SeekKey::Start).map_err(other_io_err)?;
+                while valid {
+                    let key = iter.key();
+                    if !shadowed.contains(key) && pred(key) {
+                        return Ok(true);
+                    }
+                    valid = iter.next().map_err(other_io_err)?;
+                }
+                Ok(false)
             }
             None => Err(other_io_err("Database is closed")),
         }

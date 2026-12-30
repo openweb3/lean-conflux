@@ -8,6 +8,8 @@ license-file.workspace = true
 serde_json = { workspace = true }
 axum = { workspace = true }
 futures = { workspace = true }
+hyper = { workspace = true, features = ["http1", "server"] }
+hyper-util = { workspace = true, features = ["tokio", "http1", "server", "service"] }
 reqwest = { workspace = true }
 parking_lot = { workspace = true }
 cfxkey = { workspace = true }

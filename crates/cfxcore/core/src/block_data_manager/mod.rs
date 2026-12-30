@@ -1800,6 +1800,11 @@ impl BlockDataManager {
         self.cur_consensus_era_stable_hash.read().clone()
     }
 
+    pub fn has_any_non_genesis_bootstrap_state(&self) -> Result<bool, String> {
+        self.db_manager
+            .has_any_non_genesis_bootstrap_state(&self.true_genesis)
+    }
+
     pub fn has_incomplete_checkpoint_bootstrap(&self) -> bool {
         self.db_manager
             .try_checkpoint_sync_in_progress_from_db()
@@ -1927,6 +1932,13 @@ impl BlockDataManager {
             first_imported_epoch,
             era_epoch,
         );
+
+        if self.has_any_non_genesis_bootstrap_state()? {
+            return Err(
+                "cannot commit checkpoint bootstrap: database already contains non-genesis state"
+                    .into(),
+            );
+        }
 
         let epochs: Vec<u64> = executed_epoch_sets.keys().copied().collect();
         self.db_manager.try_ensure_no_existing_checkpoint_bootstrap_keys(
@@ -2457,8 +2469,9 @@ impl BlockDataManager {
 
         if self.config.prune_old_era_metadata {
             let era_len = self.config.static_files_era_epoch_count;
-            if era_len > 0 && base_epoch > 2 * era_len {
-                let threshold = 2 * era_len;
+            let threshold = (2 * era_len)
+                .max(self.config.min_difficulty_history_epoch_count);
+            if era_len > 0 && base_epoch > threshold {
                 let epoch_to_prune = base_epoch - threshold;
                 let safe_to_remove_epoch_set = [
                     self.config.additional_maintained_block_body_epoch_count,
@@ -2473,13 +2486,24 @@ impl BlockDataManager {
                 .flatten()
                 .all(|defer| (defer as u64) <= threshold);
 
-                if !self.is_before_checkpoint_bootstrap(epoch_to_prune) {
+                let cur_era_genesis = self.get_cur_consensus_era_genesis_hash();
+                let protected_for_cur_era_difficulty = self
+                    .block_header_by_hash(&cur_era_genesis)
+                    .map(|hdr| {
+                        epoch_to_prune
+                            >= hdr.height().saturating_sub(
+                                self.config.min_difficulty_history_epoch_count,
+                            )
+                    })
+                    .unwrap_or(false);
+
+                if !protected_for_cur_era_difficulty
+                    && !self.is_before_checkpoint_bootstrap(epoch_to_prune)
+                {
                     if let Some(epoch_blocks) =
                         self.epoch_set_hashes_for_gc(epoch_to_prune)
                     {
                         let true_genesis = self.true_genesis.hash();
-                        let cur_era_genesis =
-                            self.get_cur_consensus_era_genesis_hash();
                         let cur_era_stable =
                             self.get_cur_consensus_era_stable_hash();
                         let mut has_protected = false;
@@ -2567,6 +2591,7 @@ pub struct DataManagerConfiguration {
     pub static_files_era_epoch_count: u64,
     pub prune_old_era_metadata: bool,
     pub prune_old_era_headers: bool,
+    pub min_difficulty_history_epoch_count: u64,
 }
 
 impl MallocSizeOf for DataManagerConfiguration {
@@ -2596,6 +2621,11 @@ impl DataManagerConfiguration {
             static_files_era_epoch_count: 20_000,
             prune_old_era_metadata: false,
             prune_old_era_headers: false,
+            min_difficulty_history_epoch_count: 2
+                * cfx_parameters::pow::DIFFICULTY_ADJUSTMENT_EPOCH_PERIOD
+                    .max(
+                        cfx_parameters::pow::DIFFICULTY_ADJUSTMENT_EPOCH_PERIOD_CIP,
+                    ),
         }
     }
 }
@@ -2698,6 +2728,7 @@ mod tests {
         config.static_files_era_epoch_count = 4;
         config.prune_old_era_metadata = true;
         config.prune_old_era_headers = true;
+        config.min_difficulty_history_epoch_count = 0;
 
         let dm = BlockDataManager::new(
             CacheConfig::default(),
@@ -2842,6 +2873,7 @@ mod tests {
         config.prune_old_era_metadata = true;
         config.prune_old_era_headers = true;
         config.checkpoint_gc_time_in_epoch_count = 1;
+        config.min_difficulty_history_epoch_count = 0;
 
         let dm = BlockDataManager::new(
             CacheConfig::default(),
@@ -2934,5 +2966,208 @@ mod tests {
         assert!(dm.db_manager.block_header_from_db(&h41).is_some());
         assert!(dm.db_manager.local_block_info_from_db(&h41).is_some());
         assert!(dm.db_manager.executed_epoch_set_hashes_from_db(41).is_some());
+    }
+
+    #[test]
+    fn test_prune_old_era_metadata_preserves_difficulty_history_window() {
+        let dir = TempDir::new("cfx_gc_diff_window");
+        let db_dir = dir.0.join("block_db");
+        let storage_dir = dir.0.join("storage");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        std::fs::create_dir_all(&storage_dir).unwrap();
+
+        let ledger_db = db::open_database(
+            db_dir.to_str().unwrap(),
+            &db::db_config(
+                &db_dir,
+                Some(32),
+                db::DatabaseCompactionProfile::default(),
+                crate::db::NUM_COLUMNS,
+                false,
+            ),
+        )
+        .unwrap();
+        let storage_manager = Arc::new(
+            StorageManager::new(StorageConfiguration::new_default(
+                storage_dir.to_str().unwrap(),
+                10,
+                4,
+            ))
+            .unwrap(),
+        );
+        let worker_pool = Arc::new(Mutex::new(ThreadPool::with_name(
+            "test_gc_diff_window".into(),
+            1,
+        )));
+
+        let machine = Arc::new(cfx_executor::machine::Machine::new_with_builtin(
+            Default::default(),
+            cfx_executor::machine::VmFactory::default(),
+        ));
+        let genesis = Arc::new(crate::genesis_block::genesis_block(
+            &storage_manager,
+            Default::default(),
+            cfx_types::Address::zero(),
+            cfx_types::U256::from(10),
+            machine,
+            false,
+            None,
+            &Some(crate::genesis_block::GenesisPosState {
+                initial_nodes: vec![],
+                initial_committee: vec![],
+                initial_seed: Default::default(),
+            }),
+        ));
+        let mut config = DataManagerConfiguration::new(
+            false,
+            false,
+            Duration::from_secs(60),
+            DbType::Rocksdb,
+        );
+        assert!(
+            config.min_difficulty_history_epoch_count
+                >= 2 * cfx_parameters::pow::DIFFICULTY_ADJUSTMENT_EPOCH_PERIOD
+                    .max(
+                        cfx_parameters::pow::DIFFICULTY_ADJUSTMENT_EPOCH_PERIOD_CIP,
+                    )
+        );
+        config.additional_maintained_block_body_epoch_count = Some(0);
+        config.additional_maintained_execution_result_epoch_count = Some(0);
+        config.additional_maintained_reward_epoch_count = Some(0);
+        config.additional_maintained_trace_epoch_count = Some(0);
+        config.additional_maintained_transaction_index_epoch_count = Some(0);
+        config.static_files_era_epoch_count = 4;
+        config.prune_old_era_metadata = true;
+        config.prune_old_era_headers = true;
+        config.min_difficulty_history_epoch_count = 10;
+
+        let dm = BlockDataManager::new(
+            CacheConfig::default(),
+            genesis,
+            ledger_db,
+            storage_manager,
+            worker_pool,
+            config,
+            Arc::new(PowComputer::new(true)),
+        );
+
+        let populate_epoch = |ep: u64| -> H256 {
+            let hdr = BlockHeaderBuilder::new().with_height(ep).build();
+            let h = hdr.hash();
+            dm.insert_block_header(h, Arc::new(hdr), true);
+            dm.insert_local_block_info(
+                &h,
+                LocalBlockInfo::new(BlockStatus::Valid, ep, dm.get_instance_id()),
+            );
+            dm.db_manager
+                .insert_executed_epoch_set_hashes_to_db(ep, &vec![h]);
+            dm.db_manager
+                .insert_skipped_epoch_set_hashes_to_db(ep, &vec![]);
+            h
+        };
+
+        let h4 = populate_epoch(4);
+        let h5 = populate_epoch(5);
+        let h15_era = populate_epoch(15);
+        dm.set_cur_consensus_era_genesis_hash(&h15_era, &h15_era);
+
+        // threshold = max(2*4, 10) = 10.
+        // base_epoch = 14 => epoch_to_prune = 4 (< 15 - 10 = 5) => pruned.
+        dm.gc_base_epoch(14);
+        assert!(dm.db_manager.block_header_from_db(&h4).is_none());
+        assert!(dm.all_epoch_set_hashes_from_db(4).is_none());
+
+        // base_epoch = 15 => epoch_to_prune = 5 (>= 15 - 10 = 5) => protected.
+        dm.gc_base_epoch(15);
+        assert!(dm.db_manager.block_header_from_db(&h5).is_some());
+        assert!(dm.all_epoch_set_hashes_from_db(5).is_some());
+    }
+
+    #[test]
+    fn test_has_any_non_genesis_bootstrap_state_rocksdb_and_sqlite() {
+        for use_sqlite in [false, true] {
+            let dir = TempDir::new(if use_sqlite {
+                "cfx_fresh_scan_sqlite"
+            } else {
+                "cfx_fresh_scan_rocksdb"
+            });
+            let db_dir = dir.0.join("block_db");
+            let sqlite_dir = dir.0.join("sqlite_db");
+            let storage_dir = dir.0.join("storage");
+            std::fs::create_dir_all(&db_dir).unwrap();
+            std::fs::create_dir_all(&storage_dir).unwrap();
+
+            let ledger_db = db::open_database(
+                db_dir.to_str().unwrap(),
+                &db::db_config(
+                    &db_dir,
+                    Some(32),
+                    db::DatabaseCompactionProfile::default(),
+                    crate::db::NUM_COLUMNS,
+                    false,
+                ),
+            )
+            .unwrap();
+            let storage_manager = Arc::new(
+                StorageManager::new(StorageConfiguration::new_default(
+                    storage_dir.to_str().unwrap(),
+                    10,
+                    4,
+                ))
+                .unwrap(),
+            );
+            let worker_pool = Arc::new(Mutex::new(ThreadPool::with_name(
+                "test_fresh_scan".into(),
+                1,
+            )));
+            let machine =
+                Arc::new(cfx_executor::machine::Machine::new_with_builtin(
+                    Default::default(),
+                    cfx_executor::machine::VmFactory::default(),
+                ));
+            let genesis = Arc::new(crate::genesis_block::genesis_block(
+                &storage_manager,
+                Default::default(),
+                cfx_types::Address::zero(),
+                cfx_types::U256::from(10),
+                machine,
+                false,
+                None,
+                &Some(crate::genesis_block::GenesisPosState {
+                    initial_nodes: vec![],
+                    initial_committee: vec![],
+                    initial_seed: Default::default(),
+                }),
+            ));
+            let mut config = DataManagerConfiguration::new(
+                false,
+                false,
+                Duration::from_secs(60),
+                if use_sqlite {
+                    DbType::Sqlite
+                } else {
+                    DbType::Rocksdb
+                },
+            );
+            if use_sqlite {
+                config.sqlite_db_path = Some(sqlite_dir);
+            }
+            let dm = BlockDataManager::new(
+                CacheConfig::default(),
+                genesis,
+                ledger_db,
+                storage_manager,
+                worker_pool,
+                config,
+                Arc::new(PowComputer::new(true)),
+            );
+
+            assert!(!dm.has_any_non_genesis_bootstrap_state().unwrap());
+
+            let extra_hdr = BlockHeaderBuilder::new().with_height(1).build();
+            let extra_hash = extra_hdr.hash();
+            dm.insert_block_header(extra_hash, Arc::new(extra_hdr), true);
+            assert!(dm.has_any_non_genesis_bootstrap_state().unwrap());
+        }
     }
 }

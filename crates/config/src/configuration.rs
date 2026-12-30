@@ -1188,6 +1188,10 @@ impl Configuration {
             static_files_era_epoch_count: self.raw_conf.era_epoch_count,
             prune_old_era_metadata: self.raw_conf.prune_old_era_metadata,
             prune_old_era_headers: self.raw_conf.prune_old_era_headers,
+            min_difficulty_history_epoch_count: 2
+                * cfx_parameters::pow::DIFFICULTY_ADJUSTMENT_EPOCH_PERIOD.max(
+                    cfx_parameters::pow::DIFFICULTY_ADJUSTMENT_EPOCH_PERIOD_CIP,
+                ),
         };
 
         match profile {

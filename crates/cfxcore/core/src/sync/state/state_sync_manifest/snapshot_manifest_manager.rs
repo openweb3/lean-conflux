@@ -422,23 +422,25 @@ impl SnapshotManifestManager {
                 snapshot_epoch_count as u64,
             );
 
-        let parent_snapshot_height = if parent_snapshot_epoch == NULL_EPOCH {
-            snapshot_block_header
-                .height()
-                .saturating_sub(pivot_chain_parts.len() as u64)
+        let parent_snapshot_header = if parent_snapshot_epoch == NULL_EPOCH {
+            None
         } else {
             ctx.manager
                 .graph
                 .data_man
                 .block_header_by_hash(&parent_snapshot_epoch)
-                .map(|h| h.height())
-                .unwrap_or(0)
+        };
+        let parent_snapshot_height = match &parent_snapshot_header {
+            Some(h) => h.height(),
+            None => snapshot_block_header
+                .height()
+                .saturating_sub(pivot_chain_parts.len() as u64),
         };
         let snapshot_state_root = state_root_vec[offset].clone();
         let state_root_hash = state_root_vec[offset].compute_state_root_hash();
 
-        let snapshot_before_stable_checkpoint = if parent_snapshot_epoch
-            != NULL_EPOCH
+        let snapshot_before_stable_checkpoint = if parent_snapshot_header
+            .is_some()
             && snapshot_block_header.height() > snapshot_epoch_count as u64
         {
             let (grandparent_snapshot_epoch, grandparent_pivot_chain_parts) =
@@ -447,36 +449,44 @@ impl SnapshotManifestManager {
                     snapshot_epoch_count as u64,
                 );
 
-            let grandparent_snapshot_height =
-                if grandparent_snapshot_epoch == NULL_EPOCH {
-                    parent_snapshot_height.saturating_sub(
-                        grandparent_pivot_chain_parts.len() as u64,
-                    )
-                } else {
-                    ctx.manager
-                        .graph
-                        .data_man
-                        .block_header_by_hash(&grandparent_snapshot_epoch)
-                        .map(|h| h.height())
-                        .unwrap_or(0)
-                };
-            debug!(
-                "grandparent snapshot epoch {:?}, height {}",
-                grandparent_snapshot_epoch, grandparent_snapshot_height
-            );
+            if grandparent_pivot_chain_parts.is_empty() {
+                None
+            } else {
+                let grandparent_snapshot_height =
+                    if grandparent_snapshot_epoch == NULL_EPOCH {
+                        parent_snapshot_height.saturating_sub(
+                            grandparent_pivot_chain_parts.len() as u64,
+                        )
+                    } else {
+                        ctx.manager
+                            .graph
+                            .data_man
+                            .block_header_by_hash(&grandparent_snapshot_epoch)
+                            .map(|h| h.height())
+                            .unwrap_or_else(|| {
+                                parent_snapshot_height.saturating_sub(
+                                    grandparent_pivot_chain_parts.len() as u64,
+                                )
+                            })
+                    };
+                debug!(
+                    "grandparent snapshot epoch {:?}, height {}",
+                    grandparent_snapshot_epoch, grandparent_snapshot_height
+                );
 
-            Some(SnapshotInfo {
-                // Prevent immediate removed by setting 'InfoOnly' to avoid
-                snapshot_info_kept_to_provide_sync:
-                    SnapshotKeptToProvideSyncStatus::InfoOnly,
-                serve_one_step_sync: false,
-                merkle_root: state_root_vec[offset - 1].snapshot_root,
-                height: snapshot_block_header.height()
-                    - snapshot_epoch_count as u64,
-                parent_snapshot_epoch_id: grandparent_snapshot_epoch,
-                parent_snapshot_height: grandparent_snapshot_height,
-                pivot_chain_parts: grandparent_pivot_chain_parts,
-            })
+                Some(SnapshotInfo {
+                    // Prevent immediate removed by setting 'InfoOnly' to avoid
+                    snapshot_info_kept_to_provide_sync:
+                        SnapshotKeptToProvideSyncStatus::InfoOnly,
+                    serve_one_step_sync: false,
+                    merkle_root: state_root_vec[offset - 1].snapshot_root,
+                    height: snapshot_block_header.height()
+                        - snapshot_epoch_count as u64,
+                    parent_snapshot_epoch_id: grandparent_snapshot_epoch,
+                    parent_snapshot_height: grandparent_snapshot_height,
+                    pivot_chain_parts: grandparent_pivot_chain_parts,
+                })
+            }
         } else {
             None
         };

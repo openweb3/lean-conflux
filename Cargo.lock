@@ -2576,6 +2576,8 @@ dependencies = [
  "diem-types",
  "dir",
  "futures 0.3.30",
+ "hyper",
+ "hyper-util",
  "jsonrpsee",
  "keccak-hash",
  "log",
