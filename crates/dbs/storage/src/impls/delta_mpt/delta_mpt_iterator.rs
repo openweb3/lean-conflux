@@ -43,17 +43,27 @@ impl DeltaMptIterator {
         Ok(())
     }
 
-    /// Collect all key-value pairs in parallel partitioned by snapshot shard.
-    pub fn collect_sharded_for_snapshot(
-        &self, num_shards: usize,
-    ) -> Result<Vec<(Vec<(Vec<u8>, Box<[u8]>)>, Vec<Vec<u8>>)>> {
-        let mut buckets: Vec<(Vec<(Vec<u8>, Box<[u8]>)>, Vec<Vec<u8>>)> =
-            (0..num_shards)
-                .map(|_| (Vec::new(), Vec::new()))
-                .collect();
+    /// Stream all key-value pairs in bounded per-shard batches partitioned by
+    /// snapshot shard. Rejects `num_shards == 0` consistently even on empty
+    /// tries.
+    pub fn for_each_sharded_batch_for_snapshot<F>(
+        &self, num_shards: usize, batch_bytes_limit: usize, flush_shard: F,
+    ) -> Result<()>
+    where
+        F: Fn(
+                usize,
+                &mut Vec<(Vec<u8>, Box<[u8]>)>,
+                &mut Vec<Vec<u8>>,
+            ) -> Result<()>
+            + Sync,
+    {
+        if num_shards == 0 {
+            bail!("num_shards must be > 0");
+        }
+        let batch_bytes_limit = batch_bytes_limit.max(1);
 
         let Some(root_node) = self.maybe_root_node.as_ref() else {
-            return Ok(buckets);
+            return Ok(());
         };
 
         let arc_db = self.mpt.get_arc_db()?;
@@ -90,34 +100,105 @@ impl DeltaMptIterator {
             (path, val, children)
         };
 
+        struct StreamingInserter<'a, F> {
+            buckets: Vec<(Vec<(Vec<u8>, Box<[u8]>)>, Vec<Vec<u8>>, usize)>,
+            num_shards: usize,
+            batch_bytes_limit: usize,
+            total_buffered_bytes: usize,
+            flush_shard: &'a F,
+        }
+        impl<F> StreamingInserter<'_, F>
+        where
+            F: Fn(
+                    usize,
+                    &mut Vec<(Vec<u8>, Box<[u8]>)>,
+                    &mut Vec<Vec<u8>>,
+                ) -> Result<()>
+                + Sync,
+        {
+            fn new(
+                num_shards: usize, batch_bytes_limit: usize, flush_shard: &F,
+            ) -> StreamingInserter<'_, F> {
+                StreamingInserter {
+                    buckets: (0..num_shards)
+                        .map(|_| (Vec::new(), Vec::new(), 0usize))
+                        .collect(),
+                    num_shards,
+                    batch_bytes_limit,
+                    total_buffered_bytes: 0,
+                    flush_shard,
+                }
+            }
+
+            fn flush_one(&mut self, shard: usize) -> Result<()> {
+                let (sets, deletes, bytes) = &mut self.buckets[shard];
+                if sets.is_empty() && deletes.is_empty() {
+                    return Ok(());
+                }
+                (self.flush_shard)(shard, sets, deletes)?;
+                sets.clear();
+                deletes.clear();
+                self.total_buffered_bytes =
+                    self.total_buffered_bytes.saturating_sub(*bytes);
+                *bytes = 0;
+                Ok(())
+            }
+
+            fn flush_all(&mut self) -> Result<()> {
+                for shard in 0..self.num_shards {
+                    self.flush_one(shard)?;
+                }
+                Ok(())
+            }
+        }
+        impl<F> KVInserter<MptKeyValue> for StreamingInserter<'_, F>
+        where
+            F: Fn(
+                    usize,
+                    &mut Vec<(Vec<u8>, Box<[u8]>)>,
+                    &mut Vec<Vec<u8>>,
+                ) -> Result<()>
+                + Sync,
+        {
+            fn push(&mut self, x: MptKeyValue) -> Result<()> {
+                let (mpt_key, value) = x;
+                let snapshot_key =
+                    StorageKeyWithSpace::from_delta_mpt_key(&mpt_key)
+                        .to_key_bytes();
+                let shard = key_to_shard_id(&snapshot_key, self.num_shards);
+                let entry_bytes = snapshot_key.len() + value.len();
+                let shard_bytes = {
+                    let (sets, deletes, bytes) = &mut self.buckets[shard];
+                    if !value.is_empty() {
+                        sets.push((snapshot_key, value));
+                    } else {
+                        deletes.push(snapshot_key);
+                    }
+                    *bytes += entry_bytes;
+                    *bytes
+                };
+                self.total_buffered_bytes += entry_bytes;
+                let worker_limit = self.batch_bytes_limit.saturating_mul(8);
+                if shard_bytes >= self.batch_bytes_limit {
+                    self.flush_one(shard)?;
+                } else if self.total_buffered_bytes >= worker_limit {
+                    self.flush_all()?;
+                }
+                Ok(())
+            }
+        }
+
         // Fall back to serial traversal for small or spine-only roots.
         if root_path.path_steps() > 0 || children.len() < 2 {
             drop(allocator);
-            struct BucketInserter<'a> {
-                buckets: &'a mut [(Vec<(Vec<u8>, Box<[u8]>)>, Vec<Vec<u8>>)],
-                num_shards: usize,
-            }
-            impl KVInserter<MptKeyValue> for BucketInserter<'_> {
-                fn push(&mut self, x: MptKeyValue) -> Result<()> {
-                    let (mpt_key, value) = x;
-                    let snapshot_key =
-                        StorageKeyWithSpace::from_delta_mpt_key(&mpt_key)
-                            .to_key_bytes();
-                    let shard = key_to_shard_id(&snapshot_key, self.num_shards);
-                    if !value.is_empty() {
-                        self.buckets[shard].0.push((snapshot_key, value));
-                    } else {
-                        self.buckets[shard].1.push(snapshot_key);
-                    }
-                    Ok(())
-                }
-            }
-            let mut inserter = BucketInserter {
-                buckets: &mut buckets,
+            let mut inserter = StreamingInserter::new(
                 num_shards,
-            };
+                batch_bytes_limit,
+                &flush_shard,
+            );
             self.iterate(&mut inserter)?;
-            return Ok(buckets);
+            inserter.flush_all()?;
+            return Ok(());
         }
 
         if let Some(val) = root_val {
@@ -126,97 +207,80 @@ impl DeltaMptIterator {
                 StorageKeyWithSpace::from_delta_mpt_key(root_path.path_slice())
                     .to_key_bytes();
             let shard = key_to_shard_id(&snapshot_key, num_shards);
+            let mut sets = Vec::new();
+            let mut deletes = Vec::new();
             if !val.is_empty() {
-                buckets[shard].0.push((snapshot_key, val));
+                sets.push((snapshot_key, val));
             } else {
-                buckets[shard].1.push(snapshot_key);
+                deletes.push(snapshot_key);
             }
+            flush_shard(shard, &mut sets, &mut deletes)?;
         }
         drop(allocator);
 
         let mpt = &self.mpt;
         let mpt_id = mpt.get_mpt_id();
-        let branch_results: Vec<
-            Result<Vec<(Vec<(Vec<u8>, Box<[u8]>)>, Vec<Vec<u8>>)>>,
-        > = storage_thread_pool().install(|| {
-            children
-                .into_par_iter()
-                .map(|(i, child_ref)| {
-                    let mut local_buckets: Vec<(
-                        Vec<(Vec<u8>, Box<[u8]>)>,
-                        Vec<Vec<u8>>,
-                    )> = (0..num_shards)
-                        .map(|_| (Vec::new(), Vec::new()))
-                        .collect();
-                    struct LocalInserter<'a> {
-                        buckets:
-                            &'a mut [(Vec<(Vec<u8>, Box<[u8]>)>, Vec<Vec<u8>>)],
-                        num_shards: usize,
-                    }
-                    impl KVInserter<MptKeyValue> for LocalInserter<'_> {
-                        fn push(&mut self, x: MptKeyValue) -> Result<()> {
-                            let (mpt_key, value) = x;
-                            let snapshot_key =
-                                StorageKeyWithSpace::from_delta_mpt_key(
-                                    &mpt_key,
-                                )
-                                .to_key_bytes();
-                            let shard =
-                                key_to_shard_id(&snapshot_key, self.num_shards);
-                            if !value.is_empty() {
-                                self.buckets[shard]
-                                    .0
-                                    .push((snapshot_key, value));
-                            } else {
-                                self.buckets[shard].1.push(snapshot_key);
-                            }
-                            Ok(())
-                        }
-                    }
+        storage_thread_pool().install(|| {
+            children.into_par_iter().try_for_each(|(i, child_ref)| {
+                let local_db = arc_db.clone_pinned();
+                let db = &mut *local_db.to_owned_read()?;
+                let local_owned = Default::default();
+                let mut cow_child =
+                    CowNodeRef::new(child_ref, &local_owned, mpt_id);
+                let allocator = mpt.get_node_memory_manager().get_allocator();
+                let child_node = cow_child.get_trie_node(
+                    mpt.get_node_memory_manager(),
+                    &allocator,
+                    db,
+                )?;
+                let key_prefix = CompressedPathRaw::join_connected_paths(
+                    &root_path,
+                    i,
+                    &child_node.compressed_path_ref(),
+                );
+                let child_node = GuardedValue::take(child_node);
+                let mut inserter = StreamingInserter::new(
+                    num_shards,
+                    batch_bytes_limit,
+                    &flush_shard,
+                );
+                cow_child.iterate_internal(
+                    &local_owned,
+                    mpt,
+                    child_node,
+                    key_prefix,
+                    &mut inserter,
+                    db,
+                )?;
+                inserter.flush_all()?;
+                Ok(())
+            })
+        })
+    }
 
-                    let local_db = arc_db.clone_pinned();
-                    let db = &mut *local_db.to_owned_read()?;
-                    let local_owned = Default::default();
-                    let mut cow_child =
-                        CowNodeRef::new(child_ref, &local_owned, mpt_id);
-                    let allocator =
-                        mpt.get_node_memory_manager().get_allocator();
-                    let child_node = cow_child.get_trie_node(
-                        mpt.get_node_memory_manager(),
-                        &allocator,
-                        db,
-                    )?;
-                    let key_prefix = CompressedPathRaw::join_connected_paths(
-                        &root_path,
-                        i,
-                        &child_node.compressed_path_ref(),
-                    );
-                    let child_node = GuardedValue::take(child_node);
-                    let mut inserter = LocalInserter {
-                        buckets: &mut local_buckets,
-                        num_shards,
-                    };
-                    cow_child.iterate_internal(
-                        &local_owned,
-                        mpt,
-                        child_node,
-                        key_prefix,
-                        &mut inserter,
-                        db,
-                    )?;
-                    Ok(local_buckets)
-                })
-                .collect()
-        });
-
-        for local in branch_results {
-            for (shard, (sets, deletes)) in local?.into_iter().enumerate() {
-                buckets[shard].0.extend(sets);
-                buckets[shard].1.extend(deletes);
-            }
+    /// Collect all key-value pairs in parallel partitioned by snapshot shard.
+    pub fn collect_sharded_for_snapshot(
+        &self, num_shards: usize,
+    ) -> Result<Vec<(Vec<(Vec<u8>, Box<[u8]>)>, Vec<Vec<u8>>)>> {
+        if num_shards == 0 {
+            bail!("num_shards must be > 0");
         }
-
-        Ok(buckets)
+        let buckets: Vec<
+            parking_lot::Mutex<(Vec<(Vec<u8>, Box<[u8]>)>, Vec<Vec<u8>>)>,
+        > = (0..num_shards)
+            .map(|_| parking_lot::Mutex::new((Vec::new(), Vec::new())))
+            .collect();
+        self.for_each_sharded_batch_for_snapshot(
+            num_shards,
+            256 * 1024,
+            |shard, sets, deletes| {
+                let mut bucket = buckets[shard].lock();
+                bucket.0.append(sets);
+                bucket.1.append(deletes);
+                Ok(())
+            },
+        )?;
+        Ok(buckets.into_iter().map(parking_lot::Mutex::into_inner).collect())
     }
 }
 

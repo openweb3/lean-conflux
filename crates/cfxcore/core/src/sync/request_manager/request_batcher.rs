@@ -28,18 +28,24 @@ pub(super) fn submit_initial_batch(
         return submit(request).err();
     };
 
-    while !headers.hashes.is_empty() {
-        let batch_len = min(limit, headers.hashes.len());
+    let mut offset = 0usize;
+    let total = headers.hashes.len();
+    while offset < total {
+        let batch_len = min(limit, total - offset);
         let batch = GetBlockHeaders {
             request_id: 0,
-            hashes: headers.hashes[..batch_len].to_vec(),
+            hashes: headers.hashes[offset..offset + batch_len].to_vec(),
         };
         if submit(Box::new(batch)).is_err() {
             // Keep the rejected batch and all remaining hashes for retry.
+            if offset > 0 {
+                headers.hashes.drain(..offset);
+            }
             return Some(request);
         }
-        headers.hashes.drain(..batch_len);
+        offset += batch_len;
     }
+    headers.hashes.clear();
     None
 }
 

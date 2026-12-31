@@ -224,6 +224,10 @@ impl GetBlockHeadersResponse {
                     true, /* persistent */
                 )
             };
+            if matches!(insert_result, crate::sync::synchronization_graph::BlockHeaderInsertionResult::BufferFull) {
+                returned_headers.remove(&hash);
+                continue;
+            }
             if insert_result.is_invalid() {
                 has_invalid_header = true;
                 continue;

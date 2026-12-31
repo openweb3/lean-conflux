@@ -12,7 +12,10 @@ use crate::{
         delta_mpt::storage_thread_pool,
         errors::*,
         merkle_patricia_trie::{
-            merkle::{compute_merkle as mpt_compute_merkle, ChildrenMerkleTable},
+            merkle::{
+                compute_merkle as mpt_compute_merkle, compute_node_merkle,
+                ChildrenMerkleTable,
+            },
             trie_proof::{TrieProof, TrieProofNode},
             walk::{walk, GetChildTrait, KeyPart, WalkStop},
             CompressedPathRaw, CompressedPathTrait, MptKeyValue,
@@ -639,6 +642,69 @@ impl V2DeltaMpt {
         hash
     }
 
+    /// Compute the node merkle hash (without compressed path) at `key` and
+    /// optionally build its `TrieProof`. Mirrors v1 `SubTrieVisitor::get_merkle_hash_wo_compressed_path`.
+    pub fn get_node_merkle(
+        root: &Option<Arc<V2TrieNode>>, key: &[u8], with_proof: bool,
+    ) -> (MptValue<MerkleHash>, Option<TrieProof>) {
+        let Some(mut cur) = root.as_ref() else {
+            return (MptValue::None, None);
+        };
+        let mut remaining = key;
+        let value = loop {
+            match walk::<access_mode::Read, _>(remaining, &cur.compressed_path, cur.as_ref()) {
+                WalkStop::Arrived => {
+                    if matches!(cur.value, MptValue::TombStone) {
+                        break MptValue::TombStone;
+                    }
+                    let hash = if cur.compressed_path.path_size() == 0 {
+                        if let Some(h) = cur.merkle {
+                            h
+                        } else {
+                            let mut cloned = cur.clone();
+                            Self::compute_merkle_rec(&mut cloned, false, 1)
+                        }
+                    } else {
+                        let children_merkles = if cur.children_count > 0 {
+                            let mut table: ChildrenMerkleTable =
+                                [MERKLE_NULL_NODE; CHILDREN_COUNT];
+                            for (i, slot) in cur.children.iter().enumerate() {
+                                if let Some(child) = slot {
+                                    table[i] = if let Some(h) = child.merkle {
+                                        h
+                                    } else {
+                                        let mut cloned = child.clone();
+                                        Self::compute_merkle_rec(&mut cloned, false, 1)
+                                    };
+                                }
+                            }
+                            Some(table)
+                        } else {
+                            None
+                        };
+                        compute_node_merkle(children_merkles.as_ref(), cur.value_as_slice())
+                    };
+                    break MptValue::Some(hash);
+                }
+                WalkStop::Descent {
+                    key_remaining,
+                    child_node,
+                    ..
+                } => {
+                    remaining = key_remaining;
+                    cur = child_node;
+                }
+                _ => break MptValue::None,
+            }
+        };
+        let proof = if with_proof {
+            Self::get_proof(root, key)
+        } else {
+            None
+        };
+        (value, proof)
+    }
+
     /// Generate a `TrieProof` matching v1 `SubTrieVisitor::get_proof`.
     pub fn get_proof(root: &Option<Arc<V2TrieNode>>, key: &[u8]) -> Option<TrieProof> {
         let mut cur = root.as_ref()?;
@@ -767,66 +833,65 @@ impl V2DeltaMpt {
         row: u64, map: &std::collections::HashMap<u64, Vec<u8>>,
         cache: &mut std::collections::HashMap<u64, Arc<V2TrieNode>>,
     ) -> Result<Arc<V2TrieNode>> {
+        Self::deserialize_node_with_depth(row, map, cache, 0)
+    }
+
+    fn deserialize_node_with_depth(
+        row: u64, map: &std::collections::HashMap<u64, Vec<u8>>,
+        cache: &mut std::collections::HashMap<u64, Arc<V2TrieNode>>,
+        depth: usize,
+    ) -> Result<Arc<V2TrieNode>> {
+        const MAX_DESERIALIZE_DEPTH: usize = 128;
+        if depth > MAX_DESERIALIZE_DEPTH {
+            return Err(Error::Msg(format!(
+                "v2 window delta recursion depth exceeded at row {}",
+                row
+            )));
+        }
         if let Some(existing) = cache.get(&row) {
             return Ok(existing.clone());
         }
         let buf = map
             .get(&row)
             .ok_or_else(|| Error::Msg(format!("missing v2 window delta row {}", row)))?;
-        let mut pos = 0;
-        let path_mask = buf[pos];
-        pos += 1;
-        let path_len = u16::from_be_bytes([buf[pos], buf[pos + 1]]) as usize;
-        pos += 2;
-        let compressed_path = CompressedPathRaw::new(&buf[pos..pos + path_len], path_mask);
-        pos += path_len;
+        let mut cur = ByteCursor::new(buf, "v2 window delta node");
+        let path_mask = cur.take_u8()?;
+        let path_len = cur.take_u16()? as usize;
+        if path_len > CompressedPathRaw::MAX_PATH_BYTES {
+            return Err(Error::Msg(format!(
+                "v2 window delta path_len {} exceeds max {}",
+                path_len,
+                CompressedPathRaw::MAX_PATH_BYTES
+            )));
+        }
+        let compressed_path = CompressedPathRaw::new(cur.take_slice(path_len)?, path_mask);
 
-        let value = match buf[pos] {
-            0 => {
-                pos += 1;
-                MptValue::None
-            }
-            1 => {
-                pos += 1;
-                MptValue::TombStone
-            }
+        let value = match cur.take_u8()? {
+            0 => MptValue::None,
+            1 => MptValue::TombStone,
             2 => {
-                pos += 1;
-                let vlen = u32::from_be_bytes([
-                    buf[pos],
-                    buf[pos + 1],
-                    buf[pos + 2],
-                    buf[pos + 3],
-                ]) as usize;
-                pos += 4;
-                let v = buf[pos..pos + vlen].to_vec().into_boxed_slice();
-                pos += vlen;
+                let vlen = cur.take_u32()? as usize;
+                let v = cur.take_slice(vlen)?.to_vec().into_boxed_slice();
                 MptValue::Some(v)
             }
             tag => {
-                return Err(Error::Msg(format!("invalid v2 node value tag {}", tag)).into());
+                return Err(Error::Msg(format!("invalid v2 node value tag {}", tag)));
             }
         };
 
-        let merkle = match buf[pos] {
-            0 => {
-                pos += 1;
-                None
-            }
+        let merkle = match cur.take_u8()? {
+            0 => None,
             1 => {
-                pos += 1;
                 let mut h = MerkleHash::zero();
-                h.as_bytes_mut().copy_from_slice(&buf[pos..pos + 32]);
-                pos += 32;
+                h.as_bytes_mut().copy_from_slice(cur.take_slice(32)?);
                 Some(h)
             }
             tag => {
-                return Err(Error::Msg(format!("invalid v2 node merkle tag {}", tag)).into());
+                return Err(Error::Msg(format!("invalid v2 node merkle tag {}", tag)));
             }
         };
 
-        let child_present = u16::from_be_bytes([buf[pos], buf[pos + 1]]);
-        pos += 2;
+        let child_present = cur.take_u16()?;
         let mut node = V2TrieNode {
             compressed_path,
             value,
@@ -836,17 +901,104 @@ impl V2DeltaMpt {
         };
         for i in 0..CHILDREN_COUNT {
             if (child_present & (1u16 << i)) != 0 {
-                let mut arr = [0u8; 8];
-                arr.copy_from_slice(&buf[pos..pos + 8]);
-                pos += 8;
-                let child_row = u64::from_be_bytes(arr);
-                let child_arc = Self::deserialize_node(child_row, map, cache)?;
+                let child_row = cur.take_u64()?;
+                let child_arc = Self::deserialize_node_with_depth(
+                    child_row,
+                    map,
+                    cache,
+                    depth + 1,
+                )?;
                 node.set_child(i as u8, Some(child_arc));
             }
+        }
+        if !cur.is_empty() {
+            return Err(Error::Msg(format!(
+                "trailing bytes in v2 window delta row {}: {} bytes",
+                row,
+                cur.remaining()
+            )));
         }
 
         let arc = Arc::new(node);
         cache.insert(row, arc.clone());
         Ok(arc)
+    }
+}
+
+/// Bounds-checked big-endian binary reader used by v2 deserializers.
+pub(crate) struct ByteCursor<'a> {
+    buf: &'a [u8],
+    pos: usize,
+    label: &'static str,
+}
+
+impl<'a> ByteCursor<'a> {
+    #[inline]
+    pub fn new(buf: &'a [u8], label: &'static str) -> Self {
+        Self {
+            buf,
+            pos: 0,
+            label,
+        }
+    }
+
+    #[inline]
+    pub fn remaining(&self) -> usize {
+        self.buf.len().saturating_sub(self.pos)
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool { self.remaining() == 0 }
+
+    #[inline]
+    pub fn take_slice(&mut self, len: usize) -> Result<&'a [u8]> {
+        let end = self.pos.checked_add(len).ok_or_else(|| {
+            Error::Msg(format!("overflow while decoding {}", self.label))
+        })?;
+        if end > self.buf.len() {
+            return Err(Error::Msg(format!(
+                "truncated {} (need {} bytes at {}, len {})",
+                self.label,
+                len,
+                self.pos,
+                self.buf.len()
+            )));
+        }
+        let s = &self.buf[self.pos..end];
+        self.pos = end;
+        Ok(s)
+    }
+
+    #[inline]
+    pub fn take_u8(&mut self) -> Result<u8> {
+        Ok(self.take_slice(1)?[0])
+    }
+
+    #[inline]
+    pub fn take_u16(&mut self) -> Result<u16> {
+        let s = self.take_slice(2)?;
+        Ok(u16::from_be_bytes([s[0], s[1]]))
+    }
+
+    #[inline]
+    pub fn take_u32(&mut self) -> Result<u32> {
+        let s = self.take_slice(4)?;
+        Ok(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
+    }
+
+    #[inline]
+    pub fn take_u64(&mut self) -> Result<u64> {
+        let s = self.take_slice(8)?;
+        let mut arr = [0u8; 8];
+        arr.copy_from_slice(s);
+        Ok(u64::from_be_bytes(arr))
+    }
+
+    #[inline]
+    pub fn take_h256(&mut self) -> Result<MerkleHash> {
+        let s = self.take_slice(32)?;
+        let mut h = MerkleHash::zero();
+        h.as_bytes_mut().copy_from_slice(s);
+        Ok(h)
     }
 }

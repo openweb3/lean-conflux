@@ -57,6 +57,8 @@ pub const META_CURRENT_SNAPSHOT_EPOCH: &[u8] = b"current_snapshot_epoch";
 pub const META_CURRENT_SNAPSHOT_ROOT: &[u8] = b"current_snapshot_root";
 pub const META_FLAT_TIP_EPOCH: &[u8] = b"flat_tip_epoch";
 pub const META_FLAT_OVERLAY: &[u8] = b"flat_overlay";
+pub const META_FLAT_EPOCH_DIFFS: &[u8] = b"flat_epoch_diffs";
+pub const META_RESTORE_IN_PROGRESS: &[u8] = b"restore_in_progress";
 pub const META_REVERSE_DIFF_EPOCHS: &[u8] = b"reverse_diff_epochs";
 pub const META_SNAPSHOT_ROOT_PREFIX: &[u8] = b"snapshot_root_";
 pub const META_STAGE_PROGRESS: &[u8] = b"stage_progress";
@@ -262,6 +264,91 @@ impl V2RocksDb {
         self.scan_range_cf(CF_FLAT_STATE, lower_incl, upper_excl)
     }
 
+    /// Iterate only keys `>= lower_incl` in `cf_name` without copying values.
+    pub fn for_each_key_from_cf<F>(
+        &self, cf_name: &str, lower_incl: &[u8], mut f: F,
+    ) -> Result<()>
+    where F: FnMut(&[u8]) {
+        let cf = self.cf(cf_name);
+        let mut iter = self.inner.iter_cf_opt(cf, ReadOptions::default());
+        if lower_incl.is_empty() {
+            iter.seek(SeekKey::Start).map_err(map_rdb_err)?;
+        } else {
+            iter.seek(SeekKey::Key(lower_incl)).map_err(map_rdb_err)?;
+        }
+        while iter.valid().map_err(map_rdb_err)? {
+            f(iter.key());
+            iter.next().map_err(map_rdb_err)?;
+        }
+        Ok(())
+    }
+
+    /// Stream every `(key, value)` pair in `cf_name` in sorted key order.
+    pub fn for_each_kv_cf<F>(&self, cf_name: &str, mut f: F) -> Result<()>
+    where F: FnMut(&[u8], &[u8]) -> Result<()> {
+        let cf = self.cf(cf_name);
+        let mut iter = self.inner.iter_cf_opt(cf, ReadOptions::default());
+        iter.seek(SeekKey::Start).map_err(map_rdb_err)?;
+        while iter.valid().map_err(map_rdb_err)? {
+            f(iter.key(), iter.value())?;
+            iter.next().map_err(map_rdb_err)?;
+        }
+        Ok(())
+    }
+
+    /// Stream every `(key, value)` pair in `cf_name` as a `FallibleIterator`
+    /// in sorted key order (O(1) RAM).
+    pub fn iter_kv_cf(&self, cf_name: &str) -> Result<RocksDbKvIter<'_>> {
+        let cf = self.cf(cf_name);
+        let mut iter = self.inner.iter_cf_opt(cf, ReadOptions::default());
+        iter.seek(SeekKey::Start).map_err(map_rdb_err)?;
+        Ok(RocksDbKvIter { iter })
+    }
+
+    /// Copy all entries from `src`'s `cf_name` into `self`'s `cf_name` in bounded batches.
+    pub fn copy_cf_from(&self, src: &V2RocksDb, cf_name: &str) -> Result<()> {
+        const COPY_BATCH_OPS: usize = 8192;
+        let dst_cf = self.cf(cf_name);
+        let mut batch = WriteBatch::default();
+        let mut pending = 0usize;
+        src.for_each_kv_cf(cf_name, |k, v| {
+            batch.put_cf(dst_cf, k, v).map_err(map_rdb_err)?;
+            pending += 1;
+            if pending >= COPY_BATCH_OPS {
+                self.inner
+                    .write_opt(&batch, &default_write_opts())
+                    .map_err(map_rdb_err)?;
+                batch = WriteBatch::default();
+                pending = 0;
+            }
+            Ok(())
+        })?;
+        if pending > 0 {
+            self.inner
+                .write_opt(&batch, &default_write_opts())
+                .map_err(map_rdb_err)?;
+        }
+        Ok(())
+    }
+
+    pub fn put_meta(&self, key: &[u8], value: &[u8]) -> Result<()> {
+        let cf = self.cf(CF_META);
+        let batch = WriteBatch::default();
+        batch.put_cf(cf, key, value).map_err(map_rdb_err)?;
+        self.inner
+            .write_opt(&batch, &default_write_opts())
+            .map_err(map_rdb_err)
+    }
+
+    pub fn delete_meta(&self, key: &[u8]) -> Result<()> {
+        let cf = self.cf(CF_META);
+        let batch = WriteBatch::default();
+        batch.delete_cf(cf, key).map_err(map_rdb_err)?;
+        self.inner
+            .write_opt(&batch, &default_write_opts())
+            .map_err(map_rdb_err)
+    }
+
     pub fn get_meta(&self, key: &[u8]) -> Result<Option<Box<[u8]>>> {
         self.get_cf(CF_META, key)
     }
@@ -446,6 +533,16 @@ impl V2RocksDb {
         batch
             .put_cf(cf_meta, META_CURRENT_SNAPSHOT_ROOT, new_snapshot_root.as_bytes())
             .map_err(map_rdb_err)?;
+        // Invalidate any stale shutdown overlay/diff persisted against the prior snapshot.
+        batch
+            .put_cf(cf_meta, META_FLAT_TIP_EPOCH, new_snapshot_epoch.as_bytes())
+            .map_err(map_rdb_err)?;
+        batch
+            .delete_cf(cf_meta, META_FLAT_OVERLAY)
+            .map_err(map_rdb_err)?;
+        batch
+            .delete_cf(cf_meta, META_FLAT_EPOCH_DIFFS)
+            .map_err(map_rdb_err)?;
         batch
             .put_cf(cf_meta, META_REVERSE_DIFF_EPOCHS, encoded_reverse_diff_epochs)
             .map_err(map_rdb_err)?;
@@ -467,18 +564,22 @@ impl V2RocksDb {
         Ok(old_snapshot_vals)
     }
 
-    /// Roll back a previously committed snapshot transition using `CF_REVERSE_DIFF`.
-    #[allow(dead_code)]
-    pub fn rollback_snapshot_transition(&self, snapshot_epoch_id: &EpochId) -> Result<()> {
+    /// Roll back a previously committed snapshot transition using `CF_REVERSE_DIFF`
+    /// and restore the previous snapshot metadata pointers atomically.
+    pub fn rollback_snapshot_transition(
+        &self,
+        snapshot_epoch_id: &EpochId,
+        prev_snapshot_epoch: &EpochId,
+        prev_snapshot_root: &MerkleHash,
+        encoded_reverse_diff_epochs: &[u8],
+    ) -> Result<()> {
         let prefix = snapshot_epoch_id.as_bytes();
         let entries = self.scan_prefix_cf(CF_REVERSE_DIFF, prefix)?;
-        if entries.is_empty() {
-            return Ok(());
-        }
 
         let cf_mpt = self.cf(CF_SNAPSHOT_MPT);
         let cf_flat = self.cf(CF_FLAT_STATE);
         let cf_rev = self.cf(CF_REVERSE_DIFF);
+        let cf_meta = self.cf(CF_META);
         let batch = WriteBatch::default();
 
         for (full_key, encoded_val) in entries {
@@ -502,6 +603,28 @@ impl V2RocksDb {
             batch.delete_cf(cf_rev, &full_key).map_err(map_rdb_err)?;
         }
 
+        batch
+            .put_cf(cf_meta, META_CURRENT_SNAPSHOT_EPOCH, prev_snapshot_epoch.as_bytes())
+            .map_err(map_rdb_err)?;
+        batch
+            .put_cf(cf_meta, META_CURRENT_SNAPSHOT_ROOT, prev_snapshot_root.as_bytes())
+            .map_err(map_rdb_err)?;
+        batch
+            .put_cf(cf_meta, META_FLAT_TIP_EPOCH, prev_snapshot_epoch.as_bytes())
+            .map_err(map_rdb_err)?;
+        batch
+            .put_cf(cf_meta, META_REVERSE_DIFF_EPOCHS, encoded_reverse_diff_epochs)
+            .map_err(map_rdb_err)?;
+        batch
+            .delete_cf(cf_meta, &Self::snapshot_root_meta_key(snapshot_epoch_id))
+            .map_err(map_rdb_err)?;
+        batch
+            .delete_cf(cf_meta, META_FLAT_OVERLAY)
+            .map_err(map_rdb_err)?;
+        batch
+            .delete_cf(cf_meta, META_FLAT_EPOCH_DIFFS)
+            .map_err(map_rdb_err)?;
+
         self.inner
             .write_opt(&batch, &default_write_opts())
             .map_err(map_rdb_err)
@@ -521,15 +644,19 @@ impl V2RocksDb {
         Ok(())
     }
 
-    /// Persist the in-memory `flat_state` tip overlay and tip epoch in `CF_META`
-    /// without mutating the canonical snapshot stored in `CF_FLAT_STATE`.
+    /// Persist the in-memory `flat_state` tip overlay, epoch diffs, and tip epoch
+    /// in `CF_META` without mutating the canonical snapshot stored in `CF_FLAT_STATE`.
     pub fn save_flat_overlay(
-        &self, encoded_overlay: &[u8], flat_tip_epoch: &EpochId,
+        &self, encoded_overlay: &[u8], encoded_diffs: &[u8],
+        flat_tip_epoch: &EpochId,
     ) -> Result<()> {
         let cf_meta = self.cf(CF_META);
         let batch = WriteBatch::default();
         batch
             .put_cf(cf_meta, META_FLAT_OVERLAY, encoded_overlay)
+            .map_err(map_rdb_err)?;
+        batch
+            .put_cf(cf_meta, META_FLAT_EPOCH_DIFFS, encoded_diffs)
             .map_err(map_rdb_err)?;
         batch
             .put_cf(cf_meta, META_FLAT_TIP_EPOCH, flat_tip_epoch.as_bytes())
@@ -650,6 +777,66 @@ impl V2RocksDb {
         for (k, v) in keys.iter().zip(values.iter()) {
             batch.put_cf(cf_flat, k, v).map_err(map_rdb_err)?;
         }
+        self.inner
+            .write_opt(&batch, &default_write_opts())
+            .map_err(map_rdb_err)
+    }
+
+    /// Atomically finalize metadata after copying a verified staging restore
+    /// into the live database, clearing `META_RESTORE_IN_PROGRESS`.
+    pub fn commit_restored_snapshot_meta(
+        &self,
+        snapshot_epoch_id: &EpochId,
+        snapshot_root: &MerkleHash,
+        parent_snapshot: Option<(&EpochId, &MerkleHash)>,
+    ) -> Result<()> {
+        let cf_meta = self.cf(CF_META);
+        let batch = WriteBatch::default();
+
+        batch
+            .put_cf(cf_meta, META_CURRENT_SNAPSHOT_EPOCH, snapshot_epoch_id.as_bytes())
+            .map_err(map_rdb_err)?;
+        batch
+            .put_cf(cf_meta, META_CURRENT_SNAPSHOT_ROOT, snapshot_root.as_bytes())
+            .map_err(map_rdb_err)?;
+        batch
+            .put_cf(cf_meta, META_FLAT_TIP_EPOCH, snapshot_epoch_id.as_bytes())
+            .map_err(map_rdb_err)?;
+        batch
+            .put_cf(
+                cf_meta,
+                &Self::snapshot_root_meta_key(snapshot_epoch_id),
+                snapshot_root.as_bytes(),
+            )
+            .map_err(map_rdb_err)?;
+        if let Some((parent_ep, parent_root)) = parent_snapshot {
+            batch
+                .put_cf(
+                    cf_meta,
+                    &Self::snapshot_root_meta_key(parent_ep),
+                    parent_root.as_bytes(),
+                )
+                .map_err(map_rdb_err)?;
+        }
+        batch
+            .put_cf(cf_meta, META_STAGE_PROGRESS, b"snapshot_restored")
+            .map_err(map_rdb_err)?;
+        batch
+            .delete_cf(cf_meta, META_RESTORE_IN_PROGRESS)
+            .map_err(map_rdb_err)?;
+        batch
+            .delete_cf(cf_meta, META_FLAT_OVERLAY)
+            .map_err(map_rdb_err)?;
+        batch
+            .delete_cf(cf_meta, META_FLAT_EPOCH_DIFFS)
+            .map_err(map_rdb_err)?;
+        batch
+            .delete_cf(cf_meta, META_WINDOW_CHECKPOINT)
+            .map_err(map_rdb_err)?;
+        batch
+            .delete_cf(cf_meta, META_REVERSE_DIFF_EPOCHS)
+            .map_err(map_rdb_err)?;
+
         self.inner
             .write_opt(&batch, &default_write_opts())
             .map_err(map_rdb_err)
@@ -783,6 +970,27 @@ impl<'a> RocksDbSnapshotMpt<'a> {
     }
 }
 
+pub struct RocksDbKvIter<'a> {
+    iter: rocksdb::DBIterator<&'a DB>,
+}
+
+impl<'a> FallibleIterator for RocksDbKvIter<'a> {
+    type Error = Error;
+    type Item = (Vec<u8>, Box<[u8]>);
+
+    fn next(&mut self) -> Result<Option<Self::Item>> {
+        if !self.iter.valid().map_err(map_rdb_err)? {
+            return Ok(None);
+        }
+        let item = (
+            self.iter.key().to_vec(),
+            self.iter.value().to_vec().into_boxed_slice(),
+        );
+        self.iter.next().map_err(map_rdb_err)?;
+        Ok(Some(item))
+    }
+}
+
 struct VecSnapshotMptIter {
     items: std::vec::IntoIter<(Vec<u8>, Box<[u8]>)>,
 }
@@ -902,5 +1110,104 @@ impl<'a> SnapshotMptTraitRw for RocksDbSnapshotMpt<'a> {
         let encoded = trie_node.rlp_bytes().to_vec().into_boxed_slice();
         self.overlay.insert(key, Some(encoded));
         Ok(())
+    }
+}
+
+/// Bounded-memory Snapshot MPT writer used during streaming snapshot restore.
+/// Flushes its overlay directly to a staging `V2RocksDb`'s `CF_SNAPSHOT_MPT`
+/// every 16,384 nodes and skips building `reverse_diff`.
+pub struct StagingSnapshotMpt<'a> {
+    db: &'a V2RocksDb,
+    pub merkle_root: MerkleHash,
+    overlay: BTreeMap<Vec<u8>, Option<Box<[u8]>>>,
+}
+
+const STAGING_MPT_FLUSH_NODES: usize = 16_384;
+
+impl<'a> StagingSnapshotMpt<'a> {
+    pub fn new(db: &'a V2RocksDb) -> Result<Self> {
+        let root_path = CompressedPathRaw::default();
+        let root_key = mpt_node_path_to_db_key(&root_path);
+        let merkle_root = match db.get_cf(CF_SNAPSHOT_MPT, &root_key)? {
+            Some(rlp) => *SnapshotMptNode::load_rlp_and_check(&rlp, &root_path)?
+                .get_merkle(),
+            None => MERKLE_NULL_NODE,
+        };
+        Ok(Self {
+            db,
+            merkle_root,
+            overlay: BTreeMap::new(),
+        })
+    }
+
+    pub fn flush(&mut self) -> Result<()> {
+        if self.overlay.is_empty() {
+            return Ok(());
+        }
+        let ops: Vec<(Vec<u8>, Option<Box<[u8]>>)> =
+            std::mem::take(&mut self.overlay).into_iter().collect();
+        self.db.put_batch_cf(CF_SNAPSHOT_MPT, &ops)
+    }
+
+    fn maybe_flush(&mut self) -> Result<()> {
+        if self.overlay.len() >= STAGING_MPT_FLUSH_NODES {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    fn get_raw_node(&self, key: &[u8]) -> Result<Option<Box<[u8]>>> {
+        if let Some(entry) = self.overlay.get(key) {
+            return Ok(entry.clone());
+        }
+        self.db.get_cf(CF_SNAPSHOT_MPT, key)
+    }
+}
+
+impl<'a> SnapshotMptTraitRead for StagingSnapshotMpt<'a> {
+    fn get_merkle_root(&self) -> MerkleHash { self.merkle_root }
+
+    fn load_node(
+        &mut self, path: &dyn CompressedPathTrait,
+    ) -> Result<Option<SnapshotMptNode>> {
+        let key = mpt_node_path_to_db_key(path);
+        match self.get_raw_node(&key)? {
+            None => Ok(None),
+            Some(rlp) => Ok(Some(SnapshotMptNode::load_rlp_and_check(&rlp, path)?)),
+        }
+    }
+}
+
+impl<'a> SnapshotMptTraitReadAndIterate for StagingSnapshotMpt<'a> {
+    fn iterate_subtree_trie_nodes_without_root(
+        &mut self, path: &dyn CompressedPathTrait,
+    ) -> Result<Box<dyn SnapshotMptIteraterTrait + '_>> {
+        self.flush()?;
+        let begin_key_excl = mpt_node_path_to_db_key(path);
+        let mut end_key_excl = begin_key_excl.clone();
+        *end_key_excl.last_mut().unwrap() += 1;
+        let db_entries =
+            self.db
+                .scan_range_excl_cf(CF_SNAPSHOT_MPT, &begin_key_excl, &end_key_excl)?;
+        Ok(Box::new(VecSnapshotMptIter {
+            items: db_entries.into_iter(),
+        }))
+    }
+}
+
+impl<'a> SnapshotMptTraitRw for StagingSnapshotMpt<'a> {
+    fn delete_node(&mut self, path: &dyn CompressedPathTrait) -> Result<()> {
+        let key = mpt_node_path_to_db_key(path);
+        self.overlay.insert(key, None);
+        self.maybe_flush()
+    }
+
+    fn write_node(
+        &mut self, path: &dyn CompressedPathTrait, trie_node: &SnapshotMptNode,
+    ) -> Result<()> {
+        let key = mpt_node_path_to_db_key(path);
+        let encoded = trie_node.rlp_bytes().to_vec().into_boxed_slice();
+        self.overlay.insert(key, Some(encoded));
+        self.maybe_flush()
     }
 }

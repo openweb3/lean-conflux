@@ -1646,8 +1646,12 @@ impl SynchronizationGraph {
                 < MAX_CATCHUP_BUFFERED_HEADERS
             {
                 inner.catchup_buffered_headers.push_back(header.clone());
+                return (
+                    BlockHeaderInsertionResult::TemporarySkipped,
+                    Vec::new(),
+                );
             }
-            return (BlockHeaderInsertionResult::TemporarySkipped, Vec::new());
+            return (BlockHeaderInsertionResult::BufferFull, Vec::new());
         }
 
         let (invalid, local_info_opt) = self.data_man.verified_invalid(&hash);
@@ -2159,7 +2163,7 @@ impl SynchronizationGraph {
     /// there are blocks in the new consensus graph whose bodies are missing.
     /// Return `true` if we do not need to reconstruct consensus, or all blocks
     /// in the new consensus graph already have bodies.
-    pub fn complete_filling_block_bodies(&self) -> bool {
+    pub fn complete_filling_block_bodies(&self) -> (bool, Vec<BlockHeader>) {
         let start = Instant::now();
         {
             let inner = &mut *self.inner.write();
@@ -2259,7 +2263,7 @@ impl SynchronizationGraph {
                         new_to_fill_blocks.len()
                     );
                     inner.block_to_fill_set = new_to_fill_blocks;
-                    return false;
+                    return (false, Vec::new());
                 }
             }
         }
@@ -2270,24 +2274,23 @@ impl SynchronizationGraph {
         );
         let construct_start = Instant::now();
         self.consensus.construct_pivot_state();
-        let buffered_headers = {
+        let buffered_headers: Vec<BlockHeader> = {
             let mut inner = self.inner.write();
             inner.locked_for_catchup = false;
             std::mem::take(&mut inner.catchup_buffered_headers)
+                .into_iter()
+                .collect()
         };
         let buffered_count = buffered_headers.len();
-        for mut header in buffered_headers {
-            self.insert_block_header(&mut header, true, false, false, true);
-        }
         info!(
             "Finish constructing pivot chain state in {:?}, \
-             replayed {} buffered headers, \
+             returning {} buffered headers for replay, \
              completing block bodies took {:?} in total",
             construct_start.elapsed(),
             buffered_count,
             start.elapsed()
         );
-        true
+        (true, buffered_headers)
     }
 
     /// Retry headers and full blocks still waiting for PoS dependencies.
@@ -2419,6 +2422,9 @@ pub enum BlockHeaderInsertionResult {
     Invalid,
     // The header is received when we have locked sync graph.
     TemporarySkipped,
+    // The catch-up header buffer is full; caller must not acknowledge receipt
+    // so the header can be retried later.
+    BufferFull,
 }
 
 impl BlockHeaderInsertionResult {

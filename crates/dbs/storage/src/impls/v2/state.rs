@@ -8,26 +8,34 @@ use std::{
 };
 
 use cfx_internal_common::{StateRootAuxInfo, StateRootWithAuxInfo};
+use cfx_types::AddressWithSpace;
 use primitives::{
     DeltaMptKeyPadding, EpochId, MerkleHash, MptValue, NodeMerkleTriplet,
     SkipInputCheck, StateRoot, StaticBool, StorageKey, StorageKeyWithSpace,
-    MERKLE_NULL_NODE, NULL_EPOCH,
+    StorageRoot, MERKLE_NULL_NODE, NULL_EPOCH,
 };
 
 use super::{
     delta_mpt::{V2DeltaMpt, V2TrieNode},
     flat_state::FlatLookup,
+    rocksdb_store::RocksDbSnapshotMpt,
     state_manager::{V2EpochMeta, V2StateManager},
 };
 use crate::{
     impls::{
         errors::*,
-        merkle_patricia_trie::MptKeyValue,
+        merkle_patricia_trie::{
+            mpt_cursor::{BasicPathNode, CursorOpenPathTerminal, MptCursor},
+            trie_node::TrieNodeTrait,
+            MptKeyValue,
+        },
         node_merkle_proof::NodeMerkleProof,
         state_proof::StateProof,
     },
-    state::{StateTrait, StateTraitExt},
-    utils::to_key_prefix_iter_upper_bound,
+    state::{NoProof, StateDbGetOriginalMethods, StateTrait, StateTraitExt, WithProof},
+    storage_db::snapshot_mpt::SnapshotMptTraitRead,
+    utils::{access_mode, to_key_prefix_iter_upper_bound},
+    StorageRootProof,
 };
 
 const PARALLEL_MERKLE_DIRTY_WRITES_THRESHOLD: usize = 256;
@@ -48,10 +56,8 @@ pub struct V2State {
     parent_epoch_id: EpochId,
 
     dirty: bool,
+    commit_failed: bool,
     dirty_writes: usize,
-    is_genesis: bool,
-    staged_sync_window: bool,
-    deferred_root: bool,
     computed_merkle_root: Option<MerkleHash>,
     pending_flat_writes: HashMap<Vec<u8>, Option<Box<[u8]>>>,
 }
@@ -72,9 +78,8 @@ impl V2State {
         delta_trie_height: Option<u32>,
         height: Option<u64>,
         parent_epoch_id: EpochId,
-        is_genesis: bool,
+        _is_genesis: bool,
     ) -> Self {
-        let staged_sync_window = manager.conf.v2_staged_sync_window;
         Self {
             manager,
             base_epoch_id,
@@ -90,10 +95,8 @@ impl V2State {
             height,
             parent_epoch_id,
             dirty: false,
+            commit_failed: false,
             dirty_writes: 0,
-            is_genesis,
-            staged_sync_window,
-            deferred_root: false,
             computed_merkle_root: None,
             pending_flat_writes: HashMap::new(),
         }
@@ -131,12 +134,36 @@ impl V2State {
             height,
             parent_epoch_id,
             dirty: false,
+            commit_failed: false,
             dirty_writes: 0,
-            is_genesis: false,
-            staged_sync_window: false,
-            deferred_root: false,
             computed_merkle_root,
             pending_flat_writes: HashMap::new(),
+        }
+    }
+
+    /// Discard pending uncommitted writes so dropping this state will not panic.
+    pub fn abort(&mut self) {
+        self.dirty = false;
+        self.commit_failed = false;
+        self.dirty_writes = 0;
+        self.pending_flat_writes.clear();
+    }
+
+    fn verify_snapshot_matches_disk(&self) -> Result<()> {
+        if self.snapshot_epoch_id == NULL_EPOCH {
+            return Ok(());
+        }
+        let cur_snap = *self.manager.current_snapshot_epoch.read();
+        let matches = self.snapshot_epoch_id == cur_snap
+            || (self.maybe_intermediate_mpt_key_padding.is_none()
+                && self.intermediate_epoch_id == cur_snap);
+        if matches {
+            Ok(())
+        } else {
+            Err(Error::Msg(format!(
+                "v2 snapshot {:?} is no longer on disk (current {:?})",
+                self.snapshot_epoch_id, cur_snap
+            )))
         }
     }
 
@@ -193,7 +220,6 @@ impl V2State {
         if !read_only {
             self.dirty = true;
             self.computed_merkle_root = None;
-            self.deferred_root = false;
         }
 
         let delta_prefix =
@@ -291,7 +317,7 @@ impl V2State {
 
 impl Drop for V2State {
     fn drop(&mut self) {
-        if self.dirty {
+        if self.dirty && !self.commit_failed && !std::thread::panicking() {
             panic!("V2State is dirty however is not committed before free.");
         }
     }
@@ -322,7 +348,6 @@ impl StateTrait for V2State {
         self.dirty = true;
         self.dirty_writes += 1;
         self.computed_merkle_root = None;
-        self.deferred_root = false;
 
         let raw_key = access_key.to_key_bytes();
         let flat_val = if value.is_empty() {
@@ -346,7 +371,6 @@ impl StateTrait for V2State {
         self.dirty = true;
         self.dirty_writes += 1;
         self.computed_merkle_root = None;
-        self.deferred_root = false;
 
         let raw_key = access_key.to_key_bytes();
         self.pending_flat_writes.remove(&raw_key);
@@ -458,27 +482,15 @@ impl StateTrait for V2State {
             cfx_internal_common::sync_profiler::Stage::StateMerkleRoot,
         );
 
-        let is_window_boundary =
-            self.delta_trie_height == Some(self.manager.snapshot_epoch_count());
-        if self.staged_sync_window && !self.is_genesis && !is_window_boundary {
-            self.deferred_root = true;
-            self.computed_merkle_root = None;
-            return Ok(self.state_root(MERKLE_NULL_NODE));
-        }
-
         let allow_parallel = self.dirty_writes >= PARALLEL_MERKLE_DIRTY_WRITES_THRESHOLD;
         let merkle = V2DeltaMpt::compute_merkle(&mut self.delta_trie_root, allow_parallel);
         self.computed_merkle_root = Some(merkle);
-        self.deferred_root = false;
         Ok(self.state_root(merkle))
     }
 
     fn get_state_root(&self) -> Result<StateRootWithAuxInfo> {
         if let Some(merkle) = self.computed_merkle_root {
             return Ok(self.state_root(merkle));
-        }
-        if self.deferred_root {
-            return Ok(self.state_root(MERKLE_NULL_NODE));
         }
         match &self.delta_trie_root {
             None => Ok(self.state_root(MERKLE_NULL_NODE)),
@@ -494,15 +506,13 @@ impl StateTrait for V2State {
             cfx_internal_common::sync_profiler::Stage::StateDbCommit,
         );
 
-        let merkle_root_opt = if self.deferred_root {
-            None
-        } else if let Some(h) = self.computed_merkle_root {
-            Some(h)
+        let merkle_root = if let Some(h) = self.computed_merkle_root {
+            h
         } else {
             match &self.delta_trie_root {
-                None => Some(MERKLE_NULL_NODE),
+                None => MERKLE_NULL_NODE,
                 Some(root) => match root.merkle {
-                    Some(h) if !h.is_zero() => Some(h),
+                    Some(h) if !h.is_zero() => h,
                     _ => return Err(Error::StateCommitWithoutMerkleHash.into()),
                 },
             }
@@ -522,17 +532,25 @@ impl StateTrait for V2State {
                 .clone(),
             delta_mpt_key_padding: self.delta_trie_key_padding.clone(),
             delta_root: self.delta_trie_root.clone(),
-            merkle_root: merkle_root_opt,
+            merkle_root: Some(merkle_root),
         };
 
-        let flat_writes: Vec<(Vec<u8>, Option<Box<[u8]>>)> =
-            self.pending_flat_writes.drain().collect();
-        self.manager.commit_epoch(meta, flat_writes)?;
+        let flat_writes: Vec<(Vec<u8>, Option<Box<[u8]>>)> = self
+            .pending_flat_writes
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        if let Err(e) = self.manager.commit_epoch(meta, flat_writes) {
+            self.commit_failed = true;
+            return Err(e);
+        }
 
+        self.pending_flat_writes.clear();
         self.dirty = false;
+        self.commit_failed = false;
         self.dirty_writes = 0;
 
-        Ok(self.state_root(merkle_root_opt.unwrap_or(MERKLE_NULL_NODE)))
+        Ok(self.state_root(merkle_root))
     }
 }
 
@@ -570,17 +588,127 @@ impl StateTraitExt for V2State {
         if self.snapshot_epoch_id == NULL_EPOCH {
             return Ok((None, proof));
         }
+
+        let _snap_guard = self.manager.snapshot_transition_lock.lock();
+        self.verify_snapshot_matches_disk()?;
+
         let raw_key = access_key.to_key_bytes();
-        let val = self.manager.db.get_snapshot_kv(&raw_key)?;
+        let mut mpt = RocksDbSnapshotMpt::new(&self.manager.db)?;
+        let mut cursor = MptCursor::<
+            &mut dyn SnapshotMptTraitRead,
+            BasicPathNode<&mut dyn SnapshotMptTraitRead>,
+        >::new(&mut mpt);
+        cursor.load_root()?;
+        let val = match cursor.open_path_for_key::<access_mode::Read>(&raw_key)? {
+            CursorOpenPathTerminal::Arrived => {
+                cursor.current_node_mut().value_as_slice().into_option()
+                    .map(|s| s.to_vec().into_boxed_slice())
+            }
+            _ => None,
+        };
+        let snapshot_proof = cursor.to_proof();
+        cursor.finish()?;
+        proof.with_snapshot(Some(snapshot_proof));
         Ok((val, proof))
     }
 
     fn get_node_merkle_all_versions<WithProof: StaticBool>(
-        &self, _access_key: StorageKeyWithSpace,
+        &self, access_key: StorageKeyWithSpace,
     ) -> Result<(NodeMerkleTriplet, NodeMerkleProof)> {
-        Err(Error::Msg(
-            "get_node_merkle_all_versions not yet supported on v2 storage engine".into(),
-        )
-        .into())
+        let mut proof = NodeMerkleProof::default();
+
+        let delta = if self.delta_trie_root.is_some() {
+            let key = access_key.to_delta_mpt_key_bytes(&self.delta_trie_key_padding);
+            let (node_merkle, maybe_proof) =
+                V2DeltaMpt::get_node_merkle(&self.delta_trie_root, &key, WithProof::value());
+            proof.with_delta(maybe_proof);
+            node_merkle
+        } else {
+            MptValue::None
+        };
+
+        let intermediate = match (
+            &self.intermediate_trie_root,
+            &self.maybe_intermediate_mpt_key_padding,
+        ) {
+            (Some(_), Some(inter_pad)) => {
+                let key = access_key.to_delta_mpt_key_bytes(inter_pad);
+                let (node_merkle, maybe_proof) = V2DeltaMpt::get_node_merkle(
+                    &self.intermediate_trie_root,
+                    &key,
+                    WithProof::value(),
+                );
+                proof.with_intermediate(maybe_proof);
+                node_merkle
+            }
+            _ => MptValue::None,
+        };
+
+        let snapshot = if self.snapshot_epoch_id == NULL_EPOCH {
+            None
+        } else {
+            let _snap_guard = self.manager.snapshot_transition_lock.lock();
+            self.verify_snapshot_matches_disk()?;
+
+            let raw_key = access_key.to_key_bytes();
+            let mut mpt = RocksDbSnapshotMpt::new(&self.manager.db)?;
+            let mut cursor = MptCursor::<
+                &mut dyn SnapshotMptTraitRead,
+                BasicPathNode<&mut dyn SnapshotMptTraitRead>,
+            >::new(&mut mpt);
+            cursor.load_root()?;
+            let snap_merkle =
+                match cursor.open_path_for_key::<access_mode::Read>(&raw_key)? {
+                    CursorOpenPathTerminal::Arrived => Some(
+                        cursor
+                            .current_node_mut()
+                            .trie_node
+                            .get_merkle_hash_wo_compressed_path(),
+                    ),
+                    _ => None,
+                };
+            let maybe_proof = if WithProof::value() {
+                Some(cursor.to_proof())
+            } else {
+                None
+            };
+            cursor.finish()?;
+            proof.with_snapshot(maybe_proof);
+            snap_merkle
+        };
+
+        Ok((
+            NodeMerkleTriplet {
+                delta,
+                intermediate,
+                snapshot,
+            },
+            proof,
+        ))
+    }
+}
+
+impl StateDbGetOriginalMethods for V2State {
+    fn get_original_raw_with_proof(
+        &self, key: StorageKeyWithSpace,
+    ) -> Result<(Option<Box<[u8]>>, StateProof)> {
+        self.get_with_proof(key)
+    }
+
+    fn get_original_storage_root(
+        &self, address: &AddressWithSpace,
+    ) -> Result<StorageRoot> {
+        let key = StorageKey::new_storage_root_key(&address.address)
+            .with_space(address.space);
+        let (root, _) = self.get_node_merkle_all_versions::<NoProof>(key)?;
+        Ok(root)
+    }
+
+    fn get_original_storage_root_with_proof(
+        &self, address: &AddressWithSpace,
+    ) -> Result<(StorageRoot, StorageRootProof)> {
+        let key = StorageKey::new_storage_root_key(&address.address)
+            .with_space(address.space);
+        self.get_node_merkle_all_versions::<WithProof>(key)
     }
 }

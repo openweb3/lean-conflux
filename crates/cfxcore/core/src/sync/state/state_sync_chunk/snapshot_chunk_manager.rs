@@ -118,7 +118,7 @@ impl SnapshotChunkManager {
 
         self.num_downloaded += 1;
 
-        if !self.restorer.append(chunk_key.clone(), chunk) {
+        if !self.restorer.append(chunk_key.clone(), chunk)? {
             warn!("Receive invalid chunk during appending {:?}", chunk_key);
             self.pending_chunks.push_back(chunk_key);
             self.note_failure(&ctx.node_id);

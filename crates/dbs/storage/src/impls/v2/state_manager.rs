@@ -3,7 +3,9 @@
 // See http://www.gnu.org/licenses/
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
+    fs,
+    path::PathBuf,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -20,13 +22,15 @@ use rayon::prelude::*;
 
 use super::{
     archive::{V2ArchiveState, V2ArchiveStore},
-    delta_mpt::{V2DeltaMpt, V2TrieNode},
-    flat_state::FlatStateManager,
+    delta_mpt::{ByteCursor, V2DeltaMpt, V2TrieNode},
+    flat_state::{EncodedEpochDiff, FlatCommitOutcome, FlatStateManager},
     rocksdb_store::{
-        RocksDbSnapshotMpt, V2RocksDb, CF_FLAT_STATE, CF_REVERSE_DIFF,
-        CF_SNAPSHOT_KV, CF_SNAPSHOT_MPT, META_CURRENT_SNAPSHOT_EPOCH,
-        META_CURRENT_SNAPSHOT_ROOT, META_FLAT_OVERLAY, META_FLAT_TIP_EPOCH,
-        META_REVERSE_DIFF_EPOCHS, META_SNAPSHOT_ROOT_PREFIX,
+        RocksDbSnapshotMpt, StagingSnapshotMpt, V2RocksDb, CF_FLAT_STATE,
+        CF_REVERSE_DIFF, CF_SNAPSHOT_KV, CF_SNAPSHOT_MPT, CF_WINDOW_DELTA,
+        META_CURRENT_SNAPSHOT_EPOCH, META_CURRENT_SNAPSHOT_ROOT,
+        META_FLAT_EPOCH_DIFFS, META_FLAT_OVERLAY, META_FLAT_TIP_EPOCH,
+        META_RESTORE_IN_PROGRESS, META_REVERSE_DIFF_EPOCHS,
+        META_SNAPSHOT_ROOT_PREFIX,
     },
     state::V2State,
 };
@@ -39,6 +43,10 @@ use crate::{
     state_manager::StateIndex,
     StorageConfiguration,
 };
+
+const WINDOW_CHECKPOINT_MAGIC: &[u8; 8] = b"V2WC0002";
+const FLAT_OVERLAY_MAGIC: &[u8; 8] = b"V2FO0002";
+const FLAT_DIFFS_MAGIC: &[u8; 8] = b"V2FD0002";
 
 #[derive(Clone)]
 pub struct V2EpochMeta {
@@ -53,8 +61,13 @@ pub struct V2EpochMeta {
     pub maybe_intermediate_mpt_key_padding: Option<DeltaMptKeyPadding>,
     pub delta_mpt_key_padding: DeltaMptKeyPadding,
     pub delta_root: Option<Arc<V2TrieNode>>,
-    /// `None` only when deferred under `v2_staged_sync_window`.
+    /// `None` only when deferred or pruned after snapshot materialization.
     pub merkle_root: Option<MerkleHash>,
+}
+
+pub enum V2ReadOnlyState {
+    Live(V2State),
+    Archive(V2ArchiveState),
 }
 
 struct VecDeleteIter {
@@ -89,8 +102,11 @@ pub struct V2StateManager {
     pub current_snapshot_epoch: RwLock<EpochId>,
     pub current_snapshot_root: RwLock<MerkleHash>,
     pub reverse_diff_epochs: RwLock<VecDeque<EpochId>>,
+    /// `(restored_snapshot_epoch_id, intermediate_trie_root_merkle)` used when
+    /// shifting past a streaming-restored snapshot boundary.
+    pub restored_intermediate_trie_root_merkle: RwLock<Option<(EpochId, MerkleHash)>>,
     reverse_diff_pruned_since_compact: AtomicUsize,
-    snapshot_transition_lock: Mutex<()>,
+    pub(crate) snapshot_transition_lock: Mutex<()>,
 }
 
 impl V2StateManager {
@@ -98,17 +114,28 @@ impl V2StateManager {
         let db_path = conf.path_storage_dir.join("v2_rocksdb");
         let db = Arc::new(V2RocksDb::open(&db_path)?);
 
+        if db.get_meta(META_RESTORE_IN_PROGRESS)?.is_some() {
+            return Err(Error::Msg(
+                "v2 storage detected an incomplete snapshot restore (crash during restore); \
+                 please wipe v2_rocksdb and resync from a snapshot"
+                    .into(),
+            ));
+        }
+
         let current_snapshot_epoch = db
             .get_meta(META_CURRENT_SNAPSHOT_EPOCH)?
             .map(|b| h256_from_bytes(&b))
+            .transpose()?
             .unwrap_or(NULL_EPOCH);
         let current_snapshot_root = db
             .get_meta(META_CURRENT_SNAPSHOT_ROOT)?
             .map(|b| h256_from_bytes(&b))
+            .transpose()?
             .unwrap_or(MERKLE_NULL_NODE);
-        let flat_tip_epoch = db
+        let persisted_flat_tip_epoch = db
             .get_meta(META_FLAT_TIP_EPOCH)?
             .map(|b| h256_from_bytes(&b))
+            .transpose()?
             .unwrap_or(NULL_EPOCH);
 
         let mut snapshot_roots_by_epoch = HashMap::new();
@@ -118,23 +145,53 @@ impl V2StateManager {
             META_SNAPSHOT_ROOT_PREFIX,
         )? {
             if k.len() == META_SNAPSHOT_ROOT_PREFIX.len() + 32 && v.len() == 32 {
-                let ep = h256_from_bytes(&k[META_SNAPSHOT_ROOT_PREFIX.len()..]);
-                let root = h256_from_bytes(&v);
+                let ep = h256_from_bytes(&k[META_SNAPSHOT_ROOT_PREFIX.len()..])?;
+                let root = h256_from_bytes(&v)?;
                 snapshot_roots_by_epoch.insert(ep, root);
             }
         }
         snapshot_roots_by_epoch.insert(current_snapshot_epoch, current_snapshot_root);
 
-        let epochs = Self::restore_window_epochs(&db)?;
+        let epochs = Self::restore_window_epochs(&db, &current_snapshot_epoch)?;
         let reverse_diff_epochs = db
             .get_meta(META_REVERSE_DIFF_EPOCHS)?
             .map(|b| decode_epoch_queue(&b))
+            .transpose()?
             .unwrap_or_default();
-        let mut flat_state = FlatStateManager::new(db.clone(), flat_tip_epoch);
-        if let Some(overlay_bytes) = db.get_meta(META_FLAT_OVERLAY)? {
-            let ops = decode_flat_overlay(&overlay_bytes)?;
-            flat_state.restore_tip_overlay(ops);
+
+        // Only restore flat overlay / diffs when they were persisted against
+        // the exact current on-disk snapshot epoch.
+        let mut flat_state = FlatStateManager::new(db.clone(), current_snapshot_epoch);
+        let overlay_match = match db.get_meta(META_FLAT_OVERLAY)? {
+            Some(overlay_bytes) => {
+                match decode_flat_overlay(&overlay_bytes)? {
+                    Some((base_snap, ops)) if base_snap == current_snapshot_epoch => {
+                        flat_state =
+                            FlatStateManager::new(db.clone(), persisted_flat_tip_epoch);
+                        flat_state.restore_tip_overlay(ops);
+                        true
+                    }
+                    _ => {
+                        warn!(
+                            "v2 ignoring stale flat_overlay (current_snapshot_epoch={:?})",
+                            current_snapshot_epoch
+                        );
+                        false
+                    }
+                }
+            }
+            None => false,
+        };
+        if overlay_match {
+            if let Some(diffs_bytes) = db.get_meta(META_FLAT_EPOCH_DIFFS)? {
+                if let Some((base_snap, diffs)) = decode_flat_epoch_diffs(&diffs_bytes)? {
+                    if base_snap == current_snapshot_epoch {
+                        flat_state.restore_epoch_diffs(diffs);
+                    }
+                }
+            }
         }
+
         let archive = if conf.v2_archive_history {
             Some(RwLock::new(V2ArchiveStore::open(db.clone())?))
         } else {
@@ -151,6 +208,7 @@ impl V2StateManager {
             current_snapshot_epoch: RwLock::new(current_snapshot_epoch),
             current_snapshot_root: RwLock::new(current_snapshot_root),
             reverse_diff_epochs: RwLock::new(reverse_diff_epochs),
+            restored_intermediate_trie_root_merkle: RwLock::new(None),
             reverse_diff_pruned_since_compact: AtomicUsize::new(0),
             snapshot_transition_lock: Mutex::new(()),
         })
@@ -173,36 +231,54 @@ impl V2StateManager {
             GENESIS_DELTA_MPT_KEY_PADDING.clone(),
             None,
             Some(1),
-            Some(1),
+            Some(0),
             NULL_EPOCH,
             true,
         )
     }
 
-    pub fn get_state_no_commit(
+    #[inline]
+    fn matches_current_snapshot(meta: &V2EpochMeta, cur_snap: EpochId) -> bool {
+        meta.snapshot_epoch_id == NULL_EPOCH
+            || meta.snapshot_epoch_id == cur_snap
+            || (meta.maybe_intermediate_mpt_key_padding.is_none()
+                && meta.intermediate_epoch_id == cur_snap)
+    }
+
+    pub fn get_state_no_commit_v2(
         self: &Arc<Self>, state_index: &StateIndex,
-    ) -> Result<Option<Box<dyn StateTrait>>> {
-        if let Some(meta) = self.epochs.read().get(&state_index.epoch_id).cloned() {
-            let cur_snap = *self.current_snapshot_epoch.read();
-            if self.archive.is_some()
-                && meta.snapshot_epoch_id != NULL_EPOCH
-                && meta.snapshot_epoch_id != cur_snap
-            {
-                return Ok(Some(Box::new(V2ArchiveState::new(
-                    self.clone(),
-                    meta.epoch_id,
-                    meta.height,
-                ))));
+    ) -> Result<Option<V2ReadOnlyState>> {
+        let cur_snap = *self.current_snapshot_epoch.read();
+        // Single read-lock acquisition on `self.epochs` to avoid parking_lot
+        // writer-starvation deadlock from recursive read locks.
+        let maybe_meta_and_inter = {
+            let epochs_guard = self.epochs.read();
+            epochs_guard.get(&state_index.epoch_id).cloned().map(|meta| {
+                let intermediate_root = if meta.maybe_intermediate_mpt_key_padding.is_some() {
+                    epochs_guard
+                        .get(&meta.intermediate_epoch_id)
+                        .and_then(|m| m.delta_root.clone())
+                } else {
+                    None
+                };
+                (meta, intermediate_root)
+            })
+        };
+
+        if let Some((meta, intermediate_root)) = maybe_meta_and_inter {
+            if !Self::matches_current_snapshot(&meta, cur_snap) {
+                if let Some(archive) = &self.archive {
+                    let archive_h =
+                        archive.read().get_height_by_epoch(&meta.epoch_id)?;
+                    if archive_h == Some(meta.height) {
+                        return Ok(Some(V2ReadOnlyState::Archive(
+                            V2ArchiveState::new(self.clone(), meta.epoch_id, meta.height),
+                        )));
+                    }
+                }
+                return Ok(None);
             }
-            let intermediate_root = if meta.maybe_intermediate_mpt_key_padding.is_some() {
-                self.epochs
-                    .read()
-                    .get(&meta.intermediate_epoch_id)
-                    .and_then(|m| m.delta_root.clone())
-            } else {
-                None
-            };
-            return Ok(Some(Box::new(V2State::new_readonly(
+            return Ok(Some(V2ReadOnlyState::Live(V2State::new_readonly(
                 self.clone(),
                 meta.epoch_id,
                 meta.snapshot_epoch_id,
@@ -221,12 +297,10 @@ impl V2StateManager {
         }
 
         if let Some(archive) = &self.archive {
-            let height = match state_index.maybe_height {
-                Some(h) => Some(h),
-                None => archive.read().get_height_by_epoch(&state_index.epoch_id)?,
-            };
-            if let Some(h) = height {
-                return Ok(Some(Box::new(V2ArchiveState::new(
+            // Always verify against the archive epoch->height index so rewound
+            // fork epochs are never served via a caller-supplied height hint.
+            if let Some(h) = archive.read().get_height_by_epoch(&state_index.epoch_id)? {
+                return Ok(Some(V2ReadOnlyState::Archive(V2ArchiveState::new(
                     self.clone(),
                     state_index.epoch_id,
                     h,
@@ -234,6 +308,15 @@ impl V2StateManager {
             }
         }
         Ok(None)
+    }
+
+    pub fn get_state_no_commit(
+        self: &Arc<Self>, state_index: &StateIndex,
+    ) -> Result<Option<Box<dyn StateTrait>>> {
+        Ok(self.get_state_no_commit_v2(state_index)?.map(|s| match s {
+            V2ReadOnlyState::Live(st) => Box::new(st) as Box<dyn StateTrait>,
+            V2ReadOnlyState::Archive(st) => Box::new(st) as Box<dyn StateTrait>,
+        }))
     }
 
     /// Point-in-time read using consistent lock ordering (`archive` -> `flat_state`).
@@ -262,12 +345,54 @@ impl V2StateManager {
             let new_snapshot_epoch_id = parent_state_index.intermediate_epoch_id;
             let new_intermediate_epoch_id = parent_state_index.epoch_id;
 
-            if new_snapshot_epoch_id != NULL_EPOCH
-                && !self
+            let cur_snap = *self.current_snapshot_epoch.read();
+            let is_post_restore_special = new_snapshot_epoch_id != NULL_EPOCH
+                && cur_snap == new_intermediate_epoch_id
+                && !self.epochs.read().contains_key(&new_snapshot_epoch_id);
+
+            if is_post_restore_special {
+                let Some(new_snapshot_merkle_root) = self
                     .snapshot_roots_by_epoch
                     .read()
-                    .contains_key(&new_snapshot_epoch_id)
-            {
+                    .get(&new_snapshot_epoch_id)
+                    .copied()
+                else {
+                    warn!(
+                        "v2 get_state_for_next_epoch (post-restore): snapshot root missing for {:?}",
+                        new_snapshot_epoch_id
+                    );
+                    return Ok(None);
+                };
+                let intermediate_trie_root_merkle = {
+                    let guard = self.restored_intermediate_trie_root_merkle.read();
+                    match *guard {
+                        Some((ep, root)) if ep == new_intermediate_epoch_id => root,
+                        _ => parent_state_index.intermediate_trie_root_merkle,
+                    }
+                };
+                let new_delta_mpt_key_padding = StorageKeyWithSpace::delta_mpt_padding(
+                    &new_snapshot_merkle_root,
+                    &intermediate_trie_root_merkle,
+                );
+                return Ok(Some(V2State::new_writable(
+                    self.clone(),
+                    parent_state_index.epoch_id,
+                    new_snapshot_epoch_id,
+                    new_snapshot_merkle_root,
+                    new_intermediate_epoch_id,
+                    intermediate_trie_root_merkle,
+                    None,
+                    None,
+                    new_delta_mpt_key_padding,
+                    None,
+                    Some(1),
+                    maybe_height,
+                    parent_state_index.epoch_id,
+                    false,
+                )));
+            }
+
+            if new_snapshot_epoch_id != NULL_EPOCH && cur_snap != new_snapshot_epoch_id {
                 self.advance_snapshot_to(&new_snapshot_epoch_id)?;
             }
 
@@ -332,7 +457,7 @@ impl V2StateManager {
             )))
         } else {
             // Stay in current snapshot window: O(1) Arc clone of parent delta root.
-            let parent_delta_root = {
+            let (parent_delta_root, intermediate_root_node) = {
                 let epochs = self.epochs.read();
                 let Some(parent_meta) = epochs.get(&parent_state_index.epoch_id) else {
                     warn!(
@@ -341,18 +466,16 @@ impl V2StateManager {
                     );
                     return Ok(None);
                 };
-                parent_meta.delta_root.clone()
+                let inter_root =
+                    if parent_state_index.maybe_intermediate_mpt_key_padding.is_some() {
+                        epochs
+                            .get(&parent_state_index.intermediate_epoch_id)
+                            .and_then(|m| m.delta_root.clone())
+                    } else {
+                        None
+                    };
+                (parent_meta.delta_root.clone(), inter_root)
             };
-
-            let intermediate_root_node =
-                if parent_state_index.maybe_intermediate_mpt_key_padding.is_some() {
-                    self.epochs
-                        .read()
-                        .get(&parent_state_index.intermediate_epoch_id)
-                        .and_then(|m| m.delta_root.clone())
-                } else {
-                    None
-                };
 
             let maybe_delta_trie_height =
                 parent_state_index.maybe_delta_trie_height.map(|h| h + 1);
@@ -377,24 +500,37 @@ impl V2StateManager {
     }
 
     /// Merge `target_snapshot_epoch`'s DeltaMPT in-place into RocksDB's
-    /// `CF_SNAPSHOT_MPT` + `CF_SNAPSHOT_KV` with `CF_REVERSE_DIFF` rollback log
-    /// and flush pending `flat_state` dirty writes in one atomic `WriteBatch`.
+    /// `CF_SNAPSHOT_MPT` + `CF_FLAT_STATE` with `CF_REVERSE_DIFF` rollback log.
     pub fn advance_snapshot_to(&self, target_snapshot_epoch: &EpochId) -> Result<MerkleHash> {
         let _guard = self.snapshot_transition_lock.lock();
+        let cur_snap = *self.current_snapshot_epoch.read();
+        if &cur_snap == target_snapshot_epoch {
+            return Ok(*self.current_snapshot_root.read());
+        }
         if let Some(existing) = self
             .snapshot_roots_by_epoch
             .read()
             .get(target_snapshot_epoch)
             .copied()
         {
-            return Ok(existing);
+            // Target was already materialized earlier; check if it can be restored
+            // via reverse_diff rollback.
+            let rev_q = self.reverse_diff_epochs.read().clone();
+            if rev_q.contains(target_snapshot_epoch) {
+                self.rollback_to_snapshot_locked(target_snapshot_epoch)?;
+                return Ok(existing);
+            }
+            return Err(Error::Msg(format!(
+                "v2 advance_snapshot_to: target {:?} already superseded (current {:?}) and outside reverse_diff window",
+                target_snapshot_epoch, cur_snap
+            )));
         }
 
         let _profile = cfx_internal_common::sync_profiler::scope(
             cfx_internal_common::sync_profiler::Stage::SnapshotDirectMerge,
         );
 
-        let (delta_root, target_height) = {
+        let (delta_root, target_height, inter_ep) = {
             let epochs = self.epochs.read();
             let meta = epochs.get(target_snapshot_epoch).ok_or_else(|| {
                 Error::Msg(format!(
@@ -402,8 +538,39 @@ impl V2StateManager {
                     target_snapshot_epoch
                 ))
             })?;
-            (meta.delta_root.clone(), meta.height)
+            (
+                meta.delta_root.clone(),
+                meta.height,
+                meta.intermediate_epoch_id,
+            )
         };
+
+        // In Conflux's 2-window DeltaMPT model, `delta_root` is always the
+        // delta starting from `intermediate_epoch_id` (while `snapshot_epoch_id`
+        // lags by one window).
+        let expected_base = inter_ep;
+        if expected_base != cur_snap {
+            let rev_q = self.reverse_diff_epochs.read().clone();
+            let can_rollback = rev_q.contains(&expected_base)
+                || (expected_base == NULL_EPOCH
+                    && rev_q
+                        .front()
+                        .and_then(|first| {
+                            self.epochs
+                                .read()
+                                .get(first)
+                                .map(|m| m.intermediate_epoch_id == NULL_EPOCH)
+                        })
+                        .unwrap_or(false));
+            if can_rollback {
+                self.rollback_to_snapshot_locked(&expected_base)?;
+            } else {
+                return Err(Error::Msg(format!(
+                    "v2 advance_snapshot_to: expected base snapshot {:?} for target {:?} does not match current on-disk snapshot {:?}",
+                    expected_base, target_snapshot_epoch, cur_snap
+                )));
+            }
+        }
 
         // Iterate the in-memory DeltaMPT and convert to canonical raw KV keys.
         let all_delta_kvs = V2DeltaMpt::iterate_all(&delta_root);
@@ -446,7 +613,7 @@ impl V2StateManager {
         let max_reverse_diff_windows =
             2 + self.conf.additional_maintained_snapshot_count as usize;
         let (prune_reverse_diff_epochs, encoded_reverse_diff_epochs) = {
-            let mut q = self.reverse_diff_epochs.write();
+            let mut q = self.reverse_diff_epochs.read().clone();
             q.push_back(*target_snapshot_epoch);
             let mut pruned = Vec::new();
             while q.len() > max_reverse_diff_windows {
@@ -467,6 +634,13 @@ impl V2StateManager {
             &prune_reverse_diff_epochs,
             &encoded_reverse_diff_epochs,
         )?;
+        {
+            let mut q = self.reverse_diff_epochs.write();
+            q.push_back(*target_snapshot_epoch);
+            while q.len() > max_reverse_diff_windows {
+                q.pop_front();
+            }
+        }
         self.flat_state.write().on_snapshot_advanced(
             &delete_keys,
             &set_keys,
@@ -498,16 +672,92 @@ impl V2StateManager {
         let min_height = target_height.saturating_sub(retain_span);
         if min_height > 0 {
             let mut epochs = self.epochs.write();
-            let snapshot_roots = self.snapshot_roots_by_epoch.read();
             epochs.retain(|ep, meta| {
-                meta.height >= min_height || snapshot_roots.contains_key(ep)
+                if *ep == *target_snapshot_epoch {
+                    if meta.height < min_height {
+                        meta.delta_root = None;
+                    }
+                    true
+                } else {
+                    meta.height >= min_height
+                }
             });
-            drop(snapshot_roots);
             drop(epochs);
             self.flat_state.write().prune_diffs_below_height(min_height);
         }
 
         Ok(new_snapshot_root)
+    }
+
+    fn rollback_to_snapshot_locked(&self, target_base: &EpochId) -> Result<()> {
+        loop {
+            let cur = *self.current_snapshot_epoch.read();
+            if &cur == target_base {
+                return Ok(());
+            }
+            let (prev_ep, encoded_q) = {
+                let q = self.reverse_diff_epochs.read();
+                let Some(back) = q.back() else {
+                    return Err(Error::Msg(format!(
+                        "v2 rollback: reverse_diff_epochs empty before reaching {:?}",
+                        target_base
+                    )));
+                };
+                if *back != cur {
+                    return Err(Error::Msg(format!(
+                        "v2 rollback: reverse_diff tail {:?} != current snapshot {:?}",
+                        back, cur
+                    )));
+                }
+                let mut next_q = q.clone();
+                next_q.pop_back();
+                let prev = next_q.back().copied().unwrap_or(NULL_EPOCH);
+                (prev, encode_epoch_queue(&next_q))
+            };
+            let prev_root = self
+                .snapshot_roots_by_epoch
+                .read()
+                .get(&prev_ep)
+                .copied()
+                .unwrap_or(MERKLE_NULL_NODE);
+            self.db
+                .rollback_snapshot_transition(&cur, &prev_ep, &prev_root, &encoded_q)?;
+            self.reverse_diff_epochs.write().pop_back();
+            self.snapshot_roots_by_epoch.write().remove(&cur);
+            *self.current_snapshot_epoch.write() = prev_ep;
+            *self.current_snapshot_root.write() = prev_root;
+            self.flat_state
+                .write()
+                .reset_to_tip_overlay(prev_ep, Vec::new());
+        }
+    }
+
+    fn reconstruct_flat_overlay_for_meta(
+        &self, meta: &V2EpochMeta,
+    ) -> Vec<(Vec<u8>, Option<Box<[u8]>>)> {
+        let mut ops_map: HashMap<Vec<u8>, Option<Box<[u8]>>> = HashMap::new();
+        if meta.maybe_intermediate_mpt_key_padding.is_some() {
+            if let Some(inter_root) = self
+                .epochs
+                .read()
+                .get(&meta.intermediate_epoch_id)
+                .and_then(|m| m.delta_root.clone())
+            {
+                for (delta_key, val) in V2DeltaMpt::iterate_all(&Some(inter_root)) {
+                    let raw_key =
+                        StorageKeyWithSpace::from_delta_mpt_key(&delta_key).to_key_bytes();
+                    let v = if val.is_empty() { None } else { Some(val) };
+                    ops_map.insert(raw_key, v);
+                }
+            }
+        }
+        for (delta_key, val) in V2DeltaMpt::iterate_all(&meta.delta_root) {
+            let raw_key =
+                StorageKeyWithSpace::from_delta_mpt_key(&delta_key).to_key_bytes();
+            let v = if val.is_empty() { None } else { Some(val) };
+            ops_map.insert(raw_key, v);
+        }
+        ops_map.into_iter().collect()
     }
 
     pub fn commit_epoch(
@@ -519,19 +769,50 @@ impl V2StateManager {
         let parent_epoch_id = meta.parent_epoch_id;
         let height = meta.height;
 
-        self.epochs.write().insert(epoch_id, meta);
-        let maybe_record = self
-            .flat_state
-            .write()
-            .commit_epoch(epoch_id, parent_epoch_id, height, flat_writes)?;
-        if let (Some(archive), Some(record)) = (&self.archive, maybe_record) {
-            archive.write().apply_commit_record(record)?;
+        // Strict lock order: archive -> flat_state (consistent with V2ArchiveState).
+        if let Some(archive_lock) = &self.archive {
+            let mut archive_guard = archive_lock.write();
+            let outcome = self.flat_state.write().commit_epoch(
+                epoch_id,
+                parent_epoch_id,
+                height,
+                flat_writes,
+            )?;
+            match outcome {
+                FlatCommitOutcome::Aligned(record) => {
+                    archive_guard.apply_commit_record(record)?;
+                }
+                FlatCommitOutcome::Noop => {}
+                FlatCommitOutcome::AlignmentFailed {
+                    expected_parent,
+                    current_tip,
+                } => {
+                    return Err(Error::Msg(format!(
+                        "v2 archive commit alignment failed for epoch {:?}: parent {:?} unreachable from flat tip {:?}",
+                        epoch_id, expected_parent, current_tip
+                    )));
+                }
+            }
+        } else {
+            let outcome = self.flat_state.write().commit_epoch(
+                epoch_id,
+                parent_epoch_id,
+                height,
+                flat_writes,
+            )?;
+            if matches!(outcome, FlatCommitOutcome::AlignmentFailed { .. }) {
+                let ops = self.reconstruct_flat_overlay_for_meta(&meta);
+                self.flat_state
+                    .write()
+                    .reset_to_tip_overlay(epoch_id, ops);
+            }
         }
+
+        self.epochs.write().insert(epoch_id, meta);
         Ok(())
     }
 
     /// Compute and cache the exact `delta_root` for any epoch currently in memory.
-    /// Used by Staged Sync (§3.2) when intermediate per-epoch hashing was deferred.
     pub fn compute_merkle_for_epoch(
         &self, epoch_id: &EpochId,
     ) -> Result<Option<MerkleHash>> {
@@ -547,9 +828,9 @@ impl V2StateManager {
         Ok(Some(h))
     }
 
-    /// Staged Sync window verifier (§3.2): checks the boundary epoch first;
-    /// if it matches, the whole window passes in 1 hash. Otherwise binary-searches
-    /// to return the exact first diverging `EpochId` without re-executing EVM.
+    /// Window verifier: checks the boundary epoch first; if it mismatches,
+    /// scans sequentially from index 0 to return the exact first diverging
+    /// `EpochId` (handles non-monotonic later-window cancellations).
     pub fn verify_or_bisect_window(
         &self, window_epochs: &[(EpochId, MerkleHash)],
     ) -> Result<Option<EpochId>> {
@@ -564,48 +845,56 @@ impl V2StateManager {
             return Ok(None);
         }
 
-        let mut lo = 0usize;
-        let mut hi = window_epochs.len() - 1;
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let (mid_ep, mid_expected) = &window_epochs[mid];
-            let mid_actual = self.compute_merkle_for_epoch(mid_ep)?.ok_or_else(|| {
-                Error::Msg(format!("v2 bisect: missing epoch {:?}", mid_ep))
+        for (ep, expected) in window_epochs {
+            let actual = self.compute_merkle_for_epoch(ep)?.ok_or_else(|| {
+                Error::Msg(format!("v2 bisect: missing epoch {:?}", ep))
             })?;
-            if &mid_actual == mid_expected {
-                lo = mid + 1;
-            } else {
-                hi = mid;
+            if &actual != expected {
+                return Ok(Some(*ep));
             }
         }
-        Ok(Some(window_epochs[lo].0))
+        Ok(None)
     }
 
-    /// Begin a streaming snapshot restore into v2 RocksDB (`CF_SNAPSHOT_KV`,
-    /// `CF_FLAT_STATE`, and `CF_SNAPSHOT_MPT`).
+    /// Begin a streaming snapshot restore into an isolated staging `V2RocksDb`.
+    /// The live DB is left untouched until `finalize` verifies the merkle root.
     pub fn begin_streaming_snapshot_restore(
         self: &Arc<Self>, snapshot_epoch_id: EpochId,
         expected_merkle_root: MerkleHash,
     ) -> Result<V2SnapshotRestorer> {
-        let _guard = self.snapshot_transition_lock.lock();
-        self.db.clear_cf(CF_SNAPSHOT_MPT)?;
-        self.db.clear_cf(CF_SNAPSHOT_KV)?;
-        self.db.clear_cf(CF_FLAT_STATE)?;
+        let staging_dir = self
+            .conf
+            .path_storage_dir
+            .join(format!("v2_restore_staging_{:x}", snapshot_epoch_id));
+        if staging_dir.exists() {
+            let _ = fs::remove_dir_all(&staging_dir);
+        }
+        let staging_db = V2RocksDb::open(&staging_dir)?;
         Ok(V2SnapshotRestorer {
             manager: self.clone(),
             snapshot_epoch_id,
             expected_merkle_root,
-            staged_kvs: Vec::new(),
+            staging_dir,
+            staging_db: Some(staging_db),
         })
     }
 
     pub fn graceful_shutdown(&self) {
-        let (flat_overlay, flat_tip) = {
+        let cur_snap = *self.current_snapshot_epoch.read();
+        let (flat_overlay, flat_diffs, flat_tip) = {
             let flat = self.flat_state.read();
-            (flat.export_tip_overlay(), flat.tip_epoch())
+            (
+                flat.export_tip_overlay(),
+                flat.export_epoch_diffs(),
+                flat.tip_epoch(),
+            )
         };
-        let encoded_overlay = encode_flat_overlay(&flat_overlay);
-        if let Err(e) = self.db.save_flat_overlay(&encoded_overlay, &flat_tip) {
+        let encoded_overlay = encode_flat_overlay(&cur_snap, &flat_overlay);
+        let encoded_diffs = encode_flat_epoch_diffs(&cur_snap, &flat_diffs);
+        if let Err(e) =
+            self.db
+                .save_flat_overlay(&encoded_overlay, &encoded_diffs, &flat_tip)
+        {
             error!("v2 failed to persist flat_state overlay on shutdown: {:?}", e);
         }
         if let Some(archive) = &self.archive {
@@ -613,7 +902,7 @@ impl V2StateManager {
                 error!("v2 failed to flush archive history on shutdown: {:?}", e);
             }
         }
-        if let Err(e) = self.persist_window_epochs() {
+        if let Err(e) = self.persist_window_epochs(&cur_snap) {
             error!("v2 failed to persist window delta on shutdown: {:?}", e);
         }
         if let Err(e) = self.db.flush_all(true) {
@@ -621,14 +910,15 @@ impl V2StateManager {
         }
     }
 
-    fn persist_window_epochs(&self) -> Result<()> {
+    fn persist_window_epochs(&self, base_snapshot_epoch: &EpochId) -> Result<()> {
         let epochs = self.epochs.read();
         let mut next_row: u64 = 1;
         let mut node_rows: Vec<(u64, Vec<u8>)> = Vec::new();
         let mut seen_nodes: HashMap<usize, u64> = HashMap::new();
 
-        // Serialize only the latest snapshot window + intermediate/current tip epochs.
         let mut meta_buf = Vec::new();
+        meta_buf.extend_from_slice(WINDOW_CHECKPOINT_MAGIC);
+        meta_buf.extend_from_slice(base_snapshot_epoch.as_bytes());
         let count = epochs.len() as u32;
         meta_buf.extend_from_slice(&count.to_be_bytes());
 
@@ -648,30 +938,38 @@ impl V2StateManager {
         self.db.replace_window_delta(&node_rows, &meta_buf)
     }
 
-    fn restore_window_epochs(db: &V2RocksDb) -> Result<HashMap<EpochId, V2EpochMeta>> {
+    fn restore_window_epochs(
+        db: &V2RocksDb, current_snapshot_epoch: &EpochId,
+    ) -> Result<HashMap<EpochId, V2EpochMeta>> {
         let (rows, maybe_checkpoint) = db.load_window_delta()?;
         let Some(meta_buf) = maybe_checkpoint else {
             return Ok(HashMap::new());
         };
-        if meta_buf.len() < 4 {
+        let mut cur = ByteCursor::new(&meta_buf, "v2 window checkpoint");
+        if cur.remaining() < 8 + 32 + 4 {
+            return Ok(HashMap::new());
+        }
+        let magic = cur.take_slice(8)?;
+        if magic != WINDOW_CHECKPOINT_MAGIC {
+            warn!("v2 ignoring untagged/legacy window checkpoint");
+            return Ok(HashMap::new());
+        }
+        let base_snap = cur.take_h256()?;
+        if &base_snap != current_snapshot_epoch {
+            warn!(
+                "v2 ignoring stale window checkpoint for snapshot {:?} (current {:?})",
+                base_snap, current_snapshot_epoch
+            );
             return Ok(HashMap::new());
         }
 
         let row_map: HashMap<u64, Vec<u8>> = rows.into_iter().collect();
         let mut node_cache: HashMap<u64, Arc<V2TrieNode>> = HashMap::new();
 
-        let mut pos = 0;
-        let count = u32::from_be_bytes([
-            meta_buf[pos],
-            meta_buf[pos + 1],
-            meta_buf[pos + 2],
-            meta_buf[pos + 3],
-        ]) as usize;
-        pos += 4;
-
+        let count = cur.take_u32()? as usize;
         let mut epochs = HashMap::with_capacity(count);
         for _ in 0..count {
-            let (meta, delta_row) = decode_epoch_meta(&meta_buf, &mut pos)?;
+            let (meta, delta_row) = decode_epoch_meta(&mut cur)?;
             let delta_root = if delta_row == 0 {
                 None
             } else {
@@ -686,55 +984,66 @@ impl V2StateManager {
             epochs.insert(full_meta.epoch_id, full_meta);
         }
 
-        // Prevent unused warning on HashSet if pruned later.
-        let _ = HashSet::<EpochId>::new;
         Ok(epochs)
     }
 }
 
-/// Streaming snapshot restorer for v2 storage (§4.3.2): writes each verified
-/// chunk directly into `CF_SNAPSHOT_KV` + `CF_FLAT_STATE`, then parallel-sorts
-/// staged keys and constructs `CF_SNAPSHOT_MPT` in-place during `finalize`.
+/// Streaming snapshot restorer for v2 storage (§4.3.2): writes verified chunks
+/// into an isolated staging `V2RocksDb`, builds `CF_SNAPSHOT_MPT` directly from
+/// the sorted staging `CF_FLAT_STATE` in bounded batches (O(1) RAM), verifies
+/// the Merkle root, and only then swaps data into the live database.
 pub struct V2SnapshotRestorer {
     manager: Arc<V2StateManager>,
     snapshot_epoch_id: EpochId,
     expected_merkle_root: MerkleHash,
-    staged_kvs: Vec<MptKeyValue>,
+    staging_dir: PathBuf,
+    staging_db: Option<V2RocksDb>,
+}
+
+impl Drop for V2SnapshotRestorer {
+    fn drop(&mut self) {
+        self.staging_db.take();
+        if self.staging_dir.exists() {
+            let _ = fs::remove_dir_all(&self.staging_dir);
+        }
+    }
 }
 
 impl V2SnapshotRestorer {
     pub fn append_chunk(
         &mut self, keys: &[Vec<u8>], values: &[Vec<u8>],
     ) -> Result<()> {
-        self.manager.db.write_snapshot_restore_chunk(keys, values)?;
-        self.staged_kvs.reserve(keys.len());
-        for (k, v) in keys.iter().zip(values.iter()) {
-            self.staged_kvs
-                .push((k.clone(), v.clone().into_boxed_slice()));
-        }
-        Ok(())
+        let staging = self
+            .staging_db
+            .as_ref()
+            .ok_or_else(|| Error::Msg("v2 staging restore db already closed".into()))?;
+        staging.write_snapshot_restore_chunk(keys, values)
     }
 
-    pub fn finalize(mut self) -> Result<MerkleHash> {
-        let _guard = self.manager.snapshot_transition_lock.lock();
-        if self.staged_kvs.len() >= 256 {
-            self.staged_kvs.par_sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        } else {
-            self.staged_kvs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        }
-        self.staged_kvs.dedup_by(|a, b| a.0 == b.0);
+    pub fn finalize(
+        mut self,
+        snapshot_height: u64,
+        parent_snapshot_info: Option<(EpochId, MerkleHash)>,
+        intermediate_trie_root_merkle: MerkleHash,
+    ) -> Result<MerkleHash> {
+        let staging = self
+            .staging_db
+            .as_ref()
+            .ok_or_else(|| Error::Msg("v2 staging restore db already closed".into()))?;
 
-        let mut mpt = RocksDbSnapshotMpt::new(&self.manager.db)?;
-        let computed_root = MptMerger::new(None, &mut mpt)
+        // 1. Build CF_SNAPSHOT_MPT inside staging_db directly from sorted CF_FLAT_STATE.
+        let mut staging_mpt = StagingSnapshotMpt::new(staging)?;
+        let computed_root = MptMerger::new(None, &mut staging_mpt)
             .merge_insertion_deletion_separated(
                 VecDeleteIter {
                     inner: Vec::new().into_iter(),
                 },
-                VecSetIter {
-                    inner: self.staged_kvs.into_iter(),
-                },
+                staging.iter_kv_cf(CF_FLAT_STATE)?,
                 false,
             )?;
+        staging_mpt.flush()?;
+
+        // 2. Verify Merkle root before touching the live DB.
         if computed_root != self.expected_merkle_root {
             return Err(Error::Msg(format!(
                 "v2 streaming snapshot restore merkle root mismatch: expected {:?}, computed {:?}",
@@ -742,30 +1051,89 @@ impl V2SnapshotRestorer {
             )));
         }
 
-        let (mpt_overlay, _) = mpt.into_changes();
-        self.manager.db.commit_streaming_snapshot_mpt(
+        // 3. Copy verified state into the live DB behind META_RESTORE_IN_PROGRESS.
+        let _guard = self.manager.snapshot_transition_lock.lock();
+        self.manager.db.put_meta(META_RESTORE_IN_PROGRESS, b"1")?;
+        self.manager.db.clear_cf(CF_FLAT_STATE)?;
+        self.manager.db.clear_cf(CF_SNAPSHOT_KV)?;
+        self.manager.db.clear_cf(CF_SNAPSHOT_MPT)?;
+        self.manager.db.clear_cf(CF_REVERSE_DIFF)?;
+        self.manager.db.clear_cf(CF_WINDOW_DELTA)?;
+        self.manager.db.copy_cf_from(staging, CF_FLAT_STATE)?;
+        self.manager.db.copy_cf_from(staging, CF_SNAPSHOT_MPT)?;
+
+        let parent_ref = parent_snapshot_info.as_ref().map(|(e, r)| (e, r));
+        self.manager.db.commit_restored_snapshot_meta(
             &self.snapshot_epoch_id,
             &computed_root,
-            mpt_overlay,
+            parent_ref,
         )?;
 
+        // 4. Update in-memory manager state.
         *self.manager.current_snapshot_epoch.write() = self.snapshot_epoch_id;
         *self.manager.current_snapshot_root.write() = computed_root;
-        self.manager
-            .snapshot_roots_by_epoch
-            .write()
-            .insert(self.snapshot_epoch_id, computed_root);
+        {
+            let mut roots = self.manager.snapshot_roots_by_epoch.write();
+            roots.clear();
+            roots.insert(NULL_EPOCH, MERKLE_NULL_NODE);
+            if let Some((parent_ep, parent_root)) = parent_snapshot_info {
+                roots.insert(parent_ep, parent_root);
+            }
+            roots.insert(self.snapshot_epoch_id, computed_root);
+        }
+        self.manager.reverse_diff_epochs.write().clear();
+        *self.manager.restored_intermediate_trie_root_merkle.write() =
+            Some((self.snapshot_epoch_id, intermediate_trie_root_merkle));
         *self.manager.flat_state.write() =
             FlatStateManager::new(self.manager.db.clone(), self.snapshot_epoch_id);
+        {
+            let mut epochs = self.manager.epochs.write();
+            epochs.clear();
+            let (parent_ep, parent_root) =
+                parent_snapshot_info.unwrap_or((NULL_EPOCH, MERKLE_NULL_NODE));
+            let delta_padding = StorageKeyWithSpace::delta_mpt_padding(
+                &parent_root,
+                &intermediate_trie_root_merkle,
+            );
+            epochs.insert(
+                self.snapshot_epoch_id,
+                V2EpochMeta {
+                    epoch_id: self.snapshot_epoch_id,
+                    parent_epoch_id: parent_ep,
+                    height: snapshot_height,
+                    delta_trie_height: self.manager.snapshot_epoch_count(),
+                    snapshot_epoch_id: parent_ep,
+                    snapshot_merkle_root: parent_root,
+                    intermediate_epoch_id: self.snapshot_epoch_id,
+                    intermediate_trie_root_merkle,
+                    maybe_intermediate_mpt_key_padding: None,
+                    delta_mpt_key_padding: delta_padding,
+                    delta_root: None,
+                    merkle_root: Some(MERKLE_NULL_NODE),
+                },
+            );
+        }
+
+        // 5. Close and remove staging DB (also ensured by Drop).
+        self.staging_db.take();
+        if self.staging_dir.exists() {
+            let _ = fs::remove_dir_all(&self.staging_dir);
+        }
 
         Ok(computed_root)
     }
 }
 
-fn h256_from_bytes(bytes: &[u8]) -> MerkleHash {
+fn h256_from_bytes(bytes: &[u8]) -> Result<MerkleHash> {
+    if bytes.len() != 32 {
+        return Err(Error::Msg(format!(
+            "invalid h256 length in v2 metadata: expected 32, got {}",
+            bytes.len()
+        )));
+    }
     let mut h = MerkleHash::zero();
-    h.as_bytes_mut().copy_from_slice(&bytes[..32]);
-    h
+    h.as_bytes_mut().copy_from_slice(bytes);
+    Ok(h)
 }
 
 fn encode_epoch_queue(q: &VecDeque<EpochId>) -> Vec<u8> {
@@ -777,25 +1145,28 @@ fn encode_epoch_queue(q: &VecDeque<EpochId>) -> Vec<u8> {
     buf
 }
 
-fn decode_epoch_queue(buf: &[u8]) -> VecDeque<EpochId> {
-    if buf.len() < 4 {
-        return VecDeque::new();
-    }
-    let count = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
-    let mut q = VecDeque::with_capacity(count);
-    let mut pos = 4;
+fn decode_epoch_queue(buf: &[u8]) -> Result<VecDeque<EpochId>> {
+    let mut cur = ByteCursor::new(buf, "v2 reverse_diff_epochs");
+    let count = cur.take_u32()? as usize;
+    let mut q = VecDeque::with_capacity(count.min(cur.remaining() / 32));
     for _ in 0..count {
-        if pos + 32 > buf.len() {
-            break;
-        }
-        q.push_back(h256_from_bytes(&buf[pos..pos + 32]));
-        pos += 32;
+        q.push_back(cur.take_h256()?);
     }
-    q
+    if !cur.is_empty() {
+        return Err(Error::Msg(format!(
+            "trailing bytes in v2 reverse_diff_epochs: {}",
+            cur.remaining()
+        )));
+    }
+    Ok(q)
 }
 
-fn encode_flat_overlay(ops: &[(Vec<u8>, Option<Box<[u8]>>)]) -> Vec<u8> {
+fn encode_flat_overlay(
+    base_snapshot_epoch: &EpochId, ops: &[(Vec<u8>, Option<Box<[u8]>>)],
+) -> Vec<u8> {
     let mut buf = Vec::new();
+    buf.extend_from_slice(FLAT_OVERLAY_MAGIC);
+    buf.extend_from_slice(base_snapshot_epoch.as_bytes());
     buf.extend_from_slice(&(ops.len() as u32).to_be_bytes());
     for (k, v) in ops {
         buf.extend_from_slice(&(k.len() as u32).to_be_bytes());
@@ -812,47 +1183,119 @@ fn encode_flat_overlay(ops: &[(Vec<u8>, Option<Box<[u8]>>)]) -> Vec<u8> {
     buf
 }
 
-fn decode_flat_overlay(buf: &[u8]) -> Result<Vec<(Vec<u8>, Option<Box<[u8]>>)>> {
-    if buf.len() < 4 {
-        return Ok(Vec::new());
+fn decode_flat_overlay(
+    buf: &[u8],
+) -> Result<Option<(EpochId, Vec<(Vec<u8>, Option<Box<[u8]>>)>)>> {
+    if buf.len() < 8 + 32 + 4 || &buf[..8] != FLAT_OVERLAY_MAGIC {
+        return Ok(None);
     }
-    let count = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
-    let mut pos = 4;
-    let mut out = Vec::with_capacity(count);
+    let mut cur = ByteCursor::new(buf, "v2 flat_overlay");
+    let _ = cur.take_slice(8)?;
+    let base_snap = cur.take_h256()?;
+    let count = cur.take_u32()? as usize;
+    let mut out = Vec::with_capacity(count.min(cur.remaining() / 5));
     for _ in 0..count {
-        if pos + 4 > buf.len() {
-            return Err(Error::Msg("truncated flat overlay key len".into()));
-        }
-        let klen = u32::from_be_bytes(buf[pos..pos + 4].try_into().unwrap()) as usize;
-        pos += 4;
-        if pos + klen + 1 > buf.len() {
-            return Err(Error::Msg("truncated flat overlay key".into()));
-        }
-        let key = buf[pos..pos + klen].to_vec();
-        pos += klen;
-        let tag = buf[pos];
-        pos += 1;
-        let val = match tag {
+        let klen = cur.take_u32()? as usize;
+        let key = cur.take_slice(klen)?.to_vec();
+        let val = match cur.take_u8()? {
             0 => None,
             1 => {
-                if pos + 4 > buf.len() {
-                    return Err(Error::Msg("truncated flat overlay val len".into()));
-                }
-                let vlen =
-                    u32::from_be_bytes(buf[pos..pos + 4].try_into().unwrap()) as usize;
-                pos += 4;
-                if pos + vlen > buf.len() {
-                    return Err(Error::Msg("truncated flat overlay val".into()));
-                }
-                let v = buf[pos..pos + vlen].to_vec().into_boxed_slice();
-                pos += vlen;
-                Some(v)
+                let vlen = cur.take_u32()? as usize;
+                Some(cur.take_slice(vlen)?.to_vec().into_boxed_slice())
             }
             t => return Err(Error::Msg(format!("invalid flat overlay tag {}", t))),
         };
         out.push((key, val));
     }
+    if !cur.is_empty() {
+        return Err(Error::Msg(format!(
+            "trailing bytes in v2 flat_overlay: {}",
+            cur.remaining()
+        )));
+    }
+    Ok(Some((base_snap, out)))
+}
+
+fn encode_kv_opt_vec(buf: &mut Vec<u8>, ops: &[(Vec<u8>, Option<Box<[u8]>>)]) {
+    buf.extend_from_slice(&(ops.len() as u32).to_be_bytes());
+    for (k, v) in ops {
+        buf.extend_from_slice(&(k.len() as u32).to_be_bytes());
+        buf.extend_from_slice(k);
+        match v {
+            None => buf.push(0),
+            Some(bytes) => {
+                buf.push(1);
+                buf.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+                buf.extend_from_slice(bytes);
+            }
+        }
+    }
+}
+
+fn decode_kv_opt_vec(
+    cur: &mut ByteCursor<'_>,
+) -> Result<Vec<(Vec<u8>, Option<Box<[u8]>>)>> {
+    let count = cur.take_u32()? as usize;
+    let mut out = Vec::with_capacity(count.min(cur.remaining() / 5));
+    for _ in 0..count {
+        let klen = cur.take_u32()? as usize;
+        let key = cur.take_slice(klen)?.to_vec();
+        let val = match cur.take_u8()? {
+            0 => None,
+            1 => {
+                let vlen = cur.take_u32()? as usize;
+                Some(cur.take_slice(vlen)?.to_vec().into_boxed_slice())
+            }
+            t => return Err(Error::Msg(format!("invalid flat diff value tag {}", t))),
+        };
+        out.push((key, val));
+    }
     Ok(out)
+}
+
+fn encode_flat_epoch_diffs(
+    base_snapshot_epoch: &EpochId, diffs: &[EncodedEpochDiff],
+) -> Vec<u8> {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(FLAT_DIFFS_MAGIC);
+    buf.extend_from_slice(base_snapshot_epoch.as_bytes());
+    buf.extend_from_slice(&(diffs.len() as u32).to_be_bytes());
+    for (ep, parent, height, forward, reverse) in diffs {
+        buf.extend_from_slice(ep.as_bytes());
+        buf.extend_from_slice(parent.as_bytes());
+        buf.extend_from_slice(&height.to_be_bytes());
+        encode_kv_opt_vec(&mut buf, forward);
+        encode_kv_opt_vec(&mut buf, reverse);
+    }
+    buf
+}
+
+fn decode_flat_epoch_diffs(
+    buf: &[u8],
+) -> Result<Option<(EpochId, Vec<EncodedEpochDiff>)>> {
+    if buf.len() < 8 + 32 + 4 || &buf[..8] != FLAT_DIFFS_MAGIC {
+        return Ok(None);
+    }
+    let mut cur = ByteCursor::new(buf, "v2 flat_epoch_diffs");
+    let _ = cur.take_slice(8)?;
+    let base_snap = cur.take_h256()?;
+    let count = cur.take_u32()? as usize;
+    let mut out = Vec::with_capacity(count.min(cur.remaining() / 80));
+    for _ in 0..count {
+        let ep = cur.take_h256()?;
+        let parent = cur.take_h256()?;
+        let height = cur.take_u64()?;
+        let forward = decode_kv_opt_vec(&mut cur)?;
+        let reverse = decode_kv_opt_vec(&mut cur)?;
+        out.push((ep, parent, height, forward, reverse));
+    }
+    if !cur.is_empty() {
+        return Err(Error::Msg(format!(
+            "trailing bytes in v2 flat_epoch_diffs: {}",
+            cur.remaining()
+        )));
+    }
+    Ok(Some((base_snap, out)))
 }
 
 fn encode_epoch_meta(buf: &mut Vec<u8>, meta: &V2EpochMeta, delta_row: u64) {
@@ -882,55 +1325,34 @@ fn encode_epoch_meta(buf: &mut Vec<u8>, meta: &V2EpochMeta, delta_row: u64) {
     buf.extend_from_slice(&delta_row.to_be_bytes());
 }
 
-fn decode_epoch_meta(buf: &[u8], pos: &mut usize) -> Result<(V2EpochMeta, u64)> {
-    let take_h256 = |p: &mut usize| -> MerkleHash {
-        let h = h256_from_bytes(&buf[*p..*p + 32]);
-        *p += 32;
-        h
-    };
-    let take_padding = |p: &mut usize| -> DeltaMptKeyPadding {
+fn decode_epoch_meta(cur: &mut ByteCursor<'_>) -> Result<(V2EpochMeta, u64)> {
+    let take_padding = |c: &mut ByteCursor<'_>| -> Result<DeltaMptKeyPadding> {
         let mut pad = DeltaMptKeyPadding::default();
         let len = pad.len();
-        pad.copy_from_slice(&buf[*p..*p + len]);
-        *p += len;
-        pad
+        pad.copy_from_slice(c.take_slice(len)?);
+        Ok(pad)
     };
 
-    let epoch_id = take_h256(pos);
-    let parent_epoch_id = take_h256(pos);
-    let height = u64::from_be_bytes(buf[*pos..*pos + 8].try_into().unwrap());
-    *pos += 8;
-    let delta_trie_height = u32::from_be_bytes(buf[*pos..*pos + 4].try_into().unwrap());
-    *pos += 4;
-    let snapshot_epoch_id = take_h256(pos);
-    let snapshot_merkle_root = take_h256(pos);
-    let intermediate_epoch_id = take_h256(pos);
-    let intermediate_trie_root_merkle = take_h256(pos);
-    let maybe_intermediate_mpt_key_padding = match buf[*pos] {
-        0 => {
-            *pos += 1;
-            None
-        }
-        1 => {
-            *pos += 1;
-            Some(take_padding(pos))
-        }
-        t => return Err(Error::Msg(format!("invalid v2 padding tag {}", t)).into()),
+    let epoch_id = cur.take_h256()?;
+    let parent_epoch_id = cur.take_h256()?;
+    let height = cur.take_u64()?;
+    let delta_trie_height = cur.take_u32()?;
+    let snapshot_epoch_id = cur.take_h256()?;
+    let snapshot_merkle_root = cur.take_h256()?;
+    let intermediate_epoch_id = cur.take_h256()?;
+    let intermediate_trie_root_merkle = cur.take_h256()?;
+    let maybe_intermediate_mpt_key_padding = match cur.take_u8()? {
+        0 => None,
+        1 => Some(take_padding(cur)?),
+        t => return Err(Error::Msg(format!("invalid v2 padding tag {}", t))),
     };
-    let delta_mpt_key_padding = take_padding(pos);
-    let merkle_root = match buf[*pos] {
-        0 => {
-            *pos += 1;
-            None
-        }
-        1 => {
-            *pos += 1;
-            Some(take_h256(pos))
-        }
-        t => return Err(Error::Msg(format!("invalid v2 merkle tag {}", t)).into()),
+    let delta_mpt_key_padding = take_padding(cur)?;
+    let merkle_root = match cur.take_u8()? {
+        0 => None,
+        1 => Some(cur.take_h256()?),
+        t => return Err(Error::Msg(format!("invalid v2 merkle tag {}", t))),
     };
-    let delta_row = u64::from_be_bytes(buf[*pos..*pos + 8].try_into().unwrap());
-    *pos += 8;
+    let delta_row = cur.take_u64()?;
 
     Ok((
         V2EpochMeta {

@@ -582,34 +582,55 @@ impl SnapshotKvDbSqlite {
             )?;
         }
 
-        // Dump code in parallel across delta subtrees and SQLite shards.
+        // Stream bounded batches across delta subtrees directly into per-shard
+        // SQLite transactions so peak RAM stays bounded regardless of delta size.
+        const DUMP_SHARD_BATCH_BYTES: usize = 256 * 1024;
         let connections = self.maybe_db_connections.as_mut().unwrap();
-        let buckets = delta_mpt.collect_sharded_for_snapshot(connections.len())?;
+        let num_shards = connections.len();
         storage_thread_pool().install(|| {
-            connections
-                .par_iter_mut()
-                .zip(buckets.into_par_iter())
-                .try_for_each(|(conn, (sets, deletes))| -> Result<()> {
-                    conn.execute("BEGIN IMMEDIATE", SQLITE_NO_PARAM)?;
-                    for (key, value) in sets {
-                        KvdbSqliteBorrowMut::<Box<[u8]>>::new((
-                            Some(conn),
-                            &SNAPSHOT_DB_STATEMENTS
-                                .delta_mpt_set_keys_statements,
-                        ))
-                        .put_impl(&key, &value)?;
-                    }
-                    for key in deletes {
-                        KvdbSqliteBorrowMut::<()>::new((
-                            Some(conn),
-                            &SNAPSHOT_DB_STATEMENTS
-                                .delta_mpt_delete_keys_statements,
-                        ))
-                        .put_impl(&key, &())?;
-                    }
-                    conn.execute("COMMIT", SQLITE_NO_PARAM)?;
-                    Ok(())
-                })
+            connections.par_iter_mut().try_for_each(|conn| -> Result<()> {
+                conn.execute("BEGIN IMMEDIATE", SQLITE_NO_PARAM)?;
+                Ok(())
+            })
+        })?;
+        let shard_locks: Vec<parking_lot::Mutex<&mut SqliteConnection>> =
+            connections.iter_mut().map(parking_lot::Mutex::new).collect();
+        let dump_result = delta_mpt.for_each_sharded_batch_for_snapshot(
+            num_shards,
+            DUMP_SHARD_BATCH_BYTES,
+            |shard, sets, deletes| {
+                let mut conn = shard_locks[shard].lock();
+                for (key, value) in sets.iter() {
+                    KvdbSqliteBorrowMut::<Box<[u8]>>::new((
+                        Some(&mut *conn),
+                        &SNAPSHOT_DB_STATEMENTS.delta_mpt_set_keys_statements,
+                    ))
+                    .put_impl(key, value)?;
+                }
+                for key in deletes.iter() {
+                    KvdbSqliteBorrowMut::<()>::new((
+                        Some(&mut *conn),
+                        &SNAPSHOT_DB_STATEMENTS.delta_mpt_delete_keys_statements,
+                    ))
+                    .put_impl(key, &())?;
+                }
+                Ok(())
+            },
+        );
+        drop(shard_locks);
+        if let Err(err) = dump_result {
+            let _ = storage_thread_pool().install(|| {
+                connections.par_iter_mut().for_each(|conn| {
+                    let _ = conn.execute("ROLLBACK", SQLITE_NO_PARAM);
+                });
+            });
+            return Err(err);
+        }
+        storage_thread_pool().install(|| {
+            connections.par_iter_mut().try_for_each(|conn| -> Result<()> {
+                conn.execute("COMMIT", SQLITE_NO_PARAM)?;
+                Ok(())
+            })
         })?;
 
         Ok(())

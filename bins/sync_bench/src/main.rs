@@ -101,15 +101,25 @@ fn make_init_code() -> Vec<u8> {
     code
 }
 
+fn parse_positive_usize(s: &str) -> Result<usize, String> {
+    let val: usize = s
+        .parse()
+        .map_err(|e| format!("invalid positive integer `{}`: {}", s, e))?;
+    if val == 0 {
+        return Err("value must be at least 1".to_string());
+    }
+    Ok(val)
+}
+
 #[derive(Parser, Debug)]
 #[command(name = "sync_bench")]
 struct Args {
     /// Number of payload epochs to execute (excluding trailing empty epochs).
-    #[arg(long, default_value_t = 500)]
+    #[arg(long, default_value_t = 500, value_parser = parse_positive_usize)]
     epochs: usize,
 
     /// Transactions per block.
-    #[arg(long, default_value_t = 40)]
+    #[arg(long, default_value_t = 40, value_parser = parse_positive_usize)]
     txs_per_block: usize,
 
     /// Workload type: transfer | storage | mixed.
@@ -117,7 +127,7 @@ struct Args {
     workload: String,
 
     /// Snapshot window size in epochs (`era_epoch_count = 10 * snapshot`).
-    #[arg(long, default_value_t = 200)]
+    #[arg(long, default_value_t = 200, value_parser = clap::value_parser!(u32).range(1..))]
     snapshot_epoch_count: u32,
 
     /// Number of real Octopus PoW headers to benchmark (0 to skip).
@@ -132,6 +142,10 @@ struct Args {
     #[arg(long)]
     db_dir: Option<String>,
 
+    /// Allow deleting an existing non-empty --db-dir before running.
+    #[arg(long, default_value_t = false)]
+    force_clean_db_dir: bool,
+
     /// Keep DB directory after run.
     #[arg(long, default_value_t = false)]
     keep_db: bool,
@@ -140,12 +154,12 @@ struct Args {
     #[arg(long, default_value = "v1")]
     storage_engine: String,
 
-    /// Enable v2 Staged Sync window mode (defer intermediate delta_root hashing).
+    /// Enable v2 Staged Sync window mode (unsupported/removed).
     #[arg(long, default_value_t = false)]
     staged_sync: bool,
 
     /// Run exact same blocks on both v1 and v2 and assert 0 StateRoot/receipt diffs.
-    #[arg(long, default_value_t = false)]
+    #[arg(long, default_value_t = false, conflicts_with = "staged_sync")]
     verify_parity: bool,
 }
 
@@ -283,6 +297,10 @@ fn main() {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs();
+    assert!(
+        !args.staged_sync,
+        "--staged-sync is unsupported and has been removed"
+    );
     let base_db_dir = args.db_dir.clone().unwrap_or_else(|| {
         format!("/tmp/cfx_sync_bench_{}_{}", std::process::id(), ts)
     });
@@ -318,10 +336,11 @@ fn main() {
     let gen_pow = Arc::new(PowComputer::new(false));
     let genesis_hash = {
         let tmp_dir = format!("{}_genhdr", base_db_dir);
-        if Path::new(&tmp_dir).exists() {
-            fs::remove_dir_all(&tmp_dir).ok();
-        }
-        fs::create_dir_all(&tmp_dir).expect("failed to create genhdr dir");
+        prepare_clean_db_dir(&tmp_dir, args.force_clean_db_dir);
+        let _tmp_guard = CleanupDirGuard {
+            path: Path::new(&tmp_dir).to_path_buf(),
+            enabled: true,
+        };
         let tmp_vm = VmFactory::new(1024 * 32);
         let tmp_sm = Arc::new(
             StorageManager::new(StorageConfiguration::new_default(
@@ -355,7 +374,6 @@ fn main() {
         let h = gb.hash();
         tmp_sm.get_storage_manager().graceful_shutdown();
         drop(tmp_sm);
-        fs::remove_dir_all(&tmp_dir).ok();
         h
     };
 
@@ -566,6 +584,52 @@ struct ReplayResult {
     commitments: Vec<(H256, primitives::StateRoot, H256, H256)>,
 }
 
+struct CleanupDirGuard {
+    path: std::path::PathBuf,
+    enabled: bool,
+}
+
+impl Drop for CleanupDirGuard {
+    fn drop(&mut self) {
+        if self.enabled {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+fn prepare_clean_db_dir(db_dir: &str, force_clean: bool) {
+    let path = Path::new(db_dir);
+    let canonical_target = path
+        .canonicalize()
+        .unwrap_or_else(|_| path.to_path_buf());
+    if canonical_target.parent().is_none() {
+        panic!("refusing to use filesystem root as --db-dir: {:?}", path);
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let home_path = Path::new(&home);
+        let canonical_home = home_path
+            .canonicalize()
+            .unwrap_or_else(|_| home_path.to_path_buf());
+        if canonical_target == canonical_home {
+            panic!("refusing to use $HOME as --db-dir: {:?}", path);
+        }
+    }
+    if path.exists() {
+        let is_non_empty = path
+            .read_dir()
+            .map(|mut it| it.next().is_some())
+            .unwrap_or(true);
+        if is_non_empty && !force_clean {
+            panic!(
+                "refusing to delete non-empty existing db_dir {:?}; pass --force-clean-db-dir to override",
+                path
+            );
+        }
+        fs::remove_dir_all(path).expect("failed to clean existing db_dir");
+    }
+    fs::create_dir_all(path).expect("failed to create db_dir");
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_replay(
     args: &Args,
@@ -579,10 +643,15 @@ fn run_replay(
     blocks: &[Block],
     total_txs: u64,
 ) -> ReplayResult {
-    if Path::new(db_dir).exists() {
-        fs::remove_dir_all(db_dir).expect("failed to clean existing db_dir");
-    }
-    fs::create_dir_all(db_dir).expect("failed to create db_dir");
+    assert!(
+        !staged_sync,
+        "--staged-sync is unsupported and has been removed"
+    );
+    prepare_clean_db_dir(db_dir, args.force_clean_db_dir);
+    let _cleanup_guard = CleanupDirGuard {
+        path: Path::new(db_dir).to_path_buf(),
+        enabled: !args.keep_db,
+    };
 
     let total_epochs = blocks.len();
     println!(
@@ -601,10 +670,12 @@ fn run_replay(
 
     let vm = VmFactory::new(1024 * 32);
     let pow = Arc::new(PowComputer::new(false));
+    let block_db_dir = Path::new(db_dir).join("block_db");
+    fs::create_dir_all(&block_db_dir).expect("failed to create block_db dir");
     let ledger_db = db::open_database(
-        db_dir,
+        block_db_dir.to_str().expect("non-utf8 block_db path"),
         &db::db_config(
-            Path::new(db_dir),
+            &block_db_dir,
             Some(128),
             db::DatabaseCompactionProfile::default(),
             NUM_COLUMNS,
@@ -775,6 +846,8 @@ fn run_replay(
         pos_verifier,
     ));
 
+    // Conflux only executes up to `tip - DEFERRED_STATE_EPOCH_COUNT`; trailing
+    // empty blocks ensure all `args.epochs` payload epochs finish executing.
     let target_last_hash = blocks[args.epochs - 1].hash();
     let sample_check_hash = blocks[args.epochs.saturating_sub(2)].hash();
     let block1_hash = blocks[0].hash();
@@ -799,7 +872,6 @@ fn run_replay(
         if !hdr_res.is_new_valid() {
             let mut probe = block.block_header.clone();
             let err = verification_config.verify_header_params(&pow, &mut probe);
-            let _ = fs::remove_dir_all(db_dir);
             panic!("header {} failed: verify_header_params={:?}", height, err);
         }
         data_man
@@ -812,7 +884,6 @@ fn run_replay(
             false, /* recover_from_db */
         );
         if !blk_res.is_valid() {
-            let _ = fs::remove_dir_all(db_dir);
             panic!(
                 "block {} insert failed (is_invalid={})",
                 height,
@@ -830,9 +901,6 @@ fn run_replay(
             drop(data_man);
             storage_manager.get_storage_manager().graceful_shutdown();
             drop(storage_manager);
-            if !args.keep_db {
-                let _ = fs::remove_dir_all(db_dir);
-            }
             panic!(
                 "timed out after {:?} waiting for target_last_hash {:?} to execute",
                 exec_timeout, target_last_hash
@@ -857,9 +925,7 @@ fn run_replay(
         ));
     }
 
-    // Sanity check receipts and sum executed gas.
-    let mut total_gas: u64 = 0;
-    let mut verified_success_txs: u64 = 0;
+    // Sanity check receipts and sum exact executed gas across payload epochs.
     if args.workload != "transfer" {
         let b1 = data_man
             .block_execution_result_by_hash_with_epoch(
@@ -884,23 +950,29 @@ fn run_replay(
         )
         .expect("sample block execution result missing");
     assert_eq!(sample_res.block_receipts.receipts.len(), args.txs_per_block);
-    let mut prev_accum = U256::zero();
     for (idx, r) in sample_res.block_receipts.receipts.iter().enumerate() {
         assert!(r.tx_success(), "sample tx {} failed: {:?}", idx, r);
-        let gas = r.accumulated_gas_used - prev_accum;
-        prev_accum = r.accumulated_gas_used;
-        total_gas += gas.as_u64();
-        verified_success_txs += 1;
     }
-    let approx_total_gas =
-        (total_gas as f64 / verified_success_txs as f64) * total_txs as f64;
+    let mut exact_total_gas = U256::zero();
+    for b in &blocks[..args.epochs] {
+        let h = b.hash();
+        let res = data_man
+            .block_execution_result_by_hash_with_epoch(&h, &h, false, false)
+            .unwrap_or_else(|| panic!("missing execution result for {:?}", h));
+        if let Some(last_receipt) = res.block_receipts.receipts.last() {
+            exact_total_gas += last_receipt.accumulated_gas_used;
+        }
+    }
+    let exact_total_gas_f64 = exact_total_gas.as_u128() as f64;
     let mgas_per_s =
-        (approx_total_gas / 1_000_000.0) / wall_elapsed.as_secs_f64();
+        (exact_total_gas_f64 / 1_000_000.0) / wall_elapsed.as_secs_f64();
 
     println!(
-        "\nEstimated gas throughput: {:.2} Mgas/s (sample avg {:.0} gas/tx)",
+        "\nMeasured gas throughput: {:.2} Mgas/s (total {} gas across {} txs, avg {:.0} gas/tx)",
         mgas_per_s,
-        total_gas as f64 / verified_success_txs as f64
+        exact_total_gas,
+        total_txs,
+        exact_total_gas_f64 / total_txs.max(1) as f64
     );
     println!(
         "{}",
@@ -940,7 +1012,7 @@ fn run_replay(
     );
 
     if !args.keep_db {
-        let _ = fs::remove_dir_all(db_dir);
+        drop(_cleanup_guard);
     }
 
     ReplayResult {

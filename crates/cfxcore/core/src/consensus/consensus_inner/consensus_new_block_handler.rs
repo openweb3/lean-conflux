@@ -21,7 +21,9 @@ use crate::{
     NodeType, Notifications, SharedTransactionPool,
 };
 use cfx_parameters::{consensus::*, consensus_internal::*};
-use cfx_storage::{storage_db::SnapshotDbManagerTrait, StateIndex};
+use cfx_storage::{
+    storage_db::SnapshotDbManagerTrait, StateIndex, StorageManagerTrait,
+};
 use cfx_types::H256;
 use hibitset::{BitSet, BitSetLike, DrainableBitSet};
 use parking_lot::Mutex;
@@ -316,6 +318,9 @@ impl ConsensusNewBlockHandler {
         inner
             .data_man
             .new_checkpoint(new_era_height, inner.best_epoch_number());
+        inner
+            .data_man
+            .schedule_freeze_completed_eras(new_era_height);
     }
 
     pub fn compute_anticone_bruteforce(
@@ -1632,6 +1637,8 @@ impl ConsensusNewBlockHandler {
                     inner,
                     new_checkpoint_era_genesis,
                 );
+                self.executor
+                    .prune_state_valid_cache(inner.cur_era_genesis_height);
                 let stable_era_genesis_arena_index =
                     inner.ancestor_at(me, inner.cur_era_stable_height);
                 meter.reset_for_checkpoint(
@@ -2259,13 +2266,13 @@ impl ConsensusNewBlockHandler {
                 if self
                     .data_man
                     .storage_manager
-                    .get_state_no_commit_inner(
+                    .get_state_no_commit(
                         StateIndex::new_for_readonly(
                             &pivot_hash,
                             &commitment.state_root_with_aux_info,
                         ),
                         /* try_open = */ false,
-                        false,
+                        None,
                     )
                     .expect("DB Error")
                     .is_some()

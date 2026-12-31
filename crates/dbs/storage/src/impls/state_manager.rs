@@ -644,6 +644,184 @@ impl StateManager {
             recover_mpt_during_construct_pivot_state,
         )
     }
+}
+
+pub enum AnyState {
+    V1(State),
+    V2(V2State),
+    V2Archive(V2ArchiveState),
+}
+
+impl StateTrait for AnyState {
+    fn get(&self, access_key: StorageKeyWithSpace) -> Result<Option<Box<[u8]>>> {
+        match self {
+            AnyState::V1(s) => s.get(access_key),
+            AnyState::V2(s) => s.get(access_key),
+            AnyState::V2Archive(s) => s.get(access_key),
+        }
+    }
+
+    fn set(
+        &mut self, access_key: StorageKeyWithSpace, value: Box<[u8]>,
+    ) -> Result<()> {
+        match self {
+            AnyState::V1(s) => s.set(access_key, value),
+            AnyState::V2(s) => s.set(access_key, value),
+            AnyState::V2Archive(s) => s.set(access_key, value),
+        }
+    }
+
+    fn delete(&mut self, access_key: StorageKeyWithSpace) -> Result<()> {
+        match self {
+            AnyState::V1(s) => s.delete(access_key),
+            AnyState::V2(s) => s.delete(access_key),
+            AnyState::V2Archive(s) => s.delete(access_key),
+        }
+    }
+
+    fn delete_test_only(
+        &mut self, access_key: StorageKeyWithSpace,
+    ) -> Result<Option<Box<[u8]>>> {
+        match self {
+            AnyState::V1(s) => s.delete_test_only(access_key),
+            AnyState::V2(s) => s.delete_test_only(access_key),
+            AnyState::V2Archive(s) => s.delete_test_only(access_key),
+        }
+    }
+
+    fn delete_all(
+        &mut self, access_key_prefix: StorageKeyWithSpace,
+    ) -> Result<Option<Vec<MptKeyValue>>> {
+        match self {
+            AnyState::V1(s) => s.delete_all(access_key_prefix),
+            AnyState::V2(s) => s.delete_all(access_key_prefix),
+            AnyState::V2Archive(s) => s.delete_all(access_key_prefix),
+        }
+    }
+
+    fn read_all(
+        &mut self, access_key_prefix: StorageKeyWithSpace,
+    ) -> Result<Option<Vec<MptKeyValue>>> {
+        match self {
+            AnyState::V1(s) => s.read_all(access_key_prefix),
+            AnyState::V2(s) => s.read_all(access_key_prefix),
+            AnyState::V2Archive(s) => s.read_all(access_key_prefix),
+        }
+    }
+
+    fn read_all_with_callback(
+        &mut self, access_key_prefix: StorageKeyWithSpace,
+        callback: &mut dyn FnMut(MptKeyValue), only_account_key: bool,
+    ) -> Result<()> {
+        match self {
+            AnyState::V1(s) => {
+                s.read_all_with_callback(access_key_prefix, callback, only_account_key)
+            }
+            AnyState::V2(s) => {
+                s.read_all_with_callback(access_key_prefix, callback, only_account_key)
+            }
+            AnyState::V2Archive(s) => {
+                s.read_all_with_callback(access_key_prefix, callback, only_account_key)
+            }
+        }
+    }
+
+    fn compute_state_root(&mut self) -> Result<StateRootWithAuxInfo> {
+        match self {
+            AnyState::V1(s) => s.compute_state_root(),
+            AnyState::V2(s) => s.compute_state_root(),
+            AnyState::V2Archive(s) => s.compute_state_root(),
+        }
+    }
+
+    fn get_state_root(&self) -> Result<StateRootWithAuxInfo> {
+        match self {
+            AnyState::V1(s) => s.get_state_root(),
+            AnyState::V2(s) => s.get_state_root(),
+            AnyState::V2Archive(s) => s.get_state_root(),
+        }
+    }
+
+    fn commit(&mut self, epoch: EpochId) -> Result<StateRootWithAuxInfo> {
+        match self {
+            AnyState::V1(s) => s.commit(epoch),
+            AnyState::V2(s) => s.commit(epoch),
+            AnyState::V2Archive(s) => s.commit(epoch),
+        }
+    }
+}
+
+impl StateTraitExt for AnyState {
+    fn get_with_proof(
+        &self, access_key: StorageKeyWithSpace,
+    ) -> Result<(Option<Box<[u8]>>, StateProof)> {
+        match self {
+            AnyState::V1(s) => s.get_with_proof(access_key),
+            AnyState::V2(s) => s.get_with_proof(access_key),
+            AnyState::V2Archive(s) => s.get_with_proof(access_key),
+        }
+    }
+
+    fn get_node_merkle_all_versions<WithProof: StaticBool>(
+        &self, access_key: StorageKeyWithSpace,
+    ) -> Result<(NodeMerkleTriplet, NodeMerkleProof)> {
+        match self {
+            AnyState::V1(s) => s.get_node_merkle_all_versions::<WithProof>(access_key),
+            AnyState::V2(s) => s.get_node_merkle_all_versions::<WithProof>(access_key),
+            AnyState::V2Archive(s) => {
+                s.get_node_merkle_all_versions::<WithProof>(access_key)
+            }
+        }
+    }
+}
+
+impl StateDbGetOriginalMethods for AnyState {
+    fn get_original_raw_with_proof(
+        &self, key: StorageKeyWithSpace,
+    ) -> Result<(Option<Box<[u8]>>, StateProof)> {
+        match self {
+            AnyState::V1(s) => s.get_original_raw_with_proof(key),
+            AnyState::V2(s) => s.get_original_raw_with_proof(key),
+            AnyState::V2Archive(s) => s.get_original_raw_with_proof(key),
+        }
+    }
+
+    fn get_original_storage_root(
+        &self, address: &AddressWithSpace,
+    ) -> Result<StorageRoot> {
+        match self {
+            AnyState::V1(s) => s.get_original_storage_root(address),
+            AnyState::V2(s) => s.get_original_storage_root(address),
+            AnyState::V2Archive(s) => s.get_original_storage_root(address),
+        }
+    }
+
+    fn get_original_storage_root_with_proof(
+        &self, address: &AddressWithSpace,
+    ) -> Result<(StorageRoot, StorageRootProof)> {
+        match self {
+            AnyState::V1(s) => s.get_original_storage_root_with_proof(address),
+            AnyState::V2(s) => s.get_original_storage_root_with_proof(address),
+            AnyState::V2Archive(s) => s.get_original_storage_root_with_proof(address),
+        }
+    }
+}
+
+impl StateManager {
+    pub fn get_state_no_commit_for_read(
+        self: &Arc<Self>, state_index: StateIndex, try_open: bool,
+        open_mpt_snapshot: bool,
+    ) -> Result<Option<AnyState>> {
+        if let Some(v2) = &self.v2_manager {
+            return Ok(v2.get_state_no_commit_v2(&state_index)?.map(|s| match s {
+                V2ReadOnlyState::Live(st) => AnyState::V2(st),
+                V2ReadOnlyState::Archive(st) => AnyState::V2Archive(st),
+            }));
+        }
+        Ok(self
+            .get_state_no_commit_inner(state_index, try_open, open_mpt_snapshot)?
+            .map(AnyState::V1))
+    }
 
     pub fn get_state_no_commit_inner(
         self: &Arc<Self>, state_index: StateIndex, try_open: bool,
@@ -887,19 +1065,23 @@ use crate::{
             single_mpt_storage_manager::SingleMptStorageManager,
             storage_manager::StorageManager,
         },
-        v2::V2StateManager,
+        v2::{V2ArchiveState, V2ReadOnlyState, V2State, V2StateManager},
+        node_merkle_proof::NodeMerkleProof,
+        state_proof::StateProof,
     },
     state::*,
     state_manager::*,
     storage_db::*,
     utils::guarded_value::GuardedValue,
-    StorageConfiguration, StorageEngine,
+    MptKeyValue, StorageConfiguration, StorageEngine, StorageRootProof,
 };
-use cfx_types::Space;
+use cfx_internal_common::StateRootWithAuxInfo;
+use cfx_types::{AddressWithSpace, Space};
 use malloc_size_of_derive::MallocSizeOf as MallocSizeOfDerive;
 use primitives::{
-    DeltaMptKeyPadding, EpochId, MerkleHash, StorageKeyWithSpace,
-    GENESIS_DELTA_MPT_KEY_PADDING, MERKLE_NULL_NODE, NULL_EPOCH,
+    DeltaMptKeyPadding, EpochId, MerkleHash, NodeMerkleTriplet, StaticBool,
+    StorageKeyWithSpace, StorageRoot, GENESIS_DELTA_MPT_KEY_PADDING,
+    MERKLE_NULL_NODE, NULL_EPOCH,
 };
 use std::sync::{
     atomic::{AtomicUsize, Ordering},

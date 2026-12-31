@@ -28,6 +28,25 @@ pub struct FlatCommitRecord {
     pub applied: Vec<(EpochId, u64, Vec<(Vec<u8>, Option<Box<[u8]>>)>)>,
 }
 
+/// Outcome of attempting to apply an epoch's writes to `FlatStateManager`.
+#[derive(Debug)]
+pub enum FlatCommitOutcome {
+    Aligned(FlatCommitRecord),
+    Noop,
+    AlignmentFailed {
+        expected_parent: EpochId,
+        current_tip: EpochId,
+    },
+}
+
+pub type EncodedEpochDiff = (
+    EpochId,
+    EpochId,
+    u64,
+    Vec<(Vec<u8>, Option<Box<[u8]>>)>,
+    Vec<(Vec<u8>, Option<Box<[u8]>>)>,
+);
+
 struct EpochFlatDiff {
     parent: EpochId,
     height: u64,
@@ -233,16 +252,17 @@ impl FlatStateManager {
         parent_epoch_id: EpochId,
         height: u64,
         writes: Vec<(Vec<u8>, Option<Box<[u8]>>)>,
-    ) -> Result<Option<FlatCommitRecord>> {
+    ) -> Result<FlatCommitOutcome> {
         if epoch_id == self.tip_epoch || self.epoch_diffs.contains_key(&epoch_id) {
-            return Ok(None);
+            return Ok(FlatCommitOutcome::Noop);
         }
 
         let (aligned, rewound_epochs, mut applied) = self.align_tip_to(&parent_epoch_id)?;
         if !aligned {
-            // Parent outside diff window (e.g. cold restart or pruned fork):
-            // do not corrupt tip; caller's 3-tier MPT remains authoritative.
-            return Ok(None);
+            return Ok(FlatCommitOutcome::AlignmentFailed {
+                expected_parent: parent_epoch_id,
+                current_tip: self.tip_epoch,
+            });
         }
 
         let mut reverse = HashMap::with_capacity(writes.len());
@@ -275,7 +295,7 @@ impl FlatStateManager {
             self.hot_cache.retain(|k, _| dirty.contains_key(k));
         }
 
-        Ok(Some(FlatCommitRecord {
+        Ok(FlatCommitOutcome::Aligned(FlatCommitRecord {
             rewound_epochs,
             applied,
         }))
@@ -335,6 +355,47 @@ impl FlatStateManager {
             self.dirty_keys.insert(k.clone(), v.clone());
             self.hot_cache.insert(k, v);
         }
+    }
+
+    pub fn export_epoch_diffs(&self) -> Vec<EncodedEpochDiff> {
+        self.epoch_diffs
+            .iter()
+            .map(|(ep, d)| {
+                (
+                    *ep,
+                    d.parent,
+                    d.height,
+                    d.forward.clone(),
+                    d.reverse
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect(),
+                )
+            })
+            .collect()
+    }
+
+    pub fn restore_epoch_diffs(&mut self, diffs: Vec<EncodedEpochDiff>) {
+        self.epoch_diffs.clear();
+        for (ep, parent, height, forward, reverse_vec) in diffs {
+            self.epoch_diffs.insert(
+                ep,
+                EpochFlatDiff {
+                    parent,
+                    height,
+                    forward,
+                    reverse: reverse_vec.into_iter().collect(),
+                },
+            );
+        }
+    }
+
+    pub fn reset_to_tip_overlay(
+        &mut self, tip_epoch: EpochId, ops: Vec<(Vec<u8>, Option<Box<[u8]>>)>,
+    ) {
+        self.tip_epoch = tip_epoch;
+        self.epoch_diffs.clear();
+        self.restore_tip_overlay(ops);
     }
 
     pub fn prune_diffs_below_height(&mut self, min_height: u64) {

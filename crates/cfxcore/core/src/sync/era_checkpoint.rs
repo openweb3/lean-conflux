@@ -2,9 +2,12 @@
 // Conflux is free software and distributed under GNU General Public License.
 // See http://www.gnu.org/licenses/
 
-use crate::block_data_manager::BlockDataManager;
+use crate::block_data_manager::{
+    BlockDataManager, BlockStatus, EpochExecutionContext, LocalBlockInfo,
+};
 use cfx_types::H256;
 use malloc_size_of_derive::MallocSizeOf as DeriveMallocSizeOf;
+use primitives::BlockHeader;
 
 /// Weak-subjectivity PoS / Era checkpoint configuration (§4.1) allowing a fresh
 /// node to anchor directly at a trusted Era Genesis and skip historical header
@@ -39,12 +42,79 @@ impl EraCheckpointConfig {
                 "weak_subjectivity_stable_hash must be non-zero".into(),
             );
         }
+        if self.trusted_blame_block == Some(H256::zero()) {
+            return Err(
+                "weak_subjectivity_trusted_blame_block must be non-zero".into(),
+            );
+        }
         Ok(())
+    }
+
+    /// Persist the minimum prerequisite records required by
+    /// `ConsensusGraphInner::with_era_genesis` before anchoring a fresh DB.
+    pub fn bootstrap_fresh_db(
+        &self, data_man: &BlockDataManager, era_epoch_count: u64,
+        pivot_header: BlockHeader, stable_header: BlockHeader,
+        execution_context: EpochExecutionContext, pivot_seq_num: u64,
+        stable_seq_num: u64,
+    ) -> Result<bool, String> {
+        self.validate(era_epoch_count)?;
+        if pivot_header.hash() != self.era_pivot_hash
+            || pivot_header.height() != self.era_epoch
+        {
+            return Err(format!(
+                "pivot header mismatch: got hash={:?} height={}, expected hash={:?} height={}",
+                pivot_header.hash(),
+                pivot_header.height(),
+                self.era_pivot_hash,
+                self.era_epoch
+            ));
+        }
+        if stable_header.hash() != self.stable_hash {
+            return Err(format!(
+                "stable header mismatch: got hash={:?}, expected hash={:?}",
+                stable_header.hash(),
+                self.stable_hash
+            ));
+        }
+        let instance_id = data_man.get_instance_id();
+        data_man.insert_block_header(
+            self.era_pivot_hash,
+            std::sync::Arc::new(pivot_header),
+            true,
+        );
+        data_man.insert_block_header(
+            self.stable_hash,
+            std::sync::Arc::new(stable_header),
+            true,
+        );
+        data_man.insert_epoch_execution_context(
+            self.era_pivot_hash,
+            execution_context,
+            true,
+        );
+        data_man.insert_local_block_info(
+            &self.era_pivot_hash,
+            LocalBlockInfo::new(BlockStatus::Valid, pivot_seq_num, instance_id),
+        );
+        data_man.insert_local_block_info(
+            &self.stable_hash,
+            LocalBlockInfo::new(
+                BlockStatus::Valid,
+                stable_seq_num,
+                instance_id,
+            ),
+        );
+        self.apply_to_fresh_db(data_man, era_epoch_count)
     }
 
     /// Anchor a fresh database to this checkpoint. Returns `Ok(true)` if the
     /// checkpoint was applied, or `Ok(false)` if the DB already has an anchored
     /// checkpoint (idempotent safety guard).
+    ///
+    /// Refuses to write dangling checkpoint hashes unless the pivot header
+    /// (at `era_epoch`), stable header, execution context, and local block
+    /// info for both pivot and stable blocks are already present in the DB.
     pub fn apply_to_fresh_db(
         &self, data_man: &BlockDataManager, era_epoch_count: u64,
     ) -> Result<bool, String> {
@@ -55,6 +125,54 @@ impl EraCheckpointConfig {
                 != data_man.true_genesis.hash()
         {
             return Ok(false);
+        }
+
+        match data_man.block_header_by_hash(&self.era_pivot_hash) {
+            Some(header) if header.height() == self.era_epoch => {}
+            Some(header) => {
+                return Err(format!(
+                    "checkpoint pivot header {:?} has height {}, expected {}",
+                    self.era_pivot_hash,
+                    header.height(),
+                    self.era_epoch
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "missing checkpoint pivot header {:?} in DB",
+                    self.era_pivot_hash
+                ));
+            }
+        }
+        if data_man.block_header_by_hash(&self.stable_hash).is_none() {
+            return Err(format!(
+                "missing checkpoint stable header {:?} in DB",
+                self.stable_hash
+            ));
+        }
+        if data_man
+            .get_epoch_execution_context(&self.era_pivot_hash)
+            .is_none()
+        {
+            return Err(format!(
+                "missing checkpoint epoch execution context for {:?} in DB",
+                self.era_pivot_hash
+            ));
+        }
+        if data_man
+            .local_block_info_by_hash(&self.era_pivot_hash)
+            .is_none()
+        {
+            return Err(format!(
+                "missing checkpoint local block info for pivot {:?} in DB",
+                self.era_pivot_hash
+            ));
+        }
+        if data_man.local_block_info_by_hash(&self.stable_hash).is_none() {
+            return Err(format!(
+                "missing checkpoint local block info for stable {:?} in DB",
+                self.stable_hash
+            ));
         }
 
         data_man.set_cur_consensus_era_genesis_hash(
@@ -74,6 +192,7 @@ mod tests {
         sync::utils::initialize_data_manager,
     };
     use cfx_executor::machine::VmFactory;
+    use primitives::BlockHeaderBuilder;
     use std::{fs, path::PathBuf, sync::Arc};
 
     struct TempDir(PathBuf);
@@ -106,6 +225,15 @@ mod tests {
         .0
     }
 
+    fn build_header(height: u64, nonce: u64) -> BlockHeader {
+        let mut header = BlockHeaderBuilder::new()
+            .with_height(height)
+            .with_nonce(nonce.into())
+            .build();
+        header.compute_hash();
+        header
+    }
+
     #[test]
     fn test_era_checkpoint_validation() {
         let valid = EraCheckpointConfig {
@@ -136,22 +264,47 @@ mod tests {
 
         let zero_stable = EraCheckpointConfig {
             stable_hash: H256::zero(),
-            ..valid
+            ..valid.clone()
         };
         assert!(zero_stable.validate(20_000).is_err());
+
+        let zero_blame = EraCheckpointConfig {
+            trusted_blame_block: Some(H256::zero()),
+            ..valid
+        };
+        assert!(zero_blame.validate(20_000).is_err());
     }
 
     #[test]
     fn test_era_checkpoint_apply_and_idempotency() {
         let dir = TempDir::new();
         let data_man = make_data_man(dir.path());
+        let pivot_header = build_header(40_000, 1);
+        let stable_header = build_header(30_000, 2);
         let ckpt1 = EraCheckpointConfig {
             era_epoch: 40_000,
-            era_pivot_hash: H256::from_low_u64_be(0x1111),
-            stable_hash: H256::from_low_u64_be(0x2222),
+            era_pivot_hash: pivot_header.hash(),
+            stable_hash: stable_header.hash(),
             trusted_blame_block: None,
         };
-        assert!(ckpt1.apply_to_fresh_db(&data_man, 20_000).unwrap());
+
+        // Missing prerequisites must fail without mutating DB checkpoint hashes.
+        assert!(ckpt1.apply_to_fresh_db(&data_man, 20_000).is_err());
+        assert!(data_man.db_manager.checkpoint_hashes_from_db().is_none());
+
+        assert!(ckpt1
+            .bootstrap_fresh_db(
+                &data_man,
+                20_000,
+                pivot_header,
+                stable_header,
+                EpochExecutionContext {
+                    start_block_number: 100
+                },
+                100,
+                80,
+            )
+            .unwrap());
         assert_eq!(
             data_man.get_cur_consensus_era_genesis_hash(),
             ckpt1.era_pivot_hash
@@ -173,5 +326,26 @@ mod tests {
             data_man.get_cur_consensus_era_genesis_hash(),
             ckpt1.era_pivot_hash
         );
+
+        // Reopening the DB sees the persisted checkpoint hashes and prerequisites.
+        drop(data_man);
+        let reopened = make_data_man(dir.path());
+        assert_eq!(
+            reopened.get_cur_consensus_era_genesis_hash(),
+            ckpt1.era_pivot_hash
+        );
+        assert_eq!(
+            reopened.get_cur_consensus_era_stable_hash(),
+            ckpt1.stable_hash
+        );
+        assert!(reopened
+            .block_header_by_hash(&ckpt1.era_pivot_hash)
+            .is_some());
+        assert!(reopened
+            .get_epoch_execution_context(&ckpt1.era_pivot_hash)
+            .is_some());
+        assert!(reopened
+            .local_block_info_by_hash(&ckpt1.era_pivot_hash)
+            .is_some());
     }
 }

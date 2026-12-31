@@ -414,7 +414,13 @@ impl SynchronizationPhaseTrait for CatchUpFillBlockBodyPhase {
         sync_handler: &SynchronizationProtocolHandler,
     ) -> SyncPhaseType {
         if self.graph.is_fill_block_completed() {
-            if self.graph.complete_filling_block_bodies() {
+            let (completed, buffered_headers) =
+                self.graph.complete_filling_block_bodies();
+            if completed {
+                if !buffered_headers.is_empty() {
+                    sync_handler
+                        .replay_buffered_catchup_headers(io, buffered_headers);
+                }
                 return SyncPhaseType::CatchUpSyncBlock;
             } else {
                 // consensus graph is reconstructed and we need to request more

@@ -40,6 +40,7 @@ impl ConsensusGraph {
         debug!("Build new consensus graph for sync-recovery with identified genesis {} stable block {}", cur_era_genesis_hash, cur_era_stable_hash);
 
         self.confirmation_meter.clear();
+        self.executor.reset_state_valid_cache();
     }
 
     /// Return the blocks without bodies in the subtree of stable genesis and
@@ -87,15 +88,15 @@ impl ConsensusGraph {
     }
 
     pub fn enter_normal_phase(&self) {
-        self.ready_for_mining.store(true, Ordering::SeqCst);
-        self.update_best_info(true);
-        // Sync txpool's best executed state once when transitioning out of
-        // catch-up (since per-epoch txpool updates are skipped during
-        // catch-up).
-        let maybe_latest_state = {
+        // Hold `txpool_handoff_lock` across reading the latest committed state,
+        // syncing txpool, setting txpool ready, and flipping `ready_for_mining`
+        // so concurrent `notify_txpool` calls cannot race or overwrite with a
+        // stale epoch.
+        let _handoff = self.executor.handler.txpool_handoff_lock.lock();
+        {
             let boundary = self.data_man.state_availability_boundary.read();
             let height = boundary.upper_bound;
-            height
+            let state_index = height
                 .checked_sub(boundary.lower_bound)
                 .and_then(|idx| boundary.pivot_chain.get(idx as usize).copied())
                 .filter(|hash| boundary.check_availability(height, hash))
@@ -108,14 +109,17 @@ impl ConsensusGraph {
                                 &c.state_root_with_aux_info,
                             )
                         })
-                })
-        };
-        if let Some(state_index) = maybe_latest_state {
-            self.txpool
-                .set_best_executed_state_by_epoch(state_index)
-                .expect("No DB error");
+                });
+            if let Some(state_index) = state_index {
+                self.txpool
+                    .set_best_executed_state_by_epoch(state_index)
+                    .expect("No DB error");
+            }
+            self.txpool.set_ready_for_mining();
+            self.ready_for_mining.store(true, Ordering::SeqCst);
         }
-        self.txpool.set_ready_for_mining();
+        drop(_handoff);
+        self.update_best_info(true);
         self.txpool
             .notify_new_best_info(self.best_info.read_recursive().clone())
             .expect("No DB error")

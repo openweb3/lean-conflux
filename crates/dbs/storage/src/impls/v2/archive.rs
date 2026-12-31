@@ -26,8 +26,11 @@ use crate::{
         errors::*, merkle_patricia_trie::MptKeyValue,
         node_merkle_proof::NodeMerkleProof, state_proof::StateProof,
     },
-    state::{StateTrait, StateTraitExt},
+    state::{StateDbGetOriginalMethods, StateTrait, StateTraitExt},
 };
+use cfx_types::AddressWithSpace;
+use primitives::StorageRoot;
+use crate::StorageRootProof;
 
 /// Maximum number of epoch heights stored in one `CF_HISTORY_INDEX` shard.
 pub const HISTORY_SHARD_SIZE: usize = 2048;
@@ -551,14 +554,15 @@ impl V2ArchiveStore {
         }
 
         let lower = start_h.to_be_bytes();
-        for (full_key, _) in self.db.scan_from_cf(CF_CHANGE_SETS, &lower)? {
-            if full_key.len() >= 8 {
-                let k = &full_key[8..];
-                if k.starts_with(raw_prefix) {
-                    keys.insert(k.to_vec());
+        self.db
+            .for_each_key_from_cf(CF_CHANGE_SETS, &lower, |full_key| {
+                if full_key.len() >= 8 {
+                    let k = &full_key[8..];
+                    if k.starts_with(raw_prefix) {
+                        keys.insert(k.to_vec());
+                    }
                 }
-            }
-        }
+            })?;
 
         Ok(keys)
     }
@@ -567,7 +571,6 @@ impl V2ArchiveStore {
 /// Read-only historical state view backed by `V2ArchiveStore` (§3.4).
 pub struct V2ArchiveState {
     manager: Arc<V2StateManager>,
-    #[allow(dead_code)]
     epoch_id: EpochId,
     height: u64,
 }
@@ -583,6 +586,16 @@ impl V2ArchiveState {
 
     pub fn height(&self) -> u64 { self.height }
 
+    fn verify_epoch_not_rewound(&self, archive: &V2ArchiveStore) -> Result<()> {
+        match archive.get_height_by_epoch(&self.epoch_id)? {
+            Some(h) if h == self.height => Ok(()),
+            _ => Err(Error::Msg(format!(
+                "v2 archive epoch {:?} at height {} is no longer on the canonical chain",
+                self.epoch_id, self.height
+            ))),
+        }
+    }
+
     fn collect_entries_with_prefix(
         &self, access_key_prefix: StorageKeyWithSpace, only_account_key: bool,
     ) -> Result<Vec<MptKeyValue>> {
@@ -592,15 +605,20 @@ impl V2ArchiveState {
             _ => None,
         };
 
-        // Gather candidates without holding both locks simultaneously.
-        let tip_map = self.manager.flat_state.read().scan_prefix_tip(&raw_prefix)?;
-        let modified_keys = if let Some(archive) = &self.manager.archive {
-            archive
-                .read()
-                .collect_modified_keys_after_with_prefix(self.height, &raw_prefix)?
-        } else {
-            HashSet::new()
+        let Some(archive_lock) = &self.manager.archive else {
+            return Err(Error::Msg(
+                "v2 archive history is disabled for V2ArchiveState".into(),
+            ));
         };
+
+        // Strict lock order: archive -> flat_state (consistent with commit_epoch).
+        let archive_guard = archive_lock.read();
+        self.verify_epoch_not_rewound(&archive_guard)?;
+        let flat_guard = self.manager.flat_state.read();
+
+        let tip_map = flat_guard.scan_prefix_tip(&raw_prefix)?;
+        let modified_keys = archive_guard
+            .collect_modified_keys_after_with_prefix(self.height, &raw_prefix)?;
 
         let mut candidates: BTreeSet<Vec<u8>> = tip_map.into_keys().collect();
         candidates.extend(modified_keys);
@@ -618,7 +636,9 @@ impl V2ArchiveState {
                     continue;
                 }
             }
-            if let Some(val) = self.manager.archive_get_at_height(self.height, &raw_k)? {
+            if let Some(val) = archive_guard
+                .get_at_height(self.height, &raw_k, |k| flat_guard.get_tip_value(k))?
+            {
                 out.push((raw_k, val));
             }
         }
@@ -628,8 +648,15 @@ impl V2ArchiveState {
 
 impl StateTrait for V2ArchiveState {
     fn get(&self, access_key: StorageKeyWithSpace) -> Result<Option<Box<[u8]>>> {
+        let Some(archive_lock) = &self.manager.archive else {
+            return Ok(None);
+        };
         let raw_key = access_key.to_key_bytes();
-        self.manager.archive_get_at_height(self.height, &raw_key)
+        let archive_guard = archive_lock.read();
+        self.verify_epoch_not_rewound(&archive_guard)?;
+        archive_guard.get_at_height(self.height, &raw_key, |k| {
+            self.manager.flat_state.read().get_tip_value(k)
+        })
     }
 
     fn set(
@@ -708,5 +735,32 @@ impl StateTraitExt for V2ArchiveState {
             "get_node_merkle_all_versions is not supported on V2ArchiveState".into(),
         )
         .into())
+    }
+}
+
+impl StateDbGetOriginalMethods for V2ArchiveState {
+    fn get_original_raw_with_proof(
+        &self, _key: StorageKeyWithSpace,
+    ) -> Result<(Option<Box<[u8]>>, StateProof)> {
+        Err(Error::Msg(
+            "get_original_raw_with_proof is not supported on historical V2ArchiveState".into(),
+        ))
+    }
+
+    fn get_original_storage_root(
+        &self, _address: &AddressWithSpace,
+    ) -> Result<StorageRoot> {
+        Err(Error::Msg(
+            "get_original_storage_root is not supported on historical V2ArchiveState".into(),
+        ))
+    }
+
+    fn get_original_storage_root_with_proof(
+        &self, _address: &AddressWithSpace,
+    ) -> Result<(StorageRoot, StorageRootProof)> {
+        Err(Error::Msg(
+            "get_original_storage_root_with_proof is not supported on historical V2ArchiveState"
+                .into(),
+        ))
     }
 }

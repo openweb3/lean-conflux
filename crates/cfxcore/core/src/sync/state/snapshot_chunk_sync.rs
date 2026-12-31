@@ -467,12 +467,34 @@ impl SnapshotChunkSync {
                     .sync_candidate_manager
                     .get_active_candidate_and_peers()
                 {
-                    match sync_handler
+                    let trusted_blame_block = sync_handler
                         .graph
                         .consensus
                         .get_trusted_blame_block_for_snapshot(
                             sync_candidate.get_snapshot_epoch_id(),
-                        ) {
+                        )
+                        .or_else(|| {
+                            let ckpt = sync_handler
+                                .protocol_config
+                                .era_checkpoint
+                                .as_ref()?;
+                            if &ckpt.era_pivot_hash
+                                != sync_candidate.get_snapshot_epoch_id()
+                            {
+                                return None;
+                            }
+                            let blame_hash = ckpt.trusted_blame_block?;
+                            let header = sync_handler
+                                .graph
+                                .data_man
+                                .block_header_by_hash(&blame_hash)?;
+                            if header.height() >= ckpt.era_epoch {
+                                Some(blame_hash)
+                            } else {
+                                None
+                            }
+                        });
+                    match trusted_blame_block {
                         Some(trusted_blame_block) => {
                             inner.start_sync_for_candidate(
                                 sync_candidate,
