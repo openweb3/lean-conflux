@@ -301,8 +301,9 @@ impl SynchronizationGraphInner {
         (stable_hash, height)
     }
 
-    pub(super) fn try_clear_old_era_blocks(&mut self) {
-        let max_num_of_cleared_blocks = 16;
+    pub(super) fn try_clear_old_era_blocks(
+        &mut self, max_num_of_cleared_blocks: usize,
+    ) {
         const MAX_DEFERRED_PER_CALL: usize = 16;
         let mut num_cleared = 0;
         let mut deferred = Vec::new();
@@ -314,7 +315,6 @@ impl SynchronizationGraphInner {
             )
             .expect("local_block_info for genesis must exist")
             .get_seq_num();
-        let pruned_before_epoch = self.data_man.pruned_metadata_before_epoch();
         let mut era_genesis_in_frontier = false;
 
         while let Some(index) = self.old_era_blocks_frontier.pop_front() {
@@ -329,60 +329,116 @@ impl SynchronizationGraphInner {
             }
 
             let hash = self.arena[index].block_header.hash();
-            let height = self.arena[index].block_header.height();
             let graph_status = self.arena[index].graph_status;
             assert!(self.arena[index].parent == NULL);
 
-            if !self.is_graph_ready_in_db(&hash, genesis_seq_num) {
-                // This block has not been processed in consensus, was marked
-                // invalid, or had its local_block_info pruned by old-era GC.
-                let local_info = self.data_man.local_block_info_by_hash(&hash);
-                match local_info {
-                    Some(info) if info.get_status() == BlockStatus::Invalid => {
-                        let future: HashSet<usize> =
-                            self.get_future(vec![index]);
-                        if !future.contains(&era_genesis) {
-                            self.process_invalid_blocks(&future);
-                        } else {
-                            self.old_era_blocks_frontier_set.remove(&index);
-                        }
-                        num_cleared += 1;
-                        if num_cleared >= max_num_of_cleared_blocks {
-                            break;
-                        }
-                        continue;
+            let local_info = self.data_man.local_block_info_by_hash(&hash);
+            let is_invalid = graph_status == BLOCK_INVALID
+                || local_info
+                    .as_ref()
+                    .is_some_and(|info| info.get_status() == BlockStatus::Invalid);
+            let ready_in_db = !is_invalid
+                && local_info.as_ref().is_some_and(|info| {
+                    info.get_seq_num() < genesis_seq_num
+                        || info.get_instance_id()
+                            == self.data_man.get_instance_id()
+                });
+
+            if is_invalid {
+                self.data_man.invalidate_block(hash);
+                let parent_hash = *self.arena[index].block_header.parent_hash();
+                let mut remove_parent_hash = false;
+                if let Some(children) =
+                    self.children_by_hash.get_mut(&parent_hash)
+                {
+                    children.retain(|&x| x != index);
+                    remove_parent_hash = children.is_empty();
+                }
+                if remove_parent_hash {
+                    self.children_by_hash.remove(&parent_hash);
+                }
+
+                let referees: Vec<usize> =
+                    self.arena[index].referees.iter().copied().collect();
+                for referee in referees {
+                    self.arena[referee].referrers.retain(|&x| x != index);
+                }
+                let referee_hashes: Vec<H256> = self.arena[index]
+                    .block_header
+                    .referee_hashes()
+                    .iter()
+                    .copied()
+                    .collect();
+                for referee_hash in referee_hashes {
+                    let mut remove_referee_hash = false;
+                    if let Some(referrers) =
+                        self.referrers_by_hash.get_mut(&referee_hash)
+                    {
+                        referrers.retain(|&x| x != index);
+                        remove_referee_hash = referrers.is_empty();
                     }
-                    None if height < pruned_before_epoch => {
-                        if graph_status < BLOCK_HEADER_GRAPH_READY {
-                            let future: HashSet<usize> =
-                                self.get_future(vec![index]);
-                            if !future.contains(&era_genesis) {
-                                self.remove_blocks(&future);
-                            } else {
-                                self.old_era_blocks_frontier_set.remove(&index);
-                            }
-                            num_cleared += 1;
-                            if num_cleared >= max_num_of_cleared_blocks {
-                                break;
-                            }
-                            continue;
-                        }
-                    }
-                    _ if graph_status >= BLOCK_HEADER_GRAPH_READY => {
-                        // Keep in frontier_set and retry later once consensus
-                        // finishes persisting local_block_info.
-                        // See https://github.com/Conflux-Chain/conflux-rust/issues/1426.
-                        deferred.push(index);
-                        if deferred.len() >= MAX_DEFERRED_PER_CALL {
-                            break;
-                        }
-                        continue;
-                    }
-                    _ => {
-                        self.old_era_blocks_frontier_set.remove(&index);
-                        continue;
+                    if remove_referee_hash {
+                        self.referrers_by_hash.remove(&referee_hash);
                     }
                 }
+
+                let children: Vec<usize> =
+                    self.arena[index].children.iter().copied().collect();
+                for child in children {
+                    self.arena[child].parent = NULL;
+                    if child != era_genesis {
+                        self.arena[child].graph_status = BLOCK_INVALID;
+                        if self.old_era_blocks_frontier_set.insert(child) {
+                            self.old_era_blocks_frontier.push_back(child);
+                        }
+                    }
+                }
+
+                let referrers: Vec<usize> =
+                    self.arena[index].referrers.iter().copied().collect();
+                for referrer in referrers {
+                    self.arena[referrer].referees.retain(|&x| x != index);
+                    if referrer != era_genesis {
+                        self.arena[referrer].graph_status = BLOCK_INVALID;
+                        if self.arena[referrer].parent == NULL
+                            && self
+                                .old_era_blocks_frontier_set
+                                .insert(referrer)
+                        {
+                            self.old_era_blocks_frontier.push_back(referrer);
+                        }
+                    }
+                }
+
+                self.not_ready_blocks_frontier.remove(&index);
+                self.pos_not_ready_blocks_frontier.remove(&index);
+                self.old_era_blocks_frontier_set.remove(&index);
+                self.block_to_fill_set.remove(&hash);
+                self.arena.remove(index);
+                self.hash_to_arena_indices.remove(&hash);
+                self.data_man
+                    .remove_useless_block(&hash, true /* remove_db */);
+
+                num_cleared += 1;
+                if num_cleared >= max_num_of_cleared_blocks {
+                    break;
+                }
+                continue;
+            }
+
+            if !ready_in_db {
+                if graph_status >= BLOCK_HEADER_GRAPH_READY {
+                    // Keep in frontier_set and retry later once consensus
+                    // finishes persisting local_block_info.
+                    // See https://github.com/Conflux-Chain/conflux-rust/issues/1426.
+                    deferred.push(index);
+                    if deferred.len() >= MAX_DEFERRED_PER_CALL {
+                        break;
+                    }
+                    continue;
+                }
+                self.old_era_blocks_frontier_set.remove(&index);
+                continue;
             }
 
             let referees: Vec<usize> =
@@ -414,8 +470,10 @@ impl SynchronizationGraphInner {
                 self.arena[index].children.iter().map(|x| *x).collect();
             for child in children {
                 self.arena[child].parent = NULL;
-                self.arena[child].parent_reclaimed = true;
-                // We will check `is_graph_ready_in_db` before garbage
+                if self.arena[child].graph_status != BLOCK_INVALID {
+                    self.arena[child].parent_reclaimed = true;
+                }
+                // We will check readiness in DB before garbage
                 // collecting the blocks in `old_era_blocks_frontier`,
                 // so we do not need to check graph-ready-related status here
                 // before inserting them.
@@ -1835,9 +1893,13 @@ impl SynchronizationGraph {
             return (BlockHeaderInsertionResult::Invalid, need_to_relay);
         }
 
-        inner.try_clear_old_era_blocks();
+        inner.try_clear_old_era_blocks(16);
 
         (BlockHeaderInsertionResult::NewValid, need_to_relay)
+    }
+
+    pub fn clear_old_era_blocks(&self) {
+        self.inner.write().try_clear_old_era_blocks(4096);
     }
 
     pub fn contains_block(&self, hash: &H256) -> bool {

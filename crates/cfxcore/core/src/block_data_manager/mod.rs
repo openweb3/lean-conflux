@@ -57,7 +57,7 @@ use primitives::pos::PosBlockId;
 use std::{
     hash::Hash,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
 
@@ -154,8 +154,6 @@ pub struct BlockDataManager {
     gc_progress: Arc<Mutex<GCProgress>>,
     #[ignore_malloc_size_of = "atomic flag"]
     freeze_in_progress: AtomicBool,
-    #[ignore_malloc_size_of = "atomic"]
-    pruned_metadata_before_epoch: AtomicU64,
 
     /// This maintains the boundary height of available state and commitments
     /// (executed but not deleted or in `ExecutionTaskQueue`).
@@ -225,14 +223,6 @@ impl BlockDataManager {
         }
         let previous_db_progress =
             db_manager.gc_progress_from_db().unwrap_or(0);
-        let initial_pruned_metadata_before = if config.prune_old_era_metadata
-            && config.static_files_era_epoch_count > 0
-        {
-            previous_db_progress
-                .saturating_sub(2 * config.static_files_era_epoch_count)
-        } else {
-            0
-        };
 
         let data_man = Self {
             block_headers: RwLock::new(HashMap::new()),
@@ -275,9 +265,6 @@ impl BlockDataManager {
                 previous_db_progress,
             ))),
             freeze_in_progress: AtomicBool::new(false),
-            pruned_metadata_before_epoch: AtomicU64::new(
-                initial_pruned_metadata_before,
-            ),
         };
 
         data_man.initialize_instance_id();
@@ -444,8 +431,9 @@ impl BlockDataManager {
         if persistent {
             self.db_manager.insert_block_body_to_db(block.as_ref());
         }
+        let mut blocks = self.blocks.write();
+        blocks.insert(hash, block);
         self.cache_man.lock().note_used(CacheId::Block(hash));
-        self.blocks.write().insert(hash, block);
     }
 
     pub fn insert_block_body_encoded(
@@ -454,8 +442,9 @@ impl BlockDataManager {
         if let Some(bytes) = encoded_body {
             self.db_manager.insert_block_body_bytes_to_db(&hash, bytes);
         }
+        let mut blocks = self.blocks.write();
+        blocks.insert(hash, block);
         self.cache_man.lock().note_used(CacheId::Block(hash));
-        self.blocks.write().insert(hash, block);
     }
 
     /// remove block body in memory cache and db
@@ -463,7 +452,8 @@ impl BlockDataManager {
         if remove_db {
             self.db_manager.remove_block_body_from_db(hash);
         }
-        self.blocks.write().remove(hash);
+        let mut blocks = self.blocks.write();
+        blocks.remove(hash);
         self.cache_man.lock().note_removed(&CacheId::Block(*hash));
     }
 
@@ -531,31 +521,32 @@ impl BlockDataManager {
     pub fn block_traces_by_hash(
         &self, hash: &H256,
     ) -> Option<BlockTracesWithEpoch> {
-        let maybe_traces_in_mem = self
-            .block_traces
-            .read()
-            .get(hash)
-            .and_then(|traces_info| traces_info.get_current_data());
-        // Make sure the ReadLock of `block_traces` is dropped here.
-        let maybe_traces = maybe_traces_in_mem.or_else(|| {
+        let maybe_traces_in_mem = {
+            let traces = self.block_traces.read();
+            traces.get(hash).and_then(|traces_info| {
+                let data = traces_info.get_current_data();
+                if data.is_some() {
+                    self.cache_man.lock().note_used(CacheId::BlockTraces(*hash));
+                }
+                data
+            })
+        };
+        maybe_traces_in_mem.or_else(|| {
             self.db_manager.block_traces_from_db(hash).map(
                 |traces_with_epoch| {
-                    self.block_traces
-                        .write()
+                    let mut traces = self.block_traces.write();
+                    traces
                         .entry(*hash)
                         .or_insert(BlockTracesInfo::default())
                         .insert_data(
                             &traces_with_epoch.0,
                             traces_with_epoch.1.clone(),
                         );
+                    self.cache_man.lock().note_used(CacheId::BlockTraces(*hash));
                     traces_with_epoch
                 },
             )
-        });
-        if maybe_traces.is_some() {
-            self.cache_man.lock().note_used(CacheId::BlockTraces(*hash));
-        }
-        maybe_traces
+        })
     }
 
     /// Return `(pivot_hash, tx_traces)`.
@@ -617,8 +608,8 @@ impl BlockDataManager {
             self.db_manager
                 .batch_insert_block_traces(batch, &hash, &result);
         }
-        self.block_traces
-            .write()
+        let mut block_traces = self.block_traces.write();
+        block_traces
             .entry(hash)
             .or_insert(BlockDataWithMultiVersion::default())
             .insert_current_data(&pivot_hash, result.1);
@@ -630,7 +621,8 @@ impl BlockDataManager {
         if remove_db {
             self.db_manager.remove_block_trace_from_db(hash);
         }
-        self.block_traces.write().remove(hash);
+        let mut block_traces = self.block_traces.write();
+        block_traces.remove(hash);
         self.cache_man
             .lock()
             .note_removed(&CacheId::BlockTraces(*hash));
@@ -667,7 +659,8 @@ impl BlockDataManager {
         if remove_db {
             self.db_manager.remove_block_header_from_db(hash);
         }
-        self.block_headers.write().remove(hash);
+        let mut block_headers = self.block_headers.write();
+        block_headers.remove(hash);
         self.cache_man
             .lock()
             .note_removed(&CacheId::BlockHeader(*hash));
@@ -699,7 +692,8 @@ impl BlockDataManager {
 
     pub fn insert_compact_block(&self, cb: CompactBlock) {
         let hash = cb.hash();
-        self.compact_blocks.write().insert(hash, cb);
+        let mut compact_blocks = self.compact_blocks.write();
+        compact_blocks.insert(hash, cb);
         self.cache_man.lock().note_used(CacheId::CompactBlock(hash));
     }
 
@@ -807,8 +801,8 @@ impl BlockDataManager {
             self.db_manager
                 .batch_insert_block_execution_result(batch, &hash, &result);
         }
-        self.block_receipts
-            .write()
+        let mut block_receipts = self.block_receipts.write();
+        block_receipts
             .entry(hash)
             .or_insert(BlockDataWithMultiVersion::default())
             .insert_current_data(&epoch, result.1);
@@ -842,8 +836,8 @@ impl BlockDataManager {
             self.db_manager
                 .batch_insert_block_reward_result(batch, &hash, &result);
         }
-        self.block_rewards
-            .write()
+        let mut block_rewards = self.block_rewards.write();
+        block_rewards
             .entry(hash)
             .or_insert(BlockDataWithMultiVersion::default())
             .insert_current_data(epoch, result.1);
@@ -872,12 +866,19 @@ impl BlockDataManager {
     }
 
     pub fn remove_block_result(&self, hash: &H256, remove_db: bool) {
-        self.block_receipts.write().remove(hash);
-        self.block_rewards.write().remove(hash);
         {
-            let mut cache_man = self.cache_man.lock();
-            cache_man.note_removed(&CacheId::BlockReceipts(*hash));
-            cache_man.note_removed(&CacheId::BlockRewards(*hash));
+            let mut block_receipts = self.block_receipts.write();
+            block_receipts.remove(hash);
+            self.cache_man
+                .lock()
+                .note_removed(&CacheId::BlockReceipts(*hash));
+        }
+        {
+            let mut block_rewards = self.block_rewards.write();
+            block_rewards.remove(hash);
+            self.cache_man
+                .lock()
+                .note_removed(&CacheId::BlockRewards(*hash));
         }
         if remove_db {
             self.db_manager.remove_block_execution_result_from_db(hash);
@@ -923,9 +924,8 @@ impl BlockDataManager {
                 .insert_transaction_index_to_db(hash, tx_index);
         } else {
             // If not persisted, we will just hold it temporarily in memory
-            self.transaction_indices
-                .write()
-                .insert(hash.clone(), tx_index.clone());
+            let mut transaction_indices = self.transaction_indices.write();
+            transaction_indices.insert(hash.clone(), tx_index.clone());
             self.cache_man
                 .lock()
                 .note_used(CacheId::TransactionAddress(*hash));
@@ -971,9 +971,8 @@ impl BlockDataManager {
             self.db_manager
                 .batch_insert_transaction_index(batch, hash, tx_index);
         } else {
-            self.transaction_indices
-                .write()
-                .insert(hash.clone(), tx_index.clone());
+            let mut transaction_indices = self.transaction_indices.write();
+            transaction_indices.insert(hash.clone(), tx_index.clone());
             self.cache_man
                 .lock()
                 .note_used(CacheId::TransactionAddress(*hash));
@@ -997,9 +996,8 @@ impl BlockDataManager {
                 .insert_hash_by_block_number_to_db(block_number, block_hash);
         } else {
             // If not persisted, we will just hold it temporarily in memory
-            self.hash_by_block_number
-                .write()
-                .insert(block_number, *block_hash);
+            let mut hash_by_block_number = self.hash_by_block_number.write();
+            hash_by_block_number.insert(block_number, *block_hash);
             self.cache_man
                 .lock()
                 .note_used(CacheId::HashByBlockNumber(block_number));
@@ -1022,9 +1020,8 @@ impl BlockDataManager {
             self.db_manager
                 .batch_insert_hash_by_block_number(batch, block_number, block_hash);
         } else {
-            self.hash_by_block_number
-                .write()
-                .insert(block_number, *block_hash);
+            let mut hash_by_block_number = self.hash_by_block_number.write();
+            hash_by_block_number.insert(block_number, *block_hash);
             self.cache_man
                 .lock()
                 .note_used(CacheId::HashByBlockNumber(block_number));
@@ -1056,10 +1053,12 @@ impl BlockDataManager {
     }
 
     pub fn remove_local_block_info(&self, hash: &H256, remove_db: bool) {
-        self.local_block_info.write().remove(hash);
+        let mut local_block_info = self.local_block_info.write();
+        local_block_info.remove(hash);
         self.cache_man
             .lock()
             .note_removed(&CacheId::LocalBlockInfo(*hash));
+        drop(local_block_info);
         if remove_db {
             self.db_manager.remove_local_block_info_from_db(hash);
         }
@@ -1095,10 +1094,12 @@ impl BlockDataManager {
     }
 
     pub fn remove_blamed_header_verified_roots(&self, height: u64) {
-        self.blamed_header_verified_roots.write().remove(&height);
+        let mut roots = self.blamed_header_verified_roots.write();
+        roots.remove(&height);
         self.cache_man
             .lock()
             .note_removed(&CacheId::BlamedHeaderVerifiedRoots(height));
+        drop(roots);
         self.db_manager
             .remove_blamed_header_verified_roots_from_db(height);
     }
@@ -1113,7 +1114,8 @@ impl BlockDataManager {
         if persistent {
             insert_f(&key, &value);
         }
-        in_mem.write().insert(key.clone(), value);
+        let mut write = in_mem.write();
+        write.insert(key.clone(), value);
         if let Some(cache_id) = maybe_cache_id {
             self.cache_man.lock().note_used(cache_id);
         }
@@ -1155,8 +1157,8 @@ impl BlockDataManager {
         if persistent {
             insert_f(&key, &result);
         }
-        in_mem
-            .write()
+        let mut write = in_mem.write();
+        write
             .entry(key)
             .or_insert(BlockDataWithMultiVersion::default())
             .insert_current_data(version, result.1);
@@ -1199,8 +1201,8 @@ impl BlockDataManager {
             return None;
         }
         if let Some(cache_id) = maybe_cache_id {
-            in_mem
-                .write()
+            let mut write = in_mem.write();
+            write
                 .entry(key.clone())
                 .or_insert(BlockDataWithMultiVersion::default())
                 .insert_data(version, res.clone());
@@ -2079,11 +2081,17 @@ impl BlockDataManager {
     }
 
     pub fn database_gc(&self, best_epoch: u64) {
+        self.database_gc_with_protected(best_epoch, |_| false);
+    }
+
+    pub fn database_gc_with_protected<F>(
+        &self, best_epoch: u64, is_protected: F,
+    ) where F: Fn(&H256) -> bool {
         let maybe_range = self.gc_progress.lock().get_gc_base_range(best_epoch);
         debug!("Start database GC, range={:?}", maybe_range);
         if let Some((start, end)) = maybe_range {
             for base_epoch in start..end {
-                self.gc_base_epoch(base_epoch);
+                self.gc_base_epoch_with_protected(base_epoch, &is_protected);
             }
             let mut gc_progress = self.gc_progress.lock();
             gc_progress.last_consensus_best_epoch = best_epoch;
@@ -2102,7 +2110,13 @@ impl BlockDataManager {
     /// Garbage collect different types of data in the corresponding epoch based
     /// on `base_epoch` and the `additional_maintained*` parameters of these
     /// data types.
+    #[cfg(test)]
     fn gc_base_epoch(&self, base_epoch: u64) {
+        self.gc_base_epoch_with_protected(base_epoch, |_| false);
+    }
+
+    fn gc_base_epoch_with_protected<F>(&self, base_epoch: u64, is_protected: F)
+    where F: Fn(&H256) -> bool {
         // We must GC tx index before block body, otherwise we may be unable to
         // get the transactions in this epoch.
 
@@ -2218,6 +2232,7 @@ impl BlockDataManager {
                         if h == true_genesis
                             || h == cur_era_genesis
                             || h == cur_era_stable
+                            || is_protected(&h)
                         {
                             has_protected = true;
                             continue;
@@ -2236,20 +2251,8 @@ impl BlockDataManager {
                             .remove_all_epoch_set_hashes_from_db(epoch_to_prune);
                     }
                 }
-                self.pruned_metadata_before_epoch
-                    .fetch_max(epoch_to_prune + 1, Ordering::Release);
             }
         }
-    }
-
-    pub fn pruned_metadata_before_epoch(&self) -> u64 {
-        self.pruned_metadata_before_epoch.load(Ordering::Acquire)
-    }
-
-    #[cfg(test)]
-    pub fn set_pruned_metadata_before_epoch_for_test(&self, epoch: u64) {
-        self.pruned_metadata_before_epoch
-            .store(epoch, Ordering::Release);
     }
 
     fn gc_epoch_with_defer<F>(
@@ -2480,7 +2483,6 @@ mod tests {
         // Pruning epoch 2 (normal old-era epoch) removes header + metadata + epoch set.
         let cache_len_before = dm.cache_man.lock().len();
         dm.gc_base_epoch(10);
-        assert_eq!(dm.pruned_metadata_before_epoch(), 3);
         let cache_len_after = dm.cache_man.lock().len();
         assert!(
             cache_len_after + 2 <= cache_len_before,
@@ -2497,6 +2499,13 @@ mod tests {
         assert!(dm.get_epoch_execution_commitment(&h2).is_none());
         assert!(dm.db_manager.epoch_execution_commitment_from_db(&h2).is_none());
         assert!(dm.all_epoch_set_hashes_from_db(2).is_none());
+
+        // Epoch 1 protected via predicate keeps header, metadata, and epoch set.
+        let h1_protected = populate_epoch(1);
+        dm.gc_base_epoch_with_protected(9, |h| *h == h1_protected);
+        assert!(dm.db_manager.block_header_from_db(&h1_protected).is_some());
+        assert!(dm.db_manager.local_block_info_from_db(&h1_protected).is_some());
+        assert!(dm.all_epoch_set_hashes_from_db(1).is_some());
 
         // Pruning epoch 3 (cur_era_genesis) and epoch 4 (cur_era_stable) preserves them.
         dm.gc_base_epoch(11);

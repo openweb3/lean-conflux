@@ -1712,10 +1712,13 @@ impl SynchronizationProtocolHandler {
     }
 
     fn gc(&self) {
+        self.graph.clear_old_era_blocks();
         self.graph.data_man.cache_gc();
-        self.graph
-            .data_man
-            .database_gc(self.graph.consensus.best_epoch_number())
+        let graph = &self.graph;
+        self.graph.data_man.database_gc_with_protected(
+            self.graph.consensus.best_epoch_number(),
+            |hash| graph.contains_block_header(hash),
+        );
     }
 
     fn log_statistics(&self) { self.graph.log_statistics(); }

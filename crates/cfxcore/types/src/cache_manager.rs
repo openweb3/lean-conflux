@@ -20,7 +20,7 @@
 
 use cfx_types::H256;
 use log::debug;
-use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
+use malloc_size_of::{new_malloc_size_ops, MallocSizeOf, MallocSizeOfOps};
 use malloc_size_of_derive::MallocSizeOf as DeriveMallocSizeOf;
 use std::{
     collections::{HashSet, VecDeque},
@@ -57,7 +57,7 @@ impl<T: MallocSizeOf + Eq + Hash> MallocSizeOf for CacheManager<T> {
 }
 
 impl<T> CacheManager<T>
-where T: Eq + Hash
+where T: Eq + Hash + MallocSizeOf
 {
     pub fn new(
         pref_cache_size: usize, max_cache_size: usize,
@@ -125,11 +125,8 @@ where T: Eq + Hash
                 let new_size = notify_unused(back);
                 debug!("Cache Manager new_size={}", new_size);
                 self.cache_usage.push_front(Default::default());
-                let tracking_bytes: usize = self
-                    .cache_usage
-                    .iter()
-                    .map(|c| c.capacity() * std::mem::size_of::<T>())
-                    .sum();
+                let mut malloc_ops = new_malloc_size_ops();
+                let tracking_bytes = self.size_of(&mut malloc_ops);
                 if new_size.saturating_add(tracking_bytes)
                     < self.max_cache_size
                 {
@@ -204,18 +201,21 @@ mod tests {
     #[test]
     fn test_note_removed_and_shrink_to_fit() {
         let mut cache_man = CacheManager::new(1024, 2048, 1);
-        for i in 0..3000u64 {
+        // Populate bucket 0 without rotating so its capacity grows past 1024.
+        for i in 0..2000u64 {
             cache_man.note_used(CacheId::HashByBlockNumber(i));
-            if i % 200 == 0 {
-                cache_man.collect_garbage(0, |_| 0);
-            }
         }
-        assert_eq!(cache_man.len(), 3000);
+        cache_man.rotate_cache_if_needed();
+        for i in 2000..2500u64 {
+            cache_man.note_used(CacheId::HashByBlockNumber(i));
+        }
+        assert_eq!(cache_man.len(), 2500);
 
-        for i in 0..3000u64 {
+        for i in 0..2500u64 {
             cache_man.note_removed(&CacheId::HashByBlockNumber(i));
         }
         assert_eq!(cache_man.len(), 0);
+        assert!(cache_man.cache_usage.iter().any(|b| b.capacity() > 1024));
 
         cache_man.shrink_to_fit();
         for bucket in &cache_man.cache_usage {
@@ -256,11 +256,7 @@ mod tests {
         let initial_len = cache_man.len();
         assert_eq!(initial_len, 3000);
 
-        let tracking_bytes: usize = cache_man
-            .cache_usage
-            .iter()
-            .map(|c| c.capacity() * entry_size)
-            .sum();
+        let tracking_bytes = cache_man.size_of(&mut new_malloc_size_ops());
         assert!(tracking_bytes > pref);
 
         let mut evicted = 0usize;
@@ -270,11 +266,7 @@ mod tests {
         });
         assert!(evicted > 0);
         assert!(cache_man.len() < initial_len);
-        let remaining_tracking: usize = cache_man
-            .cache_usage
-            .iter()
-            .map(|c| c.capacity() * entry_size)
-            .sum();
+        let remaining_tracking = cache_man.size_of(&mut new_malloc_size_ops());
         assert!(remaining_tracking < max);
     }
 }

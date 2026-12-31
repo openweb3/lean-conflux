@@ -571,7 +571,7 @@ fn test_try_clear_old_era_blocks_retains_deferred_consensus_lag() {
 
     {
         let mut inner = sync.inner.write();
-        inner.try_clear_old_era_blocks();
+        inner.try_clear_old_era_blocks(16);
 
         assert!(!inner.hash_to_arena_indices.contains_key(&g0));
         let b1_idx = *inner.hash_to_arena_indices.get(&b1_hash).unwrap();
@@ -594,7 +594,7 @@ fn test_try_clear_old_era_blocks_retains_deferred_consensus_lag() {
 
     {
         let mut inner = sync.inner.write();
-        inner.try_clear_old_era_blocks();
+        inner.try_clear_old_era_blocks(16);
 
         assert!(!inner.hash_to_arena_indices.contains_key(&b1_hash));
         assert!(!inner.hash_to_arena_indices.contains_key(&b2_hash));
@@ -606,7 +606,7 @@ fn test_try_clear_old_era_blocks_retains_deferred_consensus_lag() {
 }
 
 #[test]
-fn test_try_clear_old_era_blocks_reclaims_pruned_metadata_blocks() {
+fn test_try_clear_old_era_blocks_defers_unprocessed_side_branch() {
     use crate::block_data_manager::{BlockStatus, LocalBlockInfo};
 
     let dir = tempfile::tempdir().unwrap();
@@ -617,7 +617,7 @@ fn test_try_clear_old_era_blocks_reclaims_pruned_metadata_blocks() {
     let mut b2 =
         test_header(&sync, b1.hash(), 2, U256::from(2), GENESIS_GAS_LIMIT);
     let mut b3 =
-        test_header(&sync, b2.hash(), 3, U256::from(3), GENESIS_GAS_LIMIT);
+        test_header(&sync, g0, 1, U256::from(3), GENESIS_GAS_LIMIT);
     let b1_hash = b1.hash();
     let b2_hash = b2.hash();
     let b3_hash = b3.hash();
@@ -635,7 +635,9 @@ fn test_try_clear_old_era_blocks_reclaims_pruned_metadata_blocks() {
         .0
         .is_new_valid());
 
-    // B1 and B2 have no local_block_info, simulating pruning by minimal GC.
+    // B1 and B2 form an unprocessed side-branch without local_block_info.
+    // Even though their height is low, GC must defer B1 and avoid marking B2
+    // as `parent_reclaimed`.
     data_man.insert_local_block_info(
         &g0,
         LocalBlockInfo::new(BlockStatus::Valid, 1, data_man.get_instance_id()),
@@ -649,14 +651,16 @@ fn test_try_clear_old_era_blocks_reclaims_pruned_metadata_blocks() {
         ),
     );
     data_man.set_cur_consensus_era_genesis_hash(&b3_hash, &b3_hash);
-    data_man.set_pruned_metadata_before_epoch_for_test(3);
 
     let mut inner = sync.inner.write();
-    inner.try_clear_old_era_blocks();
+    inner.try_clear_old_era_blocks(16);
 
     assert!(!inner.hash_to_arena_indices.contains_key(&g0));
-    assert!(!inner.hash_to_arena_indices.contains_key(&b1_hash));
-    assert!(!inner.hash_to_arena_indices.contains_key(&b2_hash));
+    let b1_idx = *inner.hash_to_arena_indices.get(&b1_hash).unwrap();
+    let b2_idx = *inner.hash_to_arena_indices.get(&b2_hash).unwrap();
+    assert!(inner.old_era_blocks_frontier_set.contains(&b1_idx));
+    assert!(inner.old_era_blocks_frontier.contains(&b1_idx));
+    assert!(!inner.arena[b2_idx].parent_reclaimed);
     assert!(inner.hash_to_arena_indices.contains_key(&b3_hash));
 }
 
@@ -717,14 +721,32 @@ fn test_try_clear_old_era_blocks_handles_invalid_block_without_reclaiming_parent
     );
     data_man.set_cur_consensus_era_genesis_hash(&b_good_hash, &b_good_hash);
 
-    let mut inner = sync.inner.write();
-    inner.try_clear_old_era_blocks();
+    {
+        let mut inner = sync.inner.write();
+        // With budget = 2, only G0 and B_bad are cleared in the first call;
+        // B_bad_child stays queued as BLOCK_INVALID without parent_reclaimed.
+        inner.try_clear_old_era_blocks(2);
 
-    assert!(!inner.hash_to_arena_indices.contains_key(&g0));
-    assert!(!inner.hash_to_arena_indices.contains_key(&b_bad_hash));
-    assert!(!inner.hash_to_arena_indices.contains_key(&b_bad_child_hash));
-    assert!(inner.hash_to_arena_indices.contains_key(&b_good_hash));
-    assert!(data_man.verified_invalid(&b_bad_hash).0);
-    assert!(data_man.verified_invalid(&b_bad_child_hash).0);
-    assert!(!data_man.verified_invalid(&b_good_hash).0);
+        assert!(!inner.hash_to_arena_indices.contains_key(&g0));
+        assert!(!inner.hash_to_arena_indices.contains_key(&b_bad_hash));
+        let child_idx =
+            *inner.hash_to_arena_indices.get(&b_bad_child_hash).unwrap();
+        assert!(!inner.arena[child_idx].parent_reclaimed);
+        assert_eq!(inner.arena[child_idx].graph_status, 0);
+        assert!(inner.old_era_blocks_frontier_set.contains(&child_idx));
+        assert!(inner.old_era_blocks_frontier.contains(&child_idx));
+        assert!(inner.hash_to_arena_indices.contains_key(&b_good_hash));
+        assert!(data_man.verified_invalid(&b_bad_hash).0);
+        assert!(!data_man.verified_invalid(&b_good_hash).0);
+    }
+
+    {
+        let mut inner = sync.inner.write();
+        inner.try_clear_old_era_blocks(16);
+
+        assert!(!inner.hash_to_arena_indices.contains_key(&b_bad_child_hash));
+        assert!(inner.hash_to_arena_indices.contains_key(&b_good_hash));
+        assert!(data_man.verified_invalid(&b_bad_child_hash).0);
+        assert!(!data_man.verified_invalid(&b_good_hash).0);
+    }
 }
