@@ -16,6 +16,7 @@ use cfx_types::H256;
 use cfxcore::{
     block_data_manager::BlockDataManager,
     sync::{
+        era_checkpoint::CHECKPOINT_BUNDLE_VERSION,
         is_fresh_for_checkpoint_sync, CheckpointStatus, EraCheckpointBundle,
     },
     NodeType,
@@ -34,13 +35,28 @@ const MAX_ERROR_BODY_BYTES: usize = 4 * 1024;
 const ERROR_BODY_SNIPPET_LEN: usize = 256;
 const MAX_HTTP_REDIRECTS: usize = 5;
 
-type LatestBundleCache = Option<((H256, H256), Bytes)>;
+#[derive(Clone)]
+struct CachedLatestBundle {
+    era_pivot_hash: H256,
+    era_epoch: u64,
+    bundle_hash: H256,
+    json_bytes: Bytes,
+}
+
+enum LatestBundleOutcome {
+    Ready(CachedLatestBundle),
+    NotReady {
+        era_pivot_hash: H256,
+        era_epoch: u64,
+        error: String,
+    },
+}
 
 #[derive(Clone)]
 struct CheckpointServerState {
     data_man: Arc<BlockDataManager>,
     era_epoch_count: u64,
-    latest_cache: Arc<tokio::sync::Mutex<LatestBundleCache>>,
+    latest_cache: Arc<tokio::sync::Mutex<Option<CachedLatestBundle>>>,
 }
 
 fn redact_url_for_display(raw_url: &str) -> String {
@@ -308,24 +324,22 @@ pub fn bootstrap_from_checkpoint_sync_url(
         trusted_hash,
     )?;
     if applied {
+        let bundle_hash = bundle.bundle_hash();
         info!(
             "Checkpoint sync bootstrap complete! url={} era_epoch={} era_pivot_hash={:?} \
-             stable_epoch={} stable_hash={:?} stable_state_root={:?} \
-             boundary_headers={} executed_epoch_sets={}",
+             bundle_hash={:?} boundary_headers={} executed_epoch_sets={}",
             display_url,
             bundle.era_epoch,
             bundle.era_pivot_hash,
-            bundle.stable_epoch,
-            bundle.stable_hash,
-            bundle.stable_state_root,
+            bundle_hash,
             bundle.boundary_headers.len(),
             bundle.executed_epoch_sets.len(),
         );
         if trusted_hash.is_none() {
             warn!(
-                "No checkpoint_sync_trusted_hash was configured; verify era_pivot_hash={:?} \
-                 at era_epoch={} against an independent source",
-                bundle.era_pivot_hash, bundle.era_epoch
+                "No checkpoint_sync_trusted_hash was configured; verify bundle_hash={:?} \
+                 (era_pivot_hash={:?} at era_epoch={}) against an independent source",
+                bundle_hash, bundle.era_pivot_hash, bundle.era_epoch
             );
         }
     }
@@ -346,57 +360,103 @@ pub fn build_checkpoint_sync_router(
         .with_state(state)
 }
 
-async fn handle_latest(
-    State(state): State<CheckpointServerState>,
-) -> impl IntoResponse {
+async fn get_or_build_latest_bundle(
+    state: &CheckpointServerState,
+) -> Result<LatestBundleOutcome, tokio::task::JoinError> {
     let mut cache = state.latest_cache.lock().await;
-    let cached_key = cache.as_ref().map(|(key, _)| *key);
+    let cached_era_pivot = cache.as_ref().map(|entry| entry.era_pivot_hash);
     let data_man = state.data_man.clone();
     let era_epoch_count = state.era_epoch_count;
     let res = tokio::task::spawn_blocking(move || {
-        let current_key = data_man.db_manager.checkpoint_hashes_from_db();
-        if let (Some(current), Some(cached)) = (current_key, cached_key) {
+        let current_era_pivot = data_man
+            .db_manager
+            .checkpoint_hashes_from_db()
+            .map(|(era, _)| era);
+        if let (Some(current), Some(cached)) =
+            (current_era_pivot, cached_era_pivot)
+        {
             if current == cached {
-                return Ok::<Option<((H256, H256), Bytes)>, String>(None);
+                return None;
             }
         }
-        let bundle = EraCheckpointBundle::extract_from_data_manager(
+        match EraCheckpointBundle::extract_from_data_manager(
             &data_man,
             era_epoch_count,
-            None,
-        )?;
-        let key = (bundle.era_pivot_hash, bundle.stable_hash);
-        let json_bytes = serde_json::to_vec(&bundle).map_err(|e| {
-            format!("failed to serialize checkpoint bundle: {}", e)
-        })?;
-        Ok(Some((key, Bytes::from(json_bytes))))
+        ) {
+            Ok(bundle) => {
+                let bundle_hash = bundle.bundle_hash();
+                match serde_json::to_vec(&bundle) {
+                    Ok(json_bytes) => {
+                        Some(LatestBundleOutcome::Ready(CachedLatestBundle {
+                            era_pivot_hash: bundle.era_pivot_hash,
+                            era_epoch: bundle.era_epoch,
+                            bundle_hash,
+                            json_bytes: Bytes::from(json_bytes),
+                        }))
+                    }
+                    Err(e) => Some(LatestBundleOutcome::NotReady {
+                        era_pivot_hash: bundle.era_pivot_hash,
+                        era_epoch: bundle.era_epoch,
+                        error: format!(
+                            "failed to serialize checkpoint bundle: {}",
+                            e
+                        ),
+                    }),
+                }
+            }
+            Err(error) => {
+                let era_pivot_hash = current_era_pivot
+                    .unwrap_or_else(|| data_man.true_genesis.hash());
+                let era_epoch = data_man
+                    .block_header_by_hash(&era_pivot_hash)
+                    .map(|h| h.height())
+                    .unwrap_or(0);
+                Some(LatestBundleOutcome::NotReady {
+                    era_pivot_hash,
+                    era_epoch,
+                    error,
+                })
+            }
+        }
     })
-    .await;
+    .await?;
+
     match res {
-        Ok(Ok(None)) => {
-            let body = cache
-                .as_ref()
-                .map(|(_, bytes)| bytes.clone())
-                .unwrap_or_default();
-            (
-                StatusCode::OK,
-                [(header::CONTENT_TYPE, "application/json")],
-                body,
-            )
-                .into_response()
+        None => {
+            if let Some(entry) = cache.clone() {
+                Ok(LatestBundleOutcome::Ready(entry))
+            } else {
+                Ok(LatestBundleOutcome::NotReady {
+                    era_pivot_hash: state.data_man.true_genesis.hash(),
+                    era_epoch: 0,
+                    error: "checkpoint cache unexpectedly empty".into(),
+                })
+            }
         }
-        Ok(Ok(Some((key, body)))) => {
-            *cache = Some((key, body.clone()));
-            (
-                StatusCode::OK,
-                [(header::CONTENT_TYPE, "application/json")],
-                body,
-            )
-                .into_response()
+        Some(LatestBundleOutcome::Ready(entry)) => {
+            *cache = Some(entry.clone());
+            Ok(LatestBundleOutcome::Ready(entry))
         }
-        Ok(Err(err)) => (
+        Some(not_ready @ LatestBundleOutcome::NotReady { .. }) => {
+            *cache = None;
+            Ok(not_ready)
+        }
+    }
+}
+
+async fn handle_latest(
+    State(state): State<CheckpointServerState>,
+) -> impl IntoResponse {
+    match get_or_build_latest_bundle(&state).await {
+        Ok(LatestBundleOutcome::Ready(entry)) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/json")],
+            entry.json_bytes,
+        )
+            .into_response(),
+        Ok(LatestBundleOutcome::NotReady { error, .. }) => (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({ "error": err })),
+            Json(serde_json::json!({ "error": error })),
         )
             .into_response(),
         Err(join_err) => (
@@ -412,14 +472,39 @@ async fn handle_latest(
 async fn handle_status(
     State(state): State<CheckpointServerState>,
 ) -> impl IntoResponse {
-    let data_man = state.data_man.clone();
+    let true_genesis_hash = state.data_man.true_genesis.hash();
     let era_epoch_count = state.era_epoch_count;
-    let res = tokio::task::spawn_blocking(move || {
-        CheckpointStatus::from_data_manager(&data_man, era_epoch_count)
-    })
-    .await;
-    match res {
-        Ok(status) => (StatusCode::OK, Json(status)).into_response(),
+    match get_or_build_latest_bundle(&state).await {
+        Ok(LatestBundleOutcome::Ready(entry)) => (
+            StatusCode::OK,
+            Json(CheckpointStatus {
+                version: CHECKPOINT_BUNDLE_VERSION,
+                ready: true,
+                true_genesis_hash,
+                era_epoch_count,
+                era_epoch: entry.era_epoch,
+                era_pivot_hash: entry.era_pivot_hash,
+                bundle_hash: Some(entry.bundle_hash),
+            }),
+        )
+            .into_response(),
+        Ok(LatestBundleOutcome::NotReady {
+            era_pivot_hash,
+            era_epoch,
+            ..
+        }) => (
+            StatusCode::OK,
+            Json(CheckpointStatus {
+                version: CHECKPOINT_BUNDLE_VERSION,
+                ready: false,
+                true_genesis_hash,
+                era_epoch_count,
+                era_epoch,
+                era_pivot_hash,
+                bundle_hash: None,
+            }),
+        )
+            .into_response(),
         Err(join_err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({
@@ -465,14 +550,16 @@ pub async fn start_checkpoint_sync_server(
 mod tests {
     use super::*;
     use cfx_executor::machine::VmFactory;
-    use cfx_parameters::consensus_internal::REWARD_EPOCH_COUNT;
     use cfx_types::{H256, U256};
     use cfxcore::{
         block_data_manager::{
             BlockStatus, DbType, EpochExecutionContext, LocalBlockInfo,
         },
         pow::PowComputer,
-        sync::utils::{create_simple_block_impl, initialize_data_manager},
+        sync::{
+            era_checkpoint::DEFAULT_BOUNDARY_HEADER_WINDOW,
+            utils::{create_simple_block_impl, initialize_data_manager},
+        },
     };
     use std::{fs, path::PathBuf};
 
@@ -533,14 +620,12 @@ mod tests {
         data_man: &BlockDataManager, era_epoch_count: u64,
     ) -> (H256, H256) {
         let genesis_hash = data_man.true_genesis.hash();
-        let reward_start = if era_epoch_count >= REWARD_EPOCH_COUNT {
-            era_epoch_count - REWARD_EPOCH_COUNT + 1
-        } else {
-            1
-        };
+        let boundary_start = era_epoch_count
+            .saturating_sub(DEFAULT_BOUNDARY_HEADER_WINDOW)
+            .max(1);
         let mut parent = genesis_hash;
-        for epoch in reward_start..era_epoch_count {
-            let offset = epoch - reward_start;
+        for epoch in boundary_start..era_epoch_count {
+            let offset = epoch - boundary_start;
             let (hash, block) = create_simple_block_impl(
                 parent,
                 vec![],
@@ -573,7 +658,7 @@ mod tests {
             era_epoch_count,
             U256::from(2),
             U256::from(10),
-            (REWARD_EPOCH_COUNT + 1) as u32,
+            (DEFAULT_BOUNDARY_HEADER_WINDOW + 2) as u32,
             false,
         );
         data_man.insert_block_header(
@@ -585,7 +670,7 @@ mod tests {
             &era_hash,
             LocalBlockInfo::new(
                 BlockStatus::Valid,
-                30,
+                100,
                 data_man.get_instance_id(),
             ),
         );
@@ -607,7 +692,7 @@ mod tests {
             era_epoch_count + 4,
             U256::from(3),
             U256::from(10),
-            (REWARD_EPOCH_COUNT + 2) as u32,
+            (DEFAULT_BOUNDARY_HEADER_WINDOW + 3) as u32,
             false,
         );
         data_man.insert_block_header(
@@ -619,7 +704,7 @@ mod tests {
             &stable_hash,
             LocalBlockInfo::new(
                 BlockStatus::Valid,
-                34,
+                104,
                 data_man.get_instance_id(),
             ),
         );
@@ -749,6 +834,7 @@ mod tests {
                     .unwrap()
             });
         assert!(!status.ready);
+        assert!(status.bundle_hash.is_none());
         let resp = rt.block_on(async {
             client
                 .get(format!("{}{}", base_url, CHECKPOINT_LATEST_PATH))
@@ -759,7 +845,7 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
 
         // Anchor source DB and verify status flips to ready=true.
-        let (era_hash, stable_hash) =
+        let (era_hash, _stable_hash) =
             anchor_sample_source(&src_dm, era_epoch_count);
         let status: CheckpointStatus = rt
             .block_on(async {
@@ -774,7 +860,9 @@ mod tests {
             });
         assert!(status.ready);
         assert_eq!(status.era_pivot_hash, era_hash);
-        assert_eq!(status.stable_hash, stable_hash);
+        let bundle_hash = status
+            .bundle_hash
+            .expect("ready status must include bundle_hash");
 
         // Bootstrap fresh client DB from the live HTTP server.
         let dst_dir = TempDir::new();
@@ -783,7 +871,7 @@ mod tests {
         conf.raw_conf.era_epoch_count = era_epoch_count;
         conf.raw_conf.checkpoint_sync_url = Some(base_url.clone());
         conf.raw_conf.checkpoint_sync_trusted_hash =
-            Some(format!("0x{:x}", era_hash));
+            Some(format!("0x{:x}", bundle_hash));
 
         assert!(bootstrap_from_checkpoint_sync_url(
             &rt,
