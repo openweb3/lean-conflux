@@ -1754,10 +1754,23 @@ impl BlockDataManager {
         self.db_manager
             .insert_checkpoint_hashes_to_db(cur_era_hash, next_era_hash);
 
+        self.set_cur_consensus_era_genesis_hash_in_memory(
+            cur_era_hash,
+            next_era_hash,
+        );
+    }
+
+    pub fn set_cur_consensus_era_genesis_hash_in_memory(
+        &self, cur_era_hash: &H256, next_era_hash: &H256,
+    ) {
         let mut era_hash = self.cur_consensus_era_genesis_hash.write();
         let mut stable_hash = self.cur_consensus_era_stable_hash.write();
         *era_hash = cur_era_hash.clone();
         *stable_hash = next_era_hash.clone();
+    }
+
+    pub fn set_gc_progress_in_memory(&self, next_to_process: u64) {
+        self.gc_progress.lock().next_to_process = next_to_process;
     }
 
     pub fn get_cur_consensus_era_genesis_hash(&self) -> H256 {

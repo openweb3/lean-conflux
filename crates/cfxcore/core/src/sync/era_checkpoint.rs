@@ -146,11 +146,9 @@ impl EraCheckpointConfig {
 }
 
 /// Returns `true` if `data_man` represents a fresh database that has not yet
-/// been anchored to an era checkpoint, has no incomplete checkpoint import
-/// marker, and has no persisted terminals.
+/// been anchored to an era checkpoint and has no persisted terminals.
 pub fn is_fresh_for_checkpoint_sync(data_man: &BlockDataManager) -> bool {
-    !data_man.db_manager.has_incomplete_checkpoint_import()
-        && data_man.db_manager.checkpoint_hashes_from_db().is_none()
+    data_man.db_manager.checkpoint_hashes_from_db().is_none()
         && data_man.get_cur_consensus_era_genesis_hash()
             == data_man.true_genesis.hash()
         && data_man.terminals_from_db().is_none()
@@ -1085,10 +1083,10 @@ impl EraCheckpointBundle {
         })
     }
 
-    /// Verify and apply this bundle atomically to a fresh database.
+    /// Verify and apply this bundle atomically to a fresh RocksDB database.
     /// Returns `Ok(true)` if applied, `Ok(false)` if the DB is already anchored
     /// or contains terminals (idempotent restart), or `Err` if verification
-    /// fails or a previous SQLite import left an incomplete-import marker.
+    /// fails or the database does not support atomic cross-column batches.
     ///
     /// NOTE: Intentionally does NOT write an `EpochExecutionCommitment` for
     /// `stable_hash` so `CatchUpCheckpointPhase` still fetches the state
@@ -1097,14 +1095,14 @@ impl EraCheckpointBundle {
         &self, data_man: &BlockDataManager, era_epoch_count: u64,
         expected_trusted_hash: H256,
     ) -> Result<bool, String> {
-        if data_man.db_manager.has_incomplete_checkpoint_import() {
-            return Err(
-                "database contains an incomplete checkpoint import; wipe the data directory before retrying"
-                    .into(),
-            );
-        }
         if !is_fresh_for_checkpoint_sync(data_man) {
             return Ok(false);
+        }
+        if !data_man.db_manager.supports_atomic_batch() {
+            return Err(
+                "checkpoint sync requires RocksDB for atomic batch import"
+                    .into(),
+            );
         }
 
         let verified = self.validate_and_verify(
@@ -1187,10 +1185,15 @@ impl EraCheckpointBundle {
                 &self.era_genesis_next_difficulty,
             );
 
-        // 6. Include checkpoint hashes in the same atomic batch, anchoring both
-        //    era genesis and stable hash to the pinned era_pivot_hash so any
-        //    distinct unverified stable_hash is deferred until header sync
-        //    establishes the verified chain.
+        // 6. Initialize GC cursor to the first imported boundary epoch so the
+        //    next GC pass skips absent pre-checkpoint history, and commit
+        //    checkpoint hashes in the same atomic batch (anchoring both era
+        //    genesis and stable hash to the pinned era_pivot_hash).
+        let first_boundary_epoch =
+            *required_boundary_header_epochs(self.era_epoch).start();
+        data_man
+            .db_manager
+            .batch_insert_gc_progress(&mut batch, first_boundary_epoch);
         data_man.db_manager.batch_insert_checkpoint_hashes(
             &mut batch,
             &self.era_pivot_hash,
@@ -1216,7 +1219,8 @@ impl EraCheckpointBundle {
         data_man
             .target_difficulty_manager
             .set(self.era_pivot_hash, self.era_genesis_next_difficulty);
-        data_man.set_cur_consensus_era_genesis_hash(
+        data_man.set_gc_progress_in_memory(first_boundary_epoch);
+        data_man.set_cur_consensus_era_genesis_hash_in_memory(
             &self.era_pivot_hash,
             &self.era_pivot_hash,
         );
@@ -1579,14 +1583,23 @@ mod tests {
             .load_epoch_execution_commitment_from_db(&bundle.era_pivot_hash)
             .is_none());
 
-        // Drop and reopen DB to verify persisted skipped sets and target
-        // difficulty survive restart.
+        assert_eq!(
+            target_dm.db_manager.gc_progress_from_db(),
+            Some(*required_boundary_header_epochs(era_epoch_count).start())
+        );
+
+        // Drop and reopen DB to verify persisted skipped sets, GC cursor, and
+        // target difficulty survive restart.
         drop(target_dm);
         let (reopened_dm, _genesis) = initialize_data_manager(
             target_dir.path().to_str().unwrap(),
             DbType::Rocksdb,
             pow.clone(),
             VmFactory::new(1024 * 32),
+        );
+        assert_eq!(
+            reopened_dm.db_manager.gc_progress_from_db(),
+            Some(*required_boundary_header_epochs(era_epoch_count).start())
         );
         assert_eq!(bundle.era_genesis_next_difficulty, U256::from(12));
         for epoch in required_boundary_header_epochs(era_epoch_count) {
@@ -2055,15 +2068,20 @@ mod tests {
             dm.true_genesis.hash()
         );
 
-        // Incomplete checkpoint import marker fails closed.
-        let dir2 = TempDir::new();
-        let dm2 = make_data_man(dir2.path());
-        dm2.db_manager.insert_incomplete_checkpoint_import_marker();
-        assert!(!is_fresh_for_checkpoint_sync(&dm2));
+        // SQLite backend does not support atomic cross-column batches and
+        // must fail cleanly without touching the database.
+        let sqlite_dir = TempDir::new();
+        let (sqlite_dm, _) = initialize_data_manager(
+            sqlite_dir.path().to_str().unwrap(),
+            DbType::Sqlite,
+            Arc::new(PowComputer::new(true)),
+            VmFactory::new(1024 * 32),
+        );
         let err = bundle
-            .apply_to_fresh_db(&dm2, era_epoch_count, bundle.bundle_hash())
-            .expect_err("incomplete import marker must fail closed");
-        assert!(err.contains("incomplete"), "unexpected error: {}", err);
+            .apply_to_fresh_db(&sqlite_dm, era_epoch_count, bundle.bundle_hash())
+            .expect_err("SQLite backend must be rejected");
+        assert!(err.contains("RocksDB"), "unexpected error: {}", err);
+        assert!(is_fresh_for_checkpoint_sync(&sqlite_dm));
     }
 
     #[test]

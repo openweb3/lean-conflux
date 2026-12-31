@@ -40,7 +40,6 @@ const EPOCH_SKIPPED_BLOCK_SET_SUFFIX_BYTE: u8 = 7;
 const BLOCK_REWARD_RESULT_SUFFIX_BYTE: u8 = 8;
 const BLOCK_TERMINAL_KEY: &[u8] = b"block_terminals";
 const GC_PROGRESS_KEY: &[u8] = b"gc_progress";
-const CHECKPOINT_IMPORT_INCOMPLETE_KEY: &[u8] = b"checkpoint_import_incomplete";
 
 #[derive(Clone, Copy, Hash, Ord, PartialOrd, Eq, PartialEq, EnumIter)]
 enum DBTable {
@@ -526,18 +525,7 @@ impl DBManager {
         Some((era_hash, target_difficulty))
     }
 
-    pub fn has_incomplete_checkpoint_import(&self) -> bool {
-        self.load_from_db(DBTable::Misc, CHECKPOINT_IMPORT_INCOMPLETE_KEY)
-            .is_some()
-    }
-
-    pub fn insert_incomplete_checkpoint_import_marker(&self) {
-        self.insert_to_db(
-            DBTable::Misc,
-            CHECKPOINT_IMPORT_INCOMPLETE_KEY,
-            vec![1],
-        );
-    }
+    pub fn supports_atomic_batch(&self) -> bool { self.system_db.is_some() }
 
     pub fn insert_executed_epoch_set_hashes_to_db(
         &self, epoch: u64, executed_hashes: &Vec<H256>,
@@ -842,41 +830,35 @@ impl DBManager {
         );
     }
 
+    pub fn batch_insert_gc_progress(
+        &self, batch: &mut EpochDbBatch, next_to_process: u64,
+    ) {
+        batch.push_encodable(
+            DBTable::Misc,
+            GC_PROGRESS_KEY.to_vec(),
+            &next_to_process,
+        );
+    }
+
     pub fn try_flush_epoch_batch(
         &self, batch: EpochDbBatch,
     ) -> Result<(), String> {
         if batch.ops.is_empty() {
             return Ok(());
         }
-        if let Some(ref db) = self.system_db {
-            let col_ops = batch
-                .ops
-                .into_iter()
-                .map(|(table, key, value)| (rocks_db_col(table), key, value))
-                .collect();
-            db.write_puts(col_ops)
-                .map_err(|e| format!("db batch insertion failure: {:?}", e))
-        } else {
-            let misc_db = self
-                .table_db
-                .get(&DBTable::Misc)
-                .ok_or_else(|| "missing Misc DB table".to_string())?;
-            misc_db
-                .put(CHECKPOINT_IMPORT_INCOMPLETE_KEY, &[1])
-                .map_err(|e| format!("db insertion failure: {:?}", e))?;
-            for (table, key, value) in batch.ops {
-                let db = self
-                    .table_db
-                    .get(&table)
-                    .ok_or_else(|| "missing DB table".to_string())?;
-                db.put(&key, &value)
-                    .map_err(|e| format!("db insertion failure: {:?}", e))?;
-            }
-            misc_db
-                .delete(CHECKPOINT_IMPORT_INCOMPLETE_KEY)
-                .map_err(|e| format!("db removal failure: {:?}", e))?;
-            Ok(())
-        }
+        let Some(ref db) = self.system_db else {
+            return Err(
+                "checkpoint sync requires RocksDB for atomic batch import"
+                    .into(),
+            );
+        };
+        let col_ops = batch
+            .ops
+            .into_iter()
+            .map(|(table, key, value)| (rocks_db_col(table), key, value))
+            .collect();
+        db.write_puts(col_ops)
+            .map_err(|e| format!("db batch insertion failure: {:?}", e))
     }
 
     pub fn flush_epoch_batch(&self, batch: EpochDbBatch) {

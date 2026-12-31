@@ -97,12 +97,12 @@ fn is_loopback_url(parsed: &Url) -> bool {
 }
 
 fn validate_redirect_target(
-    initial_is_https: bool, initial_is_loopback: bool,
-    allow_remote_http: bool, target_url: &Url,
+    seen_https: bool, initial_is_loopback: bool, allow_remote_http: bool,
+    target_url: &Url,
 ) -> Result<(), String> {
     match target_url.scheme() {
         "https" => Ok(()),
-        "http" if initial_is_https => Err(
+        "http" if seen_https => Err(
             "refusing HTTPS-to-HTTP redirect downgrade for checkpoint sync URL"
                 .into(),
         ),
@@ -135,8 +135,10 @@ fn build_checkpoint_http_client(
         if attempt.previous().len() >= MAX_HTTP_REDIRECTS {
             return attempt.error("too many redirects");
         }
+        let seen_https = initial_is_https
+            || attempt.previous().iter().any(|u| u.scheme() == "https");
         match validate_redirect_target(
-            initial_is_https,
+            seen_https,
             initial_is_loopback,
             allow_remote_http,
             attempt.url(),
@@ -282,8 +284,11 @@ async fn fetch_checkpoint_bundle_with_limit(
     )?;
     serde_json::from_slice::<EraCheckpointBundle>(&body).map_err(|e| {
         format!(
-            "failed to decode checkpoint bundle JSON from {}: {}",
-            display_url, e
+            "failed to decode checkpoint bundle JSON from {}: {:?} at line {} column {}",
+            display_url,
+            e.classify(),
+            e.line(),
+            e.column()
         )
     })
 }
@@ -318,19 +323,9 @@ pub fn bootstrap_from_checkpoint_sync_url(
                 .into(),
         );
     }
-    let trusted_hash = conf.checkpoint_sync_trusted_hash()?.ok_or_else(|| {
-        "checkpoint_sync_url requires --checkpoint-sync-trusted-hash to authenticate the checkpoint bundle"
-            .to_string()
-    })?;
     let normalized_url = normalize_checkpoint_bundle_url(raw_url)?;
     let display_url = redact_url_for_display(&normalized_url);
 
-    if data_man.db_manager.has_incomplete_checkpoint_import() {
-        return Err(
-            "database contains an incomplete checkpoint import; wipe the data directory before retrying"
-                .into(),
-        );
-    }
     if !is_fresh_for_checkpoint_sync(data_man) {
         info!(
             "Skipping checkpoint sync from {}: database is already anchored or contains terminals",
@@ -338,6 +333,11 @@ pub fn bootstrap_from_checkpoint_sync_url(
         );
         return Ok(false);
     }
+
+    let trusted_hash = conf.checkpoint_sync_trusted_hash()?.ok_or_else(|| {
+        "checkpoint_sync_url requires --checkpoint-sync-trusted-hash to authenticate the checkpoint bundle"
+            .to_string()
+    })?;
 
     info!(
         "Bootstrapping fresh database from checkpoint sync URL: {}",
@@ -1012,16 +1012,18 @@ mod tests {
         // Distinct stable_hash is deferred until header sync establishes it.
         assert_eq!(dst_dm.get_cur_consensus_era_stable_hash(), era_hash);
 
-        // Shut down server, then verify restart skips network completely.
+        // Shut down server and drop trusted_hash, then verify restart skips
+        // network and trusted-hash requirement completely.
         let _ = shutdown_tx.send(());
         let _ = rt.block_on(server_handle);
+        conf.raw_conf.checkpoint_sync_trusted_hash = None;
         assert!(!bootstrap_from_checkpoint_sync_url(
             &rt,
             &dst_dm,
             &conf,
             NodeType::Full
         )
-        .expect("idempotent restart skips HTTP"));
+        .expect("idempotent restart skips HTTP and trusted-hash check"));
     }
 
     #[test]
@@ -1110,6 +1112,12 @@ mod tests {
         );
         assert!(
             validate_redirect_target(true, false, true, &remote_http_url)
+                .is_err()
+        );
+        // Multi-hop HTTP -> HTTPS -> HTTP downgrade must also be rejected when
+        // seen_https is true even if allow_remote_http is true.
+        assert!(
+            validate_redirect_target(true, false, true, &loopback_http_url)
                 .is_err()
         );
         assert!(
@@ -1297,6 +1305,16 @@ mod tests {
                     }),
                 )
                 .route(
+                    "/bad-json",
+                    get(|| async {
+                        (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "application/json")],
+                            "\"echoed ?token=supersecret\"",
+                        )
+                    }),
+                )
+                .route(
                     "/final",
                     get(move |headers: axum::http::HeaderMap| {
                         let flag = saw_referer_clone.clone();
@@ -1341,6 +1359,24 @@ mod tests {
         assert!(
             !err.contains("supersecret") && !err.contains("echoed"),
             "error must omit response body: {}",
+            err
+        );
+
+        let bad_json_url = format!("http://{}/bad-json?token=secret", addr);
+        let err = rt
+            .block_on(fetch_checkpoint_bundle(
+                &bad_json_url,
+                Duration::from_secs(5),
+            ))
+            .expect_err("invalid bundle JSON must fail");
+        assert!(
+            err.contains("line 1"),
+            "expected decode position in error: {}",
+            err
+        );
+        assert!(
+            !err.contains("supersecret") && !err.contains("echoed"),
+            "decode error must omit response content: {}",
             err
         );
 
