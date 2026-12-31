@@ -143,9 +143,11 @@ impl JobDispatcher for StratumJobDispatcher {
         {
             let mut probs = self.recent_problems.lock();
             let now = Instant::now();
-            probs.retain(|(_, _, expires_at)| {
-                expires_at.is_none_or(|deadline| now < deadline)
-            });
+            prune_and_cap_grace_entries(
+                &mut probs,
+                now,
+                MAX_RETAINED_GRACE_PROBLEMS,
+            );
             if let Some((pow_prob, claimed, _)) = probs
                 .iter_mut()
                 .find(|(p, _, _)| p.block_hash == payload.pow_hash)
@@ -194,6 +196,26 @@ impl JobDispatcher for StratumJobDispatcher {
     }
 }
 
+const MAX_RETAINED_GRACE_PROBLEMS: usize = 64;
+
+fn prune_and_cap_grace_entries(
+    probs: &mut Vec<(ProofOfWorkProblem, bool, Option<Instant>)>,
+    now: Instant, max_grace: usize,
+) {
+    probs.retain(|(_, _, expires_at)| {
+        expires_at.is_none_or(|deadline| now < deadline)
+    });
+    let mut grace_count = probs.iter().filter(|(_, _, exp)| exp.is_some()).count();
+    while grace_count > max_grace {
+        if let Some(pos) = probs.iter().position(|(_, _, exp)| exp.is_some()) {
+            probs.remove(pos);
+            grace_count -= 1;
+        } else {
+            break;
+        }
+    }
+}
+
 impl StratumJobDispatcher {
     /// New stratum job dispatcher given the miner and client
     fn new(
@@ -211,9 +233,11 @@ impl StratumJobDispatcher {
     fn notify_new_problem(&self, current_problem: &ProofOfWorkProblem) {
         let mut probs = self.recent_problems.lock();
         let now = Instant::now();
-        probs.retain(|(_, _, expires_at)| {
-            expires_at.is_none_or(|deadline| now < deadline)
-        });
+        prune_and_cap_grace_entries(
+            &mut probs,
+            now,
+            MAX_RETAINED_GRACE_PROBLEMS,
+        );
 
         // Coalesce duplicate block hashes (e.g. heartbeat re-notification or
         // resuming a cleared problem), preserving `claimed` state so neither a
@@ -248,15 +272,17 @@ impl StratumJobDispatcher {
     fn clear_active_problem_with_grace(&self, grace: Duration) {
         let mut probs = self.recent_problems.lock();
         let now = Instant::now();
-        probs.retain(|(_, _, expires_at)| {
-            expires_at.is_none_or(|deadline| now < deadline)
-        });
         let deadline = now + grace;
         for (_, _, expires_at) in probs.iter_mut() {
             if expires_at.is_none() {
                 *expires_at = Some(deadline);
             }
         }
+        prune_and_cap_grace_entries(
+            &mut probs,
+            now,
+            MAX_RETAINED_GRACE_PROBLEMS,
+        );
     }
 
     /// Serializes payload for stratum service
@@ -790,5 +816,41 @@ mod tests {
             StratumServiceError::InvalidSolution(msg) if msg.contains("already solved")
         ));
         assert!(solution_receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn grace_entries_are_bounded_under_rapid_pause_resume_cycles() {
+        let (solution_sender, _solution_receiver) = mpsc::channel();
+        let dispatcher = StratumJobDispatcher::new(
+            solution_sender,
+            Arc::new(PowComputer::new(true)),
+            1,
+        );
+        let total = MAX_RETAINED_GRACE_PROBLEMS + 20;
+        for i in 1..=total {
+            let prob = ProofOfWorkProblem {
+                block_height: i as u64,
+                block_hash: H256::from_low_u64_be(i as u64),
+                difficulty: U256::one(),
+                boundary: U256::MAX,
+            };
+            dispatcher.notify_new_problem(&prob);
+            dispatcher.clear_active_problem_with_grace(Duration::from_secs(5));
+        }
+        let probs = dispatcher.recent_problems.lock();
+        let grace_count =
+            probs.iter().filter(|(_, _, exp)| exp.is_some()).count();
+        assert_eq!(grace_count, MAX_RETAINED_GRACE_PROBLEMS);
+        assert!(
+            probs
+                .iter()
+                .all(|(p, _, _)| p.block_hash != H256::from_low_u64_be(1)),
+            "oldest grace entry should be evicted once cap is exceeded"
+        );
+        assert!(
+            probs.iter().any(|(p, _, _)| p.block_hash
+                == H256::from_low_u64_be(total as u64)),
+            "newest grace entry should be retained"
+        );
     }
 }

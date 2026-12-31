@@ -3,13 +3,15 @@ use cfx_types::H256;
 use cfxcore::pow::{ProofOfWorkProblem, ProofOfWorkSolution};
 use primitives::Block;
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     time::{self, Instant},
 };
 use time::Duration;
 
 const GRACE_RETENTION_SLACK: Duration = Duration::from_secs(5);
 const DISPLACED_JOB_GRACE_PERIOD: Duration = Duration::from_secs(2);
+const RECENTLY_CLAIMED_CAPACITY: usize = 64;
+const MAX_GRACE_JOBS: usize = 64;
 
 #[derive(Clone, Debug)]
 pub(crate) struct MineJob {
@@ -28,6 +30,8 @@ pub(crate) struct AssembleFailureMeta {
 
 pub(crate) struct MineState {
     job_history: VecDeque<(MineJob, Option<Instant>)>,
+    recently_claimed: VecDeque<H256>,
+    recently_claimed_set: HashSet<H256>,
     mining_job: Option<MineJob>,
     last_notify_at: Instant,
     last_assemble_at: Instant,
@@ -42,6 +46,12 @@ impl MineState {
         let capacity = capacity.max(1);
         MineState {
             job_history: VecDeque::with_capacity(capacity),
+            recently_claimed: VecDeque::with_capacity(
+                RECENTLY_CLAIMED_CAPACITY,
+            ),
+            recently_claimed_set: HashSet::with_capacity(
+                RECENTLY_CLAIMED_CAPACITY,
+            ),
             mining_job: None,
             last_notify_at: Instant::now(),
             last_assemble_at: Instant::now(),
@@ -94,6 +104,24 @@ impl MineState {
         false
     }
 
+    fn cap_grace_jobs(&mut self) {
+        let mut grace_count = self
+            .job_history
+            .iter()
+            .filter(|(_, exp)| exp.is_some())
+            .count();
+        while grace_count > MAX_GRACE_JOBS {
+            if let Some(pos) =
+                self.job_history.iter().position(|(_, exp)| exp.is_some())
+            {
+                self.job_history.remove(pos);
+                grace_count -= 1;
+            } else {
+                break;
+            }
+        }
+    }
+
     pub fn mark_active_jobs_for_grace(&mut self, grace: Duration) {
         let deadline = Instant::now() + grace;
         for (_, expires_at) in self.job_history.iter_mut() {
@@ -101,6 +129,7 @@ impl MineState {
                 *expires_at = Some(deadline);
             }
         }
+        self.cap_grace_jobs();
     }
 
     pub fn prune_expired_grace_jobs(&mut self, now: Instant) {
@@ -148,9 +177,17 @@ impl MineState {
 
     /// Sets a new mining job as the current one and adds it to the history.
     ///
-    /// This should be called whenever a new block template is created.
-    pub fn update_job(&mut self, block: Block, problem: ProofOfWorkProblem) {
+    /// Returns `false` and skips installing the job when `problem.block_hash`
+    /// was already claimed recently (e.g. reassembled from an unchanged txpool
+    /// snapshot before `on_mined_block` is processed asynchronously).
+    pub fn update_job(
+        &mut self, block: Block, problem: ProofOfWorkProblem,
+    ) -> bool {
         let now = Instant::now();
+        if self.recently_claimed_set.contains(&problem.block_hash) {
+            self.last_assemble_at = now;
+            return false;
+        }
         // Coalesce duplicate problem hashes so active updates don't leave
         // duplicate templates behind.
         if let Some(pos) = self
@@ -179,12 +216,14 @@ impl MineState {
                 break;
             }
         }
+        self.cap_grace_jobs();
         let new_job = MineJob { block, problem };
         self.job_history.push_back((new_job.clone(), None));
         self.mining_job = Some(new_job);
         self.last_failed_assemble = None;
         self.last_difficulty_probe_at = None;
         self.last_assemble_at = now;
+        true
     }
 
     /// Validates a proof-of-work solution against job history using the
@@ -208,6 +247,14 @@ impl MineState {
         })?;
         let (job, _) = self.job_history.remove(pos)?;
         let claimed_hash = job.problem.block_hash;
+        if self.recently_claimed_set.insert(claimed_hash) {
+            self.recently_claimed.push_back(claimed_hash);
+            while self.recently_claimed.len() > RECENTLY_CLAIMED_CAPACITY {
+                if let Some(evicted) = self.recently_claimed.pop_front() {
+                    self.recently_claimed_set.remove(&evicted);
+                }
+            }
+        }
         if self
             .mining_job
             .as_ref()

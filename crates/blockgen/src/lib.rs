@@ -40,6 +40,7 @@ pub struct BlockGenerator {
     sync: SharedSynchronizationService,
     status: RwLock<MiningStatus>,
     assembler: BlockAssembler,
+    dev_pack_state: std::sync::OnceLock<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 impl BlockGenerator {
@@ -66,6 +67,7 @@ impl BlockGenerator {
             sync,
             assembler,
             status: RwLock::new(MiningStatus::Start),
+            dev_pack_state: std::sync::OnceLock::new(),
         }
     }
 

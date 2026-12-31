@@ -440,7 +440,12 @@ impl SnapshotManifestManager {
 
         let snapshot_before_stable_checkpoint = if parent_snapshot_header
             .is_some()
-            && snapshot_block_header.height() > snapshot_epoch_count as u64
+            && should_build_previous_snapshot_info(
+                snapshot_block_header.height(),
+                snapshot_epoch_count as u64,
+                parent_snapshot_height,
+                pivot_chain_parts.len(),
+            )
         {
             let (grandparent_snapshot_epoch, grandparent_pivot_chain_parts) =
                 ctx.manager.graph.data_man.get_parent_epochs_for(
@@ -475,8 +480,7 @@ impl SnapshotManifestManager {
                         SnapshotKeptToProvideSyncStatus::InfoOnly,
                     serve_one_step_sync: false,
                     merkle_root: state_root_vec[offset - 1].snapshot_root,
-                    height: snapshot_block_header.height()
-                        - snapshot_epoch_count as u64,
+                    height: parent_snapshot_height,
                     parent_snapshot_epoch_id: grandparent_snapshot_epoch,
                     parent_snapshot_height: grandparent_snapshot_height,
                     pivot_chain_parts: grandparent_pivot_chain_parts,
@@ -643,6 +647,15 @@ fn resolve_parent_snapshot_height(
     })
 }
 
+fn should_build_previous_snapshot_info(
+    snapshot_height: u64, snapshot_epoch_count: u64,
+    parent_snapshot_height: u64, parent_pivot_chain_len: usize,
+) -> bool {
+    snapshot_height > snapshot_epoch_count
+        && parent_pivot_chain_len as u64 == snapshot_epoch_count
+        && parent_snapshot_height == snapshot_height - snapshot_epoch_count
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -671,5 +684,14 @@ mod tests {
             info.get_epoch_id_at_height(parent_height),
             Some(&NULL_EPOCH)
         );
+    }
+
+    #[test]
+    fn should_build_previous_snapshot_info_requires_full_interval() {
+        // Post-checkpoint short walk: snapshot at 3000, era genesis at 2000,
+        // interval 2000 -> must NOT build a mismatched previous SnapshotInfo.
+        assert!(!should_build_previous_snapshot_info(3_000, 2_000, 2_000, 1_000));
+        // Full interval walk: snapshot at 4000, parent at 2000, len 2000.
+        assert!(should_build_previous_snapshot_info(4_000, 2_000, 2_000, 2_000));
     }
 }

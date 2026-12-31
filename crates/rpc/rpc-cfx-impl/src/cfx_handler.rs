@@ -511,6 +511,51 @@ fn run_dev_pack_retry_loop<G, W, R, B, P>(
     }
 }
 
+struct DevPackCoordinator {
+    retry_state: Arc<Mutex<DevPackRetryState>>,
+    generation_lock: Arc<Mutex<()>>,
+    immediate_pack_semaphore: Arc<tokio::sync::Semaphore>,
+}
+
+impl Default for DevPackCoordinator {
+    fn default() -> Self {
+        Self {
+            retry_state: Arc::new(Mutex::new(DevPackRetryState::default())),
+            generation_lock: Arc::new(Mutex::new(())),
+            immediate_pack_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
+        }
+    }
+}
+
+async fn run_dev_immediate_pack_blocking<F>(
+    dev_pack: &Arc<DevPackCoordinator>, task: F,
+) where
+    F: FnOnce() + Send + 'static,
+{
+    let permit = match dev_pack
+        .immediate_pack_semaphore
+        .clone()
+        .acquire_owned()
+        .await
+    {
+        Ok(permit) => permit,
+        Err(_) => {
+            log::warn!("dev_pack_tx_immediately semaphore closed");
+            return;
+        }
+    };
+    // Run blocking PoW generation and pivot waits off the async RPC worker
+    // thread while bounding blocking-pool occupancy to one immediate pack task.
+    if let Err(err) = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        task();
+    })
+    .await
+    {
+        log::warn!("dev_pack_tx_immediately blocking task failed: {}", err);
+    }
+}
+
 pub struct CfxHandler {
     pub config: RpcImplConfiguration,
     pub consensus: SharedConsensusGraph,
@@ -521,8 +566,7 @@ pub struct CfxHandler {
     pub network_type: Network,
     pub pos_handler: Arc<PosVerifier>,
     block_gen: BlockGeneratorTestApi,
-    dev_pack_retry: Arc<Mutex<DevPackRetryState>>,
-    dev_pack_generation_lock: Arc<Mutex<()>>,
+    dev_pack: Arc<DevPackCoordinator>,
 }
 
 impl CfxHandler {
@@ -534,6 +578,8 @@ impl CfxHandler {
     ) -> Self {
         let data_man = consensus.data_manager().clone();
         let network_type = *sync.network.get_network_type();
+        let dev_pack =
+            block_gen.get_or_init_dev_pack_state(DevPackCoordinator::default);
         CfxHandler {
             config,
             consensus,
@@ -544,8 +590,7 @@ impl CfxHandler {
             network_type,
             pos_handler,
             block_gen,
-            dev_pack_retry: Arc::new(Mutex::new(DevPackRetryState::default())),
-            dev_pack_generation_lock: Arc::new(Mutex::new(())),
+            dev_pack,
         }
     }
 
@@ -1557,12 +1602,10 @@ impl CfxRpcServer for CfxHandler {
             let block_gen = self.block_gen.clone();
             let consensus = self.consensus.clone();
             let tx_pool = self.tx_pool.clone();
-            let dev_pack_retry = self.dev_pack_retry.clone();
-            let dev_pack_generation_lock =
-                self.dev_pack_generation_lock.clone();
-            // Run blocking PoW generation and pivot waits off the async RPC
-            // worker thread while preserving immediate execution semantics.
-            if let Err(err) = tokio::task::spawn_blocking(move || {
+            let dev_pack = self.dev_pack.clone();
+            let dev_pack_retry = dev_pack.retry_state.clone();
+            let dev_pack_generation_lock = dev_pack.generation_lock.clone();
+            run_dev_immediate_pack_blocking(&dev_pack, move || {
                 run_dev_immediate_pack_loop(
                     &dev_pack_generation_lock,
                     accepted_tx_hash,
@@ -1609,13 +1652,7 @@ impl CfxRpcServer for CfxHandler {
                     },
                 );
             })
-            .await
-            {
-                log::warn!(
-                    "dev_pack_tx_immediately blocking task failed: {}",
-                    err
-                );
-            }
+            .await;
         }
 
         r
@@ -3409,5 +3446,62 @@ mod tests {
         t1.join().unwrap();
         t2.join().unwrap();
         assert_eq!(max_concurrent.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn dev_immediate_pack_semaphore_bounds_blocking_concurrency() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_time()
+            .build()
+            .expect("tokio runtime");
+        runtime.block_on(async {
+            let coordinator = Arc::new(DevPackCoordinator::default());
+            let active = Arc::new(AtomicUsize::new(0));
+            let max_concurrent = Arc::new(AtomicUsize::new(0));
+
+            let mut handles = Vec::new();
+            for _ in 0..4 {
+                let c = coordinator.clone();
+                let a = active.clone();
+                let m = max_concurrent.clone();
+                handles.push(tokio::spawn(async move {
+                    run_dev_immediate_pack_blocking(&c, move || {
+                        let cur = a.fetch_add(1, Ordering::SeqCst) + 1;
+                        m.fetch_max(cur, Ordering::SeqCst);
+                        thread::sleep(Duration::from_millis(20));
+                        a.fetch_sub(1, Ordering::SeqCst);
+                    })
+                    .await;
+                }));
+            }
+            for h in handles {
+                h.await.unwrap();
+            }
+            assert_eq!(max_concurrent.load(Ordering::SeqCst), 1);
+        });
+    }
+
+    #[test]
+    fn dev_pack_state_once_lock_returns_same_arc_across_callers() {
+        use std::{any::Any, sync::OnceLock};
+
+        let slot: OnceLock<Arc<dyn Any + Send + Sync>> = OnceLock::new();
+        let get_or_init = || {
+            let erased = slot
+                .get_or_init(|| Arc::new(DevPackCoordinator::default()));
+            Arc::clone(erased)
+                .downcast::<DevPackCoordinator>()
+                .expect("matching coordinator type")
+        };
+        let first = get_or_init();
+        let second = get_or_init();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(Arc::ptr_eq(&first.retry_state, &second.retry_state));
+        assert!(Arc::ptr_eq(&first.generation_lock, &second.generation_lock));
+        assert!(Arc::ptr_eq(
+            &first.immediate_pack_semaphore,
+            &second.immediate_pack_semaphore
+        ));
     }
 }

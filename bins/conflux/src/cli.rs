@@ -264,14 +264,26 @@ pub struct Cli {
     pub checkpoint_sync_listen_addr: Option<String>,
 
     /// Path to a file containing the bearer token for authenticating
-    /// checkpoint sync HTTP requests. Passing secrets via file avoids
-    /// exposing tokens on the process command line (`/proc/<pid>/cmdline`).
+    /// inbound requests to the local checkpoint sync listener. Passing
+    /// secrets via file avoids exposing tokens on the process command line
+    /// (`/proc/<pid>/cmdline`).
     #[arg(
         id = "checkpoint-sync-auth-token-file",
         long = "checkpoint-sync-auth-token-file",
         value_name = "PATH"
     )]
     pub checkpoint_sync_auth_token_file: Option<String>,
+
+    /// Path to a file containing the bearer token sent on outbound requests to
+    /// `checkpoint_sync_url`. Kept separate from
+    /// `checkpoint-sync-auth-token-file` so local listener credentials are
+    /// never forwarded to an upstream origin.
+    #[arg(
+        id = "checkpoint-sync-client-auth-token-file",
+        long = "checkpoint-sync-client-auth-token-file",
+        value_name = "PATH"
+    )]
+    pub checkpoint_sync_client_auth_token_file: Option<String>,
 
     #[arg(long)]
     pub light: bool,
@@ -1522,6 +1534,8 @@ mod tests {
                 "127.0.0.1:12540",
                 "--checkpoint-sync-auth-token-file",
                 "/run/secrets/checkpoint-sync.token",
+                "--checkpoint-sync-client-auth-token-file",
+                "/run/secrets/checkpoint-sync-client.token",
             ])
             .expect("checkpoint sync flags should parse");
         let raw = RawConfiguration::parse(&matches).expect("config parses");
@@ -1537,6 +1551,10 @@ mod tests {
         assert_eq!(
             raw.checkpoint_sync_auth_token_file,
             Some("/run/secrets/checkpoint-sync.token".to_string())
+        );
+        assert_eq!(
+            raw.checkpoint_sync_client_auth_token_file,
+            Some("/run/secrets/checkpoint-sync-client.token".to_string())
         );
     }
 

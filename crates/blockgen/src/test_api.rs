@@ -20,6 +20,18 @@ impl BlockGeneratorTestApi {
 
     pub fn is_running(&self) -> bool { self.0.is_running() }
 
+    /// Return the shared dev-mode packing coordinator stored on the underlying
+    /// `BlockGenerator`, initializing it on first access so multiple RPC
+    /// server instances share one lock/retry/semaphore state.
+    pub fn get_or_init_dev_pack_state<T: Send + Sync + 'static>(
+        &self, init: impl FnOnce() -> T,
+    ) -> Arc<T> {
+        let erased = self.0.dev_pack_state.get_or_init(|| Arc::new(init()));
+        Arc::clone(erased)
+            .downcast::<T>()
+            .expect("dev_pack_state initialized with a mismatched type")
+    }
+
     pub fn auto_block_generation(&self, interval_ms: u64) {
         let interval = Duration::from_millis(interval_ms);
         while self.is_running() {

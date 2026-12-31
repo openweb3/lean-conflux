@@ -369,13 +369,13 @@ pub fn normalize_checkpoint_bundle_url(raw_url: &str) -> Result<String, String> 
     }
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(
-            "checkpoint_sync_url must not contain embedded credentials (userinfo); use checkpoint_sync_auth_token_file instead"
+            "checkpoint_sync_url must not contain embedded credentials (userinfo); use checkpoint_sync_client_auth_token_file instead"
                 .into(),
         );
     }
     if parsed.query().is_some() {
         return Err(
-            "checkpoint_sync_url must not contain query parameters; use checkpoint_sync_auth_token_file for authentication"
+            "checkpoint_sync_url must not contain query parameters; use checkpoint_sync_client_auth_token_file for authentication"
                 .into(),
         );
     }
@@ -605,7 +605,41 @@ pub fn validate_checkpoint_sync_node_config(
             );
         }
     }
+    if let Some(path) =
+        conf.raw_conf.checkpoint_sync_client_auth_token_file.as_deref()
+    {
+        if path.trim().is_empty() {
+            return Err(
+                "checkpoint_sync_client_auth_token_file must not be empty"
+                    .into(),
+            );
+        }
+    }
     Ok(())
+}
+
+/// Resolve the optional bearer token for outbound requests to
+/// `checkpoint_sync_url`.
+///
+/// Only `checkpoint_sync_client_auth_token_file` is read here; the local
+/// listener credential `checkpoint_sync_auth_token_file` is intentionally
+/// never forwarded to an upstream origin.
+fn resolve_checkpoint_sync_client_auth_token(
+    conf: &Configuration,
+) -> Result<Option<String>, String> {
+    match conf.raw_conf.checkpoint_sync_client_auth_token_file.as_deref() {
+        Some(path) => {
+            let trimmed = path.trim();
+            if trimmed.is_empty() {
+                return Err(
+                    "checkpoint_sync_client_auth_token_file must not be empty"
+                        .into(),
+                );
+            }
+            Ok(Some(load_auth_token_from_file(trimmed)?))
+        }
+        None => Ok(None),
+    }
 }
 
 /// Bootstrap a fresh database from `conf.raw_conf.checkpoint_sync_url` before
@@ -652,11 +686,7 @@ pub fn bootstrap_from_checkpoint_sync_url(
         return Ok(false);
     }
 
-    let auth_token = match conf.raw_conf.checkpoint_sync_auth_token_file.as_deref()
-    {
-        Some(path) => Some(load_auth_token_from_file(path)?),
-        None => None,
-    };
+    let auth_token = resolve_checkpoint_sync_client_auth_token(conf)?;
 
     let normalized_url = normalize_checkpoint_bundle_url(raw_url)?;
     info!(
@@ -3807,5 +3837,113 @@ mod tests {
             Some("/run/secrets/checkpoint-sync.token".into());
         assert!(validate_checkpoint_sync_node_config(&conf, NodeType::Full).is_ok());
         assert!(validate_checkpoint_sync_node_config(&conf, NodeType::Archive).is_ok());
+
+        conf.raw_conf.checkpoint_sync_client_auth_token_file =
+            Some("   ".into());
+        let err = validate_checkpoint_sync_node_config(&conf, NodeType::Full)
+            .expect_err("blank client auth token file must be rejected");
+        assert!(
+            err.contains("checkpoint_sync_client_auth_token_file"),
+            "unexpected error: {}",
+            err
+        );
+
+        conf.raw_conf.checkpoint_sync_client_auth_token_file =
+            Some("/run/secrets/checkpoint-sync-client.token".into());
+        assert!(validate_checkpoint_sync_node_config(&conf, NodeType::Full).is_ok());
+    }
+
+    #[test]
+    fn test_client_auth_token_is_isolated_from_listener_token() {
+        let dir = TempDir::new();
+        let listener_token = "listener-only-secret-token-0123456789";
+        let client_token = "upstream-client-secret-token-9876543210";
+        let listener_path = dir.path().join("listener.token");
+        let client_path = dir.path().join("client.token");
+        fs::write(&listener_path, format!("{}\n", listener_token)).unwrap();
+        fs::write(&client_path, format!("{}\n", client_token)).unwrap();
+
+        let runtime = TokioRuntime::new().expect("tokio runtime");
+        let captured = Arc::new(parking_lot::Mutex::new(Vec::<Option<String>>::new()));
+        let captured_handler = captured.clone();
+        let router = Router::new().route(
+            CHECKPOINT_LATEST_PATH,
+            get(move |headers: HeaderMap| {
+                let auth = headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.to_string());
+                captured_handler.lock().push(auth);
+                async move { (StatusCode::SERVICE_UNAVAILABLE, "stop") }
+            }),
+        );
+        let (addr, server_handle) = runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let handle = tokio::spawn(async move {
+                let _ = axum::serve(listener, router).await;
+            });
+            (addr, handle)
+        });
+
+        let mut conf = make_test_conf(20);
+        conf.raw_conf.checkpoint_sync_listen_addr = Some("127.0.0.1:0".into());
+        conf.raw_conf.checkpoint_sync_auth_token_file =
+            Some(listener_path.to_str().unwrap().to_string());
+        conf.raw_conf.checkpoint_sync_url = Some(format!("http://{}", addr));
+        conf.raw_conf.checkpoint_sync_trusted_hash =
+            Some(format!("{:#x}", H256::from_low_u64_be(42)));
+
+        let db_dir = TempDir::new();
+        let dm = make_data_man(db_dir.path());
+        let vc = make_test_verification_config(&conf);
+        let pow = make_test_pow();
+
+        // Listener token alone must NEVER be forwarded upstream.
+        assert_eq!(resolve_checkpoint_sync_client_auth_token(&conf).unwrap(), None);
+        let err = bootstrap_from_checkpoint_sync_url(
+            &runtime,
+            &dm,
+            &conf,
+            NodeType::Full,
+            &vc,
+            &pow,
+        )
+        .expect_err("mock upstream returns 503");
+        assert!(err.contains("503"), "unexpected error: {}", err);
+        assert_eq!(captured.lock().as_slice(), &[None]);
+
+        // Blank client token path must be rejected before making any request.
+        conf.raw_conf.checkpoint_sync_client_auth_token_file =
+            Some("   ".into());
+        let blank_err = resolve_checkpoint_sync_client_auth_token(&conf)
+            .expect_err("blank client token path must fail");
+        assert!(blank_err.contains("checkpoint_sync_client_auth_token_file"));
+
+        // Distinct client token must be forwarded instead of the listener token.
+        conf.raw_conf.checkpoint_sync_client_auth_token_file =
+            Some(client_path.to_str().unwrap().to_string());
+        assert_eq!(
+            resolve_checkpoint_sync_client_auth_token(&conf).unwrap(),
+            Some(client_token.to_string())
+        );
+        let err = bootstrap_from_checkpoint_sync_url(
+            &runtime,
+            &dm,
+            &conf,
+            NodeType::Full,
+            &vc,
+            &pow,
+        )
+        .expect_err("mock upstream returns 503");
+        assert!(err.contains("503"), "unexpected error: {}", err);
+        assert_eq!(
+            captured.lock().as_slice(),
+            &[None, Some(format!("Bearer {}", client_token))]
+        );
+
+        server_handle.abort();
     }
 }

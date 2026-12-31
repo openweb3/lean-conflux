@@ -212,8 +212,9 @@ impl<'a> MiningSession<'a> {
             &next_mining_block.block_header,
         );
 
-        self.state.update_job(next_mining_block, problem);
-        self.send_problem(problem);
+        if self.state.update_job(next_mining_block, problem) {
+            self.send_problem(problem);
+        }
     }
 
     fn drain_pending_solutions(&mut self) -> bool {
@@ -735,5 +736,49 @@ mod tests {
                 |p, _| p.block_hash == p2.block_hash,
             )
             .is_none());
+    }
+
+    #[test]
+    fn test_claimed_job_hash_is_not_republished_on_identical_reassembly() {
+        let mut state = MineState::with_capacity(2);
+        let make_block = |id: u64| {
+            let block = primitives::Block::new(
+                primitives::BlockHeaderBuilder::new()
+                    .with_parent_hash(H256::from_low_u64_be(id))
+                    .with_height(id)
+                    .with_difficulty(1.into())
+                    .build(),
+                vec![],
+            );
+            let prob = ProofOfWorkProblem::from_block_header(&block.block_header);
+            (block, prob)
+        };
+        let (b1, p1) = make_block(200);
+        let (b2, p2) = make_block(201);
+
+        assert!(state.update_job(b1.clone(), p1));
+        assert!(state
+            .validate_and_claim_solution(
+                &SubmittedSolution {
+                    job_hash: Some(p1.block_hash),
+                    solution: cfxcore::pow::ProofOfWorkSolution { nonce: 7.into() },
+                    submitted_at: Instant::now(),
+                },
+                |p, _| p.block_hash == p1.block_hash,
+            )
+            .is_some());
+        assert!(state.mining_block().is_none());
+
+        // Reassembling the identical template hash before async consensus
+        // processing completes must be skipped.
+        assert!(!state.update_job(b1, p1));
+        assert!(state.mining_block().is_none());
+
+        // A distinct template hash is accepted normally.
+        assert!(state.update_job(b2, p2));
+        assert_eq!(
+            state.mining_block().map(|b| b.block_header.height()),
+            Some(201)
+        );
     }
 }

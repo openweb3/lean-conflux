@@ -256,31 +256,39 @@ impl StratumImpl {
     fn push_work_all(
         &self, payload: String, tcp_dispatcher: &Dispatcher,
     ) -> Result<(), Error> {
-        let hup_peers = {
+        let next_request_id = self.next_notify_id();
+        let workers_msg = format!(
+            "{{ \"id\": {}, \"method\": \"mining.notify\", \"params\": {} }}",
+            next_request_id, payload
+        );
+        // Snapshot worker entries and drop the read lock before synchronous
+        // transport dispatch so slow peers cannot block subscribe/cleanup writes.
+        let targets: Vec<(SocketAddr, String)> = {
             let workers = self.workers.read();
-            let next_request_id = self.next_notify_id();
-
-            let mut hup_peers = HashSet::with_capacity(0); // most of the cases won't be needed, hence avoid allocation
-            let workers_msg = format!("{{ \"id\": {}, \"method\": \"mining.notify\", \"params\": {} }}", next_request_id, payload);
             trace!(target: "stratum", "Pushing work for {} workers (payload: '{}')", workers.len(), &workers_msg);
-            for (ref addr, worker) in workers.iter() {
-                trace!(target: "stratum", "Pushing work to {} at addr {}", &worker.worker_id, &addr);
-                match tcp_dispatcher.push_message(addr, workers_msg.clone()) {
-                    Err(PushMessageError::NoSuchPeer) => {
-                        debug!(target: "stratum", "Worker no longer connected: {} addr {}", &worker.worker_id, &addr);
-                        hup_peers.insert(**addr);
-                    }
-                    Err(PushMessageError::Send(e)) => {
-                        warn!(target: "stratum", "Unexpected transport error: {:?}", e);
-                        if e.is_disconnected() {
-                            hup_peers.insert(**addr);
-                        }
-                    }
-                    Ok(_) => {}
-                }
-            }
-            hup_peers
+            workers
+                .iter()
+                .map(|(addr, worker)| (*addr, worker.worker_id.clone()))
+                .collect()
         };
+
+        let mut hup_peers = HashSet::with_capacity(0); // most of the cases won't be needed, hence avoid allocation
+        for (addr, worker_id) in targets {
+            trace!(target: "stratum", "Pushing work to {} at addr {}", &worker_id, &addr);
+            match tcp_dispatcher.push_message(&addr, workers_msg.clone()) {
+                Err(PushMessageError::NoSuchPeer) => {
+                    debug!(target: "stratum", "Worker no longer connected: {} addr {}", &worker_id, &addr);
+                    hup_peers.insert(addr);
+                }
+                Err(PushMessageError::Send(e)) => {
+                    warn!(target: "stratum", "Unexpected transport error: {:?}", e);
+                    if e.is_disconnected() {
+                        hup_peers.insert(addr);
+                    }
+                }
+                Ok(_) => {}
+            }
+        }
 
         if !hup_peers.is_empty() {
             let mut workers = self.workers.write();
@@ -293,35 +301,37 @@ impl StratumImpl {
     }
 
     fn pause_work_all(&self, tcp_dispatcher: &Dispatcher) -> Result<(), Error> {
-        let hup_peers = {
+        let next_request_id = self.next_notify_id();
+        let pause_msg = format!(
+            "{{ \"id\": {}, \"method\": \"mining.pause\", \"params\": [] }}",
+            next_request_id
+        );
+        let targets: Vec<(SocketAddr, String)> = {
             let workers = self.workers.read();
-            let next_request_id = self.next_notify_id();
-            let pause_msg = format!(
-                "{{ \"id\": {}, \"method\": \"mining.pause\", \"params\": [] }}",
-                next_request_id
-            );
-            let mut hup_peers = HashSet::with_capacity(0);
-            for (ref addr, worker) in workers.iter() {
-                if !worker.supports_pause {
-                    continue;
-                }
-                trace!(target: "stratum", "Pausing worker {} at addr {}", &worker.worker_id, &addr);
-                match tcp_dispatcher.push_message(addr, pause_msg.clone()) {
-                    Err(PushMessageError::NoSuchPeer) => {
-                        debug!(target: "stratum", "Worker no longer connected: {} addr {}", &worker.worker_id, &addr);
-                        hup_peers.insert(**addr);
-                    }
-                    Err(PushMessageError::Send(e)) => {
-                        warn!(target: "stratum", "Unexpected transport error: {:?}", e);
-                        if e.is_disconnected() {
-                            hup_peers.insert(**addr);
-                        }
-                    }
-                    Ok(_) => {}
-                }
-            }
-            hup_peers
+            workers
+                .iter()
+                .filter(|(_, worker)| worker.supports_pause)
+                .map(|(addr, worker)| (*addr, worker.worker_id.clone()))
+                .collect()
         };
+
+        let mut hup_peers = HashSet::with_capacity(0);
+        for (addr, worker_id) in targets {
+            trace!(target: "stratum", "Pausing worker {} at addr {}", &worker_id, &addr);
+            match tcp_dispatcher.push_message(&addr, pause_msg.clone()) {
+                Err(PushMessageError::NoSuchPeer) => {
+                    debug!(target: "stratum", "Worker no longer connected: {} addr {}", &worker_id, &addr);
+                    hup_peers.insert(addr);
+                }
+                Err(PushMessageError::Send(e)) => {
+                    warn!(target: "stratum", "Unexpected transport error: {:?}", e);
+                    if e.is_disconnected() {
+                        hup_peers.insert(addr);
+                    }
+                }
+                Ok(_) => {}
+            }
+        }
 
         if !hup_peers.is_empty() {
             let mut workers = self.workers.write();

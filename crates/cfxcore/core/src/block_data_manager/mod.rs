@@ -249,8 +249,8 @@ impl BlockDataManager {
                         _ => legacy_path == sqlite_path,
                     };
                     if !same_path
-                        && !DBManager::has_any_sqlite_table_file(sqlite_path)
-                        && DBManager::has_any_sqlite_table_file(legacy_path)
+                        && !DBManager::has_any_sqlite_table_file(sqlite_path)?
+                        && DBManager::has_any_sqlite_table_file(legacy_path)?
                     {
                         return Err(format!(
                             "Detected legacy SQLite block database at {:?} while configured default path {:?} is empty. Move {:?} to {:?} (or set `block_db_dir = \"{}\"` in your configuration) to preserve existing block history.",
@@ -2298,6 +2298,28 @@ impl BlockDataManager {
                 .batch_insert_instance_id(&mut batch, instance_id);
         }
 
+        let executed_hashes: HashSet<H256> = executed_epoch_sets
+            .values()
+            .flat_map(|hs| hs.iter().copied())
+            .collect();
+        let mut extra_boundary_hashes: Vec<H256> = boundary_hashes
+            .iter()
+            .copied()
+            .filter(|h| {
+                *h != true_genesis_hash
+                    && *h != era_pivot_hash
+                    && !executed_hashes.contains(h)
+            })
+            .collect();
+        extra_boundary_hashes.sort_unstable();
+        extra_boundary_hashes.dedup();
+        if !extra_boundary_hashes.is_empty() {
+            self.db_manager.batch_insert_checkpoint_bootstrap_extra_hashes(
+                &mut batch,
+                &extra_boundary_hashes,
+            );
+        }
+
         let epochs: Vec<u64> = executed_epoch_sets.keys().copied().collect();
         let boundary_for_journal = boundary_hashes.clone();
         let epochs_for_journal = epochs.clone();
@@ -2930,6 +2952,12 @@ impl BlockDataManager {
 
         let prune_start = self.gc_progress.lock().next_metadata_prune_epoch;
         if prune_start >= eligible_end {
+            self.prune_checkpoint_bootstrap_extra_hashes(
+                prune_start,
+                true_genesis,
+                cur_era_genesis,
+                cur_era_stable,
+            );
             return;
         }
         let effective_start = self
@@ -2942,6 +2970,13 @@ impl BlockDataManager {
             gc_progress.metadata_gc_progress_persisted = true;
             self.db_manager
                 .insert_metadata_gc_progress_to_db(eligible_end);
+            drop(gc_progress);
+            self.prune_checkpoint_bootstrap_extra_hashes(
+                eligible_end,
+                true_genesis,
+                cur_era_genesis,
+                cur_era_stable,
+            );
             return;
         }
         let batch_end = eligible_end.min(
@@ -2986,12 +3021,72 @@ impl BlockDataManager {
                 }
             }
         }
-        if next_cursor > prune_start {
+        let final_cursor = if next_cursor > prune_start {
             let mut gc_progress = self.gc_progress.lock();
             gc_progress.next_metadata_prune_epoch = next_cursor;
             gc_progress.metadata_gc_progress_persisted = true;
             self.db_manager
                 .insert_metadata_gc_progress_to_db(next_cursor);
+            next_cursor
+        } else {
+            prune_start
+        };
+        self.prune_checkpoint_bootstrap_extra_hashes(
+            final_cursor,
+            true_genesis,
+            cur_era_genesis,
+            cur_era_stable,
+        );
+    }
+
+    fn prune_checkpoint_bootstrap_extra_hashes(
+        &self, cur_metadata_cursor: u64, true_genesis: H256,
+        cur_era_genesis: H256, cur_era_stable: H256,
+    ) {
+        let Some((_, boot_end)) = self.checkpoint_bootstrap_range() else {
+            return;
+        };
+        if cur_metadata_cursor <= boot_end {
+            return;
+        }
+        let extra_hashes = match self
+            .db_manager
+            .checkpoint_bootstrap_extra_hashes_from_db()
+        {
+            Ok(Some(hashes)) => hashes,
+            Ok(None) => return,
+            Err(err) => {
+                warn!(
+                    "Failed to load checkpoint bootstrap extra boundary hashes during metadata GC: {}",
+                    err
+                );
+                return;
+            }
+        };
+        let mut remaining = Vec::new();
+        for h in &extra_hashes {
+            if *h == true_genesis {
+                continue;
+            }
+            if *h == cur_era_genesis || *h == cur_era_stable {
+                remaining.push(*h);
+                continue;
+            }
+            self.remove_epoch_execution_context(h);
+            self.remove_epoch_execution_context_from_db(h);
+            self.remove_epoch_execution_commitment(h);
+            self.remove_epoch_execution_commitment_from_db(h);
+            self.remove_local_block_info(h, true /* remove_db */);
+            if self.config.prune_old_era_headers {
+                self.remove_block_header(h, true /* remove_db */);
+            }
+        }
+        if remaining.is_empty() {
+            self.db_manager
+                .remove_checkpoint_bootstrap_extra_hashes_from_db();
+        } else if remaining.len() < extra_hashes.len() {
+            self.db_manager
+                .insert_checkpoint_bootstrap_extra_hashes_to_db(&remaining);
         }
     }
 
@@ -5794,7 +5889,7 @@ mod tests {
         };
         assert!(err.contains("legacy SQLite"), "unexpected error: {}", err);
         assert!(
-            !DBManager::has_any_sqlite_table_file(&new_dir),
+            !DBManager::has_any_sqlite_table_file(&new_dir).unwrap(),
             "must not create empty tables at new path"
         );
     }
@@ -6411,6 +6506,277 @@ mod tests {
         assert_eq!(
             dm.gc_progress.lock().next_metadata_prune_epoch,
             eligible_gc_end - 8
+        );
+    }
+
+    #[test]
+    fn test_try_new_rejects_partial_sqlite_restore_missing_misc() {
+        let dir = TempDir::new("cfx_partial_sqlite_missing_misc");
+        let sqlite_dir = dir.0.join("sqlite_db");
+        let unused_rocks = dir.0.join("unused_rocks");
+        let storage_dir = dir.0.join("storage");
+        std::fs::create_dir_all(&unused_rocks).unwrap();
+        std::fs::create_dir_all(&storage_dir).unwrap();
+        let ledger_db = db::open_database(
+            unused_rocks.to_str().unwrap(),
+            &db::db_config(
+                &unused_rocks,
+                Some(32),
+                db::DatabaseCompactionProfile::default(),
+                crate::db::NUM_COLUMNS,
+                false,
+            ),
+        )
+        .unwrap();
+        let storage_manager = Arc::new(
+            StorageManager::new(StorageConfiguration::new_default(
+                storage_dir.to_str().unwrap(),
+                10,
+                20,
+            ))
+            .unwrap(),
+        );
+        let worker_pool =
+            Arc::new(Mutex::new(ThreadPool::with_name("test".into(), 1)));
+        let machine = Arc::new(cfx_executor::machine::Machine::new_with_builtin(
+            Default::default(),
+            cfx_executor::machine::VmFactory::new(1024 * 32),
+        ));
+        let genesis = Arc::new(crate::genesis_block::genesis_block(
+            &storage_manager,
+            HashMap::new(),
+            cfx_types::Address::zero(),
+            cfx_types::U256::from(10),
+            machine,
+            false,
+            None,
+            &Some(crate::genesis_block::GenesisPosState {
+                initial_nodes: vec![],
+                initial_committee: vec![],
+                initial_seed: Default::default(),
+            }),
+        ));
+        let make_config = || {
+            let mut config = DataManagerConfiguration::new(
+                false,
+                false,
+                Duration::from_secs(60),
+                DbType::Sqlite,
+            );
+            config.sqlite_db_path = Some(sqlite_dir.clone());
+            config
+        };
+        let dm = BlockDataManager::try_new(
+            CacheConfig::default(),
+            genesis.clone(),
+            ledger_db.clone(),
+            storage_manager.clone(),
+            worker_pool.clone(),
+            make_config(),
+            Arc::new(PowComputer::new(true)),
+        )
+        .unwrap();
+        drop(dm);
+
+        let misc_file = sqlite_dir.join("misc");
+        assert!(misc_file.is_file());
+        std::fs::remove_file(&misc_file).unwrap();
+
+        let err = BlockDataManager::try_new(
+            CacheConfig::default(),
+            genesis,
+            ledger_db,
+            storage_manager,
+            worker_pool,
+            make_config(),
+            Arc::new(PowComputer::new(true)),
+        )
+        .err()
+        .expect("partial SQLite restore missing misc must fail");
+        assert!(
+            err.contains("missing required table(s)") && err.contains("misc"),
+            "unexpected error: {}",
+            err
+        );
+        assert!(
+            !misc_file.exists(),
+            "refusing partial SQLite restore must not silently create misc"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_has_any_sqlite_table_file_propagates_permission_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Skip if running as root since chmod 000 does not block root traversal.
+        let is_root = std::process::Command::new("id")
+            .arg("-u")
+            .output()
+            .ok()
+            .and_then(|out| String::from_utf8(out.stdout).ok())
+            .is_some_and(|s| s.trim() == "0");
+        if is_root {
+            return;
+        }
+
+        let dir = TempDir::new("cfx_sqlite_perm_err");
+        let restricted = dir.0.join("restricted");
+        std::fs::create_dir_all(&restricted).unwrap();
+        std::fs::set_permissions(
+            &restricted,
+            std::fs::Permissions::from_mode(0o000),
+        )
+        .unwrap();
+        let res = DBManager::has_any_sqlite_table_file(&restricted);
+        std::fs::set_permissions(
+            &restricted,
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        assert!(
+            res.is_err(),
+            "permission error must propagate instead of returning false"
+        );
+    }
+
+    #[test]
+    fn test_gc_old_era_metadata_prunes_extra_bootstrap_boundary_hashes() {
+        let dir = TempDir::new("cfx_gc_extra_bootstrap_hashes");
+        let db_dir = dir.0.join("block_db");
+        let storage_dir = dir.0.join("storage");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        std::fs::create_dir_all(&storage_dir).unwrap();
+        let ledger_db = db::open_database(
+            db_dir.to_str().unwrap(),
+            &db::db_config(
+                &db_dir,
+                Some(32),
+                db::DatabaseCompactionProfile::default(),
+                crate::db::NUM_COLUMNS,
+                false,
+            ),
+        )
+        .unwrap();
+        let storage_manager = Arc::new(
+            StorageManager::new(StorageConfiguration::new_default(
+                storage_dir.to_str().unwrap(),
+                10,
+                20,
+            ))
+            .unwrap(),
+        );
+        let worker_pool =
+            Arc::new(Mutex::new(ThreadPool::with_name("test".into(), 1)));
+        let machine = Arc::new(cfx_executor::machine::Machine::new_with_builtin(
+            Default::default(),
+            cfx_executor::machine::VmFactory::new(1024 * 32),
+        ));
+        let genesis = Arc::new(crate::genesis_block::genesis_block(
+            &storage_manager,
+            HashMap::new(),
+            cfx_types::Address::zero(),
+            cfx_types::U256::from(10),
+            machine,
+            false,
+            None,
+            &Some(crate::genesis_block::GenesisPosState {
+                initial_nodes: vec![],
+                initial_committee: vec![],
+                initial_seed: Default::default(),
+            }),
+        ));
+        let mut config = DataManagerConfiguration::new(
+            false,
+            false,
+            Duration::from_secs(60),
+            DbType::Rocksdb,
+        );
+        config.static_files_era_epoch_count = 4;
+        config.prune_old_era_metadata = true;
+        config.prune_old_era_headers = true;
+        config.min_difficulty_history_epoch_count = 0;
+
+        let dm = BlockDataManager::new(
+            CacheConfig::default(),
+            genesis,
+            ledger_db,
+            storage_manager,
+            worker_pool,
+            config,
+            Arc::new(PowComputer::new(true)),
+        );
+
+        let mut boundary_headers = Vec::new();
+        let mut executed_epoch_sets = BTreeMap::new();
+        let mut era_header = BlockHeaderBuilder::new().with_height(20).build();
+        for ep in 11u64..=20u64 {
+            let hdr = BlockHeaderBuilder::new().with_height(ep).build();
+            let h = hdr.hash();
+            executed_epoch_sets.insert(ep, vec![h]);
+            if ep == 20 {
+                era_header = hdr;
+            } else {
+                boundary_headers.push((
+                    h,
+                    hdr,
+                    LocalBlockInfo::new(BlockStatus::Valid, ep, 0),
+                ));
+            }
+        }
+        // Extra skipped/connector boundary header not listed in any executed set.
+        let extra_hdr = BlockHeaderBuilder::new()
+            .with_height(9)
+            .with_nonce(999.into())
+            .build();
+        let extra_hash = extra_hdr.hash();
+        boundary_headers.push((
+            extra_hash,
+            extra_hdr,
+            LocalBlockInfo::new(BlockStatus::Valid, 9, 0),
+        ));
+
+        let era_hash = era_header.hash();
+        dm.commit_checkpoint_bootstrap(
+            &boundary_headers,
+            era_hash,
+            era_hash,
+            era_header,
+            LocalBlockInfo::new(BlockStatus::Valid, 20, 0),
+            EpochExecutionContext {
+                start_block_number: 50,
+            },
+            &executed_epoch_sets,
+        )
+        .expect("commit checkpoint bootstrap");
+
+        assert_eq!(
+            dm.db_manager.checkpoint_bootstrap_extra_hashes_from_db(),
+            Ok(Some(vec![extra_hash]))
+        );
+
+        // Before metadata GC cursor passes boot_end (20), extra hash is retained.
+        dm.gc_old_era_metadata_up_to(25);
+        assert!(dm.db_manager.block_header_from_db(&extra_hash).is_some());
+        assert!(dm.db_manager.local_block_info_from_db(&extra_hash).is_some());
+
+        // While the current era checkpoint is still at boot_end (20), the
+        // metadata cursor stops at 20 and extra hashes remain retained.
+        dm.gc_old_era_metadata_up_to(30);
+        assert!(dm.db_manager.block_header_from_db(&extra_hash).is_some());
+        assert!(dm.db_manager.local_block_info_from_db(&extra_hash).is_some());
+
+        // Once the era checkpoint moves past boot_end and metadata GC cursor
+        // passes boot_end (20), extra hash is pruned and the index key is
+        // removed.
+        let next_era_hash = H256::from_low_u64_be(2400);
+        dm.set_cur_consensus_era_genesis_hash(&next_era_hash, &next_era_hash);
+        dm.gc_old_era_metadata_up_to(30);
+        assert!(dm.db_manager.block_header_from_db(&extra_hash).is_none());
+        assert!(dm.db_manager.local_block_info_from_db(&extra_hash).is_none());
+        assert_eq!(
+            dm.db_manager.checkpoint_bootstrap_extra_hashes_from_db(),
+            Ok(None)
         );
     }
 }

@@ -1441,15 +1441,11 @@ impl EraCheckpointBundle {
                     .values()
                     .flat_map(|hs| hs.iter().copied())
                     .collect();
+                let skipped_scan_epochs: Vec<u64> =
+                    epoch_sets_map.keys().copied().collect();
+                let mut skipped_scan_idx = 0usize;
                 let mut in_window_skipped_members: HashSet<H256> =
                     HashSet::new();
-                for &epoch in epoch_sets_map.keys() {
-                    if let Some(skipped) =
-                        data_man.skipped_epoch_set_hashes_from_db(epoch)
-                    {
-                        in_window_skipped_members.extend(skipped);
-                    }
-                }
                 for _iter in 0..4 {
                     check_cancelled_str(cancel)?;
                     let mut reachable_from_pre: HashSet<H256> = HashSet::new();
@@ -1476,7 +1472,7 @@ impl EraCheckpointBundle {
                         }
                     }
 
-                    let needed_targets: HashSet<H256> = boundary_headers
+                    let mut needed_targets: HashSet<H256> = boundary_headers
                         .iter()
                         .map(|e| e.hash)
                         .filter(|h| {
@@ -1488,6 +1484,27 @@ impl EraCheckpointBundle {
                     if needed_targets.is_empty()
                         || reachable_from_pre.is_empty()
                     {
+                        break;
+                    }
+                    // Lazily scan skipped epoch sets only when candidate
+                    // witness targets remain, honoring cancellation and
+                    // stopping as soon as all candidates are excluded.
+                    while !needed_targets.is_empty()
+                        && skipped_scan_idx < skipped_scan_epochs.len()
+                    {
+                        check_cancelled_str(cancel)?;
+                        let epoch = skipped_scan_epochs[skipped_scan_idx];
+                        skipped_scan_idx += 1;
+                        if let Some(skipped) =
+                            data_man.skipped_epoch_set_hashes_from_db(epoch)
+                        {
+                            for h in skipped {
+                                in_window_skipped_members.insert(h);
+                                needed_targets.remove(&h);
+                            }
+                        }
+                    }
+                    if needed_targets.is_empty() {
                         break;
                     }
 
@@ -1514,9 +1531,13 @@ impl EraCheckpointBundle {
                             .chain(cur_hdr.referee_hashes().iter().copied())
                         {
                             if next_h == true_genesis_hash
-                                || visited.contains(&next_h)
+                                || !visited.insert(next_h)
                             {
                                 continue;
+                            }
+                            if visited.len() > max_visit {
+                                q.clear();
+                                break;
                             }
                             let (Some(_), Some(local_info)) = (
                                 data_man.block_header_by_hash(&next_h),
@@ -1531,7 +1552,6 @@ impl EraCheckpointBundle {
                             {
                                 continue;
                             }
-                            visited.insert(next_h);
                             parent_edge.insert(next_h, cur_h);
                             if needed_targets.contains(&next_h) {
                                 found_targets.push(next_h);

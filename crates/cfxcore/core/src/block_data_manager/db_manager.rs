@@ -57,6 +57,8 @@ const GC_PROGRESS_KEY: &[u8] = b"gc_progress";
 const METADATA_GC_PROGRESS_KEY: &[u8] = b"metadata_gc_progress";
 const CHECKPOINT_SYNC_IN_PROGRESS_KEY: &[u8] = b"checkpoint_sync_in_progress";
 const CHECKPOINT_BOOTSTRAP_RANGE_KEY: &[u8] = b"checkpoint_bootstrap_range";
+const CHECKPOINT_BOOTSTRAP_EXTRA_HASHES_KEY: &[u8] =
+    b"checkpoint_bootstrap_extra_hashes";
 
 #[derive(Clone, Copy, Hash, Ord, PartialOrd, Eq, PartialEq, EnumIter)]
 enum DBTable {
@@ -319,16 +321,70 @@ impl DBManager {
 }
 
 impl DBManager {
-    pub fn has_any_sqlite_table_file(db_path: &Path) -> bool {
-        DBTable::iter().any(|table| {
+    pub fn has_any_sqlite_table_file(db_path: &Path) -> Result<bool, String> {
+        for table in DBTable::iter() {
             let table_str = sqlite_db_table(table);
-            db_path.join(table_str.as_str()).is_file()
-        })
+            let table_path = db_path.join(table_str.as_str());
+            match fs::metadata(&table_path) {
+                Ok(meta) if meta.is_file() => return Ok(true),
+                Ok(_) => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    return Err(format!(
+                        "Failed to inspect SQLite database path {:?}: {}",
+                        table_path, e
+                    ));
+                }
+            }
+        }
+        Ok(false)
     }
 
     pub fn try_new_from_sqlite(
         db_path: &Path, pow: Arc<PowComputer>,
     ) -> Result<Self, String> {
+        // Probe all table files before creating directories or opening any
+        // SQLite database so a partial restore (e.g. missing `misc`) fails
+        // fast instead of silently initializing an empty metadata database.
+        let mut present_tables: Vec<DBTable> = Vec::new();
+        for table in DBTable::iter() {
+            let table_str = sqlite_db_table(table);
+            let table_path = db_path.join(table_str.as_str());
+            match fs::metadata(&table_path) {
+                Ok(meta) if meta.is_file() => present_tables.push(table),
+                Ok(_) => {
+                    return Err(format!(
+                        "SQLite database path {:?} exists but is not a regular file",
+                        table_path
+                    ));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(format!(
+                        "Failed to inspect SQLite database path {:?}: {}",
+                        table_path, e
+                    ));
+                }
+            }
+        }
+        if !present_tables.is_empty() {
+            let required =
+                [DBTable::Misc, DBTable::Blocks, DBTable::EpochNumbers];
+            let missing: Vec<String> = required
+                .into_iter()
+                .filter(|t| !present_tables.contains(t))
+                .map(sqlite_db_table)
+                .collect();
+            if !missing.is_empty() {
+                let present_names: Vec<String> =
+                    present_tables.iter().copied().map(sqlite_db_table).collect();
+                return Err(format!(
+                    "Incomplete SQLite block database at {:?}: found {:?} but missing required table(s) {:?}; refusing to silently initialize an empty database",
+                    db_path, present_names, missing
+                ));
+            }
+        }
+
         fs::create_dir_all(db_path).map_err(|e| {
             format!(
                 "Error creating sqlite database directory {:?}: {}",
@@ -1067,6 +1123,58 @@ impl DBManager {
         );
     }
 
+    pub fn batch_insert_checkpoint_bootstrap_extra_hashes(
+        &self, batch: &mut EpochDbBatch, hashes: &Vec<H256>,
+    ) {
+        batch.push_raw(
+            DBTable::Misc,
+            CHECKPOINT_BOOTSTRAP_EXTRA_HASHES_KEY.to_vec(),
+            db_encode_list(hashes),
+        );
+    }
+
+    pub fn insert_checkpoint_bootstrap_extra_hashes_to_db(
+        &self, hashes: &Vec<H256>,
+    ) {
+        self.insert_encodable_list(
+            DBTable::Misc,
+            CHECKPOINT_BOOTSTRAP_EXTRA_HASHES_KEY,
+            hashes,
+        );
+    }
+
+    pub fn checkpoint_bootstrap_extra_hashes_from_db(
+        &self,
+    ) -> Result<Option<Vec<H256>>, String> {
+        let maybe_bytes = self
+            .table_db
+            .get(&DBTable::Misc)
+            .ok_or_else(|| "missing Misc table in DBManager".to_string())?
+            .get(CHECKPOINT_BOOTSTRAP_EXTRA_HASHES_KEY)
+            .map_err(|e| {
+                format!(
+                    "failed to read checkpoint_bootstrap_extra_hashes from DB: {:?}",
+                    e
+                )
+            })?;
+        let Some(bytes) = maybe_bytes else {
+            return Ok(None);
+        };
+        db_decode_list(&bytes).map(Some).map_err(|e| {
+            format!(
+                "malformed checkpoint_bootstrap_extra_hashes in DB: {}",
+                e
+            )
+        })
+    }
+
+    pub fn remove_checkpoint_bootstrap_extra_hashes_from_db(&self) {
+        self.remove_from_db(
+            DBTable::Misc,
+            CHECKPOINT_BOOTSTRAP_EXTRA_HASHES_KEY,
+        );
+    }
+
     pub fn checkpoint_bootstrap_range_from_db(
         &self,
     ) -> Result<Option<(u64, u64)>, String> {
@@ -1700,6 +1808,7 @@ impl DBManager {
         let mut misc_deletes = vec![
             b"checkpoint".to_vec(),
             CHECKPOINT_BOOTSTRAP_RANGE_KEY.to_vec(),
+            CHECKPOINT_BOOTSTRAP_EXTRA_HASHES_KEY.to_vec(),
             CHECKPOINT_SYNC_IN_PROGRESS_KEY.to_vec(),
         ];
         if let Some(prev) = prev_gc_progress {
