@@ -18,8 +18,8 @@ use crate::{
     wire::{
         frame::{
             detach_if_large_slab, read_frame_header_with_progress,
-            read_frame_with_progress, write_frame, write_frame_with_progress,
-            ConfluxFrameCodec, DATA_LEN_BYTES,
+            write_frame, write_frame_with_progress, ConfluxFrameCodec,
+            DATA_LEN_BYTES,
         },
         packet::{
             SessionPacket, PACKET_DISCONNECT, PACKET_HELLO, PACKET_USER,
@@ -40,8 +40,25 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
-    sync::{mpsc, watch},
+    sync::{mpsc, watch, OwnedSemaphorePermit},
 };
+
+pub const AGGREGATE_RECEIVE_BYTE_BUDGET: usize = 64 * 1024 * 1024;
+const RECEIVE_BUDGET_READ_CHUNK: usize = 64 * 1024;
+
+async fn send_metered_disconnect_and_shutdown(
+    stream: TcpStream, reason: &DisconnectReason, peer_header_version: u8,
+) {
+    let codec = ConfluxFrameCodec::default();
+    let disc = SessionPacket::encode_disconnect(reason, peer_header_version);
+    let mut metered = MeteredStream::new(stream);
+    let _ = tokio::time::timeout(
+        Duration::from_millis(500),
+        write_frame(&mut metered, &codec, disc),
+    )
+    .await;
+    let _ = metered.into_inner().shutdown().await;
+}
 
 const WRITER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 const WRITE_FRAME_TIMEOUT: Duration = Duration::from_secs(30);
@@ -180,15 +197,12 @@ async fn run_active_session_with_timeouts(
             let reason = maybe_reason.unwrap_or_else(|| {
                 DisconnectReason::Custom("disconnect requested".into())
             });
-            let codec = ConfluxFrameCodec::default();
-            let disc =
-                SessionPacket::encode_disconnect(&reason, peer_header_version);
-            let _ = tokio::time::timeout(
-                Duration::from_millis(500),
-                write_frame(&mut stream, &codec, disc),
+            send_metered_disconnect_and_shutdown(
+                stream,
+                &reason,
+                peer_header_version,
             )
             .await;
-            let _ = stream.shutdown().await;
             // Preserve the transitive A -> B -> C ordering chain so any
             // replacement waiting on B's done_guard still waits until A
             // finishes enqueueing Disconnected.
@@ -207,16 +221,12 @@ async fn run_active_session_with_timeouts(
     let cancelled_reason = disconnect_rx.borrow().clone();
     if let Some(reason) = cancelled_reason {
         handle.mark_expired();
-        let codec = ConfluxFrameCodec::default();
-        let disc =
-            SessionPacket::encode_disconnect(&reason, peer_header_version);
-        let mut metered = MeteredStream::new(stream);
-        let _ = tokio::time::timeout(
-            Duration::from_millis(500),
-            write_frame(&mut metered, &codec, disc),
+        send_metered_disconnect_and_shutdown(
+            stream,
+            &reason,
+            peer_header_version,
         )
         .await;
-        let _ = metered.into_inner().shutdown().await;
         drop(done_guard);
         let _ = swarm_tx.send(SwarmEvent::SessionClosed {
             peer_id,
@@ -239,15 +249,12 @@ async fn run_active_session_with_timeouts(
             let reason = res.unwrap_or_else(|| {
                 DisconnectReason::Custom("disconnect requested".into())
             });
-            let codec = ConfluxFrameCodec::default();
-            let disc =
-                SessionPacket::encode_disconnect(&reason, peer_header_version);
-            let _ = tokio::time::timeout(
-                Duration::from_millis(500),
-                write_frame(&mut stream, &codec, disc),
+            send_metered_disconnect_and_shutdown(
+                stream,
+                &reason,
+                peer_header_version,
             )
             .await;
-            let _ = stream.shutdown().await;
             drop(done_guard);
             let _ = swarm_tx.send(SwarmEvent::SessionClosed {
                 peer_id,
@@ -335,16 +342,12 @@ async fn run_active_session_with_timeouts(
         handle.mark_expired();
         let reason = maybe_reason
             .unwrap_or_else(|| DisconnectReason::Custom("disconnect requested".into()));
-        let codec = ConfluxFrameCodec::default();
-        let disc =
-            SessionPacket::encode_disconnect(&reason, peer_header_version);
-        let mut metered = MeteredStream::new(stream);
-        let _ = tokio::time::timeout(
-            Duration::from_millis(500),
-            write_frame(&mut metered, &codec, disc),
+        send_metered_disconnect_and_shutdown(
+            stream,
+            &reason,
+            peer_header_version,
         )
         .await;
-        let _ = metered.into_inner().shutdown().await;
         drop(done_guard);
         let _ = swarm_tx.send(SwarmEvent::SessionClosed {
             peer_id,
@@ -603,7 +606,8 @@ async fn run_active_session_with_timeouts(
         };
 
         let body_deadline = tokio::time::Instant::now() + READ_FRAME_BODY_TIMEOUT;
-        let maybe_frame = loop {
+        let mut recv_permit: Option<OwnedSemaphorePermit> = None;
+        let frame = loop {
             if !connected_completed {
                 match connected_done_rx.try_recv() {
                     Ok(())
@@ -631,7 +635,99 @@ async fn run_active_session_with_timeouts(
                     Some((ld, is_ff)) if ld <= body_deadline => (ld, Some(is_ff)),
                     _ => (body_deadline, None),
                 };
-            tokio::select! {
+
+            let buffered_body = read_buf
+                .len()
+                .saturating_sub(codec.data_len_bytes())
+                .min(body_len);
+            let missing = body_len.saturating_sub(buffered_body);
+            let already_charged =
+                recv_permit.as_ref().map_or(0, |p| p.num_permits());
+            let target_charge = if missing > 0 {
+                (buffered_body + missing.min(RECEIVE_BUDGET_READ_CHUNK))
+                    .min(AGGREGATE_RECEIVE_BYTE_BUDGET)
+            } else {
+                body_len.min(AGGREGATE_RECEIVE_BYTE_BUDGET)
+            };
+
+            if target_charge > already_charged {
+                let need = (target_charge - already_charged) as u32;
+                let acquire_recv = shared
+                    .receive_byte_budget
+                    .clone()
+                    .acquire_many_owned(need);
+                tokio::pin!(acquire_recv);
+                let got_permit = tokio::select! {
+                    biased;
+                    res = wait_disconnect(&mut reader_stop_rx) => {
+                        let reason = res
+                            .map(|r| r.to_string())
+                            .unwrap_or_else(|| "disconnect requested".to_string());
+                        let op = if writer_failed.load(Ordering::Acquire) {
+                            Some(UpdateNodeOperation::Failure)
+                        } else {
+                            None
+                        };
+                        break 'read_loop (op, reason);
+                    }
+                    _ = &mut connected_done_rx, if !connected_completed => {
+                        connected_completed = true;
+                        connected_deadline = None;
+                        if requires_first_frame && !dispatched_required_first_frame {
+                            first_frame_deadline = Some(
+                                tokio::time::Instant::now() + first_frame_timeout,
+                            );
+                        }
+                        continue;
+                    }
+                    _ = tokio::time::sleep_until(effective_body_deadline) => {
+                        let close = match body_timeout_kind {
+                            Some(is_ff) => liveness_timeout_close(is_ff),
+                            None => (
+                                Some(UpdateNodeOperation::Failure),
+                                "read frame timeout".to_string(),
+                            ),
+                        };
+                        debug!(
+                            "Timed out waiting for receive byte budget ({}): peer={}, node={:?}, body_len={}",
+                            close.1, peer_id, node_id, body_len
+                        );
+                        break 'read_loop close;
+                    }
+                    p = &mut acquire_recv => match p {
+                        Ok(p) => p,
+                        Err(_) => break 'read_loop (None, "receive budget closed".to_string()),
+                    },
+                };
+                if let Some(ref mut existing) = recv_permit {
+                    existing.merge(got_permit);
+                } else {
+                    recv_permit = Some(got_permit);
+                }
+            }
+
+            if let Some(f) = match codec.decode(&mut read_buf) {
+                Ok(opt) => opt,
+                Err(e) => {
+                    debug!(
+                        "Failed to decode session frame: peer={}, node={:?}, err={:?}",
+                        peer_id, node_id, e
+                    );
+                    break 'read_loop (
+                        Some(UpdateNodeOperation::Failure),
+                        "session readable error".to_string(),
+                    );
+                }
+            } {
+                read_buf_slab_cap =
+                    read_buf_slab_cap.max(read_buf.capacity()).max(f.len());
+                handle.set_recv_buf_bytes(read_buf.len());
+                break f;
+            }
+
+            let step = missing.min(RECEIVE_BUDGET_READ_CHUNK).max(1) as u64;
+            let mut limited_reader = (&mut reader).take(step);
+            let read_res = tokio::select! {
                 biased;
                 res = wait_disconnect(&mut reader_stop_rx) => {
                     let reason = res
@@ -642,7 +738,7 @@ async fn run_active_session_with_timeouts(
                     } else {
                         None
                     };
-                    break Ok((op, reason));
+                    break 'read_loop (op, reason);
                 }
                 _ = &mut connected_done_rx, if !connected_completed => {
                     connected_completed = true;
@@ -654,59 +750,43 @@ async fn run_active_session_with_timeouts(
                     }
                     continue;
                 }
-                frame_res = tokio::time::timeout_at(
-                    effective_body_deadline,
-                    read_frame_with_progress(
-                        &mut reader,
-                        &mut read_buf,
-                        &codec,
-                        |buf_len| handle.record_read(buf_len),
-                    ),
-                ) => break Err((frame_res, body_timeout_kind)),
-            }
-        };
+                _ = tokio::time::sleep_until(effective_body_deadline) => {
+                    let close = match body_timeout_kind {
+                        Some(is_ff) => liveness_timeout_close(is_ff),
+                        None => (
+                            Some(UpdateNodeOperation::Failure),
+                            "read frame timeout".to_string(),
+                        ),
+                    };
+                    debug!(
+                        "Timed out reading session frame body ({}): peer={}, node={:?}, body_len={}",
+                        close.1, peer_id, node_id, body_len
+                    );
+                    break 'read_loop close;
+                }
+                res = limited_reader.read_buf(&mut read_buf) => res,
+            };
 
-        let (frame_res, body_timeout_kind) = match maybe_frame {
-            Ok(close_pair) => break close_pair,
-            Err(res) => res,
-        };
-
-        let frame = match frame_res {
-            Ok(Ok(Some(f))) => {
-                read_buf_slab_cap =
-                    read_buf_slab_cap.max(read_buf.capacity()).max(f.len());
-                handle.set_recv_buf_bytes(read_buf.len());
-                f
-            }
-            Ok(Ok(None)) => {
-                break (
-                    Some(UpdateNodeOperation::Failure),
-                    "connection closed".to_string(),
-                );
-            }
-            Ok(Err(e)) => {
-                debug!(
-                    "Failed to read session frame: peer={}, node={:?}, err={:?}",
-                    peer_id, node_id, e
-                );
-                break (
-                    Some(UpdateNodeOperation::Failure),
-                    "session readable error".to_string(),
-                );
-            }
-            Err(_) => {
-                let close = match body_timeout_kind {
-                    Some(is_ff) => liveness_timeout_close(is_ff),
-                    None => (
+            match read_res {
+                Ok(n) if n > 0 => {
+                    handle.record_read(read_buf.len());
+                }
+                Ok(_) => {
+                    break 'read_loop (
                         Some(UpdateNodeOperation::Failure),
-                        "read frame timeout".to_string(),
-                    ),
-                };
-                debug!(
-                    "Timed out reading session frame body ({}): peer={}, node={:?}, body_len={}",
-                    close.1, peer_id, node_id, body_len
-                );
-                break close;
+                        "connection closed".to_string(),
+                    );
+                }
+                Err(e) => {
+                    debug!(
+                        "Failed to read session frame: peer={}, node={:?}, err={:?}",
+                        peer_id, node_id, e
+                    );
+                    break 'read_loop (
+                        Some(UpdateNodeOperation::Failure),
+                        "session readable error".to_string(),
+                    );
+                }
             }
         };
 
@@ -858,6 +938,7 @@ async fn run_active_session_with_timeouts(
                         session_id: session_id.clone(),
                         node_id,
                         drop_seq: handle.drop_seq(),
+                        superseded: handle.superseded_flag(),
                         data,
                         _byte_permit: Some(byte_permit),
                     };
@@ -934,6 +1015,7 @@ async fn run_active_session_with_timeouts(
                     if !send_ok {
                         break (None, "dispatch closed".to_string());
                     }
+                    drop(recv_permit);
                     if !dispatched_required_first_frame
                         && PROTOCOLS_REQUIRING_FIRST_FRAME.contains(&protocol)
                     {
@@ -1001,6 +1083,7 @@ async fn run_active_session_with_timeouts(
         session_id,
         node_id,
         drop_seq: handle.drop_seq(),
+        superseded: handle.superseded_flag(),
         peer_protocols,
     });
 
@@ -1291,6 +1374,7 @@ mod tests {
             rt_handle: tokio::runtime::Handle::current(),
             shutdown_rx,
             nat_ready,
+            receive_byte_budget: Arc::new(tokio::sync::Semaphore::new(crate::runtime::session_active::AGGREGATE_RECEIVE_BYTE_BUDGET)),
         });
 
         // Capacity 2: 1 slot reserved for Disconnected, 1 slot for Connected.
@@ -1468,6 +1552,7 @@ mod tests {
             rt_handle: tokio::runtime::Handle::current(),
             shutdown_rx,
             nat_ready,
+            receive_byte_budget: Arc::new(tokio::sync::Semaphore::new(crate::runtime::session_active::AGGREGATE_RECEIVE_BYTE_BUDGET)),
         });
 
         let (a_done_tx, a_done_rx) = watch::channel(false);
@@ -1653,6 +1738,7 @@ mod tests {
             rt_handle: tokio::runtime::Handle::current(),
             shutdown_rx,
             nat_ready,
+            receive_byte_budget: Arc::new(tokio::sync::Semaphore::new(crate::runtime::session_active::AGGREGATE_RECEIVE_BYTE_BUDGET)),
         });
 
         let (shard_tx, mut shard_rx) = mpsc::channel(4);
@@ -1803,6 +1889,7 @@ mod tests {
                 rt_handle: tokio::runtime::Handle::current(),
                 shutdown_rx,
                 nat_ready,
+                receive_byte_budget: Arc::new(tokio::sync::Semaphore::new(crate::runtime::session_active::AGGREGATE_RECEIVE_BYTE_BUDGET)),
             })
         };
         let make_shard = || {
@@ -1999,6 +2086,7 @@ mod tests {
             rt_handle: tokio::runtime::Handle::current(),
             shutdown_rx,
             nat_ready,
+            receive_byte_budget: Arc::new(tokio::sync::Semaphore::new(crate::runtime::session_active::AGGREGATE_RECEIVE_BYTE_BUDGET)),
         });
         shared.handlers.write().insert(*b"hsb", Arc::new(NoopHandler));
         let (shard_tx, mut shard_rx) = mpsc::channel(8);
@@ -2139,6 +2227,7 @@ mod tests {
             rt_handle: tokio::runtime::Handle::current(),
             shutdown_rx,
             nat_ready,
+            receive_byte_budget: Arc::new(tokio::sync::Semaphore::new(crate::runtime::session_active::AGGREGATE_RECEIVE_BYTE_BUDGET)),
         });
         shared.handlers.write().insert(*b"hsb", Arc::new(NoopHandler));
         // Capacity 2: 1 reserved for Disconnected, 1 filled before hsb send.
@@ -2273,6 +2362,7 @@ mod tests {
             rt_handle: tokio::runtime::Handle::current(),
             shutdown_rx,
             nat_ready,
+            receive_byte_budget: Arc::new(tokio::sync::Semaphore::new(crate::runtime::session_active::AGGREGATE_RECEIVE_BYTE_BUDGET)),
         });
         let (shard_tx, mut shard_rx) = mpsc::channel(4);
         let shard = ShardHandle {
@@ -2384,6 +2474,7 @@ mod tests {
             rt_handle: tokio::runtime::Handle::current(),
             shutdown_rx,
             nat_ready,
+            receive_byte_budget: Arc::new(tokio::sync::Semaphore::new(crate::runtime::session_active::AGGREGATE_RECEIVE_BYTE_BUDGET)),
         });
         shared.handlers.write().insert(*b"cfx", Arc::new(NoopHandler));
         let (shard_tx, mut shard_rx) = mpsc::channel(8);
@@ -2545,6 +2636,7 @@ mod tests {
             rt_handle: tokio::runtime::Handle::current(),
             shutdown_rx,
             nat_ready,
+            receive_byte_budget: Arc::new(tokio::sync::Semaphore::new(crate::runtime::session_active::AGGREGATE_RECEIVE_BYTE_BUDGET)),
         });
         shared.handlers.write().insert(*b"cfx", Arc::new(NoopHandler));
         shared
@@ -2847,7 +2939,7 @@ mod tests {
             .unwrap();
             assert_eq!(len, 8);
             let frame =
-                read_frame_with_progress(&mut reader, &mut read_buf, &codec, |_| {})
+                crate::wire::frame::read_frame_with_progress(&mut reader, &mut read_buf, &codec, |_| {})
                     .await
                     .unwrap()
                     .unwrap();
@@ -2947,6 +3039,7 @@ mod tests {
                 rt_handle: tokio::runtime::Handle::current(),
                 shutdown_rx,
                 nat_ready,
+                receive_byte_budget: Arc::new(tokio::sync::Semaphore::new(crate::runtime::session_active::AGGREGATE_RECEIVE_BYTE_BUDGET)),
             });
             shared
                 .handlers
@@ -3046,5 +3139,182 @@ mod tests {
             }
             task.await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn aggregate_receive_budget_bounds_buffered_payloads_and_releases_on_cancel()
+    {
+        use crate::{
+            keylib::{Generator, Random},
+            node_database::NodeDatabase,
+            node_table::{NodeEndpoint, NodeId},
+            runtime::{
+                dispatch::{DispatchPool, SessionCallback},
+                session_router::{ActiveSessionHandle, SessionRouter},
+                TokioSharedState,
+            },
+            NetworkConfiguration, ProtocolInfo, ProtocolVersion, SessionId,
+        };
+        use std::{
+            collections::{HashMap, HashSet},
+            sync::OnceLock,
+        };
+        use tokio::net::{TcpListener, TcpStream};
+
+        let keys = Random.generate().unwrap();
+        let (swarm_tx, _swarm_rx) = mpsc::unbounded_channel();
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (_nat_tx, nat_rx) = watch::channel(true);
+        let shared = Arc::new(TokioSharedState {
+            network_id: 1,
+            keys,
+            config: NetworkConfiguration::new(
+                1,
+                crate::DiscoveryConfiguration::default(),
+            ),
+            local_address: "127.0.0.1:0".parse().unwrap(),
+            public_endpoint: Arc::new(parking_lot::RwLock::new(NodeEndpoint {
+                address: "127.0.0.1:0".parse().unwrap(),
+                udp_port: 0,
+            })),
+            protocols: parking_lot::RwLock::new(Vec::new()),
+            minimum_peer_protocol_version: parking_lot::RwLock::new(Vec::new()),
+            handlers: parking_lot::RwLock::new({
+                struct Dummy;
+                impl crate::NetworkProtocolHandler for Dummy {
+                    fn minimum_supported_version(&self) -> ProtocolVersion {
+                        ProtocolVersion(1)
+                    }
+                    fn initialize(&self, _: &dyn crate::NetworkContext) {}
+                    fn on_message(
+                        &self, _: &dyn crate::NetworkContext, _: &NodeId,
+                        _: &[u8],
+                    ) {
+                    }
+                    fn on_peer_connected(
+                        &self, _: &dyn crate::NetworkContext, _: &NodeId,
+                        _: ProtocolVersion,
+                        _: Option<(ConsensusPublicKey, ConsensusVRFPublicKey)>,
+                    ) {
+                    }
+                    fn on_peer_disconnected(
+                        &self, _: &dyn crate::NetworkContext, _: &NodeId,
+                    ) {
+                    }
+                    fn on_timeout(
+                        &self, _: &dyn crate::NetworkContext,
+                        _: crate::TimerToken,
+                    ) {
+                    }
+                    fn send_local_message(
+                        &self, _: &dyn crate::NetworkContext, _: Vec<u8>,
+                    ) {
+                    }
+                    fn on_work_dispatch(
+                        &self, _: &dyn crate::NetworkContext,
+                        _: crate::HandlerWorkType,
+                    ) {
+                    }
+                }
+                let mut m: HashMap<
+                    crate::ProtocolId,
+                    Arc<dyn crate::NetworkProtocolHandler + Sync>,
+                > = HashMap::new();
+                m.insert(*b"hsb", Arc::new(Dummy));
+                m
+            }),
+            handler_regs: parking_lot::RwLock::new(HashMap::new()),
+            next_handler_reg_id: std::sync::atomic::AtomicU64::new(1),
+            router: SessionRouter::new(),
+            node_db: Arc::new(parking_lot::RwLock::new(NodeDatabase::new(
+                None, 0,
+            ))),
+            reserved_nodes: parking_lot::RwLock::new(HashSet::new()),
+            pos_public_key: None,
+            delay: None,
+            swarm_tx,
+            dispatch: OnceLock::new(),
+            rt_handle: tokio::runtime::Handle::current(),
+            shutdown_rx,
+            nat_ready: nat_rx,
+            receive_byte_budget: Arc::new(tokio::sync::Semaphore::new(256)),
+        });
+        let _ = std::mem::size_of::<DispatchPool>();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let (server, peer_addr) = listener.accept().await.unwrap();
+
+        let (shard_tx, mut shard_rx) = mpsc::channel(4);
+        // Exhaust dispatch byte budget so session 1 holds its payload + recv permit.
+        let shard_budget = Arc::new(tokio::sync::Semaphore::new(0));
+        let shard = ShardHandle {
+            tx: shard_tx,
+            byte_budget: shard_budget,
+            closed: Arc::new(AtomicBool::new(false)),
+        };
+        let node_id = NodeId::random();
+        let (handle, high_rx, normal_rx, low_rx, disconnect_rx) =
+            ActiveSessionHandle::new(
+                701,
+                SessionId::default(),
+                node_id,
+                peer_addr,
+                false,
+                vec![ProtocolInfo {
+                    protocol: *b"hsb",
+                    version: ProtocolVersion(1),
+                }],
+                0,
+            );
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let (done_tx, _done_rx) = watch::channel(false);
+        let task = tokio::spawn(run_active_session_with_timeouts(
+            server,
+            BytesMut::new(),
+            handle.clone(),
+            high_rx,
+            normal_rx,
+            low_rx,
+            disconnect_rx,
+            shard,
+            event_tx,
+            shared.clone(),
+            None,
+            None,
+            done_tx,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        ));
+        if let SessionCallback::Connected {
+            on_connected_done: Some(tx),
+            ..
+        } = shard_rx.recv().await.unwrap()
+        {
+            let _ = tx.send(());
+        }
+        let codec = ConfluxFrameCodec::default();
+        let frame =
+            SessionPacket::assemble(PACKET_USER, 0, Some(*b"hsb"), vec![1; 180])
+                .unwrap();
+        write_frame(&mut client, &codec, frame).await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while shared.receive_byte_budget.available_permits() == 256 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("receive_byte_budget must be charged while stalled on shard budget");
+        assert!(shared.receive_byte_budget.available_permits() < 100);
+
+        handle.trigger_disconnect(DisconnectReason::DisconnectRequested);
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(shared.receive_byte_budget.available_permits(), 256);
     }
 }

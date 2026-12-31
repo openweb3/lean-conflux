@@ -162,7 +162,8 @@ impl Handleable for GetCompactBlocksResponse {
             None, /* preferred_node_type_for_block_request */
         );
 
-        ctx.manager.enqueue_recover_public_task(
+        let received_full_blocks_for_retry = received_full_blocks.clone();
+        if !ctx.manager.enqueue_recover_public_task(
             ctx.io,
             RecoverPublicTask::new(
                 self.blocks,
@@ -171,7 +172,18 @@ impl Handleable for GetCompactBlocksResponse {
                 true,
                 delay,
             ),
-        );
+        ) && !received_full_blocks_for_retry.is_empty()
+        {
+            ctx.manager.blocks_received(
+                ctx.io,
+                received_full_blocks_for_retry,
+                HashSet::new(),
+                true,
+                Some(ctx.node_id.clone()),
+                delay,
+                None, /* preferred_node_type_for_block_request */
+            );
+        }
 
         // Broadcast completed block_header_ready blocks
         ctx.manager.relay_blocks(ctx.io, to_relay_blocks)

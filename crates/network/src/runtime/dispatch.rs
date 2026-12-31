@@ -438,6 +438,7 @@ pub enum SessionCallback {
         session_id: SessionId,
         node_id: NodeId,
         drop_seq: u64,
+        superseded: Arc<AtomicBool>,
         data: Bytes,
         _byte_permit: Option<OwnedSemaphorePermit>,
     },
@@ -446,6 +447,7 @@ pub enum SessionCallback {
         session_id: SessionId,
         node_id: NodeId,
         drop_seq: u64,
+        superseded: Arc<AtomicBool>,
         peer_protocols: Vec<ProtocolInfo>,
     },
     Barrier(tokio::sync::oneshot::Sender<()>),
@@ -861,6 +863,7 @@ fn retire_panicked_session(
                     peer_id: Some(handle.peer_id),
                     node_id,
                     drop_seq: Some(handle.drop_seq()),
+                    superseded: Some(handle.superseded_flag()),
                     op: None,
                     reason: "protocol handler panic".into(),
                     cancelled: None,
@@ -969,7 +972,7 @@ fn handle_session_callback(state: &Arc<TokioSharedState>, cb: SessionCallback) {
             for proto in peer_protocols {
                 let handler = state.handlers.read().get(&proto.protocol).cloned();
                 if let Some(handler) = handler {
-                    let ctx = TokioNetworkContext::new(
+                    let ctx = TokioNetworkContext::new_with_superseded(
                         state,
                         handler.clone(),
                         proto.protocol,
@@ -977,6 +980,7 @@ fn handle_session_callback(state: &Arc<TokioSharedState>, cb: SessionCallback) {
                         Some(node_id),
                         Some(peer_id),
                         Some(drop_seq),
+                        Some(handle_for_retire.superseded_flag()),
                     );
                     if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
                         handler.on_peer_connected(
@@ -1018,12 +1022,13 @@ fn handle_session_callback(state: &Arc<TokioSharedState>, cb: SessionCallback) {
             session_id,
             node_id,
             drop_seq,
+            superseded,
             data,
             _byte_permit,
         } => {
             let handler = state.handlers.read().get(&protocol).cloned();
             if let Some(handler) = handler {
-                let ctx = TokioNetworkContext::new(
+                let ctx = TokioNetworkContext::new_with_superseded(
                     state,
                     handler.clone(),
                     protocol,
@@ -1031,6 +1036,7 @@ fn handle_session_callback(state: &Arc<TokioSharedState>, cb: SessionCallback) {
                     Some(node_id),
                     Some(peer_id),
                     Some(drop_seq),
+                    Some(superseded),
                 );
                 handler.on_message(&ctx, &node_id, &data);
             } else {
@@ -1043,12 +1049,13 @@ fn handle_session_callback(state: &Arc<TokioSharedState>, cb: SessionCallback) {
             session_id,
             node_id,
             drop_seq,
+            superseded,
             peer_protocols,
         } => {
             for proto in peer_protocols {
                 let handler = state.handlers.read().get(&proto.protocol).cloned();
                 if let Some(handler) = handler {
-                    let ctx = TokioNetworkContext::new(
+                    let ctx = TokioNetworkContext::new_with_superseded(
                         state,
                         handler.clone(),
                         proto.protocol,
@@ -1056,6 +1063,7 @@ fn handle_session_callback(state: &Arc<TokioSharedState>, cb: SessionCallback) {
                         Some(node_id),
                         Some(peer_id),
                         Some(drop_seq),
+                        Some(superseded.clone()),
                     );
                     if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
                         handler.on_peer_disconnected(&ctx, &node_id);
@@ -1523,6 +1531,7 @@ mod tests {
             rt_handle,
             shutdown_rx,
             nat_ready,
+            receive_byte_budget: Arc::new(tokio::sync::Semaphore::new(crate::runtime::session_active::AGGREGATE_RECEIVE_BYTE_BUDGET)),
         });
         (shared, swarm_rx)
     }
@@ -1555,6 +1564,7 @@ mod tests {
                 session_id: SessionId::default(),
                 node_id: NodeId::from_low_u64_be(9),
                 drop_seq: 0,
+                superseded: Arc::new(AtomicBool::new(false)),
                 peer_protocols: vec![
                     ProtocolInfo {
                         protocol: p1,
@@ -1608,6 +1618,7 @@ mod tests {
                 session_id: old_sid,
                 node_id,
                 drop_seq: 0,
+                superseded: Arc::new(AtomicBool::new(false)),
                 data: Bytes::from_static(b"bad"),
                 _byte_permit: None,
             },
@@ -2105,6 +2116,7 @@ mod tests {
                 session_id: session_id.clone(),
                 node_id,
                 drop_seq: 0,
+                superseded: Arc::new(AtomicBool::new(false)),
                 data: Bytes::from_static(b"panic"),
                 _byte_permit: None,
             },
@@ -2124,6 +2136,7 @@ mod tests {
                 session_id,
                 node_id,
                 drop_seq: 0,
+                superseded: Arc::new(AtomicBool::new(false)),
                 data: Bytes::from_static(b"ok"),
                 _byte_permit: None,
             },
@@ -2323,6 +2336,7 @@ mod tests {
                     session_id: sid.clone(),
                     node_id,
                     drop_seq: 0,
+                    superseded: Arc::new(AtomicBool::new(false)),
                     data: Bytes::from_static(b"x"),
                     _byte_permit: None,
                 })
@@ -2601,6 +2615,7 @@ mod tests {
             session_id: SessionId::default(),
             node_id: NodeId::from_low_u64_be(99),
             drop_seq: 0,
+            superseded: Arc::new(AtomicBool::new(false)),
             peer_protocols: vec![],
         };
         assert!(cloned_handle.send(post_cb).await.is_err());

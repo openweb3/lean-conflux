@@ -272,6 +272,7 @@ pub struct ActiveSessionHandle {
     low_tx: mpsc::Sender<OutboundFrame>,
     disconnect_tx: watch::Sender<Option<DisconnectReason>>,
     expired: AtomicBool,
+    superseded: Arc<AtomicBool>,
     drop_seq: AtomicU64,
     pub stats: SessionStats,
 }
@@ -308,6 +309,7 @@ impl ActiveSessionHandle {
             low_tx,
             disconnect_tx,
             expired: AtomicBool::new(false),
+            superseded: Arc::new(AtomicBool::new(false)),
             drop_seq: AtomicU64::new(0),
             stats: SessionStats::default(),
         });
@@ -322,6 +324,11 @@ impl ActiveSessionHandle {
     #[inline]
     pub fn mark_expired(&self) -> bool {
         !self.expired.swap(true, Ordering::AcqRel)
+    }
+
+    #[inline]
+    pub fn superseded_flag(&self) -> Arc<AtomicBool> {
+        self.superseded.clone()
     }
 
     #[inline]

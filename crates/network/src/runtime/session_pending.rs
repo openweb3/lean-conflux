@@ -135,6 +135,84 @@ async fn wait_cancelled(cancel_rx: &mut watch::Receiver<bool>) {
     }
 }
 
+struct ProgressStream<'a, S> {
+    inner: S,
+    progress: &'a PendingProgress,
+}
+
+impl<'a, S> ProgressStream<'a, S> {
+    fn new(inner: S, progress: &'a PendingProgress) -> Self {
+        Self { inner, progress }
+    }
+
+    fn into_inner(self) -> S { self.inner }
+}
+
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead
+    for ProgressStream<'_, S>
+{
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>, buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let poll = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
+        if let std::task::Poll::Ready(Ok(())) = &poll {
+            if buf.filled().len() > before {
+                self.progress.record_read();
+            }
+        }
+        poll
+    }
+}
+
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite
+    for ProgressStream<'_, S>
+{
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>, buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let poll = std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let std::task::Poll::Ready(Ok(n)) = &poll {
+            if *n > 0 {
+                self.progress.record_write();
+            }
+        }
+        poll
+    }
+
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>, bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let poll =
+            std::pin::Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+        if let std::task::Poll::Ready(Ok(n)) = &poll {
+            if *n > 0 {
+                self.progress.record_write();
+            }
+        }
+        poll
+    }
+
+    fn is_write_vectored(&self) -> bool { self.inner.is_write_vectored() }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
 async fn pending_outbound_inner(
     conn_id: usize, remote_id: NodeId, remote_addr: SocketAddr,
     shared: &TokioSharedState, progress: &PendingProgress,
@@ -155,7 +233,7 @@ async fn pending_outbound_inner(
             }
         };
     let _ = stream.set_nodelay(true);
-    let mut stream = MeteredStream::new(stream);
+    let mut stream = ProgressStream::new(MeteredStream::new(stream), progress);
 
     let handshake_codec = ConfluxFrameCodec::new(
         DATA_LEN_BYTES,
@@ -180,8 +258,7 @@ async fn pending_outbound_inner(
     .map_err(|_| (Error::Msg("handshake timeout".into()), Some(UpdateNodeOperation::Failure)))?
     .map_err(|e| (e, Some(UpdateNodeOperation::Failure)))?;
 
-    progress.record_read();
-    progress.record_write();
+    let stream = stream.into_inner();
     let hello_codec = ConfluxFrameCodec::new(
         DATA_LEN_BYTES,
         Some(DATA_LEN_BYTES + MAX_HELLO_FRAME_SIZE),
@@ -206,18 +283,16 @@ async fn pending_inbound_inner(
     progress: &PendingProgress,
 ) -> Result<PendingReadyInfo, (Error, Option<UpdateNodeOperation>)> {
     let _ = stream.set_nodelay(true);
-    let stream = MeteredStream::new(stream);
     let handshake_codec = ConfluxFrameCodec::new(
         DATA_LEN_BYTES,
         Some(DATA_LEN_BYTES + AUTH_PACKET_SIZE),
     );
     let mut read_buf = BytesMut::new();
-    let stream = stream.into_inner();
     let (allow_test_bypass, local_socket_addr) = match stream.local_addr() {
         Ok(addr) => (shared.config.test_mode, addr),
         Err(_) => (false, shared.local_address),
     };
-    let mut stream = MeteredStream::new(stream);
+    let mut stream = ProgressStream::new(MeteredStream::new(stream), progress);
 
     let remote_id = tokio::time::timeout(
         HANDSHAKE_TIMEOUT,
@@ -236,10 +311,9 @@ async fn pending_inbound_inner(
     .map_err(|_| (Error::Msg("handshake timeout".into()), Some(UpdateNodeOperation::Failure)))?
     .map_err(|e| (e, Some(UpdateNodeOperation::Failure)))?;
 
+    let mut stream = stream.into_inner();
     *observed_id = Some(remote_id);
     progress.set_remote_id(remote_id);
-    progress.record_read();
-    progress.record_write();
 
     let hello_codec = ConfluxFrameCodec::new(
         DATA_LEN_BYTES,
@@ -528,6 +602,7 @@ mod tests {
             rt_handle: tokio::runtime::Handle::current(),
             shutdown_rx,
             nat_ready,
+            receive_byte_budget: Arc::new(tokio::sync::Semaphore::new(crate::runtime::session_active::AGGREGATE_RECEIVE_BYTE_BUDGET)),
         });
 
         let client_task = tokio::spawn(async move {
@@ -641,6 +716,7 @@ mod tests {
             rt_handle: tokio::runtime::Handle::current(),
             shutdown_rx,
             nat_ready,
+            receive_byte_budget: Arc::new(tokio::sync::Semaphore::new(crate::runtime::session_active::AGGREGATE_RECEIVE_BYTE_BUDGET)),
         });
         let (event_tx, mut event_rx) = mpsc::unbounded_channel();
         let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -674,5 +750,32 @@ mod tests {
             }
             _ => panic!("expected PendingFailed"),
         }
+    }
+
+    #[tokio::test]
+    async fn progress_stream_records_reads_and_writes_independently() {
+        use std::sync::atomic::Ordering;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (client, mut server) = tokio::io::duplex(64);
+        let progress = PendingProgress::default();
+        let mut wrapped = ProgressStream::new(client, &progress);
+
+        assert_eq!(progress.last_read_ms.load(Ordering::Relaxed), 0);
+        assert_eq!(progress.last_write_ms.load(Ordering::Relaxed), 0);
+
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        wrapped.write_all(b"auth").await.unwrap();
+        let write_ms = progress.last_write_ms.load(Ordering::Relaxed);
+        assert!(write_ms > 0);
+        assert_eq!(progress.last_read_ms.load(Ordering::Relaxed), 0);
+
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        server.write_all(b"ack").await.unwrap();
+        let mut buf = [0u8; 3];
+        wrapped.read_exact(&mut buf).await.unwrap();
+        let read_ms = progress.last_read_ms.load(Ordering::Relaxed);
+        assert!(read_ms > write_ms);
+        assert_eq!(progress.last_write_ms.load(Ordering::Relaxed), write_ms);
     }
 }

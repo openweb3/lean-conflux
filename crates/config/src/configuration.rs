@@ -535,9 +535,11 @@ impl Configuration {
 
     pub fn net_config(&self) -> Result<NetworkConfiguration, String> {
         let discovery_config = self.discovery_protocol();
-        discovery_config
-            .validate()
-            .map_err(|e| format!("invalid discovery configuration: {}", e))?;
+        if self.raw_conf.enable_discovery {
+            discovery_config
+                .validate()
+                .map_err(|e| format!("invalid discovery configuration: {}", e))?;
+        }
         let mut network_config = NetworkConfiguration::new_with_port(
             self.network_id(),
             self.raw_conf.tcp_port,

@@ -153,6 +153,7 @@ pub enum SwarmCommand {
         peer_id: Option<usize>,
         node_id: NodeId,
         drop_seq: Option<u64>,
+        superseded: Option<Arc<AtomicBool>>,
         op: Option<UpdateNodeOperation>,
         reason: String,
         cancelled: Option<Arc<AtomicBool>>,
@@ -207,6 +208,7 @@ pub struct Swarm {
     save_queue: SaveQueue,
     discovery_tx: Option<mpsc::UnboundedSender<DiscoveryCommand>>,
     last_session_done: HashMap<NodeId, (usize, watch::Receiver<bool>)>,
+    last_admitted_superseded: HashMap<NodeId, std::sync::Weak<AtomicBool>>,
     reserved_cursor: usize,
     reserved_backoff: HashMap<NodeId, tokio::time::Instant>,
     archive_retry_backoff: HashMap<NodeId, tokio::time::Instant>,
@@ -239,6 +241,7 @@ impl Swarm {
             save_queue,
             discovery_tx: None,
             last_session_done: HashMap::new(),
+            last_admitted_superseded: HashMap::new(),
             reserved_cursor: 0,
             reserved_backoff: HashMap::new(),
             archive_retry_backoff: HashMap::new(),
@@ -400,7 +403,23 @@ impl Swarm {
         let mut nat_ready = self.shared.nat_ready.clone();
         let mut waiting_for_nat = !*nat_ready.borrow();
 
+        enum SwarmLoopEvent {
+            Shutdown(bool),
+            Command(Option<SwarmCommand>),
+            Event(Option<SwarmEvent>),
+            NatReady(bool),
+            Housekeeping,
+            NodeTableTick,
+            FastDiscovery,
+            SlowDiscovery,
+            Accepted(std::io::Result<(tokio::net::TcpStream, SocketAddr)>),
+            AcceptBackoffDone,
+        }
+
         loop {
+            if *self.shutdown_rx.borrow() {
+                break;
+            }
             if accept_backoff_until
                 .is_some_and(|until| tokio::time::Instant::now() >= until)
             {
@@ -408,35 +427,82 @@ impl Swarm {
             }
             let accept_enabled = accept_backoff_until.is_none();
 
-            tokio::select! {
+            let loop_event = tokio::select! {
                 biased;
                 res = self.shutdown_rx.changed() => {
-                    if res.is_err() || *self.shutdown_rx.borrow() {
+                    SwarmLoopEvent::Shutdown(
+                        res.is_err() || *self.shutdown_rx.borrow(),
+                    )
+                }
+                ev = async {
+                    tokio::select! {
+                        cmd = self.cmd_rx.recv() => SwarmLoopEvent::Command(cmd),
+                        ev = self.event_rx.recv() => SwarmLoopEvent::Event(ev),
+                        res = nat_ready.changed(), if waiting_for_nat => {
+                            SwarmLoopEvent::NatReady(
+                                res.is_err() || *nat_ready.borrow(),
+                            )
+                        }
+                        _ = housekeeping.tick() => SwarmLoopEvent::Housekeeping,
+                        _ = node_table.tick() => SwarmLoopEvent::NodeTableTick,
+                        _ = async {
+                            if let Some(ref mut interval) = fast_discovery {
+                                interval.tick().await;
+                            } else {
+                                std::future::pending::<()>().await;
+                            }
+                        }, if fast_discovery.is_some() => {
+                            SwarmLoopEvent::FastDiscovery
+                        }
+                        _ = async {
+                            if let Some(ref mut interval) = slow_discovery {
+                                interval.tick().await;
+                            } else {
+                                std::future::pending::<()>().await;
+                            }
+                        }, if slow_discovery.is_some() => {
+                            SwarmLoopEvent::SlowDiscovery
+                        }
+                        accepted = self.tcp_listener.accept(), if accept_enabled => {
+                            SwarmLoopEvent::Accepted(accepted)
+                        }
+                        _ = async {
+                            if let Some(until) = accept_backoff_until {
+                                tokio::time::sleep_until(until).await;
+                            } else {
+                                std::future::pending::<()>().await;
+                            }
+                        }, if !accept_enabled => {
+                            SwarmLoopEvent::AcceptBackoffDone
+                        }
+                    }
+                } => ev,
+            };
+
+            match loop_event {
+                SwarmLoopEvent::Shutdown(stop) => {
+                    if stop {
                         break;
                     }
                 }
-                cmd = self.cmd_rx.recv() => {
-                    match cmd {
-                        Some(SwarmCommand::Shutdown) | None => break,
-                        Some(c) => self.handle_command(c),
-                    }
-                }
-                ev = self.event_rx.recv() => {
-                    match ev {
-                        Some(e) => self.handle_event(e),
-                        None => break,
-                    }
-                }
-                res = nat_ready.changed(), if waiting_for_nat => {
-                    if res.is_err() || *nat_ready.borrow() {
+                SwarmLoopEvent::Command(cmd) => match cmd {
+                    Some(SwarmCommand::Shutdown) | None => break,
+                    Some(c) => self.handle_command(c),
+                },
+                SwarmLoopEvent::Event(ev) => match ev {
+                    Some(e) => self.handle_event(e),
+                    None => break,
+                },
+                SwarmLoopEvent::NatReady(done) => {
+                    if done {
                         waiting_for_nat = false;
                         self.on_housekeeping();
                     }
                 }
-                _ = housekeeping.tick() => {
+                SwarmLoopEvent::Housekeeping => {
                     self.on_housekeeping();
                 }
-                _ = node_table.tick() => {
+                SwarmLoopEvent::NodeTableTick => {
                     let incoming_ids = self.sessions.live_incoming_node_ids();
                     let snapshots = {
                         let mut db = self.shared.node_db.write();
@@ -450,43 +516,23 @@ impl Swarm {
                         self.save_queue.enqueue(snapshots, None);
                     }
                 }
-                _ = async {
-                    if let Some(ref mut interval) = fast_discovery {
-                        interval.tick().await;
-                    } else {
-                        std::future::pending::<()>().await;
-                    }
-                }, if fast_discovery.is_some() => {
+                SwarmLoopEvent::FastDiscovery => {
                     self.maybe_refresh_discovery(true);
                 }
-                _ = async {
-                    if let Some(ref mut interval) = slow_discovery {
-                        interval.tick().await;
-                    } else {
-                        std::future::pending::<()>().await;
-                    }
-                }, if slow_discovery.is_some() => {
+                SwarmLoopEvent::SlowDiscovery => {
                     self.maybe_refresh_discovery(false);
                 }
-                accepted = self.tcp_listener.accept(), if accept_enabled => {
-                    match accepted {
-                        Ok((stream, addr)) => self.on_accept(stream, addr),
-                        Err(e) => {
-                            debug!("Error accepting connection: {:?}", e);
-                            accept_backoff_until = Some(
-                                tokio::time::Instant::now()
-                                    + Duration::from_millis(100),
-                            );
-                        }
+                SwarmLoopEvent::Accepted(accepted) => match accepted {
+                    Ok((stream, addr)) => self.on_accept(stream, addr),
+                    Err(e) => {
+                        debug!("Error accepting connection: {:?}", e);
+                        accept_backoff_until = Some(
+                            tokio::time::Instant::now()
+                                + Duration::from_millis(100),
+                        );
                     }
-                }
-                _ = async {
-                    if let Some(until) = accept_backoff_until {
-                        tokio::time::sleep_until(until).await;
-                    } else {
-                        std::future::pending::<()>().await;
-                    }
-                }, if !accept_enabled => {
+                },
+                SwarmLoopEvent::AcceptBackoffDone => {
                     accept_backoff_until = None;
                 }
             }
@@ -508,11 +554,8 @@ impl Swarm {
             tokio::select! {
                 ev = self.event_rx.recv() => {
                     match ev {
-                        Some(SwarmEvent::SessionClosed {
-                            peer_id, node_id, ..
-                        }) => {
-                            self.shared.router.remove_if_peer_id(&node_id, peer_id);
-                            let _ = self.sessions.on_session_closed(peer_id);
+                        Some(ev @ SwarmEvent::SessionClosed { .. }) => {
+                            self.handle_event(ev);
                         }
                         Some(_) => {}
                         None => break,
@@ -632,6 +675,7 @@ impl Swarm {
                 peer_id,
                 node_id,
                 drop_seq,
+                superseded,
                 op,
                 reason,
                 cancelled,
@@ -645,18 +689,23 @@ impl Swarm {
                 {
                     return;
                 }
-                let replaced_by_newer = peer_id.is_some_and(|pid| {
-                    if let Some((cur_pid, _)) =
-                        self.sessions.get_active_by_node(&node_id)
-                    {
-                        cur_pid != pid
-                    } else {
-                        self.shared
-                            .router
-                            .lookup_shutdown_peer(&node_id)
-                            .is_some_and(|(shutdown_pid, _)| shutdown_pid != pid)
-                    }
-                });
+                let replaced_by_newer = superseded
+                    .as_ref()
+                    .is_some_and(|f| f.load(Ordering::Acquire))
+                    || peer_id.is_some_and(|pid| {
+                        if let Some((cur_pid, _)) =
+                            self.sessions.get_active_by_node(&node_id)
+                        {
+                            cur_pid != pid
+                        } else {
+                            self.shared
+                                .router
+                                .lookup_shutdown_peer(&node_id)
+                                .is_some_and(|(shutdown_pid, _)| {
+                                    shutdown_pid != pid
+                                })
+                        }
+                    });
                 let stale_after_drop = drop_seq.is_some_and(|seq| {
                     self.shared
                         .node_db
@@ -843,6 +892,8 @@ impl Swarm {
         let now = tokio::time::Instant::now();
         self.reserved_backoff.retain(|_, until| *until > now);
         self.archive_retry_backoff.retain(|_, until| *until > now);
+        self.last_admitted_superseded
+            .retain(|_, w| w.strong_count() > 0);
         if let Some(cutoff) = now.checked_sub(PROVISIONAL_ARCHIVE_CONFIRM_TIMEOUT)
         {
             for (pid, handle, was_provisional) in
@@ -1507,6 +1558,14 @@ impl Swarm {
         handle.set_drop_seq(session_drop_seq);
 
         self.sessions.insert_active(handle.clone());
+        if let Some(prev_weak) = self
+            .last_admitted_superseded
+            .insert(remote_id, Arc::downgrade(&handle.superseded_flag()))
+        {
+            if let Some(prev_flag) = prev_weak.upgrade() {
+                prev_flag.store(true, Ordering::Release);
+            }
+        }
         let now = tokio::time::Instant::now();
         if admit_provisional_archive {
             self.sessions.mark_provisional_archive(peer_id, now);
@@ -1851,6 +1910,7 @@ mod tests {
             rt_handle: tokio::runtime::Handle::current(),
             shutdown_rx: shutdown_rx.clone(),
             nat_ready,
+            receive_byte_budget: Arc::new(tokio::sync::Semaphore::new(crate::runtime::session_active::AGGREGATE_RECEIVE_BYTE_BUDGET)),
         });
         let swarm = Swarm::new(
             shared.clone(),
@@ -2150,6 +2210,7 @@ mod tests {
                 peer_id: Some(1),
                 node_id: target_id,
                 drop_seq: None,
+                superseded: None,
                 op: Some(UpdateNodeOperation::Remove),
                 reason: "ban".into(),
                 cancelled: None,
@@ -2323,6 +2384,7 @@ mod tests {
                 session_id: sid,
                 node_id: target_id,
                 drop_seq: 0,
+                superseded: Arc::new(AtomicBool::new(false)),
                 data: Bytes::from_static(b"x"),
                 _byte_permit: None,
             })
@@ -2512,6 +2574,7 @@ mod tests {
             peer_id: None,
             node_id: target_id,
             drop_seq: None,
+            superseded: None,
             op: Some(UpdateNodeOperation::Failure),
             reason: "first".into(),
             cancelled: None,
@@ -2525,6 +2588,7 @@ mod tests {
             peer_id: None,
             node_id: target_id,
             drop_seq: None,
+            superseded: None,
             op: Some(UpdateNodeOperation::Remove),
             reason: "second-unscoped".into(),
             cancelled: None,
@@ -2539,6 +2603,7 @@ mod tests {
             peer_id: Some(55),
             node_id: target_id,
             drop_seq: None,
+            superseded: None,
             op: Some(UpdateNodeOperation::Remove),
             reason: "explicit-ban".into(),
             cancelled: None,
@@ -2831,6 +2896,7 @@ mod tests {
                 session_id: sid,
                 node_id: target_id,
                 drop_seq: 0,
+                superseded: Arc::new(AtomicBool::new(false)),
                 data: Bytes::from_static(b"hi"),
                 _byte_permit: None,
             })
@@ -2973,6 +3039,7 @@ mod tests {
                 session_id: sid,
                 node_id: target_id,
                 drop_seq: 0,
+                superseded: Arc::new(AtomicBool::new(false)),
                 data: Bytes::from_static(b"hi"),
                 _byte_permit: None,
             })
@@ -3113,6 +3180,7 @@ mod tests {
                     session_id: sid.clone(),
                     node_id: target_id,
                     drop_seq: 0,
+                    superseded: Arc::new(AtomicBool::new(false)),
                     data: Bytes::from_static(b"hi"),
                     _byte_permit: None,
                 })
@@ -3253,6 +3321,7 @@ mod tests {
             peer_id: Some(1),
             node_id,
             drop_seq: None,
+            superseded: None,
             op: Some(UpdateNodeOperation::Remove),
             reason: "stale remove".into(),
             cancelled: None,
@@ -3268,6 +3337,7 @@ mod tests {
             peer_id: Some(1),
             node_id,
             drop_seq: None,
+            superseded: None,
             op: Some(UpdateNodeOperation::Remove),
             reason: "stale remove after close".into(),
             cancelled: None,
@@ -3465,6 +3535,7 @@ mod tests {
             rt_handle: tokio::runtime::Handle::current(),
             shutdown_rx: shared.shutdown_rx.clone(),
             nat_ready: shared.nat_ready.clone(),
+            receive_byte_budget: Arc::new(tokio::sync::Semaphore::new(crate::runtime::session_active::AGGREGATE_RECEIVE_BYTE_BUDGET)),
         });
         swarm.shared = filtered_shared;
 
@@ -3761,6 +3832,7 @@ mod tests {
             peer_id: None,
             node_id,
             drop_seq: None,
+            superseded: None,
             op: Some(UpdateNodeOperation::Remove),
             reason: "timed out caller".into(),
             cancelled: Some(cancelled),
@@ -3876,6 +3948,7 @@ mod tests {
             peer_id: Some(701),
             node_id,
             drop_seq: None,
+            superseded: None,
             op: Some(UpdateNodeOperation::Failure),
             reason: "protocol error".into(),
             cancelled: None,
@@ -4408,6 +4481,7 @@ mod tests {
             peer_id: Some(1),
             node_id,
             drop_seq: Some(seq_before_drop),
+            superseded: None,
             op: Some(UpdateNodeOperation::Remove),
             reason: "stale callback remove".into(),
             cancelled: None,
@@ -4422,6 +4496,7 @@ mod tests {
             peer_id: Some(2),
             node_id,
             drop_seq: Some(seq_after_readd),
+            superseded: None,
             op: Some(UpdateNodeOperation::Remove),
             reason: "late eof remove".into(),
             cancelled: None,
@@ -4557,6 +4632,7 @@ mod tests {
             peer_id: Some(1),
             node_id,
             drop_seq: Some(0),
+            superseded: None,
             op: Some(UpdateNodeOperation::Remove),
             reason: "stale callback during shutdown".into(),
             cancelled: None,
@@ -4569,11 +4645,186 @@ mod tests {
             peer_id: Some(2),
             node_id,
             drop_seq: Some(0),
+            superseded: None,
             op: Some(UpdateNodeOperation::Remove),
             reason: "current shutdown peer penalty".into(),
             cancelled: None,
             ack: None,
         });
         assert!(shared.node_db.write().evaluate_blacklisted(&node_id));
+    }
+
+    #[tokio::test]
+    async fn replacement_closed_before_stale_callback_blocks_late_penalty_while_unreplaced_eof_still_penalizes()
+    {
+        let (mut swarm, _cmd_tx, _shutdown_tx, shared) =
+            make_test_swarm(4, 1).await;
+        let node_id = NodeId::random();
+        let addr: SocketAddr = "198.51.100.44:32323".parse().unwrap();
+        shared.node_db.write().insert_trusted(crate::node_table::NodeEntry {
+            id: node_id,
+            endpoint: crate::node_table::NodeEndpoint {
+                address: addr,
+                udp_port: addr.port(),
+            },
+        });
+
+        let (h_a, _, _, _, _) = ActiveSessionHandle::new(
+            1, SessionId::default(), node_id, addr, true, Vec::new(), 0,
+        );
+        let (h_b, _, _, _, _) = ActiveSessionHandle::new(
+            2, SessionId::default(), node_id, addr, true, Vec::new(), 0,
+        );
+        let sup_a = h_a.superseded_flag();
+        let sup_b = h_b.superseded_flag();
+
+        // Simulate admitting A then replacing it with B.
+        swarm.sessions.insert_active(h_a);
+        swarm
+            .last_admitted_superseded
+            .insert(node_id, Arc::downgrade(&sup_a));
+        swarm.sessions.insert_active(h_b);
+        if let Some(prev) = swarm
+            .last_admitted_superseded
+            .insert(node_id, Arc::downgrade(&sup_b))
+        {
+            if let Some(f) = prev.upgrade() {
+                f.store(true, Ordering::Release);
+            }
+        }
+        // Close B during normal operation before A's callback executes.
+        swarm.handle_event(SwarmEvent::SessionClosed {
+            peer_id: 2,
+            node_id,
+            op: None,
+            reason: "eof".into(),
+        });
+        assert!(swarm.sessions.get_active_by_node(&node_id).is_none());
+
+        // Late penalty from superseded A must be ignored.
+        swarm.handle_command(SwarmCommand::Disconnect {
+            peer_id: Some(1),
+            node_id,
+            drop_seq: Some(0),
+            superseded: Some(sup_a),
+            op: Some(UpdateNodeOperation::Remove),
+            reason: "late callback from A".into(),
+            cancelled: None,
+            ack: None,
+        });
+        assert!(!shared.node_db.write().evaluate_blacklisted(&node_id));
+
+        // Late penalty from unreplaced B after EOF still applies.
+        swarm.handle_command(SwarmCommand::Disconnect {
+            peer_id: Some(2),
+            node_id,
+            drop_seq: Some(0),
+            superseded: Some(sup_b),
+            op: Some(UpdateNodeOperation::Remove),
+            reason: "late callback from B".into(),
+            cancelled: None,
+            ack: None,
+        });
+        assert!(shared.node_db.write().evaluate_blacklisted(&node_id));
+    }
+
+    #[tokio::test]
+    async fn shutdown_drain_applies_pending_session_closed_transport_failure() {
+        let (mut swarm, _cmd_tx, shutdown_tx, shared) =
+            make_test_swarm(4, 1).await;
+        let node_id = NodeId::random();
+        let addr: SocketAddr = "198.51.100.45:32323".parse().unwrap();
+        shared.node_db.write().insert_with_conditional_promotion(
+            crate::node_table::NodeEntry {
+                id: node_id,
+                endpoint: crate::node_table::NodeEndpoint {
+                    address: addr,
+                    udp_port: addr.port(),
+                },
+            },
+        );
+        let (handle, _, _, _, _) = ActiveSessionHandle::new(
+            7, SessionId::default(), node_id, addr, true, Vec::new(), 0,
+        );
+        swarm.sessions.insert_active(handle);
+        swarm.started = true;
+        swarm
+            .event_tx
+            .send(SwarmEvent::SessionClosed {
+                peer_id: 7,
+                node_id,
+                op: Some(UpdateNodeOperation::Failure),
+                reason: "io error before shutdown".into(),
+            })
+            .unwrap();
+        let _ = shutdown_tx.send(true);
+        swarm.run().await;
+        assert!(matches!(
+            shared.node_db.read().get(&node_id, true).unwrap().last_contact,
+            Some(crate::node_table::NodeContact::Failure(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn swarm_run_does_not_starve_events_under_sustained_command_backlog() {
+        let (mut swarm, cmd_tx, shutdown_tx, shared) =
+            make_test_swarm(4, 1).await;
+        let node_id = NodeId::random();
+        let addr: SocketAddr = "198.51.100.46:32323".parse().unwrap();
+        let (handle, _, _, _, _) = ActiveSessionHandle::new(
+            9, SessionId::default(), node_id, addr, true, Vec::new(), 0,
+        );
+        swarm.sessions.insert_active(handle.clone());
+        shared.router.insert_if_live(handle);
+        assert!(shared.router.get_by_id(&node_id).is_some());
+        swarm.started = true;
+        swarm
+            .event_tx
+            .send(SwarmEvent::SessionClosed {
+                peer_id: 9,
+                node_id,
+                op: None,
+                reason: "eof".into(),
+            })
+            .unwrap();
+        for _ in 0..64 {
+            let (tx, _rx) = std::sync::mpsc::sync_channel(1);
+            cmd_tx
+                .send(SwarmCommand::GetDetailedSessions {
+                    node_id: None,
+                    reply: tx,
+                })
+                .unwrap();
+        }
+        let flood_tx = cmd_tx.clone();
+        let stop_flood = Arc::new(AtomicBool::new(false));
+        let stop_t = stop_flood.clone();
+        let flood_task = tokio::spawn(async move {
+            while !stop_t.load(Ordering::Relaxed) {
+                let (tx, _rx) = std::sync::mpsc::sync_channel(1);
+                if flood_tx
+                    .send(SwarmCommand::GetDetailedSessions {
+                        node_id: None,
+                        reply: tx,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        });
+        let run_task = tokio::spawn(async move { swarm.run().await });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while shared.router.get_by_id(&node_id).is_some() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("SessionClosed event must be processed despite command backlog");
+        stop_flood.store(true, Ordering::Relaxed);
+        let _ = shutdown_tx.send(true);
+        let _ = flood_task.await;
+        let _ = run_task.await;
     }
 }

@@ -176,6 +176,9 @@ pub fn encode_discovery_packet(
 pub fn decode_discovery_packet(
     datagram: &[u8],
 ) -> Result<Option<DecodedDiscoveryPacket>, Error> {
+    if datagram.len() > MAX_DATAGRAM_SIZE {
+        return Err(Error::OversizedPacket);
+    }
     if datagram.is_empty() || datagram[0] != UDP_PROTOCOL_DISCOVERY {
         return Err(Error::BadProtocol);
     }
@@ -526,6 +529,23 @@ mod tests {
         };
         assert!(matches!(
             encode_discovery_packet(&unchunked_neighbors, keys.secret()),
+            Err(Error::OversizedPacket)
+        ));
+    }
+
+    #[test]
+    fn decode_discovery_packet_rejects_oversized_datagrams_before_hashing() {
+        let keys = Random.generate().unwrap();
+        let ping = DiscoveryPacket::Ping {
+            version: DISCOVER_PROTOCOL_VERSION,
+            from: ep(32323),
+            to: ep(32324),
+            expire_timestamp: 9_999_999,
+        };
+        let (mut raw, _) = encode_discovery_packet(&ping, keys.secret()).unwrap();
+        raw.resize(MAX_DATAGRAM_SIZE + 1, 0u8);
+        assert!(matches!(
+            decode_discovery_packet(&raw),
             Err(Error::OversizedPacket)
         ));
     }

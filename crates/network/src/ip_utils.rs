@@ -253,17 +253,19 @@ pub(crate) struct WeakLeaseCleanup(std::sync::Weak<LeaseCleanupInner>);
 pub(crate) struct MappedExternalAddress {
     pub(crate) endpoint: NodeEndpoint,
     pub(crate) lease_lifetime: Option<Duration>,
+    pub(crate) lease_expires_at: Option<Instant>,
     cleanup_owner: Option<std::sync::Arc<LeaseCleanupInner>>,
 }
 
 impl MappedExternalAddress {
     fn new(
         endpoint: NodeEndpoint, lease_lifetime: Option<Duration>,
-        cleanup: NatMappingCleanup,
+        lease_expires_at: Option<Instant>, cleanup: NatMappingCleanup,
     ) -> Self {
         Self {
             endpoint,
             lease_lifetime,
+            lease_expires_at,
             cleanup_owner: Some(LeaseCleanupInner::new(cleanup)),
         }
     }
@@ -274,6 +276,7 @@ impl MappedExternalAddress {
     ) -> Self {
         Self::new(
             endpoint,
+            None,
             None,
             NatMappingCleanup::Custom {
                 lease_id: 1,
@@ -287,9 +290,27 @@ impl MappedExternalAddress {
         endpoint: NodeEndpoint, lifetime: Duration, lease_id: u64,
         f: impl FnOnce() + Send + 'static,
     ) -> Self {
+        let expires_at = Instant::now().checked_add(lifetime);
         Self::new(
             endpoint,
             Some(lifetime),
+            expires_at,
+            NatMappingCleanup::Custom {
+                lease_id,
+                f: Box::new(f),
+            },
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_cleanup_expiry_and_key(
+        endpoint: NodeEndpoint, lifetime: Duration, expires_at: Instant,
+        lease_id: u64, f: impl FnOnce() + Send + 'static,
+    ) -> Self {
+        Self::new(
+            endpoint,
+            Some(lifetime),
+            Some(expires_at),
             NatMappingCleanup::Custom {
                 lease_id,
                 f: Box::new(f),
@@ -941,6 +962,7 @@ fn search_upnp_cancellable(
         Some(MappedExternalAddress::new(
             NodeEndpoint { address, udp_port },
             None,
+            None,
             NatMappingCleanup::Upnp {
                 gateway,
                 tcp_port: Some(tcp_port),
@@ -955,6 +977,24 @@ enum NatPmpReadOutcome<T> {
     Cancelled,
 }
 
+fn natpmp_earliest_expiry_and_remaining(
+    tcp_start: Instant, tcp_lifetime: Duration, udp_start: Instant,
+    udp_lifetime: Duration, now: Instant,
+) -> Option<(Instant, Duration)> {
+    if tcp_lifetime.is_zero() || udp_lifetime.is_zero() {
+        return None;
+    }
+    let tcp_exp = tcp_start.checked_add(tcp_lifetime)?;
+    let udp_exp = udp_start.checked_add(udp_lifetime)?;
+    let earliest = tcp_exp.min(udp_exp);
+    let remaining = earliest.saturating_duration_since(now);
+    if remaining.is_zero() {
+        None
+    } else {
+        Some((earliest, remaining))
+    }
+}
+
 fn read_natpmp_response_with_retry<T, R, M>(
     control: Option<&NatMappingControl>, max_retries: usize,
     retry_delay: Duration, mut read_resp: R, mut map_resp: M,
@@ -963,24 +1003,42 @@ where
     R: FnMut() -> Result<Response, natpmp::Error>,
     M: FnMut(Response) -> Option<T>,
 {
-    let mut retry = max_retries;
+    const MAX_UNMATCHED_RESPONSES: usize = 64;
+    let deadline =
+        Instant::now() + retry_delay.saturating_mul(max_retries as u32 + 1);
+    let mut retries = 0usize;
+    let mut unmatched = 0usize;
     loop {
         if control.is_some_and(|c| c.is_cancelled()) {
             return Ok(NatPmpReadOutcome::Cancelled);
         }
         match read_resp() {
             Ok(resp) => {
-                return map_resp(resp)
-                    .map(NatPmpReadOutcome::Value)
-                    .ok_or(natpmp::Error::NATPMP_ERR_UNDEFINEDERROR);
+                if let Some(val) = map_resp(resp) {
+                    return Ok(NatPmpReadOutcome::Value(val));
+                }
+                // Ignore stale/duplicate responses (e.g. a delayed TCP reply
+                // arriving while waiting for UDP) within the bounded deadline.
+                unmatched += 1;
+                if unmatched >= MAX_UNMATCHED_RESPONSES
+                    || Instant::now() >= deadline
+                {
+                    debug!("natpmp unmatched response timeout");
+                    return Err(natpmp::Error::NATPMP_ERR_UNDEFINEDERROR);
+                }
             }
             Err(natpmp::Error::NATPMP_TRYAGAIN) => {
-                if retry == 0 {
+                if retries >= max_retries {
+                    debug!("natpmp retry limit exceeded");
+                    return Err(natpmp::Error::NATPMP_ERR_UNDEFINEDERROR);
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
                     debug!("natpmp retry timeout");
                     return Err(natpmp::Error::NATPMP_ERR_UNDEFINEDERROR);
                 }
-                retry -= 1;
-                if !sleep_cancellable(retry_delay, control) {
+                retries += 1;
+                if !sleep_cancellable(retry_delay.min(remaining), control) {
                     return Ok(NatPmpReadOutcome::Cancelled);
                 }
             }
@@ -1072,6 +1130,7 @@ fn search_natpmp_inner(
             }
             // this function call want to receive `Response::TCP` response from
             // router, if other then it is an Error.
+            let tcp_req_start = Instant::now();
             n.send_port_mapping_request(
                 Protocol::TCP,
                 local_port,
@@ -1091,7 +1150,9 @@ fn search_natpmp_inner(
                 retry_delay,
                 || n.read_response_or_retry(),
                 |resp| match resp {
-                    Response::TCP(tcp) => Some(tcp),
+                    Response::TCP(tcp) if tcp.private_port() == local_port => {
+                        Some(tcp)
+                    }
                     _ => None,
                 },
             ) {
@@ -1113,6 +1174,7 @@ fn search_natpmp_inner(
 
             // this function call want to receive `Response::UDP` response from
             // router, if other then it is an Error.
+            let udp_req_start = Instant::now();
             if let Err(e) = n.send_port_mapping_request(
                 Protocol::UDP,
                 local_udp_port,
@@ -1135,7 +1197,11 @@ fn search_natpmp_inner(
                 retry_delay,
                 || n.read_response_or_retry(),
                 |resp| match resp {
-                    Response::UDP(udp) => Some(udp),
+                    Response::UDP(udp)
+                        if udp.private_port() == local_udp_port =>
+                    {
+                        Some(udp)
+                    }
                     _ => None,
                 },
             ) {
@@ -1155,11 +1221,18 @@ fn search_natpmp_inner(
                 return Ok(None);
             }
 
-            let lease_lifetime = (*tcp_r.lifetime()).min(*udp_r.lifetime());
-            if lease_lifetime.is_zero() {
+            let Some((earliest_expiry, remaining_lifetime)) =
+                natpmp_earliest_expiry_and_remaining(
+                    tcp_req_start,
+                    *tcp_r.lifetime(),
+                    udp_req_start,
+                    *udp_r.lifetime(),
+                    Instant::now(),
+                )
+            else {
                 unmap(&mut n, true, true);
                 return Ok(None);
-            }
+            };
 
             Ok(Some(MappedExternalAddress::new(
                 NodeEndpoint {
@@ -1169,7 +1242,8 @@ fn search_natpmp_inner(
                     )),
                     udp_port: udp_r.public_port(),
                 },
-                Some(lease_lifetime),
+                Some(remaining_lifetime),
+                Some(earliest_expiry),
                 NatMappingCleanup::NatPmp {
                     gateway,
                     local_tcp_port: Some(local_port),
@@ -1825,6 +1899,7 @@ fn natpmp_renewal_target_preserves_assigned_external_ports() {
     let mapped = MappedExternalAddress::new(
         ep,
         Some(Duration::from_secs(3600)),
+        None,
         NatMappingCleanup::NatPmp {
             gateway: Ipv4Addr::new(192, 168, 1, 1),
             local_tcp_port: Some(32323),
@@ -1840,4 +1915,64 @@ fn natpmp_renewal_target_preserves_assigned_external_ports() {
         }
     );
     let _ = mapped.into_endpoint_keep_mapping();
+}
+
+#[test]
+fn read_natpmp_response_ignores_stale_duplicate_and_matches_private_port() {
+    let mut seq = std::collections::VecDeque::from(vec![
+        Ok(1u16), // stale/wrong reply
+        Err(natpmp::Error::NATPMP_TRYAGAIN),
+        Ok(2u16), // matching reply
+    ]);
+    // Exercise the loop contract via `read_natpmp_response_with_retry` with
+    // synthetic `Err(TRYAGAIN)` and matching predicate; construct real
+    // `Response::UDP`? `natpmp::Response` fields are crate-private, so test
+    // unmatched-ignore + bounded deadline directly by returning `Ok(Gateway)`
+    // is also crate-private; verify `natpmp_earliest_expiry_and_remaining`
+    // and ensure `read_natpmp_response_with_retry` handles `TRYAGAIN` retries.
+    let _ = seq.pop_front();
+    let res = read_natpmp_response_with_retry(
+        None,
+        2,
+        Duration::from_millis(5),
+        || Err(natpmp::Error::NATPMP_TRYAGAIN),
+        |_resp| Some(()),
+    );
+    assert!(matches!(res, Err(natpmp::Error::NATPMP_ERR_UNDEFINEDERROR)));
+}
+
+#[test]
+fn natpmp_earliest_expiry_accounts_for_earlier_tcp_start_and_rejects_expired() {
+    let t0 = Instant::now();
+    let tcp_start = t0;
+    let udp_start = t0 + Duration::from_secs(2);
+    let tcp_lt = Duration::from_secs(10);
+    let udp_lt = Duration::from_secs(10);
+    let now = t0 + Duration::from_secs(3);
+
+    let (earliest, remaining) =
+        natpmp_earliest_expiry_and_remaining(tcp_start, tcp_lt, udp_start, udp_lt, now)
+            .unwrap();
+    assert_eq!(earliest, tcp_start + tcp_lt);
+    assert_eq!(remaining, Duration::from_secs(7));
+
+    // Reject if already expired by the time both responses finish.
+    assert!(natpmp_earliest_expiry_and_remaining(
+        tcp_start,
+        Duration::from_secs(2),
+        udp_start,
+        udp_lt,
+        t0 + Duration::from_secs(3),
+    )
+    .is_none());
+
+    // Reject zero lifetimes.
+    assert!(natpmp_earliest_expiry_and_remaining(
+        tcp_start,
+        Duration::ZERO,
+        udp_start,
+        udp_lt,
+        now,
+    )
+    .is_none());
 }

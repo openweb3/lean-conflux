@@ -906,9 +906,19 @@ impl NodeTable {
 
     /// Snapshot the table in memory for asynchronous serialization/persistence.
     pub fn snapshot_for_save(&self) -> Option<NodeTableSaveSnapshot> {
+        self.snapshot_for_save_with_extra(&[])
+    }
+
+    /// Snapshot the table in memory, appending any `extra_nodes` whose IDs are
+    /// not already present in this table (used to preserve unpersisted
+    /// promotions in `untrusted_nodes.json` when `trusted_nodes.json` fails to
+    /// save).
+    pub fn snapshot_for_save_with_extra(
+        &self, extra_nodes: &[Node],
+    ) -> Option<NodeTableSaveSnapshot> {
         let path = self.path.clone()?;
         let node_ids = self.nodes(&IpFilter::default());
-        let nodes = node_ids
+        let mut nodes: Vec<json::Node> = node_ids
             .into_iter()
             .map(|id| {
                 let index = &self.node_index[&id];
@@ -917,6 +927,11 @@ impl NodeTable {
             .take(MAX_NODES)
             .map(Into::into)
             .collect();
+        for extra in extra_nodes {
+            if !self.node_index.contains_key(&extra.id) {
+                nodes.push(extra.into());
+            }
+        }
         Some(NodeTableSaveSnapshot {
             path,
             generation: SNAPSHOT_GEN.fetch_add(1, Ordering::AcqRel),

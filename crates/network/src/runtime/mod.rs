@@ -104,6 +104,7 @@ pub struct TokioSharedState {
     pub rt_handle: Handle,
     pub shutdown_rx: watch::Receiver<bool>,
     pub nat_ready: watch::Receiver<bool>,
+    pub receive_byte_budget: Arc<tokio::sync::Semaphore>,
 }
 
 pub struct TokioNetworkService {
@@ -304,6 +305,9 @@ impl TokioNetworkService {
             rt_handle: rt_handle.clone(),
             shutdown_rx: shutdown_rx.clone(),
             nat_ready,
+            receive_byte_budget: Arc::new(tokio::sync::Semaphore::new(
+                session_active::AGGREGATE_RECEIVE_BYTE_BUDGET,
+            )),
         });
 
         let dispatch = match DispatchPool::start(shared.clone()) {
@@ -623,6 +627,7 @@ impl TokioNetworkService {
                         peer_id: Some(handle.peer_id),
                         node_id: *id,
                         drop_seq: Some(handle.drop_seq()),
+                        superseded: Some(handle.superseded_flag()),
                         op,
                         reason: "disconnect requested".into(),
                         cancelled: None,
@@ -649,6 +654,7 @@ impl TokioNetworkService {
                     peer_id: None,
                     node_id: *id,
                     drop_seq: None,
+                    superseded: None,
                     op,
                     reason: "disconnect requested".into(),
                     cancelled: Some(cancelled.clone()),
@@ -885,6 +891,7 @@ pub struct TokioNetworkContext<'a> {
     callback_node_id: Option<NodeId>,
     callback_peer_id: Option<usize>,
     callback_drop_seq: Option<u64>,
+    callback_superseded: Option<Arc<AtomicBool>>,
     registration: Option<Arc<HandlerRegistration>>,
 }
 
@@ -907,6 +914,27 @@ impl<'a> TokioNetworkContext<'a> {
         )
     }
 
+    pub fn new_with_superseded(
+        shared: &'a Arc<TokioSharedState>,
+        handler: Arc<dyn NetworkProtocolHandler + Sync>, protocol: ProtocolId,
+        session_id: Option<&'a SessionId>, callback_node_id: Option<NodeId>,
+        callback_peer_id: Option<usize>, callback_drop_seq: Option<u64>,
+        callback_superseded: Option<Arc<AtomicBool>>,
+    ) -> Self {
+        let mut ctx = Self::new_with_registration(
+            shared,
+            handler,
+            protocol,
+            session_id,
+            callback_node_id,
+            callback_peer_id,
+            callback_drop_seq,
+            None,
+        );
+        ctx.callback_superseded = callback_superseded;
+        ctx
+    }
+
     pub fn new_with_registration(
         shared: &'a Arc<TokioSharedState>,
         handler: Arc<dyn NetworkProtocolHandler + Sync>, protocol: ProtocolId,
@@ -924,6 +952,7 @@ impl<'a> TokioNetworkContext<'a> {
             callback_node_id,
             callback_peer_id,
             callback_drop_seq,
+            callback_superseded: None,
             registration,
         }
     }
@@ -1069,6 +1098,7 @@ impl<'a> NetworkContextTrait for TokioNetworkContext<'a> {
                         peer_id: Some(handle.peer_id),
                         node_id: *node_id,
                         drop_seq: Some(handle.drop_seq()),
+                        superseded: Some(handle.superseded_flag()),
                         op,
                         reason: reason.into(),
                         cancelled: None,
@@ -1091,6 +1121,7 @@ impl<'a> NetworkContextTrait for TokioNetworkContext<'a> {
                     peer_id: Some(cb_peer_id),
                     node_id: *node_id,
                     drop_seq: self.callback_drop_seq,
+                    superseded: self.callback_superseded.clone(),
                     op,
                     reason: reason.into(),
                     cancelled: None,
@@ -1105,6 +1136,7 @@ impl<'a> NetworkContextTrait for TokioNetworkContext<'a> {
                     peer_id: Some(shutdown_peer_id),
                     node_id: *node_id,
                     drop_seq: Some(shutdown_drop_seq),
+                    superseded: None,
                     op,
                     reason: reason.into(),
                     cancelled: None,
@@ -1135,6 +1167,7 @@ impl<'a> NetworkContextTrait for TokioNetworkContext<'a> {
                         peer_id: Some(handle.peer_id),
                         node_id: *node_id,
                         drop_seq: Some(handle.drop_seq()),
+                        superseded: Some(handle.superseded_flag()),
                         op,
                         reason: reason.into(),
                         cancelled: None,
@@ -1153,6 +1186,7 @@ impl<'a> NetworkContextTrait for TokioNetworkContext<'a> {
                     peer_id: Some(cb_peer_id),
                     node_id: *node_id,
                     drop_seq: self.callback_drop_seq,
+                    superseded: self.callback_superseded.clone(),
                     op,
                     reason: reason.into(),
                     cancelled: None,

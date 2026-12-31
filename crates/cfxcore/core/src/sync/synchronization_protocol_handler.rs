@@ -1278,6 +1278,13 @@ impl SynchronizationProtocolHandler {
 
     fn drain_recover_public_overflow(&self, io: &dyn NetworkContext) {
         let mut overflow = self.recover_public_overflow.lock();
+        self.drain_recover_public_overflow_locked(io, &mut overflow);
+    }
+
+    fn drain_recover_public_overflow_locked(
+        &self, io: &dyn NetworkContext,
+        overflow: &mut VecDeque<RecoverPublicTask>,
+    ) {
         while !self.is_block_queue_full() {
             let Some(buffered) = overflow.pop_front() else {
                 break;
@@ -1293,6 +1300,13 @@ impl SynchronizationProtocolHandler {
 
     fn drain_local_message_overflow(&self, io: &dyn NetworkContext) {
         let mut overflow = self.local_message_overflow.lock();
+        self.drain_local_message_overflow_locked(io, &mut overflow);
+    }
+
+    fn drain_local_message_overflow_locked(
+        &self, io: &dyn NetworkContext,
+        overflow: &mut (VecDeque<LocalMessageTask>, usize),
+    ) {
         while !self.local_message.is_full() {
             let Some(buffered) = overflow.0.pop_front() else {
                 break;
@@ -2031,6 +2045,7 @@ impl SynchronizationProtocolHandler {
         &self, io: &dyn NetworkContext, task: RecoverPublicTask,
     ) -> bool {
         let mut overflow = self.recover_public_overflow.lock();
+        self.drain_recover_public_overflow_locked(io, &mut overflow);
         let rejected = if overflow.is_empty() && !self.is_block_queue_full() {
             match self.recover_public_queue.try_dispatch(io, task) {
                 Ok(()) => return true,
@@ -2115,6 +2130,7 @@ impl NetworkProtocolHandler for SynchronizationProtocolHandler {
     fn send_local_message(&self, io: &dyn NetworkContext, message: Vec<u8>) {
         let task = LocalMessageTask { message };
         let mut overflow = self.local_message_overflow.lock();
+        self.drain_local_message_overflow_locked(io, &mut overflow);
         let rejected = if overflow.0.is_empty() && !self.local_message.is_full()
         {
             match self.local_message.try_dispatch(io, task) {
@@ -2233,6 +2249,8 @@ impl NetworkProtocolHandler for SynchronizationProtocolHandler {
             }
             CHECK_REQUEST_TIMER => {
                 self.remove_expired_flying_request(io);
+                self.drain_recover_public_overflow(io);
+                self.drain_local_message_overflow(io);
             }
             HEARTBEAT_TIMER => {
                 self.send_heartbeat(io);
@@ -2400,5 +2418,101 @@ mod tests {
         assert_eq!(popped.message.len(), 64);
         assert!(queue.is_empty());
         assert_eq!(queue.size(), 0);
+    }
+
+    #[test]
+    fn overflow_drain_resumes_fifo_without_work_dispatch_callback() {
+        use super::{AsyncTaskQueue, LocalMessageTask, SyncHandlerWorkType, TaskSize};
+        use network::{
+            node_table::NodeId, Error, HandlerWorkType, NetworkContext,
+            ProtocolId, SessionId, UpdateNodeOperation,
+        };
+        use std::{
+            collections::VecDeque,
+            sync::atomic::{AtomicBool, Ordering},
+            time::Duration,
+        };
+
+        struct FakeCtx {
+            accept: AtomicBool,
+        }
+        impl NetworkContext for FakeCtx {
+            fn get_protocol(&self) -> ProtocolId { *b"cfx" }
+            fn is_current_session(&self, _: &NodeId) -> bool { false }
+            fn get_peer_connection_origin(&self, _: &NodeId) -> Option<bool> {
+                None
+            }
+            fn send(
+                &self, _: &NodeId, _: Option<&SessionId>, _: Vec<u8>,
+                _: network::service::ProtocolVersion,
+                _: network::service::ProtocolVersion,
+                _: priority_send_queue::SendQueuePriority,
+            ) -> Result<(), Error> {
+                unreachable!()
+            }
+            fn disconnect_peer(
+                &self, _: &NodeId, _: Option<UpdateNodeOperation>, _: &str,
+            ) {
+                unreachable!()
+            }
+            fn disconnect_session(
+                &self, _: &NodeId, _: &SessionId,
+                _: Option<UpdateNodeOperation>, _: &str,
+            ) {
+                unreachable!()
+            }
+            fn register_timer(&self, _: usize, _: Duration) -> Result<(), Error> {
+                Ok(())
+            }
+            fn dispatch_work(&self, _: HandlerWorkType) { unreachable!() }
+            fn try_dispatch_work(&self, _: HandlerWorkType) -> bool {
+                self.accept.load(Ordering::Acquire)
+            }
+            fn insert_peer_node_tag(&self, _: NodeId, _: &str, _: &str) {}
+            fn is_peer_self(&self, _: &NodeId) -> bool { false }
+            fn self_node_id(&self) -> NodeId { NodeId::default() }
+        }
+
+        let queue = AsyncTaskQueue::new(SyncHandlerWorkType::LocalMessage, 1024);
+        let ctx = FakeCtx {
+            accept: AtomicBool::new(false),
+        };
+        let t1 = LocalMessageTask { message: vec![1u8; 32] };
+        let t2 = LocalMessageTask { message: vec![2u8; 32] };
+        let mut overflow = (VecDeque::new(), 0usize);
+        overflow.1 += t1.size() + t2.size();
+        overflow.0.push_back(t1);
+        overflow.0.push_back(t2);
+
+        // Drain while saturated keeps both items in FIFO order.
+        while !queue.is_full() {
+            let Some(buffered) = overflow.0.pop_front() else { break };
+            let size = buffered.size();
+            overflow.1 = overflow.1.saturating_sub(size);
+            if let Err(rejected) = queue.try_dispatch(&ctx, buffered) {
+                overflow.1 = overflow.1.saturating_add(size);
+                overflow.0.push_front(rejected);
+                break;
+            }
+        }
+        assert_eq!(overflow.0.len(), 2);
+        assert!(queue.is_empty());
+
+        // Once capacity returns, draining restores FIFO order without work callbacks.
+        ctx.accept.store(true, Ordering::Release);
+        while !queue.is_full() {
+            let Some(buffered) = overflow.0.pop_front() else { break };
+            let size = buffered.size();
+            overflow.1 = overflow.1.saturating_sub(size);
+            if let Err(rejected) = queue.try_dispatch(&ctx, buffered) {
+                overflow.1 = overflow.1.saturating_add(size);
+                overflow.0.push_front(rejected);
+                break;
+            }
+        }
+        assert!(overflow.0.is_empty());
+        assert_eq!(overflow.1, 0);
+        assert_eq!(queue.pop().unwrap().message[0], 1);
+        assert_eq!(queue.pop().unwrap().message[0], 2);
     }
 }

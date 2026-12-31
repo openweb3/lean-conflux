@@ -47,7 +47,7 @@ impl Handleable for GetBlocksResponse {
             .cloned()
             .collect();
 
-        ctx.manager.enqueue_recover_public_task(
+        if !ctx.manager.enqueue_recover_public_task(
             ctx.io,
             RecoverPublicTask::new(
                 self.blocks,
@@ -56,7 +56,11 @@ impl Handleable for GetBlocksResponse {
                 false,
                 delay,
             ),
-        );
+        ) {
+            ctx.manager
+                .request_manager
+                .resend_request_to_another_peer(ctx.io, &req);
+        }
 
         Ok(())
     }
@@ -95,7 +99,7 @@ impl Handleable for GetBlocksWithPublicResponse {
             req.hashes.iter().cloned().collect()
         };
 
-        ctx.manager.enqueue_recover_public_task(
+        if !ctx.manager.enqueue_recover_public_task(
             ctx.io,
             RecoverPublicTask::new(
                 self.blocks,
@@ -104,7 +108,11 @@ impl Handleable for GetBlocksWithPublicResponse {
                 false, /* compact */
                 delay,
             ),
-        );
+        ) {
+            ctx.manager
+                .request_manager
+                .resend_request_to_another_peer(ctx.io, &req);
+        }
 
         Ok(())
     }
