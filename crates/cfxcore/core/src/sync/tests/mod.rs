@@ -571,18 +571,19 @@ fn test_try_clear_old_era_blocks_retains_deferred_consensus_lag() {
 
     {
         let mut inner = sync.inner.write();
-        inner.try_clear_old_era_blocks(16);
+        inner.try_clear_old_era_blocks(16, false);
 
         assert!(!inner.hash_to_arena_indices.contains_key(&g0));
         let b1_idx = *inner.hash_to_arena_indices.get(&b1_hash).unwrap();
         assert!(inner.old_era_blocks_frontier_set.contains(&b1_idx));
-        assert!(inner.old_era_blocks_frontier.contains(&b1_idx));
+        assert!(inner.old_era_blocks_deferred.contains(&b1_idx));
+        assert!(!inner.old_era_blocks_frontier.contains(&b1_idx));
         assert!(inner.hash_to_arena_indices.contains_key(&b2_hash));
         assert!(inner.hash_to_arena_indices.contains_key(&b3_hash));
     }
 
-    // Once consensus persists local_block_info for B1 and B2, GC resumes and
-    // clears both while keeping era_genesis B3.
+    // Once consensus persists local_block_info for B1 and B2, insertion-path
+    // cleanup skips deferred entries while periodic GC drains them cleanly.
     data_man.insert_local_block_info(
         &b1_hash,
         LocalBlockInfo::new(BlockStatus::Valid, 50, data_man.get_instance_id()),
@@ -594,7 +595,10 @@ fn test_try_clear_old_era_blocks_retains_deferred_consensus_lag() {
 
     {
         let mut inner = sync.inner.write();
-        inner.try_clear_old_era_blocks(16);
+        inner.try_clear_old_era_blocks(16, false);
+        assert!(inner.hash_to_arena_indices.contains_key(&b1_hash));
+
+        inner.try_clear_old_era_blocks(16, true);
 
         assert!(!inner.hash_to_arena_indices.contains_key(&b1_hash));
         assert!(!inner.hash_to_arena_indices.contains_key(&b2_hash));
@@ -702,7 +706,7 @@ fn test_try_clear_old_era_blocks_clears_invalid_branch_without_stalling() {
 
     {
         let mut inner = sync.inner.write();
-        inner.try_clear_old_era_blocks(16);
+        inner.try_clear_old_era_blocks(16, false);
 
         assert!(!inner.hash_to_arena_indices.contains_key(&g0));
         assert!(!inner.hash_to_arena_indices.contains_key(&bad_root_hash));
@@ -771,14 +775,15 @@ fn test_try_clear_old_era_blocks_rotates_deferred_past_ready_siblings() {
 
     {
         let mut inner = sync.inner.write();
-        inner.try_clear_old_era_blocks(16);
+        inner.try_clear_old_era_blocks(16, false);
 
         assert!(!inner.hash_to_arena_indices.contains_key(&g0));
         assert!(!inner.hash_to_arena_indices.contains_key(&ready_hash));
         let deferred_idx =
             *inner.hash_to_arena_indices.get(&deferred_hash).unwrap();
         assert!(inner.old_era_blocks_frontier_set.contains(&deferred_idx));
-        assert!(inner.old_era_blocks_frontier.contains(&deferred_idx));
+        assert!(inner.old_era_blocks_deferred.contains(&deferred_idx));
+        assert!(!inner.old_era_blocks_frontier.contains(&deferred_idx));
         assert!(inner.hash_to_arena_indices.contains_key(&era_g_hash));
         let era_g_idx = *inner.hash_to_arena_indices.get(&era_g_hash).unwrap();
         assert!(inner.old_era_blocks_frontier.contains(&era_g_idx));

@@ -1668,7 +1668,8 @@ impl BlockDataManager {
             self.local_block_info.read().size_of(malloc_ops);
         let blamed_header_verified_roots =
             self.blamed_header_verified_roots.read().size_of(malloc_ops);
-        let cache_manager = self.cache_man.lock().size_of(malloc_ops);
+        let cache_manager =
+            self.cache_man.lock().shallow_tracking_size(malloc_ops);
 
         CacheSize {
             block_headers,

@@ -201,6 +201,7 @@ pub struct SynchronizationGraphInner {
     /// committed PoS data for a parent or referee.
     pub pos_not_ready_blocks_frontier: HashSet<usize>,
     pub old_era_blocks_frontier: VecDeque<usize>,
+    pub old_era_blocks_deferred: VecDeque<usize>,
     pub old_era_blocks_frontier_set: HashSet<usize>,
 
     /// Set to `true` in `CatchUpCheckpointPhase` and
@@ -229,6 +230,7 @@ impl MallocSizeOf for SynchronizationGraphInner {
             + self.pow_config.size_of(ops)
             + self.not_ready_blocks_frontier.size_of(ops)
             + self.old_era_blocks_frontier.size_of(ops)
+            + self.old_era_blocks_deferred.size_of(ops)
             + self.old_era_blocks_frontier_set.size_of(ops)
         // Does not count size_of machine.
     }
@@ -253,6 +255,7 @@ impl SynchronizationGraphInner {
             not_ready_blocks_frontier: UnreadyBlockFrontier::new(),
             pos_not_ready_blocks_frontier: Default::default(),
             old_era_blocks_frontier: Default::default(),
+            old_era_blocks_deferred: Default::default(),
             old_era_blocks_frontier_set: Default::default(),
             block_to_fill_set: Default::default(),
             catchup_buffered_headers: Default::default(),
@@ -302,7 +305,7 @@ impl SynchronizationGraphInner {
     }
 
     pub(super) fn try_clear_old_era_blocks(
-        &mut self, max_num_of_cleared_blocks: usize,
+        &mut self, max_num_of_cleared_blocks: usize, retry_deferred: bool,
     ) {
         let max_deferred = max_num_of_cleared_blocks.max(16);
         let mut num_cleared = 0;
@@ -316,8 +319,26 @@ impl SynchronizationGraphInner {
             .expect("local_block_info for genesis must exist")
             .get_seq_num();
         let mut era_genesis_in_frontier = false;
+        let mut deferred_checked = 0usize;
 
-        while let Some(index) = self.old_era_blocks_frontier.pop_front() {
+        loop {
+            let index = if let Some(index) =
+                self.old_era_blocks_frontier.pop_front()
+            {
+                index
+            } else if retry_deferred && deferred_checked < max_deferred {
+                let Some(index) = self.old_era_blocks_deferred.pop_front()
+                else {
+                    break;
+                };
+                if !self.old_era_blocks_frontier_set.contains(&index) {
+                    continue;
+                }
+                deferred_checked += 1;
+                index
+            } else {
+                break;
+            };
             if index == era_genesis {
                 era_genesis_in_frontier = true;
                 continue;
@@ -446,7 +467,7 @@ impl SynchronizationGraphInner {
 
         for index in deferred {
             if self.old_era_blocks_frontier_set.contains(&index) {
-                self.old_era_blocks_frontier.push_back(index);
+                self.old_era_blocks_deferred.push_back(index);
             }
         }
 
@@ -1833,7 +1854,7 @@ impl SynchronizationGraph {
             return (BlockHeaderInsertionResult::Invalid, need_to_relay);
         }
 
-        inner.try_clear_old_era_blocks(16);
+        inner.try_clear_old_era_blocks(16, false);
 
         (BlockHeaderInsertionResult::NewValid, need_to_relay)
     }
@@ -1843,7 +1864,7 @@ impl SynchronizationGraph {
         if inner.locked_for_catchup {
             return;
         }
-        inner.try_clear_old_era_blocks(256);
+        inner.try_clear_old_era_blocks(256, true);
     }
 
     pub fn contains_block(&self, hash: &H256) -> bool {

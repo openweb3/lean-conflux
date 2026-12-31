@@ -20,7 +20,9 @@
 
 use cfx_types::H256;
 use log::debug;
-use malloc_size_of::{new_malloc_size_ops, MallocSizeOf, MallocSizeOfOps};
+use malloc_size_of::{
+    new_malloc_size_ops, MallocShallowSizeOf, MallocSizeOf, MallocSizeOfOps,
+};
 use malloc_size_of_derive::MallocSizeOf as DeriveMallocSizeOf;
 use std::{
     collections::{HashSet, VecDeque},
@@ -57,7 +59,7 @@ impl<T: MallocSizeOf + Eq + Hash> MallocSizeOf for CacheManager<T> {
 }
 
 impl<T> CacheManager<T>
-where T: Eq + Hash + MallocSizeOf
+where T: Eq + Hash
 {
     pub fn new(
         pref_cache_size: usize, max_cache_size: usize,
@@ -108,6 +110,17 @@ where T: Eq + Hash + MallocSizeOf
         }
     }
 
+    /// Estimate tracking set heap overhead in O(buckets) using shallow sizes
+    /// (exact for heap-free keys such as `CacheId`).
+    pub fn shallow_tracking_size(&self, ops: &mut MallocSizeOfOps) -> usize {
+        self.cache_usage.shallow_size_of(ops)
+            + self
+                .cache_usage
+                .iter()
+                .map(|c| c.shallow_size_of(ops))
+                .sum::<usize>()
+    }
+
     /// Collects unused objects from cache.
     /// First params is the current size of the cache.
     /// Second one is an with objects to remove. It should also return new size
@@ -126,7 +139,7 @@ where T: Eq + Hash + MallocSizeOf
                 debug!("Cache Manager new_size={}", new_size);
                 self.cache_usage.push_front(Default::default());
                 let mut malloc_ops = new_malloc_size_ops();
-                let tracking_bytes = self.size_of(&mut malloc_ops);
+                let tracking_bytes = self.shallow_tracking_size(&mut malloc_ops);
                 if new_size.saturating_add(tracking_bytes)
                     < self.max_cache_size
                 {
@@ -260,7 +273,9 @@ mod tests {
         let initial_len = cache_man.len();
         assert_eq!(initial_len, 3000);
 
-        let tracking_bytes = cache_man.size_of(&mut new_malloc_size_ops());
+        let tracking_bytes =
+            cache_man.shallow_tracking_size(&mut new_malloc_size_ops());
+        assert_eq!(tracking_bytes, cache_man.size_of(&mut new_malloc_size_ops()));
         assert!(tracking_bytes > pref);
 
         let mut evicted = 0usize;
@@ -270,7 +285,8 @@ mod tests {
         });
         assert!(evicted > 0);
         assert!(cache_man.len() < initial_len);
-        let remaining_tracking = cache_man.size_of(&mut new_malloc_size_ops());
+        let remaining_tracking =
+            cache_man.shallow_tracking_size(&mut new_malloc_size_ops());
         assert!(remaining_tracking < max);
     }
 }
