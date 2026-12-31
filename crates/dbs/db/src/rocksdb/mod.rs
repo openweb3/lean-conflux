@@ -55,6 +55,11 @@ impl SystemDB {
         }
         Ok(())
     }
+
+    /// Return `true` if the given column family has no live entries.
+    pub fn is_column_empty(&self, col: u32) -> io::Result<bool> {
+        self.key_value.is_column_empty(col)
+    }
 }
 
 /// db compaction profile

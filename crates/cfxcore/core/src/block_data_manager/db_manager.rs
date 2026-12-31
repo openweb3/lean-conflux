@@ -566,6 +566,15 @@ impl DBManager {
         );
     }
 
+    /// Return `true` if the epoch-set column contains no persisted records.
+    pub fn is_epoch_numbers_empty(&self) -> bool {
+        if let Some(ref db) = self.system_db {
+            db.is_column_empty(COL_EPOCH_NUMBER).unwrap_or(false)
+        } else {
+            self.executed_epoch_set_hashes_from_db(1).is_none()
+        }
+    }
+
     pub fn batch_remove_old_era_metadata_from_db(
         &self, block_hashes: &[H256], prune_headers: bool,
         epoch_sets_to_remove: &[u64],

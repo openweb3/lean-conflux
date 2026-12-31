@@ -949,116 +949,172 @@ fn test_try_clear_old_era_blocks_unlinks_orphan_invalid_referrer() {
 }
 
 #[test]
-fn test_gc_pos_pivot_cache_persists_across_ticks_and_bounds_size() {
-    use crate::sync::synchronization_graph::GcPosPivotCache;
-    use primitives::pos::PosBlockId;
+fn test_try_clear_old_era_blocks_skips_when_era_genesis_not_bootstrapped() {
+    let dir = tempfile::tempdir().unwrap();
+    let (sync, g0) = test_sync_graph(&dir);
+    let data_man = sync.data_man.clone();
+
+    // Case 1: era genesis hash is not yet present in the sync arena.
+    let missing_genesis = H256::from_low_u64_be(0xdead_beef);
+    data_man.set_cur_consensus_era_genesis_hash(&missing_genesis, &g0);
+    assert_eq!(sync.inner.write().try_clear_old_era_blocks(16), 0);
+
+    // Case 2: era genesis header is in the arena, but local_block_info is not
+    // yet persisted.
+    data_man.set_cur_consensus_era_genesis_hash(&g0, &g0);
+    let mut b1 = test_header(&sync, g0, 1, U256::from(1), GENESIS_GAS_LIMIT);
+    let b1_hash = b1.hash();
+    assert!(sync
+        .insert_block_header(&mut b1, true, false, false, true)
+        .0
+        .is_new_valid());
+    data_man.set_cur_consensus_era_genesis_hash(&b1_hash, &b1_hash);
+    assert_eq!(sync.inner.write().try_clear_old_era_blocks(16), 0);
+}
+
+#[test]
+fn test_gc_pos_pivot_cache_resumes_past_cap_tracks_delta_and_reuses_snapshot() {
+    use crate::sync::synchronization_graph::{
+        GcDeltaTracker, GcHeaderDeps, GcPosPivotCache,
+    };
+    use primitives::{pos::PosBlockId, BlockHeaderBuilder};
     use std::collections::HashSet;
 
-    let mut cache = GcPosPivotCache::with_max_entries(512, 600);
+    // 40 committed + 40 uncommitted = 80 distinct refs (> max_entries=16 + budget=8).
+    let mut cache = GcPosPivotCache::with_max_entries(8, 16);
     let tip1 = PosBlockId::from_low_u64_be(1);
     let tip2 = PosBlockId::from_low_u64_be(2);
-    let refs: Vec<PosBlockId> =
-        (100..700).map(PosBlockId::from_low_u64_be).collect();
-    let uncommitted_ref = PosBlockId::from_low_u64_be(999);
+    let committed_refs: Vec<PosBlockId> =
+        (100..140).map(PosBlockId::from_low_u64_be).collect();
+    let uncommitted_refs: Vec<PosBlockId> =
+        (200..240).map(PosBlockId::from_low_u64_be).collect();
+    let committed_set: HashSet<PosBlockId> =
+        committed_refs.iter().copied().collect();
 
-    // Tick 1 hits budget after 512 lookups out of 600 active refs.
-    cache.sync_tip(Some(tip1));
-    let mut seen1 = HashSet::new();
-    let mut lookups1 = 0;
-    let mut err_seen = false;
-    for r in &refs {
-        match cache.resolve_with(r, &mut seen1, |id| {
-            lookups1 += 1;
-            Ok(Some(H256::from_slice(id.as_bytes())))
-        }) {
-            Ok(_) => {}
+    let mut graph_delta = GcDeltaTracker::default();
+    let future_delta = GcDeltaTracker::default();
+    let mut deps_list = Vec::new();
+    for &r in committed_refs.iter().chain(uncommitted_refs.iter()) {
+        let parent = H256::from_slice(r.as_bytes());
+        let h = BlockHeaderBuilder::new()
+            .with_parent_hash(parent)
+            .with_pos_reference(Some(r))
+            .build();
+        graph_delta.note_added(&h, false);
+        deps_list.push(GcHeaderDeps::from_header(&h, false));
+    }
+
+    let mut collect_calls = 0usize;
+    let mut total_lookups = 0usize;
+    let mut ticks = 0usize;
+    let mid_header_parent = H256::from_low_u64_be(0xabcd_ef01);
+    let mid_header = BlockHeaderBuilder::new()
+        .with_parent_hash(mid_header_parent)
+        .with_pos_reference(Some(PosBlockId::from_low_u64_be(500)))
+        .build();
+    let mid_pivot = H256::from_low_u64_be(0xabcd_ef02);
+
+    let completed = loop {
+        ticks += 1;
+        assert!(ticks <= 20, "scan should finish past cache saturation");
+        cache.begin_tick(8);
+
+        // Inject a newly added header mid-scan after tick 2.
+        if ticks == 3 {
+            graph_delta.note_added(&mid_header, false);
+            deps_list.push(GcHeaderDeps::from_header(&mid_header, false));
+        }
+
+        let res = cache.resolve_external_protected_with(
+            &graph_delta,
+            &future_delta,
+            Some(tip1),
+            |emit| {
+                collect_calls += 1;
+                for d in &deps_list {
+                    emit(d.clone());
+                }
+            },
+            |id| {
+                total_lookups += 1;
+                if *id == PosBlockId::from_low_u64_be(500) {
+                    Ok(Some(mid_pivot))
+                } else if committed_set.contains(id) {
+                    Ok(Some(H256::from_slice(id.as_bytes())))
+                } else {
+                    Ok(None)
+                }
+            },
+        );
+        match res {
+            Ok(set) => break set.clone(),
             Err(()) => {
-                err_seen = true;
-                break;
+                // Calling again in the same tick must short-circuit with 0 lookups.
+                assert!(cache.has_failed_this_tick());
+                let before = total_lookups;
+                assert!(cache
+                    .resolve_external_protected_with(
+                        &graph_delta,
+                        &future_delta,
+                        Some(tip1),
+                        |_| panic!("must not re-collect after tick failure"),
+                        |_| panic!("must not lookup after tick failure"),
+                    )
+                    .is_err());
+                assert_eq!(total_lookups, before);
             }
         }
+    };
+
+    assert_eq!(collect_calls, 1, "in-progress scan must resume via deltas");
+    assert_eq!(total_lookups, 81);
+    assert!(cache.committed_len() <= 16);
+    assert!(cache.uncommitted_len() <= 16);
+    for &r in &committed_refs {
+        assert!(completed.contains(&H256::from_slice(r.as_bytes())));
     }
-    assert!(err_seen);
-    assert_eq!(lookups1, 512);
+    assert!(completed.contains(&mid_header_parent));
+    assert!(completed.contains(&mid_pivot));
 
-    // Tick 2 resets lookup budget while retaining the first 512 entries,
-    // allowing all 600 active refs to resolve cleanly in 88 more lookups.
-    cache.begin_tick(512);
-    let mut seen2 = HashSet::new();
-    let mut lookups2 = 0;
-    for r in &refs {
-        let res = cache
-            .resolve_with(r, &mut seen2, |id| {
-                lookups2 += 1;
-                Ok(Some(H256::from_slice(id.as_bytes())))
-            })
-            .expect("tick 2 should resolve all 600 refs");
-        assert_eq!(res, Some(H256::from_slice(r.as_bytes())));
-    }
-    assert_eq!(lookups2, 88);
-    cache.retain_active(&seen2);
+    // Unchanged snapshot must reuse cached result with 0 lookups and 0 collects.
+    let before = total_lookups;
+    let reused = cache
+        .resolve_external_protected_with(
+            &graph_delta,
+            &future_delta,
+            Some(tip1),
+            |_| panic!("unchanged snapshot must not re-collect"),
+            |_| panic!("unchanged snapshot must not lookup"),
+        )
+        .unwrap();
+    assert_eq!(reused.len(), completed.len());
+    assert_eq!(total_lookups, before);
 
-    // Cache an uncommitted entry under tip1; tip change clears uncommitted
-    // while keeping committed entries warm.
-    cache.begin_tick(16);
-    let mut seen_uncommitted = HashSet::new();
-    assert_eq!(
-        cache
-            .resolve_with(&uncommitted_ref, &mut seen_uncommitted, |_| Ok(None))
-            .unwrap(),
-        None
-    );
-    let mut lookups_same_tip = 0;
-    assert_eq!(
-        cache
-            .resolve_with(&uncommitted_ref, &mut seen_uncommitted, |_| {
-                lookups_same_tip += 1;
-                Ok(None)
-            })
-            .unwrap(),
-        None
-    );
-    assert_eq!(lookups_same_tip, 0);
-
-    cache.sync_tip(Some(tip2));
-    let mut lookups_new_tip = 0;
-    assert_eq!(
-        cache
-            .resolve_with(&uncommitted_ref, &mut seen_uncommitted, |_| {
-                lookups_new_tip += 1;
-                Ok(Some(H256::from_low_u64_be(42)))
-            })
-            .unwrap(),
-        Some(H256::from_low_u64_be(42))
-    );
-    assert_eq!(lookups_new_tip, 1);
-
-    // Committed entry is still cached without extra lookup, and retain_active
-    // prunes inactive refs.
-    let mut lookups_committed = 0;
-    assert_eq!(
-        cache
-            .resolve_with(&refs[0], &mut seen_uncommitted, |_| {
-                lookups_committed += 1;
-                Ok(None)
-            })
-            .unwrap(),
-        Some(H256::from_slice(refs[0].as_bytes()))
-    );
-    assert_eq!(lookups_committed, 0);
-
-    let active_only: HashSet<PosBlockId> = [refs[0]].into_iter().collect();
-    cache.retain_active(&active_only);
-
-    // After pruning, max_entries cap still holds on a small cache.
-    let mut small = GcPosPivotCache::with_max_entries(10, 2);
-    let mut seen_small = HashSet::new();
-    for i in 1..=3 {
-        let r = PosBlockId::from_low_u64_be(i);
-        assert!(small
-            .resolve_with(&r, &mut seen_small, |id| {
-                Ok(Some(H256::from_slice(id.as_bytes())))
-            })
-            .is_ok());
-    }
+    // Tip change invalidates snapshot and clears uncommitted cache while
+    // keeping committed entries warm.
+    cache.begin_tick(100);
+    let mut tip2_lookups = 0usize;
+    let after_tip2 = cache
+        .resolve_external_protected_with(
+            &graph_delta,
+            &future_delta,
+            Some(tip2),
+            |emit| {
+                for d in &deps_list {
+                    emit(d.clone());
+                }
+            },
+            |id| {
+                tip2_lookups += 1;
+                if *id == PosBlockId::from_low_u64_be(500) {
+                    Ok(Some(mid_pivot))
+                } else {
+                    Ok(Some(H256::from_slice(id.as_bytes())))
+                }
+            },
+        )
+        .unwrap();
+    assert!(tip2_lookups > 0);
+    assert!(after_tip2.contains(&H256::from_slice(uncommitted_refs[0].as_bytes())));
+    assert!(after_tip2.contains(&mid_pivot));
 }

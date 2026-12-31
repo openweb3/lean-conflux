@@ -208,6 +208,7 @@ pub struct SynchronizationGraphInner {
     /// `{BLOCK_HEADER_ONLY, BLOCK_HEADER_GRAPH_READY}` so GC can scan only
     /// unready nodes instead of the entire arena.
     pub unready_nodes: HashSet<usize>,
+    pub(crate) gc_delta: GcDeltaTracker,
     pub old_era_blocks_frontier: VecDeque<usize>,
     pub old_era_blocks_frontier_set: HashSet<usize>,
 
@@ -262,6 +263,7 @@ impl SynchronizationGraphInner {
             not_ready_blocks_frontier: UnreadyBlockFrontier::new(),
             pos_not_ready_blocks_frontier: Default::default(),
             unready_nodes: Default::default(),
+            gc_delta: GcDeltaTracker::default(),
             old_era_blocks_frontier: Default::default(),
             old_era_blocks_frontier_set: Default::default(),
             block_to_fill_set: Default::default(),
@@ -315,9 +317,12 @@ impl SynchronizationGraphInner {
     pub(super) fn set_graph_status(&mut self, index: usize, status: u8) {
         self.arena[index].graph_status = status;
         if status == BLOCK_HEADER_ONLY || status == BLOCK_HEADER_GRAPH_READY {
-            self.unready_nodes.insert(index);
-        } else {
-            self.unready_nodes.remove(&index);
+            if self.unready_nodes.insert(index) {
+                self.gc_delta
+                    .note_added(&self.arena[index].block_header, false);
+            }
+        } else if self.unready_nodes.remove(&index) {
+            self.gc_delta.note_removed();
         }
     }
 
@@ -344,14 +349,20 @@ impl SynchronizationGraphInner {
         const MAX_DEFERRED_PER_CALL: usize = 16;
         let mut num_cleared = 0;
         let mut deferred = Vec::new();
-        let era_genesis = self.get_genesis_in_current_era();
-        let genesis_seq_num = self
+        let era_genesis_hash =
+            self.data_man.get_cur_consensus_era_genesis_hash();
+        let Some(&era_genesis) =
+            self.hash_to_arena_indices.get(&era_genesis_hash)
+        else {
+            return 0;
+        };
+        let Some(genesis_seq_num) = self
             .data_man
-            .local_block_info_by_hash(
-                &self.data_man.get_cur_consensus_era_genesis_hash(),
-            )
-            .expect("local_block_info for genesis must exist")
-            .get_seq_num();
+            .local_block_info_by_hash(&era_genesis_hash)
+            .map(|info| info.get_seq_num())
+        else {
+            return 0;
+        };
         let mut era_genesis_in_frontier = false;
 
         while let Some(index) = self.old_era_blocks_frontier.pop_front() {
@@ -445,7 +456,9 @@ impl SynchronizationGraphInner {
 
                 self.not_ready_blocks_frontier.remove(&index);
                 self.pos_not_ready_blocks_frontier.remove(&index);
-                self.unready_nodes.remove(&index);
+                if self.unready_nodes.remove(&index) {
+                    self.gc_delta.note_removed();
+                }
                 self.old_era_blocks_frontier_set.remove(&index);
                 self.block_to_fill_set.remove(&hash);
                 self.arena.remove(index);
@@ -530,7 +543,9 @@ impl SynchronizationGraphInner {
 
             self.not_ready_blocks_frontier.remove(&index);
             self.pos_not_ready_blocks_frontier.remove(&index);
-            self.unready_nodes.remove(&index);
+            if self.unready_nodes.remove(&index) {
+                self.gc_delta.note_removed();
+            }
             self.old_era_blocks_frontier_set.remove(&index);
             self.block_to_fill_set.remove(&hash);
             self.arena.remove(index);
@@ -629,6 +644,7 @@ impl SynchronizationGraphInner {
         self.hash_to_arena_indices.insert(hash, me);
         if !is_genesis {
             self.unready_nodes.insert(me);
+            self.gc_delta.note_added(&header, false);
         }
 
         if !is_genesis {
@@ -1141,7 +1157,9 @@ impl SynchronizationGraphInner {
                 self.arena[referrer].referees.retain(|&x| x != *index);
             }
 
-            self.unready_nodes.remove(index);
+            if self.unready_nodes.remove(index) {
+                self.gc_delta.note_removed();
+            }
             self.arena.remove(*index);
             self.hash_to_arena_indices.remove(&hash);
             // remove header/block in memory cache and header/block in db
@@ -1246,12 +1264,187 @@ impl MallocSizeOf for SynchronizationGraph {
 
 pub type SharedSynchronizationGraph = Arc<SynchronizationGraph>;
 
+#[derive(Clone, Debug)]
+pub(crate) struct GcHeaderDeps {
+    pub(crate) self_hash: Option<H256>,
+    pub(crate) parent_hash: H256,
+    pub(crate) referee_hashes: Vec<H256>,
+    pub(crate) pos_reference: Option<PosBlockId>,
+}
+
+impl GcHeaderDeps {
+    pub(crate) fn from_header(header: &BlockHeader, include_self: bool) -> Self {
+        Self {
+            self_hash: if include_self {
+                Some(header.hash())
+            } else {
+                None
+            },
+            parent_hash: *header.parent_hash(),
+            referee_hashes: header.referee_hashes().to_vec(),
+            pos_reference: header.pos_reference().clone(),
+        }
+    }
+}
+
+const MAX_GC_DELTA_LOG: usize = 4096;
+
+#[derive(Default)]
+pub(crate) struct GcDeltaTracker {
+    add_seq: u64,
+    remove_seq: u64,
+    dropped_through: u64,
+    added: VecDeque<(u64, GcHeaderDeps)>,
+}
+
+impl GcDeltaTracker {
+    pub(crate) fn note_added(
+        &mut self, header: &BlockHeader, include_self: bool,
+    ) {
+        self.add_seq = self.add_seq.saturating_add(1);
+        if self.added.len() >= MAX_GC_DELTA_LOG {
+            if let Some((evicted_seq, _)) = self.added.pop_front() {
+                self.dropped_through = evicted_seq;
+            }
+        }
+        self.added.push_back((
+            self.add_seq,
+            GcHeaderDeps::from_header(header, include_self),
+        ));
+    }
+
+    pub(crate) fn note_removed(&mut self) {
+        self.remove_seq = self.remove_seq.saturating_add(1);
+    }
+
+    pub(crate) fn add_seq(&self) -> u64 { self.add_seq }
+
+    pub(crate) fn remove_seq(&self) -> u64 { self.remove_seq }
+
+    pub(crate) fn added_since(
+        &self, since_seq: u64,
+    ) -> Option<impl Iterator<Item = &GcHeaderDeps>> {
+        if since_seq < self.dropped_through || since_seq > self.add_seq {
+            return None;
+        }
+        Some(
+            self.added
+                .iter()
+                .filter(move |(seq, _)| *seq > since_seq)
+                .map(|(_, deps)| deps),
+        )
+    }
+}
+
+struct BoundedPosCache<V> {
+    map: HashMap<PosBlockId, V>,
+    order: VecDeque<PosBlockId>,
+    max_entries: usize,
+}
+
+impl<V> BoundedPosCache<V> {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            max_entries,
+        }
+    }
+
+    fn get(&self, key: &PosBlockId) -> Option<&V> { self.map.get(key) }
+
+    fn contains_key(&self, key: &PosBlockId) -> bool {
+        self.map.contains_key(key)
+    }
+
+    fn insert(&mut self, key: PosBlockId, value: V) {
+        if self.max_entries == 0 {
+            return;
+        }
+        if self.map.contains_key(&key) {
+            self.map.insert(key, value);
+            return;
+        }
+        if self.map.len() >= self.max_entries {
+            if let Some(oldest) = self.order.pop_front() {
+                self.map.remove(&oldest);
+            }
+        }
+        self.order.push_back(key);
+        self.map.insert(key, value);
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize { self.map.len() }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct GcSnapshotKey {
+    graph_add_seq: u64,
+    graph_remove_seq: u64,
+    future_add_seq: u64,
+    future_remove_seq: u64,
+    pos_tip: Option<PosBlockId>,
+}
+
+struct InProgressGcScan {
+    graph_add_seq: u64,
+    start_graph_remove_seq: u64,
+    future_add_seq: u64,
+    start_future_remove_seq: u64,
+    pos_tip: Option<PosBlockId>,
+    pending_pos_refs: Vec<PosBlockId>,
+    queued_or_resolved_pos_refs: HashSet<PosBlockId>,
+    uncommitted_in_scan: Vec<PosBlockId>,
+    protected: HashSet<H256>,
+}
+
+impl InProgressGcScan {
+    fn fold_deps(
+        &mut self, deps: &GcHeaderDeps, committed: &BoundedPosCache<H256>,
+        uncommitted: &BoundedPosCache<()>,
+    ) {
+        if let Some(h) = deps.self_hash {
+            self.protected.insert(h);
+        }
+        self.protected.insert(deps.parent_hash);
+        for referee in &deps.referee_hashes {
+            self.protected.insert(*referee);
+        }
+        if let Some(pos_ref) = deps.pos_reference {
+            if self.queued_or_resolved_pos_refs.insert(pos_ref) {
+                if let Some(&pivot) = committed.get(&pos_ref) {
+                    self.protected.insert(pivot);
+                } else if uncommitted.contains_key(&pos_ref) {
+                    self.uncommitted_in_scan.push(pos_ref);
+                } else {
+                    self.pending_pos_refs.push(pos_ref);
+                }
+            }
+        }
+    }
+}
+
+struct CachedGcSnapshot {
+    key: GcSnapshotKey,
+    valid_only_for_tick: Option<u64>,
+    protected: HashSet<H256>,
+}
+
 pub(crate) struct GcPosPivotCache {
-    committed: HashMap<PosBlockId, H256>,
-    uncommitted: HashSet<PosBlockId>,
+    committed: BoundedPosCache<H256>,
+    uncommitted: BoundedPosCache<()>,
     uncommitted_tip: Option<PosBlockId>,
     remaining_lookups: usize,
-    max_entries: usize,
+    tick_id: u64,
+    failed_this_tick: bool,
+    in_progress: Option<InProgressGcScan>,
+    cached_snapshot: Option<CachedGcSnapshot>,
 }
 
 impl GcPosPivotCache {
@@ -1265,93 +1458,163 @@ impl GcPosPivotCache {
         lookup_budget: usize, max_entries: usize,
     ) -> Self {
         Self {
-            committed: HashMap::new(),
-            uncommitted: HashSet::new(),
+            committed: BoundedPosCache::new(max_entries),
+            uncommitted: BoundedPosCache::new(max_entries),
             uncommitted_tip: None,
             remaining_lookups: lookup_budget,
-            max_entries,
+            tick_id: 0,
+            failed_this_tick: false,
+            in_progress: None,
+            cached_snapshot: None,
         }
     }
 
     pub(crate) fn begin_tick(&mut self, lookup_budget: usize) {
+        self.tick_id = self.tick_id.saturating_add(1);
         self.remaining_lookups = lookup_budget;
+        self.failed_this_tick = false;
+        if let Some(ref snap) = self.cached_snapshot {
+            if snap
+                .valid_only_for_tick
+                .is_some_and(|t| t != self.tick_id)
+            {
+                self.cached_snapshot = None;
+            }
+        }
     }
 
-    pub(crate) fn sync_tip(&mut self, current_tip: Option<PosBlockId>) {
+    pub(crate) fn has_failed_this_tick(&self) -> bool { self.failed_this_tick }
+
+    pub(crate) fn resolve_external_protected_with<F>(
+        &mut self, graph_delta: &GcDeltaTracker, future_delta: &GcDeltaTracker,
+        current_tip: Option<PosBlockId>,
+        collect_all: impl FnOnce(&mut dyn FnMut(GcHeaderDeps)), mut lookup: F,
+    ) -> Result<&HashSet<H256>, ()>
+    where
+        F: FnMut(&PosBlockId) -> Result<Option<H256>, ()>,
+    {
+        if self.failed_this_tick {
+            return Err(());
+        }
         if current_tip != self.uncommitted_tip {
             self.uncommitted.clear();
             self.uncommitted_tip = current_tip;
         }
-    }
-
-    pub(crate) fn resolve_with<F>(
-        &mut self, pos_ref: &PosBlockId, seen_refs: &mut HashSet<PosBlockId>,
-        mut lookup: F,
-    ) -> Result<Option<H256>, ()>
-    where
-        F: FnMut(&PosBlockId) -> Result<Option<H256>, ()>,
-    {
-        seen_refs.insert(*pos_ref);
-        if let Some(&pivot) = self.committed.get(pos_ref) {
-            return Ok(Some(pivot));
-        }
-        if self.uncommitted.contains(pos_ref) {
-            return Ok(None);
-        }
-        if self.remaining_lookups == 0 {
-            return Err(());
-        }
-        self.remaining_lookups -= 1;
-        match lookup(pos_ref)? {
-            Some(pivot) => {
-                if self.committed.len() >= self.max_entries {
-                    if let Some(evict_key) = self
-                        .committed
-                        .keys()
-                        .find(|k| !seen_refs.contains(*k))
-                        .copied()
-                    {
-                        self.committed.remove(&evict_key);
-                    }
-                }
-                if self.committed.len() < self.max_entries {
-                    self.committed.insert(*pos_ref, pivot);
-                }
-                Ok(Some(pivot))
-            }
-            None => {
-                if self.uncommitted.len() >= self.max_entries {
-                    if let Some(evict_key) = self
-                        .uncommitted
-                        .iter()
-                        .find(|k| !seen_refs.contains(*k))
-                        .copied()
-                    {
-                        self.uncommitted.remove(&evict_key);
-                    }
-                }
-                if self.uncommitted.len() < self.max_entries {
-                    self.uncommitted.insert(*pos_ref);
-                }
-                Ok(None)
+        let key = GcSnapshotKey {
+            graph_add_seq: graph_delta.add_seq(),
+            graph_remove_seq: graph_delta.remove_seq(),
+            future_add_seq: future_delta.add_seq(),
+            future_remove_seq: future_delta.remove_seq(),
+            pos_tip: current_tip,
+        };
+        if let Some(ref snap) = self.cached_snapshot {
+            let tick_ok = snap
+                .valid_only_for_tick
+                .is_none_or(|t| t == self.tick_id);
+            if tick_ok && snap.key == key {
+                return Ok(&self.cached_snapshot.as_ref().unwrap().protected);
             }
         }
+        self.cached_snapshot = None;
+
+        let resumed = if let Some(ref mut scan) = self.in_progress {
+            if let (Some(g_iter), Some(f_iter)) = (
+                graph_delta.added_since(scan.graph_add_seq),
+                future_delta.added_since(scan.future_add_seq),
+            ) {
+                if current_tip != scan.pos_tip {
+                    scan.pending_pos_refs
+                        .extend(scan.uncommitted_in_scan.drain(..));
+                    scan.pos_tip = current_tip;
+                }
+                for deps in g_iter {
+                    scan.fold_deps(deps, &self.committed, &self.uncommitted);
+                }
+                for deps in f_iter {
+                    scan.fold_deps(deps, &self.committed, &self.uncommitted);
+                }
+                scan.graph_add_seq = key.graph_add_seq;
+                scan.future_add_seq = key.future_add_seq;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        if !resumed {
+            let mut scan = InProgressGcScan {
+                graph_add_seq: key.graph_add_seq,
+                start_graph_remove_seq: key.graph_remove_seq,
+                future_add_seq: key.future_add_seq,
+                start_future_remove_seq: key.future_remove_seq,
+                pos_tip: key.pos_tip,
+                pending_pos_refs: Vec::new(),
+                queued_or_resolved_pos_refs: HashSet::new(),
+                uncommitted_in_scan: Vec::new(),
+                protected: HashSet::new(),
+            };
+            collect_all(&mut |deps| {
+                scan.fold_deps(&deps, &self.committed, &self.uncommitted);
+            });
+            self.in_progress = Some(scan);
+        }
+
+        let scan = self.in_progress.as_mut().unwrap();
+        while let Some(pos_ref) = scan.pending_pos_refs.pop() {
+            if let Some(&pivot) = self.committed.get(&pos_ref) {
+                scan.protected.insert(pivot);
+                continue;
+            }
+            if self.uncommitted.contains_key(&pos_ref) {
+                scan.uncommitted_in_scan.push(pos_ref);
+                continue;
+            }
+            if self.remaining_lookups == 0 {
+                scan.pending_pos_refs.push(pos_ref);
+                self.failed_this_tick = true;
+                return Err(());
+            }
+            self.remaining_lookups -= 1;
+            match lookup(&pos_ref) {
+                Ok(Some(pivot)) => {
+                    self.committed.insert(pos_ref, pivot);
+                    scan.protected.insert(pivot);
+                }
+                Ok(None) => {
+                    self.uncommitted.insert(pos_ref, ());
+                    scan.uncommitted_in_scan.push(pos_ref);
+                }
+                Err(()) => {
+                    scan.pending_pos_refs.push(pos_ref);
+                    self.failed_this_tick = true;
+                    return Err(());
+                }
+            }
+        }
+
+        let finished = self.in_progress.take().unwrap();
+        let had_removals = finished.start_graph_remove_seq
+            != key.graph_remove_seq
+            || finished.start_future_remove_seq != key.future_remove_seq;
+        self.cached_snapshot = Some(CachedGcSnapshot {
+            key,
+            valid_only_for_tick: if had_removals {
+                Some(self.tick_id)
+            } else {
+                None
+            },
+            protected: finished.protected,
+        });
+        Ok(&self.cached_snapshot.as_ref().unwrap().protected)
     }
 
-    pub(crate) fn retain_active(&mut self, seen_refs: &HashSet<PosBlockId>) {
-        self.committed.retain(|k, _| seen_refs.contains(k));
-        self.uncommitted.retain(|k| seen_refs.contains(k));
-        if self.committed.capacity()
-            > self.committed.len().saturating_mul(4).max(1024)
-        {
-            self.committed.shrink_to_fit();
-        }
-        if self.uncommitted.capacity()
-            > self.uncommitted.len().saturating_mul(4).max(1024)
-        {
-            self.uncommitted.shrink_to_fit();
-        }
-    }
+    #[cfg(test)]
+    pub(crate) fn committed_len(&self) -> usize { self.committed.len() }
+
+    #[cfg(test)]
+    pub(crate) fn uncommitted_len(&self) -> usize { self.uncommitted.len() }
 }
 
 impl SynchronizationGraph {
@@ -1919,6 +2182,7 @@ impl SynchronizationGraph {
                 < MAX_CATCHUP_BUFFERED_HEADERS
             {
                 inner.catchup_buffered_headers.push_back(header.clone());
+                inner.gc_delta.note_added(header, true);
             }
             return (BlockHeaderInsertionResult::TemporarySkipped, Vec::new());
         }
@@ -2078,97 +2342,50 @@ impl SynchronizationGraph {
         let mut pos_pivot_cache = GcPosPivotCache::new(usize::MAX);
         let mut protected: HashSet<H256> =
             inner.hash_to_arena_indices.keys().copied().collect();
-        if let Ok(external) = Self::external_protected_hashes_for_gc_locked(
+        if let Ok(external) = Self::resolve_external_protected_hashes_for_gc_locked(
             &inner,
             &future_inner,
             &mut pos_pivot_cache,
         ) {
-            protected.extend(external);
+            protected.extend(external.iter().copied());
         }
         protected
     }
 
-    pub(crate) fn external_protected_hashes_for_gc_locked(
+    pub(crate) fn resolve_external_protected_hashes_for_gc_locked<'a>(
         inner: &SynchronizationGraphInner,
         future_inner: &FutureBlockContainerInner,
-        pos_cache: &mut GcPosPivotCache,
-    ) -> Result<HashSet<H256>, ()> {
-        pos_cache.sync_tip(inner.pos_verifier.try_get_latest_pos_reference());
-        let mut seen_refs: HashSet<PosBlockId> = HashSet::new();
-        let mut protected: HashSet<H256> = HashSet::new();
-        let mut protect_pos_pivot =
-            |pos_reference: &Option<PosBlockId>,
-             protected: &mut HashSet<H256>|
-             -> Result<(), ()> {
-                if let Some(pos_ref) = pos_reference {
-                    let resolved = pos_cache.resolve_with(
-                        pos_ref,
-                        &mut seen_refs,
-                        |r| inner.pos_verifier.try_get_pivot_decision(r),
-                    )?;
-                    if let Some(pivot_decision) = resolved {
-                        if !inner
-                            .hash_to_arena_indices
-                            .contains_key(&pivot_decision)
-                        {
-                            protected.insert(pivot_decision);
-                        }
+        pos_cache: &'a mut GcPosPivotCache,
+    ) -> Result<&'a HashSet<H256>, ()> {
+        let current_tip = inner.pos_verifier.try_get_latest_pos_reference();
+        pos_cache.resolve_external_protected_with(
+            &inner.gc_delta,
+            &future_inner.gc_delta,
+            current_tip,
+            |emit| {
+                for &index in &inner.unready_nodes {
+                    let node = &inner.arena[index];
+                    if node.graph_status > BLOCK_INVALID
+                        && node.graph_status < BLOCK_GRAPH_READY
+                    {
+                        emit(GcHeaderDeps::from_header(
+                            &node.block_header,
+                            false,
+                        ));
                     }
                 }
-                Ok(())
-            };
-        for &index in &inner.unready_nodes {
-            let node = &inner.arena[index];
-            if node.graph_status > BLOCK_INVALID
-                && node.graph_status < BLOCK_GRAPH_READY
-            {
-                if node.parent == NULL {
-                    protected.insert(*node.block_header.parent_hash());
+                for header in inner.catchup_buffered_headers.iter() {
+                    emit(GcHeaderDeps::from_header(header, true));
                 }
-                for referee_hash in node.block_header.referee_hashes() {
-                    if !inner.hash_to_arena_indices.contains_key(referee_hash) {
-                        protected.insert(*referee_hash);
-                    }
-                }
-                protect_pos_pivot(
-                    node.block_header.pos_reference(),
-                    &mut protected,
-                )?;
-            }
-        }
-        for header in inner.catchup_buffered_headers.iter() {
-            protected.insert(header.hash());
-            protected.insert(*header.parent_hash());
-            for referee_hash in header.referee_hashes() {
-                if !inner.hash_to_arena_indices.contains_key(referee_hash) {
-                    protected.insert(*referee_hash);
-                }
-            }
-            protect_pos_pivot(header.pos_reference(), &mut protected)?;
-        }
-        let mut future_pos_err = false;
-        FutureBlockContainer::for_each_header_locked(future_inner, |header| {
-            if future_pos_err {
-                return;
-            }
-            protected.insert(header.hash());
-            protected.insert(*header.parent_hash());
-            for referee_hash in header.referee_hashes() {
-                if !inner.hash_to_arena_indices.contains_key(referee_hash) {
-                    protected.insert(*referee_hash);
-                }
-            }
-            if protect_pos_pivot(header.pos_reference(), &mut protected)
-                .is_err()
-            {
-                future_pos_err = true;
-            }
-        });
-        if future_pos_err {
-            return Err(());
-        }
-        pos_cache.retain_active(&seen_refs);
-        Ok(protected)
+                FutureBlockContainer::for_each_header_locked(
+                    future_inner,
+                    |header| {
+                        emit(GcHeaderDeps::from_header(header, true));
+                    },
+                );
+            },
+            |pos_ref| inner.pos_verifier.try_get_pivot_decision(pos_ref),
+        )
     }
 
     pub fn contains_block(&self, hash: &H256) -> bool {
@@ -2596,6 +2813,7 @@ impl SynchronizationGraph {
 
             // Iterating over `hash_to_arena_indices` might be more efficient
             // than iterating over `arena`.
+            let mut removed_unready = false;
             let to_remove = {
                 let arena = &mut inner.arena;
                 let unready_nodes = &mut inner.unready_nodes;
@@ -2608,7 +2826,9 @@ impl SynchronizationGraph {
                             graph_node.block_ready = true;
                             graph_node.graph_status = BLOCK_GRAPH_READY;
                             graph_node.submitted_to_consensus = true;
-                            unready_nodes.remove(index);
+                            if unready_nodes.remove(index) {
+                                removed_unready = true;
+                            }
                         }
                         if graph_node.graph_status != BLOCK_GRAPH_READY {
                             Some(*index)
@@ -2618,6 +2838,9 @@ impl SynchronizationGraph {
                     })
                     .collect()
             };
+            if removed_unready {
+                inner.gc_delta.note_removed();
+            }
             inner.remove_blocks(&to_remove);
 
             // Check if we skip some block bodies. It's either because they are
@@ -2680,7 +2903,10 @@ impl SynchronizationGraph {
                 }
             };
             self.insert_block_header(&mut header, true, false, false, true);
-            self.inner.write().catchup_buffered_headers.pop_front();
+            let mut inner = self.inner.write();
+            if inner.catchup_buffered_headers.pop_front().is_some() {
+                inner.gc_delta.note_removed();
+            }
         }
         info!(
             "Finish constructing pivot chain state in {:?}, \

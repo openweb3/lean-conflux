@@ -164,6 +164,12 @@ pub struct BlockDataManager {
     deferred_prune_cursor: AtomicU64,
     #[ignore_malloc_size_of = "database gc mutex"]
     database_gc_lock: Mutex<()>,
+    #[ignore_malloc_size_of = "atomic counter"]
+    prune_generation: AtomicU64,
+    #[ignore_malloc_size_of = "atomic flag"]
+    pending_pruned_compaction: AtomicBool,
+    #[ignore_malloc_size_of = "atomic flag"]
+    pruned_since_compaction: AtomicBool,
 
     /// This maintains the boundary height of available state and commitments
     /// (executed but not deleted or in `ExecutionTaskQueue`).
@@ -309,6 +315,9 @@ impl BlockDataManager {
             ),
             deferred_prune_cursor: AtomicU64::new(0),
             database_gc_lock: Mutex::new(()),
+            prune_generation: AtomicU64::new(0),
+            pending_pruned_compaction: AtomicBool::new(false),
+            pruned_since_compaction: AtomicBool::new(false),
         };
 
         data_man.initialize_instance_id();
@@ -495,6 +504,7 @@ impl BlockDataManager {
     pub fn remove_block_body(&self, hash: &H256, remove_db: bool) {
         if remove_db {
             self.db_manager.remove_block_body_from_db(hash);
+            self.prune_generation.fetch_add(1, Ordering::AcqRel);
         }
         let mut blocks = self.blocks.write();
         blocks.remove(hash);
@@ -702,6 +712,7 @@ impl BlockDataManager {
     pub fn remove_block_header(&self, hash: &H256, remove_db: bool) {
         if remove_db {
             self.db_manager.remove_block_header_from_db(hash);
+            self.prune_generation.fetch_add(1, Ordering::AcqRel);
         }
         let mut block_headers = self.block_headers.write();
         block_headers.remove(hash);
@@ -1097,15 +1108,15 @@ impl BlockDataManager {
     }
 
     pub fn remove_local_block_info(&self, hash: &H256, remove_db: bool) {
+        if remove_db {
+            self.db_manager.remove_local_block_info_from_db(hash);
+            self.prune_generation.fetch_add(1, Ordering::AcqRel);
+        }
         let mut local_block_info = self.local_block_info.write();
         local_block_info.remove(hash);
         self.cache_man
             .lock()
             .note_removed(&CacheId::LocalBlockInfo(*hash));
-        drop(local_block_info);
-        if remove_db {
-            self.db_manager.remove_local_block_info_from_db(hash);
-        }
     }
 
     pub fn insert_blamed_header_verified_roots(
@@ -1138,14 +1149,14 @@ impl BlockDataManager {
     }
 
     pub fn remove_blamed_header_verified_roots(&self, height: u64) {
+        self.db_manager
+            .remove_blamed_header_verified_roots_from_db(height);
+        self.prune_generation.fetch_add(1, Ordering::AcqRel);
         let mut roots = self.blamed_header_verified_roots.write();
         roots.remove(&height);
         self.cache_man
             .lock()
             .note_removed(&CacheId::BlamedHeaderVerifiedRoots(height));
-        drop(roots);
-        self.db_manager
-            .remove_blamed_header_verified_roots_from_db(height);
     }
 
     fn insert<K, V, InsertF>(
@@ -1174,17 +1185,23 @@ impl BlockDataManager {
         V: Clone,
         LoadF: Fn(&K) -> Option<V>,
     {
-        if let Some(value) = in_mem.read().get(key) {
-            return Some(value.clone());
-        }
-        load_f(key).map(|value| {
-            if let Some(cache_id) = maybe_cache_id {
+        loop {
+            if let Some(value) = in_mem.read().get(key) {
+                return Some(value.clone());
+            }
+            let gen_before = self.prune_generation.load(Ordering::Acquire);
+            let value = load_f(key)?;
+            if let Some(cache_id) = maybe_cache_id.clone() {
                 let mut write = in_mem.write();
+                if self.prune_generation.load(Ordering::Acquire) != gen_before {
+                    drop(write);
+                    continue;
+                }
                 write.insert(key.clone(), value.clone());
                 self.cache_man.lock().note_used(cache_id);
             }
-            value
-        })
+            return Some(value);
+        }
     }
 
     fn insert_version<K, Ver, V, InsertF>(
@@ -1401,13 +1418,19 @@ impl BlockDataManager {
     pub fn load_epoch_execution_commitment_from_db(
         &self, block_hash: &H256,
     ) -> Option<EpochExecutionCommitment> {
-        let commitment = self
-            .db_manager
-            .epoch_execution_commitment_from_db(block_hash)?;
-        self.epoch_execution_commitments
-            .write()
-            .insert(*block_hash, commitment.clone());
-        Some(commitment)
+        loop {
+            let gen_before = self.prune_generation.load(Ordering::Acquire);
+            let commitment = self
+                .db_manager
+                .epoch_execution_commitment_from_db(block_hash)?;
+            let mut commitments = self.epoch_execution_commitments.write();
+            if self.prune_generation.load(Ordering::Acquire) != gen_before {
+                drop(commitments);
+                continue;
+            }
+            commitments.insert(*block_hash, commitment.clone());
+            return Some(commitment);
+        }
     }
 
     /// Get persisted execution commitment.
@@ -1986,12 +2009,29 @@ impl BlockDataManager {
         }
     }
 
+    pub fn is_historical_prefix_empty(&self) -> bool {
+        self.get_instance_id() == 0
+            && self.db_manager.terminals_from_db().is_none()
+            && self.db_manager.is_epoch_numbers_empty()
+    }
+
     pub fn advance_gc_progress_for_fresh_checkpoint(&self, era_epoch: u64) {
+        let empty_prefix = self.is_historical_prefix_empty();
         let mut gc_progress = self.gc_progress.lock();
         if gc_progress.next_to_process < era_epoch {
-            gc_progress.next_to_process = era_epoch;
-            gc_progress.gc_end = gc_progress.gc_end.max(era_epoch);
-            gc_progress.pending_gc_target = None;
+            if empty_prefix {
+                gc_progress.next_to_process = era_epoch;
+                gc_progress.gc_end = gc_progress.gc_end.max(era_epoch);
+                gc_progress.pending_gc_target = None;
+            } else {
+                gc_progress.gc_end = gc_progress.gc_end.max(era_epoch);
+                let target_best = gc_progress
+                    .last_consensus_best_epoch
+                    .saturating_add(1)
+                    .max(era_epoch);
+                gc_progress.pending_gc_target =
+                    Some((gc_progress.gc_end, target_best));
+            }
             self.db_manager.insert_gc_progress_state_to_db(
                 gc_progress.next_to_process,
                 gc_progress.gc_end,
@@ -2357,6 +2397,12 @@ impl BlockDataManager {
 
             let era_len = self.config.static_files_era_epoch_count;
             if era_len > 0 && end / era_len > start / era_len {
+                self.pending_pruned_compaction.store(true, Ordering::Release);
+            }
+            if !has_more_pending
+                && self.pending_pruned_compaction.swap(false, Ordering::AcqRel)
+                && self.pruned_since_compaction.swap(false, Ordering::AcqRel)
+            {
                 self.db_manager.compact_pruned_tables();
             }
             has_more_pending
@@ -2441,10 +2487,15 @@ impl BlockDataManager {
                     true
                 }
             };
+            let mut removed_any = false;
             for tx in transaction_set {
                 if should_remove(tx) {
                     self.db_manager.remove_transaction_index_from_db(&tx);
+                    removed_any = true;
                 }
+            }
+            if removed_any {
+                self.pruned_since_compaction.store(true, Ordering::Release);
             }
         };
 
@@ -2503,6 +2554,111 @@ impl BlockDataManager {
         candidates
     }
 
+    fn safe_to_remove_epoch_set(&self) -> bool {
+        let threshold = 2 * self.config.static_files_era_epoch_count;
+        [
+            self.config.additional_maintained_block_body_epoch_count,
+            self.config.additional_maintained_execution_result_epoch_count,
+            self.config.additional_maintained_reward_epoch_count,
+            self.config.additional_maintained_trace_epoch_count,
+            self.config.additional_maintained_transaction_index_epoch_count,
+        ]
+        .into_iter()
+        .flatten()
+        .all(|defer| (defer as u64) <= threshold)
+    }
+
+    fn commit_old_era_metadata_deletes(
+        &self, hashes_to_delete: &[H256], epoch_sets_to_remove: &[u64],
+    ) {
+        if hashes_to_delete.is_empty() && epoch_sets_to_remove.is_empty() {
+            return;
+        }
+        // Remove from DB and bump `prune_generation` before evicting in-memory
+        // entries so concurrent cache misses cannot reload or re-insert stale
+        // records deleted by this batch.
+        self.db_manager.batch_remove_old_era_metadata_from_db(
+            hashes_to_delete,
+            self.config.prune_old_era_headers,
+            epoch_sets_to_remove,
+        );
+        self.prune_generation.fetch_add(1, Ordering::AcqRel);
+        self.pruned_since_compaction.store(true, Ordering::Release);
+        for h in hashes_to_delete {
+            self.remove_epoch_execution_context(h);
+            self.remove_epoch_execution_commitment(h);
+            self.remove_local_block_info(h, false /* remove_db */);
+            if self.config.prune_old_era_headers {
+                self.remove_block_header(h, false /* remove_db */);
+            }
+        }
+    }
+
+    pub fn prepare_old_era_metadata_epoch_prune<F>(
+        &self, epoch_blocks: &[H256], mut is_protected: F,
+    ) -> Option<(Vec<H256>, bool)>
+    where F: FnMut(&H256) -> bool {
+        if !self.config.prune_old_era_metadata
+            || self.config.static_files_era_epoch_count == 0
+        {
+            return None;
+        }
+        let true_genesis = self.true_genesis.hash();
+        let cur_era_genesis = self.get_cur_consensus_era_genesis_hash();
+        let cur_era_stable = self.get_cur_consensus_era_stable_hash();
+        let mut has_true_genesis = false;
+        let mut hashes_to_delete = Vec::with_capacity(epoch_blocks.len());
+        for h in epoch_blocks {
+            if *h == true_genesis {
+                has_true_genesis = true;
+                continue;
+            }
+            if *h == cur_era_genesis || *h == cur_era_stable || is_protected(h)
+            {
+                return None;
+            }
+            hashes_to_delete.push(*h);
+        }
+        Some((
+            hashes_to_delete,
+            !has_true_genesis && self.safe_to_remove_epoch_set(),
+        ))
+    }
+
+    pub fn prune_old_era_metadata_hash_chunk<F>(
+        &self, hash_chunk: &[H256], epoch_set_to_remove: Option<u64>,
+        mut is_protected: F,
+    ) -> bool
+    where F: FnMut(&H256) -> bool {
+        if !self.config.prune_old_era_metadata
+            || self.config.static_files_era_epoch_count == 0
+        {
+            return false;
+        }
+        let true_genesis = self.true_genesis.hash();
+        let cur_era_genesis = self.get_cur_consensus_era_genesis_hash();
+        let cur_era_stable = self.get_cur_consensus_era_stable_hash();
+        for h in hash_chunk {
+            if *h == true_genesis {
+                continue;
+            }
+            if *h == cur_era_genesis || *h == cur_era_stable || is_protected(h)
+            {
+                return true;
+            }
+        }
+        let filtered: Vec<H256> = hash_chunk
+            .iter()
+            .copied()
+            .filter(|h| *h != true_genesis)
+            .collect();
+        let epoch_sets = epoch_set_to_remove
+            .map(|ep| vec![ep])
+            .unwrap_or_default();
+        self.commit_old_era_metadata_deletes(&filtered, &epoch_sets);
+        false
+    }
+
     pub fn prune_old_era_metadata_candidates<F>(
         &self, candidates: &[(u64, Vec<H256>)], mut is_protected: F,
     ) -> Vec<u64>
@@ -2513,18 +2669,7 @@ impl BlockDataManager {
         {
             return Vec::new();
         }
-        let threshold = 2 * self.config.static_files_era_epoch_count;
-        let safe_to_remove_epoch_set = [
-            self.config.additional_maintained_block_body_epoch_count,
-            self.config.additional_maintained_execution_result_epoch_count,
-            self.config.additional_maintained_reward_epoch_count,
-            self.config.additional_maintained_trace_epoch_count,
-            self.config.additional_maintained_transaction_index_epoch_count,
-        ]
-        .into_iter()
-        .flatten()
-        .all(|defer| (defer as u64) <= threshold);
-
+        let safe_to_remove_epoch_set = self.safe_to_remove_epoch_set();
         let true_genesis = self.true_genesis.hash();
         let cur_era_genesis = self.get_cur_consensus_era_genesis_hash();
         let cur_era_stable = self.get_cur_consensus_era_stable_hash();
@@ -2565,21 +2710,10 @@ impl BlockDataManager {
             }
         }
 
-        // Remove from DB before evicting in-memory entries so concurrent
-        // readers cannot reload deleted entries from disk.
-        self.db_manager.batch_remove_old_era_metadata_from_db(
+        self.commit_old_era_metadata_deletes(
             &hashes_to_delete,
-            self.config.prune_old_era_headers,
             &epoch_sets_to_remove,
         );
-        for h in &hashes_to_delete {
-            self.remove_epoch_execution_context(h);
-            self.remove_epoch_execution_commitment(h);
-            self.remove_local_block_info(h, false /* remove_db */);
-            if self.config.prune_old_era_headers {
-                self.remove_block_header(h, false /* remove_db */);
-            }
-        }
         deferred
     }
 
@@ -2606,6 +2740,10 @@ impl BlockDataManager {
                         epoch_to_remove
                     ),
                     Some(epoch_set) => {
+                        if !epoch_set.is_empty() {
+                            self.pruned_since_compaction
+                                .store(true, Ordering::Release);
+                        }
                         for b in epoch_set {
                             gc_func(&b);
                         }
@@ -3023,18 +3161,145 @@ mod tests {
         }
 
         // Fresh checkpoint fast-forwards next_to_process and gc_end past the
-        // absent prefix.
+        // absent prefix only when history is empty; when historical data exists
+        // it retains next_to_process and schedules the prefix for GC.
+        {
+            let mut gc = dm.gc_progress.lock();
+            gc.next_to_process = 0;
+            gc.gc_end = 0;
+            gc.last_consensus_best_epoch = 0;
+            gc.expected_end_consensus_best_epoch = 0;
+            gc.pending_gc_target = None;
+        }
+        assert!(!dm.is_historical_prefix_empty());
         dm.advance_gc_progress_for_fresh_checkpoint(20_000);
         {
             let gc = dm.gc_progress.lock();
-            assert_eq!(gc.next_to_process, 20_000);
+            assert_eq!(gc.next_to_process, 0);
             assert_eq!(gc.gc_end, 20_000);
-            assert_eq!(gc.pending_gc_target, None);
+            assert_eq!(gc.pending_gc_target, Some((20_000, 20_000)));
         }
         assert_eq!(
             dm.db_manager.gc_progress_state_from_db(),
-            Some((20_000, 20_000, 500, 1000, None))
+            Some((0, 20_000, 0, 0, Some((20_000, 20_000))))
         );
+
+        // Coalesced compaction flags stay pending across capped multi-era
+        // slices and clear on drain without compacting empty scans.
+        dm.pending_pruned_compaction.store(false, Ordering::Release);
+        dm.pruned_since_compaction.store(false, Ordering::Release);
+        {
+            let mut gc = dm.gc_progress.lock();
+            gc.next_to_process = 1000;
+            gc.gc_end = 1600;
+            gc.last_consensus_best_epoch = 1000;
+            gc.expected_end_consensus_best_epoch = 1600;
+            gc.pending_gc_target = None;
+        }
+        assert!(dm.database_gc_with_batch_pruner(1600, |_| Vec::new()));
+        assert!(dm.pending_pruned_compaction.load(Ordering::Acquire));
+        assert!(!dm.pruned_since_compaction.load(Ordering::Acquire));
+        assert!(dm.database_gc_with_batch_pruner(1600, |_| Vec::new()));
+        assert!(dm.pending_pruned_compaction.load(Ordering::Acquire));
+        assert!(!dm.database_gc_with_batch_pruner(1600, |_| Vec::new()));
+        assert!(!dm.pending_pruned_compaction.load(Ordering::Acquire));
+
+        // Oversized epoch chunked pruning defers whole epoch if any block is
+        // protected, deletes in chunks when unprotected, and preserves the
+        // epoch set if a later chunk becomes protected.
+        let mut big_hashes = Vec::with_capacity(150);
+        for i in 0..150u64 {
+            let hdr = BlockHeaderBuilder::new()
+                .with_height(20)
+                .with_nonce((10_000 + i).into())
+                .build();
+            let h = hdr.hash();
+            dm.insert_block_header(h, Arc::new(hdr), true);
+            dm.insert_local_block_info(
+                &h,
+                LocalBlockInfo::new(
+                    BlockStatus::Valid,
+                    20,
+                    dm.get_instance_id(),
+                ),
+            );
+            big_hashes.push(h);
+        }
+        dm.db_manager
+            .insert_executed_epoch_set_hashes_to_db(20, &big_hashes);
+        dm.db_manager
+            .insert_skipped_epoch_set_hashes_to_db(20, &vec![]);
+        assert!(dm
+            .prepare_old_era_metadata_epoch_prune(&big_hashes, |h| {
+                *h == big_hashes[140]
+            })
+            .is_none());
+        let (prepared, remove_ep) = dm
+            .prepare_old_era_metadata_epoch_prune(&big_hashes, |_| false)
+            .expect("unprotected oversized epoch should prepare");
+        assert!(remove_ep);
+        assert_eq!(prepared.len(), 150);
+        // First chunk deletes 64 hashes and keeps epoch set.
+        assert!(!dm.prune_old_era_metadata_hash_chunk(
+            &prepared[..64],
+            None,
+            |_| false
+        ));
+        assert!(dm.all_epoch_set_hashes_from_db(20).is_some());
+        assert!(dm.db_manager.block_header_from_db(&prepared[0]).is_none());
+        assert!(dm.db_manager.block_header_from_db(&prepared[64]).is_some());
+        // If chunk 2 hits a protected hash, it defers and leaves epoch set.
+        assert!(dm.prune_old_era_metadata_hash_chunk(
+            &prepared[64..128],
+            None,
+            |h| *h == prepared[100]
+        ));
+        assert!(dm.all_epoch_set_hashes_from_db(20).is_some());
+        // Once unprotected, remaining chunks delete all hashes and epoch set.
+        assert!(!dm.prune_old_era_metadata_hash_chunk(
+            &prepared[64..128],
+            None,
+            |_| false
+        ));
+        assert!(!dm.prune_old_era_metadata_hash_chunk(
+            &prepared[128..],
+            Some(20),
+            |_| false
+        ));
+        assert!(dm.all_epoch_set_hashes_from_db(20).is_none());
+        assert!(dm.db_manager.block_header_from_db(&prepared[149]).is_none());
+
+        // Pruning generation prevents an in-flight cache miss from repopulating
+        // a pruned header.
+        let hdr_race = BlockHeaderBuilder::new()
+            .with_height(21)
+            .with_nonce(55_555.into())
+            .build();
+        let h_race = hdr_race.hash();
+        let h_race_arc = Arc::new(hdr_race);
+        let gen_before = dm.prune_generation.load(Ordering::Acquire);
+        dm.insert_block_header(h_race, h_race_arc.clone(), true);
+        dm.remove_block_header(&h_race, true);
+        assert!(dm.prune_generation.load(Ordering::Acquire) > gen_before);
+        // Simulate a load that reads stale data on the first attempt while a
+        // concurrent prune bumps `prune_generation`, then sees None on retry.
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let res = dm.get(
+            &h_race,
+            &dm.block_headers,
+            |_| {
+                if calls.fetch_add(1, Ordering::AcqRel) == 0 {
+                    dm.prune_generation.fetch_add(1, Ordering::AcqRel);
+                    Some(h_race_arc.clone())
+                } else {
+                    None
+                }
+            },
+            Some(CacheId::BlockHeader(h_race)),
+        );
+        assert!(res.is_none());
+        assert_eq!(calls.load(Ordering::Acquire), 2);
+        assert!(!dm.block_headers.read().contains_key(&h_race));
 
         // Candidate loading skips absent epochs and batched pruning removes
         // unprotected epochs together while deferring protected epochs without

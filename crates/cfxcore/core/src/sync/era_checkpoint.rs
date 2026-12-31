@@ -180,4 +180,29 @@ mod tests {
             ckpt1.era_pivot_hash
         );
     }
+
+    #[test]
+    fn test_era_checkpoint_does_not_skip_nonempty_history() {
+        let dir = TempDir::new();
+        let data_man = make_data_man(dir.path());
+        data_man
+            .db_manager
+            .insert_executed_epoch_set_hashes_to_db(
+                1,
+                &vec![H256::from_low_u64_be(0xabc)],
+            );
+
+        let ckpt = EraCheckpointConfig {
+            era_epoch: 40_000,
+            era_pivot_hash: H256::from_low_u64_be(0x1111),
+            stable_hash: H256::from_low_u64_be(0x2222),
+            trusted_blame_block: None,
+        };
+        assert!(ckpt.apply_to_fresh_db(&data_man, 20_000).unwrap());
+        assert_eq!(data_man.db_manager.gc_progress_from_db(), Some(0));
+        assert_eq!(
+            data_man.db_manager.gc_progress_state_from_db(),
+            Some((0, 40_000, 0, 0, Some((40_000, 40_000))))
+        );
+    }
 }

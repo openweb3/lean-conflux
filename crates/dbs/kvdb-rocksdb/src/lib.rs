@@ -30,7 +30,7 @@ use std::{
 use parking_lot::{Mutex, MutexGuard, RwLock};
 use rocksdb::{
     BlockBasedOptions, CFHandle, ColumnFamilyOptions, DBCompressionType,
-    DBOptions, ReadOptions, Writable, WriteBatch, WriteOptions, DB,
+    DBOptions, ReadOptions, SeekKey, Writable, WriteBatch, WriteOptions, DB,
 };
 
 use fs_swap::{swap, swap_nonatomic};
@@ -658,6 +658,55 @@ impl Database {
                 }
             }
             None => Ok(None),
+        }
+    }
+
+    /// Return `true` if the given column family contains no live entries
+    /// across the in-memory overlay, flushing buffer, and on-disk SSTs.
+    pub fn is_column_empty(&self, col: u32) -> io::Result<bool> {
+        match *self.db.read() {
+            Some(ref cfs) => {
+                let col_idx = col as usize;
+                let has_overlay = self.has_overlay.load(Ordering::Acquire);
+                if has_overlay {
+                    let overlay = &self.overlay.read()[col_idx];
+                    if overlay
+                        .values()
+                        .any(|state| matches!(state, KeyState::Insert(_)))
+                    {
+                        return Ok(false);
+                    }
+                }
+                let flushing = &self.flushing.read()[col_idx];
+                if flushing
+                    .values()
+                    .any(|state| matches!(state, KeyState::Insert(_)))
+                {
+                    return Ok(false);
+                }
+                let mut iter = cfs
+                    .db
+                    .iter_cf_opt(cfs.get_cf(col_idx), ReadOptions::default());
+                iter.seek(SeekKey::Start).map_err(other_io_err)?;
+                while iter.valid().map_err(other_io_err)? {
+                    let key = iter.key();
+                    let deleted_in_overlay = has_overlay
+                        && matches!(
+                            self.overlay.read()[col_idx].get(key),
+                            Some(KeyState::Delete)
+                        );
+                    let deleted_in_flushing = matches!(
+                        flushing.get(key),
+                        Some(KeyState::Delete)
+                    );
+                    if !deleted_in_overlay && !deleted_in_flushing {
+                        return Ok(false);
+                    }
+                    iter.next().map_err(other_io_err)?;
+                }
+                Ok(true)
+            }
+            None => Err(other_io_err("Database is closed")),
         }
     }
 

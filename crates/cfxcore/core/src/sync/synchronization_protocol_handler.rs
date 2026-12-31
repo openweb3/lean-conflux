@@ -19,7 +19,8 @@ use crate::{
         request_manager::{try_get_block_hashes, Request},
         state::SnapshotChunkSync,
         synchronization_graph::{
-            BlockHeaderInsertionResult, GcPosPivotCache, SynchronizationGraph,
+            BlockHeaderInsertionResult, GcDeltaTracker, GcPosPivotCache,
+            SynchronizationGraph,
         },
         synchronization_phases::{SyncPhaseType, SynchronizationPhaseManager},
         synchronization_state::PeerFilter,
@@ -270,6 +271,8 @@ pub(crate) struct FutureBlockContainerInner {
     // Headers popped by `begin_replay_before` that have not finished
     // `insert_block_header` yet; kept protected from GC across the handoff.
     replaying_headers: HashMap<H256, (BlockHeader, usize)>,
+
+    pub(crate) gc_delta: GcDeltaTracker,
 }
 
 impl FutureBlockContainerInner {
@@ -279,6 +282,7 @@ impl FutureBlockContainerInner {
             container: BTreeMap::new(),
             hash_to_header_and_peer: Default::default(),
             replaying_headers: Default::default(),
+            gc_delta: GcDeltaTracker::default(),
         }
     }
 }
@@ -308,7 +312,8 @@ impl FutureBlockContainer {
             entry.insert(header_hash);
             inner
                 .hash_to_header_and_peer
-                .insert(header_hash, (header, peer));
+                .insert(header_hash, (header.clone(), peer));
+            inner.gc_delta.note_added(&header, true);
         }
 
         if inner.hash_to_header_and_peer.len() > inner.capacity {
@@ -322,6 +327,7 @@ impl FutureBlockContainer {
                 let hash = *entry.1.iter().next().unwrap();
                 entry.1.remove(&hash);
                 inner.hash_to_header_and_peer.remove(&hash);
+                inner.gc_delta.note_removed();
                 if entry.1.is_empty() {
                     empty_slots.push(*entry.0);
                 }
@@ -379,6 +385,9 @@ impl FutureBlockContainer {
             }
         }
 
+        if !track_replay && !result.is_empty() {
+            inner.gc_delta.note_removed();
+        }
         result
     }
 
@@ -394,6 +403,7 @@ impl FutureBlockContainer {
         }
         if remove {
             inner.replaying_headers.remove(header_hash);
+            inner.gc_delta.note_removed();
         }
     }
 
@@ -1840,9 +1850,159 @@ impl SynchronizationProtocolHandler {
                     if candidates.is_empty() {
                         return Vec::new();
                     }
+                    if pos_pivot_cache.has_failed_this_tick() {
+                        return candidates
+                            .into_iter()
+                            .map(|(ep, _)| ep)
+                            .collect();
+                    }
                     let mut deferred = Vec::new();
                     let mut start_idx = 0;
                     while start_idx < candidates.len() {
+                        if pos_pivot_cache.has_failed_this_tick() {
+                            deferred.extend(
+                                candidates[start_idx..].iter().map(|(ep, _)| *ep),
+                            );
+                            break;
+                        }
+                        if candidates[start_idx].1.len()
+                            > MAX_PRUNE_BLOCKS_PER_LOCK_BATCH
+                        {
+                            let (epoch_to_prune, ref epoch_blocks) =
+                                candidates[start_idx];
+                            let prepared = {
+                                let inner = graph.inner.read();
+                                let future_inner =
+                                    graph.future_blocks.read_guard();
+                                match SynchronizationGraph::resolve_external_protected_hashes_for_gc_locked(
+                                    &inner,
+                                    &future_inner,
+                                    &mut pos_pivot_cache,
+                                ) {
+                                    Ok(ext) => {
+                                        match graph
+                                            .data_man
+                                            .prepare_old_era_metadata_epoch_prune(
+                                                epoch_blocks,
+                                                |hash| {
+                                                    inner
+                                                        .hash_to_arena_indices
+                                                        .contains_key(hash)
+                                                        || ext.contains(hash)
+                                                },
+                                            ) {
+                                            Some((
+                                                hashes_to_delete,
+                                                remove_epoch_set,
+                                            )) => {
+                                                let first_len = hashes_to_delete
+                                                    .len()
+                                                    .min(
+                                                        MAX_PRUNE_BLOCKS_PER_LOCK_BATCH,
+                                                    );
+                                                let epoch_set_if_done =
+                                                    if first_len
+                                                        == hashes_to_delete
+                                                            .len()
+                                                        && remove_epoch_set
+                                                    {
+                                                        Some(epoch_to_prune)
+                                                    } else {
+                                                        None
+                                                    };
+                                                let chunk_deferred = graph
+                                                    .data_man
+                                                    .prune_old_era_metadata_hash_chunk(
+                                                        &hashes_to_delete
+                                                            [..first_len],
+                                                        epoch_set_if_done,
+                                                        |_| false,
+                                                    );
+                                                if chunk_deferred {
+                                                    None
+                                                } else {
+                                                    Some((
+                                                        hashes_to_delete,
+                                                        first_len,
+                                                        remove_epoch_set,
+                                                    ))
+                                                }
+                                            }
+                                            None => None,
+                                        }
+                                    }
+                                    Err(()) => None,
+                                }
+                            };
+                            match prepared {
+                                None => {
+                                    deferred.push(epoch_to_prune);
+                                }
+                                Some((
+                                    hashes_to_delete,
+                                    first_len,
+                                    remove_epoch_set,
+                                )) => {
+                                    let mut offset = first_len;
+                                    while offset < hashes_to_delete.len() {
+                                        if pos_pivot_cache
+                                            .has_failed_this_tick()
+                                        {
+                                            deferred.push(epoch_to_prune);
+                                            break;
+                                        }
+                                        let next_offset = (offset
+                                            + MAX_PRUNE_BLOCKS_PER_LOCK_BATCH)
+                                            .min(hashes_to_delete.len());
+                                        let epoch_set_if_last = if next_offset
+                                            == hashes_to_delete.len()
+                                            && remove_epoch_set
+                                        {
+                                            Some(epoch_to_prune)
+                                        } else {
+                                            None
+                                        };
+                                        let chunk_failed = {
+                                            let inner = graph.inner.read();
+                                            let future_inner = graph
+                                                .future_blocks
+                                                .read_guard();
+                                            match SynchronizationGraph::resolve_external_protected_hashes_for_gc_locked(
+                                                &inner,
+                                                &future_inner,
+                                                &mut pos_pivot_cache,
+                                            ) {
+                                                Ok(ext) => graph
+                                                    .data_man
+                                                    .prune_old_era_metadata_hash_chunk(
+                                                        &hashes_to_delete
+                                                            [offset..next_offset],
+                                                        epoch_set_if_last,
+                                                        |hash| {
+                                                            inner
+                                                                .hash_to_arena_indices
+                                                                .contains_key(
+                                                                    hash,
+                                                                )
+                                                                || ext.contains(
+                                                                    hash,
+                                                                )
+                                                        },
+                                                    ),
+                                                Err(()) => true,
+                                            }
+                                        };
+                                        if chunk_failed {
+                                            deferred.push(epoch_to_prune);
+                                            break;
+                                        }
+                                        offset = next_offset;
+                                    }
+                                }
+                            }
+                            start_idx += 1;
+                            continue;
+                        }
                         let mut block_count = candidates[start_idx].1.len();
                         let mut end_idx = start_idx + 1;
                         while end_idx < candidates.len() {
@@ -1858,38 +2018,31 @@ impl SynchronizationProtocolHandler {
                         let group = &candidates[start_idx..end_idx];
                         let inner = graph.inner.read();
                         let future_inner = graph.future_blocks.read_guard();
-                        let mut external_protected: Option<
-                            Result<HashSet<H256>, ()>,
-                        > = None;
-                        deferred.extend(
-                            graph.data_man.prune_old_era_metadata_candidates(
-                                group,
-                                |hash| {
-                                    if inner
-                                        .hash_to_arena_indices
-                                        .contains_key(hash)
-                                    {
-                                        return true;
-                                    }
-                                    let ext = external_protected
-                                        .get_or_insert_with(|| {
-                                            SynchronizationGraph::external_protected_hashes_for_gc_locked(
-                                                &inner,
-                                                &future_inner,
-                                                &mut pos_pivot_cache,
-                                            )
-                                        });
-                                    match ext {
-                                        Ok(set) => set.contains(hash),
-                                        // Conservatively defer pruning when PoS
-                                        // pivot lookup cannot be resolved
-                                        // reliably or the per-tick PoS lookup
-                                        // budget is exhausted.
-                                        Err(()) => true,
-                                    }
-                                },
-                            ),
-                        );
+                        match SynchronizationGraph::resolve_external_protected_hashes_for_gc_locked(
+                            &inner,
+                            &future_inner,
+                            &mut pos_pivot_cache,
+                        ) {
+                            Ok(ext) => {
+                                deferred.extend(
+                                    graph
+                                        .data_man
+                                        .prune_old_era_metadata_candidates(
+                                            group,
+                                            |hash| {
+                                                inner
+                                                    .hash_to_arena_indices
+                                                    .contains_key(hash)
+                                                    || ext.contains(hash)
+                                            },
+                                        ),
+                                );
+                            }
+                            Err(()) => {
+                                deferred
+                                    .extend(group.iter().map(|(ep, _)| *ep));
+                            }
+                        }
                         start_idx = end_idx;
                     }
                     deferred
