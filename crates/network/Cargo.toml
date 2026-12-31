@@ -6,15 +6,11 @@ license-file.workspace = true
 
 [dependencies]
 cfx-addr = { workspace = true }
-cfx-bytes = { workspace = true }
 cfx-types = { workspace = true }
 cfx-crypto = { workspace = true }
 cfxkey = { workspace = true }
-mio = { workspace = true, features = ["os-ext", "net", "os-poll"] }
 parking_lot = { workspace = true }
 log = { workspace = true }
-slab = { workspace = true }
-io = { workspace = true }
 bytes = { workspace = true }
 rlp = { workspace = true }
 rlp_derive = { workspace = true }
@@ -41,3 +37,8 @@ diem-crypto = { workspace = true }
 diem-types = { workspace = true }
 cfx-util-macros = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
+crossbeam-channel = { workspace = true }
+
+[dev-dependencies]
+rand_08 = { workspace = true }

@@ -3,35 +3,31 @@
 // See http://www.gnu.org/licenses/
 
 use cfxkey as keylib;
-use io as iolib;
 use keccak_hash as hash;
 
 pub const PROTOCOL_ID_SIZE: usize = 3;
 pub type ProtocolId = [u8; PROTOCOL_ID_SIZE];
 pub type HandlerWorkType = u8;
 pub type PeerId = usize;
+pub type TimerToken = usize;
+pub type StreamToken = usize;
 
-mod connection;
-mod discovery;
 mod error;
-mod handshake;
 mod ip;
 mod ip_utils;
 mod node_database;
 pub mod node_table;
+pub(crate) mod runtime;
 pub mod service;
-mod session;
-mod session_manager;
 pub mod throttling;
+pub mod wire;
 
 pub use crate::{
     error::{DisconnectReason, Error, ThrottlingReason},
     ip::SessionIpLimitConfig,
     node_table::Node,
-    service::NetworkService,
-    session::SessionDetails,
+    service::{NetworkService, SessionDetails},
 };
-pub use io::TimerToken;
 
 use crate::{
     node_table::NodeId,
@@ -189,7 +185,7 @@ pub struct DiscoveryConfiguration {
 }
 
 impl DiscoveryConfiguration {
-    fn expire_timestamp(&self) -> u64 {
+    pub(crate) fn expire_timestamp(&self) -> u64 {
         (SystemTime::now() + self.expire_time)
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -216,38 +212,6 @@ impl PartialEq for SessionId {
 }
 
 impl Eq for SessionId {}
-
-#[derive(Clone)]
-pub enum NetworkIoMessage {
-    Start,
-    AddHandler {
-        handler: Arc<dyn NetworkProtocolHandler + Sync>,
-        protocol: ProtocolId,
-        version: ProtocolVersion,
-        callback: std::sync::mpsc::SyncSender<()>,
-    },
-    /// Register a new protocol timer
-    AddTimer {
-        /// Protocol Id.
-        protocol: ProtocolId,
-        /// Timer token.
-        token: TimerToken,
-        /// Timer delay.
-        delay: Duration,
-    },
-    DispatchWork {
-        /// Protocol Id.
-        protocol: ProtocolId,
-        /// Work type.
-        work_type: HandlerWorkType,
-    },
-    HandleProtocolMessage {
-        protocol: ProtocolId,
-        session_id: SessionId,
-        node_id: NodeId,
-        data: Vec<u8>,
-    },
-}
 
 pub trait NetworkProtocolHandler: Sync + Send {
     fn minimum_supported_version(&self) -> ProtocolVersion;
@@ -324,16 +288,6 @@ pub trait NetworkContext {
     fn is_peer_self(&self, _node_id: &NodeId) -> bool;
 
     fn self_node_id(&self) -> NodeId;
-}
-
-#[derive(Debug, Clone)]
-pub struct SessionMetadata {
-    pub id: Option<NodeId>,
-    /// There won't be many protocols so it's faster to use Vec than Map.
-    pub peer_protocols: Vec<ProtocolInfo>,
-    pub originated: bool,
-    /// Packet header version of the peer.
-    pub peer_header_version: u8,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

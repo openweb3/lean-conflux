@@ -1,0 +1,995 @@
+// Copyright 2026 Conflux Foundation. All rights reserved.
+// Conflux is free software and distributed under GNU General Public License.
+// See http://www.gnu.org/licenses/
+
+use crate::{
+    node_database::NodeDatabase,
+    node_table::{NodeId, NodeTableSaveSnapshot},
+    runtime::{
+        discovery_service::{DiscoveryCommand, DiscoveryService},
+        session_active::run_active_session,
+        session_manager::{IngressAdmission, RuntimeSessionManager},
+        session_pending::{
+            run_pending_inbound, run_pending_outbound,
+            send_disconnect_best_effort, PendingReadyInfo,
+        },
+        session_router::ActiveSessionHandle,
+        TokioSharedState,
+    },
+    wire::frame::ConfluxFrameCodec,
+    DisconnectReason, SessionId, UpdateNodeOperation, NODE_TAG_ARCHIVE,
+    NODE_TAG_NODE_TYPE,
+};
+use log::{debug, trace, warn};
+use parking_lot::Mutex;
+use std::{
+    cmp::min,
+    collections::{HashMap, HashSet},
+    net::SocketAddr,
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    net::{TcpListener, UdpSocket},
+    sync::{mpsc, watch, Notify},
+    time::MissedTickBehavior,
+};
+
+struct SaveQueueState {
+    latest_snapshots: Option<Vec<NodeTableSaveSnapshot>>,
+    pending_acks: Vec<std::sync::mpsc::SyncSender<()>>,
+    closed: bool,
+}
+
+#[derive(Clone)]
+struct SaveQueue {
+    inner: Arc<(Mutex<SaveQueueState>, Notify)>,
+}
+
+impl SaveQueue {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new((
+                Mutex::new(SaveQueueState {
+                    latest_snapshots: None,
+                    pending_acks: Vec::new(),
+                    closed: false,
+                }),
+                Notify::new(),
+            )),
+        }
+    }
+
+    fn enqueue(
+        &self, snapshots: Vec<NodeTableSaveSnapshot>,
+        ack: Option<std::sync::mpsc::SyncSender<()>>,
+    ) {
+        let mut state = self.inner.0.lock();
+        if !snapshots.is_empty() {
+            state.latest_snapshots = Some(snapshots);
+        }
+        if let Some(tx) = ack {
+            state.pending_acks.push(tx);
+        }
+        drop(state);
+        self.inner.1.notify_one();
+    }
+
+    fn close(&self) {
+        let mut state = self.inner.0.lock();
+        state.closed = true;
+        drop(state);
+        self.inner.1.notify_one();
+    }
+
+    async fn take_next(
+        &self,
+    ) -> Option<(
+        Option<Vec<NodeTableSaveSnapshot>>,
+        Vec<std::sync::mpsc::SyncSender<()>>,
+    )> {
+        loop {
+            let notified = {
+                let mut state = self.inner.0.lock();
+                if state.latest_snapshots.is_some()
+                    || !state.pending_acks.is_empty()
+                {
+                    let snaps = state.latest_snapshots.take();
+                    let acks = std::mem::take(&mut state.pending_acks);
+                    return Some((snaps, acks));
+                }
+                if state.closed {
+                    return None;
+                }
+                self.inner.1.notified()
+            };
+            notified.await;
+        }
+    }
+}
+
+async fn flush_and_stop_save_worker(
+    node_db: &parking_lot::RwLock<NodeDatabase>, save_queue: &SaveQueue,
+    save_task: tokio::task::JoinHandle<()>,
+) {
+    let final_snapshots = node_db.write().prepare_save();
+    if !final_snapshots.is_empty() {
+        save_queue.enqueue(final_snapshots, None);
+    }
+    save_queue.close();
+    let _ = tokio::time::timeout(Duration::from_secs(2), save_task).await;
+}
+
+pub enum SwarmCommand {
+    Start,
+    Disconnect {
+        peer_id: Option<usize>,
+        node_id: NodeId,
+        op: Option<UpdateNodeOperation>,
+        reason: String,
+        ack: Option<std::sync::mpsc::SyncSender<bool>>,
+    },
+    DropPeer {
+        node_id: NodeId,
+        ack: Option<std::sync::mpsc::SyncSender<()>>,
+    },
+    AddTag {
+        node_id: NodeId,
+        session_id: Option<SessionId>,
+        key: String,
+        value: String,
+    },
+    SaveNodeDb {
+        ack: std::sync::mpsc::SyncSender<()>,
+    },
+    Shutdown,
+}
+
+pub enum SwarmEvent {
+    PendingReady(PendingReadyInfo),
+    PendingFailed {
+        conn_id: usize,
+        remote_id: Option<NodeId>,
+        originated: bool,
+        op: Option<UpdateNodeOperation>,
+    },
+    SessionClosed {
+        peer_id: usize,
+        node_id: NodeId,
+        op: Option<UpdateNodeOperation>,
+        reason: String,
+    },
+}
+
+pub struct Swarm {
+    shared: Arc<TokioSharedState>,
+    sessions: RuntimeSessionManager,
+    tcp_listener: TcpListener,
+    udp_socket: Option<UdpSocket>,
+    cmd_rx: mpsc::UnboundedReceiver<SwarmCommand>,
+    event_tx: mpsc::UnboundedSender<SwarmEvent>,
+    event_rx: mpsc::UnboundedReceiver<SwarmEvent>,
+    shutdown_rx: watch::Receiver<bool>,
+    discovery_tx: Option<mpsc::UnboundedSender<DiscoveryCommand>>,
+    last_session_done: HashMap<NodeId, (usize, watch::Receiver<bool>)>,
+    started: bool,
+}
+
+impl Swarm {
+    pub fn new(
+        shared: Arc<TokioSharedState>, tcp_listener: TcpListener,
+        udp_socket: UdpSocket, cmd_rx: mpsc::UnboundedReceiver<SwarmCommand>,
+        shutdown_rx: watch::Receiver<bool>,
+    ) -> Self {
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let sessions = RuntimeSessionManager::new(
+            *shared.keys.public(),
+            shared.config.max_incoming_peers,
+            shared.config.max_handshakes,
+            &shared.config.session_ip_limit_config,
+        );
+        Self {
+            shared,
+            sessions,
+            tcp_listener,
+            udp_socket: Some(udp_socket),
+            cmd_rx,
+            event_tx,
+            event_rx,
+            shutdown_rx,
+            discovery_tx: None,
+            last_session_done: HashMap::new(),
+            started: false,
+        }
+    }
+
+    pub async fn run(mut self) {
+        // Coalescing background writer for NodeDatabase snapshots so disk I/O
+        // never blocks the Swarm event loop and stale periodic snapshots do
+        // not accumulate unboundedly behind a slow sync.
+        let save_queue = SaveQueue::new();
+        let worker_queue = save_queue.clone();
+        let save_task = tokio::spawn(async move {
+            while let Some((snapshots, acks)) = worker_queue.take_next().await {
+                if let Some(snapshots) = snapshots {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        for snapshot in snapshots {
+                            snapshot.write();
+                        }
+                    })
+                    .await;
+                }
+                for tx in acks {
+                    let _ = tx.send(());
+                }
+            }
+        });
+
+        // Phase 1: Wait for `Start` (or `Shutdown`) before accepting TCP or
+        // starting discovery/housekeeping, matching legacy startup order.
+        while !self.started {
+            tokio::select! {
+                biased;
+                res = self.shutdown_rx.changed() => {
+                    if res.is_err() || *self.shutdown_rx.borrow() {
+                        flush_and_stop_save_worker(
+                            &self.shared.node_db,
+                            &save_queue,
+                            save_task,
+                        )
+                        .await;
+                        return;
+                    }
+                }
+                cmd = self.cmd_rx.recv() => {
+                    match cmd {
+                        Some(SwarmCommand::Start) => {
+                            self.on_start();
+                        }
+                        Some(SwarmCommand::Shutdown) | None => {
+                            flush_and_stop_save_worker(
+                                &self.shared.node_db,
+                                &save_queue,
+                                save_task,
+                            )
+                            .await;
+                            return;
+                        }
+                        Some(other) => self.handle_command(other, &save_queue),
+                    }
+                }
+            }
+        }
+
+        let hk_delay = self.shared.config.housekeeping_timeout;
+        let mut housekeeping = tokio::time::interval_at(
+            tokio::time::Instant::now() + hk_delay,
+            hk_delay,
+        );
+        housekeeping.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
+        let nt_delay = self.shared.config.node_table_timeout;
+        let mut node_table = tokio::time::interval_at(
+            tokio::time::Instant::now() + nt_delay,
+            nt_delay,
+        );
+        node_table.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
+        let mut fast_discovery = if self.shared.config.discovery_enabled {
+            let fast_delay = self.shared.config.fast_discovery_refresh_timeout;
+            let mut interval = tokio::time::interval_at(
+                tokio::time::Instant::now() + fast_delay,
+                fast_delay,
+            );
+            interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            Some(interval)
+        } else {
+            None
+        };
+
+        let mut slow_discovery = if self.shared.config.discovery_enabled {
+            let slow_delay = self.shared.config.discovery_refresh_timeout;
+            let mut interval = tokio::time::interval_at(
+                tokio::time::Instant::now() + slow_delay,
+                slow_delay,
+            );
+            interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            Some(interval)
+        } else {
+            None
+        };
+
+        let mut accept_backoff_until: Option<tokio::time::Instant> = None;
+
+        loop {
+            if accept_backoff_until
+                .is_some_and(|until| tokio::time::Instant::now() >= until)
+            {
+                accept_backoff_until = None;
+            }
+            let accept_enabled = accept_backoff_until.is_none();
+
+            tokio::select! {
+                biased;
+                res = self.shutdown_rx.changed() => {
+                    if res.is_err() || *self.shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                cmd = self.cmd_rx.recv() => {
+                    match cmd {
+                        Some(SwarmCommand::Shutdown) | None => break,
+                        Some(c) => self.handle_command(c, &save_queue),
+                    }
+                }
+                ev = self.event_rx.recv() => {
+                    match ev {
+                        Some(e) => self.handle_event(e),
+                        None => break,
+                    }
+                }
+                _ = housekeeping.tick() => {
+                    self.on_housekeeping();
+                }
+                _ = node_table.tick() => {
+                    let incoming_ids = self.sessions.live_incoming_node_ids();
+                    let snapshots = {
+                        let mut db = self.shared.node_db.write();
+                        db.promote(
+                            incoming_ids,
+                            self.shared.config.connection_lifetime_for_promotion,
+                        );
+                        db.prepare_save()
+                    };
+                    if !snapshots.is_empty() {
+                        save_queue.enqueue(snapshots, None);
+                    }
+                }
+                _ = async {
+                    if let Some(ref mut interval) = fast_discovery {
+                        interval.tick().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                }, if fast_discovery.is_some() => {
+                    self.maybe_refresh_discovery(true);
+                }
+                _ = async {
+                    if let Some(ref mut interval) = slow_discovery {
+                        interval.tick().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                }, if slow_discovery.is_some() => {
+                    self.maybe_refresh_discovery(false);
+                }
+                accepted = self.tcp_listener.accept(), if accept_enabled => {
+                    match accepted {
+                        Ok((stream, addr)) => self.on_accept(stream, addr),
+                        Err(e) => {
+                            debug!("Error accepting connection: {:?}", e);
+                            accept_backoff_until = Some(
+                                tokio::time::Instant::now()
+                                    + Duration::from_millis(100),
+                            );
+                        }
+                    }
+                }
+                _ = async {
+                    if let Some(until) = accept_backoff_until {
+                        tokio::time::sleep_until(until).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                }, if !accept_enabled => {
+                    accept_backoff_until = None;
+                }
+            }
+        }
+
+        // Gracefully tear down pending and active sessions so protocol
+        // handlers that received `on_peer_connected` also receive
+        // `on_peer_disconnected` before runtime shutdown cancels tasks.
+        self.sessions.cancel_all_pending();
+        for handle in self.sessions.active_handles() {
+            handle.mark_expired();
+            self.shared
+                .router
+                .remove_if_peer_id(&handle.node_id, handle.peer_id);
+            handle.trigger_disconnect(DisconnectReason::DisconnectRequested);
+        }
+        let drain_deadline =
+            tokio::time::Instant::now() + Duration::from_millis(1200);
+        while self.sessions.active_count() > 0 {
+            match tokio::time::timeout_at(drain_deadline, self.event_rx.recv())
+                .await
+            {
+                Ok(Some(SwarmEvent::SessionClosed {
+                    peer_id, node_id, ..
+                })) => {
+                    self.shared.router.remove_if_peer_id(&node_id, peer_id);
+                    let _ = self.sessions.on_session_closed(peer_id);
+                }
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => break,
+            }
+        }
+
+        // Flush any final and queued node-table snapshots before Swarm exits.
+        flush_and_stop_save_worker(
+            &self.shared.node_db,
+            &save_queue,
+            save_task,
+        )
+        .await;
+    }
+
+    fn on_start(&mut self) {
+        if self.started {
+            return;
+        }
+        self.started = true;
+
+        if self.shared.config.discovery_enabled {
+            if let Some(udp_socket) = self.udp_socket.take() {
+                let (disc_tx, disc_rx) = mpsc::unbounded_channel();
+                let service = DiscoveryService::new(
+                    &self.shared.keys,
+                    self.shared.public_endpoint.clone(),
+                    &self.shared.config,
+                    self.shared.node_db.clone(),
+                    udp_socket,
+                );
+                let round_timeout = self.shared.config.discovery_round_timeout;
+                let shutdown_rx = self.shutdown_rx.clone();
+                let _ = disc_tx.send(DiscoveryCommand::PingSeedNodes);
+                self.discovery_tx = Some(disc_tx);
+                tokio::spawn(service.run(round_timeout, disc_rx, shutdown_rx));
+            }
+        }
+    }
+
+    /// Matches Conflux's legacy two-tier discovery cadence:
+    /// - Fast ticks (`FAST_DISCOVERY_REFRESH`) refresh classes that still need
+    ///   outgoing peers (`!enough_*`).
+    /// - Slow ticks (`DISCOVERY_REFRESH`) refresh classes that already have
+    ///   enough peers (`enough_*`) to keep the node table warm.
+    fn maybe_refresh_discovery(&self, fast: bool) {
+        let Some(ref tx) = self.discovery_tx else {
+            return;
+        };
+        let egress = self.sessions.egress_count();
+        let archive_key: String = NODE_TAG_NODE_TYPE.into();
+        let archive_val: String = NODE_TAG_ARCHIVE.into();
+        let archive = self
+            .sessions
+            .count_egress_with_tag(&archive_key, &archive_val)
+            + self.sessions.pending_archive_outbound_count();
+
+        let enough_general = egress >= self.shared.config.max_outgoing_peers;
+        let enough_archive =
+            archive >= self.shared.config.max_outgoing_peers_archive;
+
+        let (disc_general, disc_archive) = if fast {
+            (!enough_general, !enough_archive)
+        } else {
+            (enough_general, enough_archive)
+        };
+
+        if disc_general || disc_archive {
+            let _ = tx.send(DiscoveryCommand::UpdateRefreshFlags {
+                general: disc_general,
+                archive: disc_archive,
+            });
+        }
+    }
+
+    fn handle_command(&mut self, cmd: SwarmCommand, save_queue: &SaveQueue) {
+        match cmd {
+            SwarmCommand::Start | SwarmCommand::Shutdown => {}
+            SwarmCommand::SaveNodeDb { ack } => {
+                let snapshots = self.shared.node_db.write().prepare_save();
+                save_queue.enqueue(snapshots, Some(ack));
+            }
+            SwarmCommand::Disconnect {
+                peer_id,
+                node_id,
+                op,
+                reason,
+                ack,
+            } => {
+                let target = match peer_id {
+                    Some(pid) => {
+                        self.sessions.get_active_by_peer(pid).map(|h| (pid, h))
+                    }
+                    None => self.sessions.get_active_by_node(&node_id),
+                };
+                let disconnected = if let Some((pid, handle)) = target {
+                    // Mark expired BEFORE removing from router so a queued
+                    // `SessionCallback::Connected` cannot publish it via
+                    // `insert_if_live`.
+                    let newly_expired = handle.mark_expired();
+                    self.shared.router.remove_if_peer_id(&node_id, pid);
+                    if let Some(op) =
+                        self.sessions.mark_reputation_applied(pid, op)
+                    {
+                        self.apply_reputation(&node_id, op);
+                    }
+                    handle.trigger_disconnect(DisconnectReason::Custom(reason));
+                    newly_expired
+                } else {
+                    if let Some(
+                        op @ (UpdateNodeOperation::Remove
+                        | UpdateNodeOperation::Demotion),
+                    ) = op
+                    {
+                        // Even if SessionClosed raced ahead with op=None, preserve
+                        // explicit blacklist/demote decisions.
+                        self.apply_reputation(&node_id, op);
+                    }
+                    false
+                };
+                if let Some(tx) = ack {
+                    let _ = tx.send(disconnected);
+                }
+            }
+            SwarmCommand::DropPeer { node_id, ack } => {
+                self.sessions.cancel_pending_outbound(&node_id);
+                if let Some((peer_id, handle)) =
+                    self.sessions.get_active_by_node(&node_id)
+                {
+                    handle.mark_expired();
+                    self.shared.router.remove_if_peer_id(&node_id, peer_id);
+                    let _ = self.sessions.mark_reputation_applied(
+                        peer_id,
+                        Some(UpdateNodeOperation::Failure),
+                    );
+                    handle.trigger_disconnect(DisconnectReason::Custom(
+                        "peer dropped in manual".into(),
+                    ));
+                }
+                self.shared.node_db.write().remove(&node_id);
+                if let Some(tx) = ack {
+                    let _ = tx.send(());
+                }
+            }
+            SwarmCommand::AddTag {
+                node_id,
+                session_id,
+                key,
+                value,
+            } => {
+                if let Some(expected_sid) = session_id {
+                    if self.sessions.add_tag_if_session_matches(
+                        &node_id,
+                        &expected_sid,
+                        key.clone(),
+                        value.clone(),
+                    ) {
+                        self.shared.node_db.write().set_tag(node_id, &key, &value);
+                    }
+                } else {
+                    self.sessions.add_tag_by_node(&node_id, key, value);
+                }
+            }
+        }
+    }
+
+    fn on_accept(&mut self, stream: tokio::net::TcpStream, addr: SocketAddr) {
+        let (conn_id, cancel_rx) = match self.sessions.try_begin_inbound(addr) {
+            Ok(pair) => pair,
+            Err(reason) => {
+                debug!("Rejected incoming connection from {:?}: {}", addr, reason);
+                return;
+            }
+        };
+        let shared = self.shared.clone();
+        let event_tx = self.event_tx.clone();
+        tokio::spawn(run_pending_inbound(
+            conn_id, stream, addr, shared, event_tx, cancel_rx,
+        ));
+    }
+
+    fn on_housekeeping(&mut self) {
+        if self.shared.config.is_consortium {
+            return;
+        }
+        if self
+            .shared
+            .minimum_peer_protocol_version
+            .read()
+            .is_empty()
+        {
+            return;
+        }
+
+        let self_id = *self.shared.keys.public();
+        let sampled_archive_nodes = self.sample_archive_nodes(&self_id);
+        let handshake_count = self.sessions.pending_count();
+        let egress_count = self.sessions.egress_count();
+        let pending_egress_count = self.sessions.pending_outbound_count();
+        let ingress_count = self.sessions.ingress_count();
+
+        let egress_attempt_count = self
+            .shared
+            .config
+            .max_outgoing_peers
+            .saturating_sub(
+                egress_count + pending_egress_count + sampled_archive_nodes.len(),
+            );
+        let samples = self.shared.node_db.read().sample_trusted_node_ids(
+            egress_attempt_count as u32,
+            &self.shared.config.ip_filter,
+        );
+
+        let reserved_nodes: Vec<NodeId> =
+            self.shared.reserved_nodes.read().iter().copied().collect();
+        let max_handshakes_per_round =
+            (self.shared.config.max_handshakes / 2).max(1);
+        let budget = min(
+            max_handshakes_per_round,
+            self.shared
+                .config
+                .max_handshakes
+                .saturating_sub(handshake_count),
+        );
+
+        let mut started = 0usize;
+        let mut seen = HashSet::new();
+        for id in reserved_nodes
+            .into_iter()
+            .chain(sampled_archive_nodes.iter().copied())
+            .chain(samples)
+        {
+            if started >= budget {
+                break;
+            }
+            if id == self_id
+                || !seen.insert(id)
+                || self.sessions.contains_node(&id)
+            {
+                continue;
+            }
+            let is_archive = sampled_archive_nodes.contains(&id);
+            if self.connect_peer(&id, is_archive) {
+                started += 1;
+            }
+        }
+        debug!(
+            "Connecting peers: {} sessions, {} pending + {} started",
+            egress_count + ingress_count,
+            handshake_count,
+            started
+        );
+    }
+
+    fn sample_archive_nodes(&self, self_id: &NodeId) -> HashSet<NodeId> {
+        if self.shared.config.max_outgoing_peers_archive == 0 {
+            return HashSet::new();
+        }
+        let key: String = NODE_TAG_NODE_TYPE.into();
+        let value: String = NODE_TAG_ARCHIVE.into();
+        let archive_sessions =
+            self.sessions.count_egress_with_tag(&key, &value)
+                + self.sessions.pending_archive_outbound_count();
+        if archive_sessions >= self.shared.config.max_outgoing_peers_archive {
+            return HashSet::new();
+        }
+        let db = self.shared.node_db.read();
+        let mut sampled = db.sample_trusted_node_ids_with_tag(
+            (self.shared.config.max_outgoing_peers_archive - archive_sessions)
+                as u32,
+            &key,
+            &value,
+        );
+        sampled.retain(|id| {
+            *id != *self_id
+                && !self.sessions.contains_node(id)
+                && db
+                    .get(id, true)
+                    .is_some_and(|n| self.sessions.is_ip_allowed(&n.endpoint.address.ip()))
+        });
+        sampled
+    }
+
+    fn connect_peer(&mut self, id: &NodeId, is_archive_dial: bool) -> bool {
+        if self.sessions.contains_node(id) {
+            return false;
+        }
+        let address = match self.shared.node_db.read().get(id, true) {
+            Some(node) => node.endpoint.address,
+            None => return false,
+        };
+        if !self.sessions.is_ip_allowed(&address.ip()) {
+            trace!("Cannot dial node {:?} at {:?}: IP limited", id, address);
+            return false;
+        }
+
+        let (conn_id, cancel_rx) = match self
+            .sessions
+            .try_begin_outbound(*id, address, is_archive_dial)
+        {
+            Ok(pair) => pair,
+            Err(reason) => {
+                debug!("Failed to begin outbound {:?}: {}", id, reason);
+                return false;
+            }
+        };
+
+        let shared = self.shared.clone();
+        let event_tx = self.event_tx.clone();
+        tokio::spawn(run_pending_outbound(
+            conn_id, *id, address, shared, event_tx, cancel_rx,
+        ));
+        true
+    }
+
+    fn handle_event(&mut self, event: SwarmEvent) {
+        match event {
+            SwarmEvent::PendingReady(info) => self.on_pending_ready(info),
+            SwarmEvent::PendingFailed {
+                conn_id,
+                remote_id,
+                originated,
+                op,
+                ..
+            } => {
+                if self.sessions.finish_pending_failed(conn_id).is_some() {
+                    if let (Some(id), Some(UpdateNodeOperation::Failure)) =
+                        (remote_id, op)
+                    {
+                        if !self.sessions.has_live_active_node(&id) {
+                            self.shared.node_db.write().note_failure(
+                                &id, true,       /* by_connection */
+                                originated, /* trusted_only */
+                            );
+                        }
+                    }
+                }
+            }
+            SwarmEvent::SessionClosed {
+                peer_id,
+                node_id,
+                op,
+                reason,
+                ..
+            } => {
+                if self
+                    .last_session_done
+                    .get(&node_id)
+                    .is_some_and(|(latest_peer_id, _)| {
+                        *latest_peer_id == peer_id
+                    })
+                {
+                    self.last_session_done.remove(&node_id);
+                }
+                self.shared.router.remove_if_peer_id(&node_id, peer_id);
+                if let Some(rec) = self.sessions.on_session_closed(peer_id) {
+                    debug!(
+                        "Session closed: peer={}, node={:?}, reason={}, rep_applied={}",
+                        peer_id, node_id, reason, rec.reputation_applied
+                    );
+                    if !rec.reputation_applied {
+                        if let Some(op) = op {
+                            self.apply_reputation(&node_id, op);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn on_pending_ready(&mut self, info: PendingReadyInfo) {
+        let Some(rec) = self.sessions.take_pending(info.conn_id) else {
+            // Cancelled or already cleaned up while PendingReady was in flight.
+            let mut stream = info.stream;
+            tokio::spawn(async move {
+                let codec = ConfluxFrameCodec::default();
+                send_disconnect_best_effort(
+                    &mut stream,
+                    &codec,
+                    &DisconnectReason::Custom("session cancelled".into()),
+                )
+                .await;
+            });
+            return;
+        };
+
+        let remote_id = info.remote_id;
+        if !info.originated {
+            match self.sessions.decide_ingress_admission(&remote_id) {
+                IngressAdmission::Insert => {}
+                IngressAdmission::ReplaceActive {
+                    old_peer_id,
+                    old_handle,
+                } => {
+                    debug!(
+                        "kill connection by token, deregister = true, reason = \"Remove old session from the same node\" (id={})",
+                        old_peer_id
+                    );
+                    old_handle.mark_expired();
+                    self.sessions.detach_replaced_active(old_peer_id);
+                    self.shared.router.remove_if_peer_id(&remote_id, old_peer_id);
+                    old_handle.trigger_disconnect(DisconnectReason::Custom(
+                        "Remove old session from the same node".into(),
+                    ));
+                }
+                IngressAdmission::ReplacePendingOutbound { old_conn_id } => {
+                    debug!(
+                        "kill connection by token, deregister = true, reason = \"Remove old session from the same node\" (id={})",
+                        old_conn_id
+                    );
+                    self.sessions.cancel_pending_outbound(&remote_id);
+                }
+                IngressAdmission::DropNew => {
+                    self.sessions.release_rejected_pending(&rec);
+                    let mut stream = info.stream;
+                    tokio::spawn(async move {
+                        let codec = ConfluxFrameCodec::default();
+                        send_disconnect_best_effort(
+                            &mut stream,
+                            &codec,
+                            &DisconnectReason::Custom(
+                                "simultaneous dial: drop new connection".into(),
+                            ),
+                        )
+                        .await;
+                    });
+                    return;
+                }
+            }
+        } else if let Some((old_peer_id, old_handle)) =
+            self.sessions.get_active_by_node(&remote_id)
+        {
+            if old_handle.is_expired() {
+                self.sessions.detach_replaced_active(old_peer_id);
+                self.shared.router.remove_if_peer_id(&remote_id, old_peer_id);
+            } else {
+                // An ingress that won the simultaneous-dial tie-break beat us.
+                self.sessions.release_rejected_pending(&rec);
+                let mut stream = info.stream;
+                tokio::spawn(async move {
+                    let codec = ConfluxFrameCodec::default();
+                    send_disconnect_best_effort(
+                        &mut stream,
+                        &codec,
+                        &DisconnectReason::Custom(
+                            "simultaneous dial: drop outbound".into(),
+                        ),
+                    )
+                    .await;
+                });
+                return;
+            }
+        }
+
+        let peer_id = self.sessions.alloc_peer_id();
+        let Some(shard_tx) = self
+            .shared
+            .dispatch
+            .get()
+            .and_then(|d| d.shard_sender(&remote_id))
+        else {
+            warn!("Dispatch pool not initialized; dropping session {}", peer_id);
+            self.sessions.release_rejected_pending(&rec);
+            return;
+        };
+
+        let session_id = SessionId::default();
+        let (handle, high_rx, normal_rx, low_rx, disconnect_rx) =
+            ActiveSessionHandle::new(
+                peer_id,
+                session_id,
+                remote_id,
+                info.remote_addr,
+                info.originated,
+                info.peer_protocols,
+                info.peer_header_version,
+            );
+
+        self.sessions.insert_active(handle.clone());
+        if rec.originated && rec.is_archive_dial {
+            self.sessions.add_tag_by_node(
+                &remote_id,
+                NODE_TAG_NODE_TYPE.into(),
+                NODE_TAG_ARCHIVE.into(),
+            );
+        }
+
+        {
+            let mut db = self.shared.node_db.write();
+            if info.originated {
+                db.note_success(&remote_id, Some(peer_id), true);
+            }
+            db.insert_with_token(info.node_entry, peer_id);
+        }
+
+        debug!(
+            "Session ready (Tokio): peer={}, node={:?}, originated={}, addr={:?}",
+            peer_id, remote_id, info.originated, info.remote_addr
+        );
+
+        let (done_tx, done_rx) = watch::channel(false);
+        let prev_done = self
+            .last_session_done
+            .insert(remote_id, (peer_id, done_rx))
+            .map(|(_, rx)| rx);
+
+        let shared = self.shared.clone();
+        let event_tx = self.event_tx.clone();
+        tokio::spawn(run_active_session(
+            info.stream,
+            info.read_buf,
+            handle,
+            high_rx,
+            normal_rx,
+            low_rx,
+            disconnect_rx,
+            shard_tx,
+            event_tx,
+            shared,
+            info.pos_public_key,
+            prev_done,
+            done_tx,
+        ));
+    }
+
+    fn apply_reputation(&self, node_id: &NodeId, op: UpdateNodeOperation) {
+        match op {
+            UpdateNodeOperation::Failure => {
+                self.shared.node_db.write().note_failure(
+                    node_id, true,  /* by_connection */
+                    false, /* trusted_only */
+                );
+            }
+            UpdateNodeOperation::Demotion => {
+                let mut db = self.shared.node_db.write();
+                db.demote(node_id);
+                db.note_demoted(node_id, true /* by_connection */);
+            }
+            UpdateNodeOperation::Remove => {
+                self.shared.node_db.write().set_blacklisted(node_id);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn save_queue_coalesces_snapshots_and_preserves_acks() {
+        let queue = SaveQueue::new();
+        let mut db = NodeDatabase::new(None, 2);
+        let dir = format!(
+            "/tmp/cfx-save-queue-test-{}",
+            std::process::id()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut db_with_path = NodeDatabase::new(Some(dir.clone()), 2);
+        db_with_path.set_save_on_drop(false);
+        let s1 = db_with_path.prepare_save();
+        let s2 = db_with_path.prepare_save();
+        let empty = db.prepare_save();
+        assert!(empty.is_empty());
+
+        let (ack1_tx, ack1_rx) = std::sync::mpsc::sync_channel(1);
+        let (ack2_tx, ack2_rx) = std::sync::mpsc::sync_channel(1);
+        queue.enqueue(s1, None);
+        queue.enqueue(s2, Some(ack1_tx));
+        queue.enqueue(empty, Some(ack2_tx));
+        queue.close();
+
+        let (snaps, acks) = queue.take_next().await.unwrap();
+        assert!(snaps.is_some());
+        assert_eq!(acks.len(), 2);
+        for tx in acks {
+            let _ = tx.send(());
+        }
+        ack1_rx.recv().unwrap();
+        ack2_rx.recv().unwrap();
+        assert!(queue.take_next().await.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

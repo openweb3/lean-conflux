@@ -8,9 +8,8 @@ use cfx_util_macros::bail;
 use lazy_static::lazy_static;
 use log::{debug, error, info, trace};
 use metrics::{Gauge, GaugeUsize};
-use parking_lot::RwLock;
-use serde::Deserialize;
-use serde_derive::Serialize;
+use parking_lot::{Mutex, RwLock};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::sync::Arc;
 
 lazy_static! {
@@ -45,8 +44,14 @@ lazy_static! {
 ///
 /// 2. On the other hand, synchronization layer will also refuse to respond any
 ///    size sensitive message, e.g. blocks.
-#[derive(Debug, Serialize, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Default, Clone, Copy)]
+struct QueueCounters {
+    cur: usize,
+    high: usize,
+    low: usize,
+}
+
+#[derive(Debug)]
 pub struct Service {
     /// Maximum queue size.
     /// When reached, the queue will refuse any new data.
@@ -64,10 +69,74 @@ pub struct Service {
     /// throttling not only works in ratio manner, but also blocks any
     /// message size sensitive operations.
     max_throttle_queue_size: usize,
-    /// Current queue size.
+    /// Current queue counters guarded by a single mutex so snapshots and
+    /// gauge publications are always consistent and ordered.
+    counters: Mutex<QueueCounters>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ServiceSnapshot {
+    queue_capacity: usize,
+    min_throttle_queue_size: usize,
+    max_throttle_queue_size: usize,
     cur_queue_size: usize,
     high_queue_size: usize,
     low_queue_size: usize,
+}
+
+impl Service {
+    fn snapshot(&self) -> ServiceSnapshot {
+        let c = *self.counters.lock();
+        ServiceSnapshot {
+            queue_capacity: self.queue_capacity,
+            min_throttle_queue_size: self.min_throttle_queue_size,
+            max_throttle_queue_size: self.max_throttle_queue_size,
+            cur_queue_size: c.cur,
+            high_queue_size: c.high,
+            low_queue_size: c.low,
+        }
+    }
+}
+
+impl Clone for Service {
+    fn clone(&self) -> Self {
+        let s = self.snapshot();
+        Service {
+            queue_capacity: s.queue_capacity,
+            min_throttle_queue_size: s.min_throttle_queue_size,
+            max_throttle_queue_size: s.max_throttle_queue_size,
+            counters: Mutex::new(QueueCounters {
+                cur: s.cur_queue_size,
+                high: s.high_queue_size,
+                low: s.low_queue_size,
+            }),
+        }
+    }
+}
+
+impl Serialize for Service {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.snapshot().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Service {
+    fn deserialize<D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Self, D::Error> {
+        let s = ServiceSnapshot::deserialize(deserializer)?;
+        Ok(Service {
+            queue_capacity: s.queue_capacity,
+            min_throttle_queue_size: s.min_throttle_queue_size,
+            max_throttle_queue_size: s.max_throttle_queue_size,
+            counters: Mutex::new(QueueCounters {
+                cur: s.cur_queue_size,
+                high: s.high_queue_size,
+                low: s.low_queue_size,
+            }),
+        })
+    }
 }
 
 impl Service {
@@ -76,9 +145,7 @@ impl Service {
             queue_capacity: n_mb_bytes!(256) as usize,
             min_throttle_queue_size: n_mb_bytes!(10) as usize,
             max_throttle_queue_size: n_mb_bytes!(64) as usize,
-            cur_queue_size: 0,
-            high_queue_size: 0,
-            low_queue_size: 0,
+            counters: Mutex::new(QueueCounters::default()),
         }
     }
 
@@ -98,7 +165,7 @@ impl Service {
 
         // ensure the current queue size will not exceed the capacity.
         let cap = cap_mb * mb;
-        assert!(self.cur_queue_size <= cap);
+        assert!(self.counters.lock().cur <= cap);
 
         self.queue_capacity = cap;
         self.min_throttle_queue_size = min_throttle_mb * mb;
@@ -113,73 +180,84 @@ impl Service {
     /// Mark data enqueued with specified `data_size`, and return the new queue
     /// size. If exceeds the queue capacity, return error with concrete reason.
     pub(crate) fn on_enqueue(
-        &mut self, data_size: usize, is_high_priority: bool,
+        &self, data_size: usize, is_high_priority: bool,
     ) -> Result<usize, Error> {
         if data_size > self.queue_capacity {
             debug!("throttling.on_enqueue: enqueue too large data, data size = {}, queue capacity = {}", data_size, self.queue_capacity);
             bail!(Error::Throttling(ThrottlingReason::QueueFull));
         }
 
-        if self.cur_queue_size > self.queue_capacity - data_size {
-            debug!("throttling.on_enqueue: queue size not enough, data size = {}, queue size = {}", data_size, self.cur_queue_size);
+        let max_before = self.queue_capacity - data_size;
+        let mut c = self.counters.lock();
+        if c.cur > max_before {
+            debug!("throttling.on_enqueue: queue size not enough, data size = {}, queue size = {}", data_size, c.cur);
             bail!(Error::Throttling(ThrottlingReason::QueueFull));
         }
-
-        self.cur_queue_size += data_size;
+        c.cur += data_size;
         if is_high_priority {
-            self.high_queue_size += data_size
+            c.high += data_size;
+            HIGH_QUEUE_SIZE_GAUGE.update(c.high);
         } else {
-            self.low_queue_size += data_size
+            c.low += data_size;
+            LOW_QUEUE_SIZE_GAUGE.update(c.low);
         }
-        trace!(
-            "throttling.on_enqueue: queue size = {}",
-            self.cur_queue_size
-        );
+        let new_total = c.cur;
+        QUEUE_SIZE_GAUGE.update(new_total);
+        drop(c);
 
-        QUEUE_SIZE_GAUGE.update(self.cur_queue_size);
-        HIGH_QUEUE_SIZE_GAUGE.update(self.high_queue_size);
-        LOW_QUEUE_SIZE_GAUGE.update(self.low_queue_size);
-
-        Ok(self.cur_queue_size)
+        trace!("throttling.on_enqueue: queue size = {}", new_total);
+        Ok(new_total)
     }
 
     /// Mark data dequeued with specified `data_size`, and return the updated
     /// queue size.
     pub(crate) fn on_dequeue(
-        &mut self, data_size: usize, is_high_priority: bool,
+        &self, data_size: usize, is_high_priority: bool,
     ) -> usize {
-        if data_size > self.cur_queue_size {
-            error!("throttling.on_dequeue: dequeue too much data, data size = {}, queue size = {}", data_size, self.cur_queue_size);
-            self.cur_queue_size = 0;
-            self.high_queue_size = 0;
-            self.low_queue_size = 0;
+        let mut c = self.counters.lock();
+        let new_total = if data_size > c.cur {
+            error!(
+                "throttling.on_dequeue: dequeue too much data, data size = {}, queue size = {}",
+                data_size, c.cur
+            );
+            c.cur = 0;
+            c.high = 0;
+            c.low = 0;
+            HIGH_QUEUE_SIZE_GAUGE.update(0);
+            LOW_QUEUE_SIZE_GAUGE.update(0);
+            QUEUE_SIZE_GAUGE.update(0);
+            0
         } else {
-            self.cur_queue_size -= data_size;
+            c.cur -= data_size;
             if is_high_priority {
-                self.high_queue_size -= data_size
+                c.high = c.high.saturating_sub(data_size);
+                HIGH_QUEUE_SIZE_GAUGE.update(c.high);
             } else {
-                self.low_queue_size -= data_size
+                c.low = c.low.saturating_sub(data_size);
+                LOW_QUEUE_SIZE_GAUGE.update(c.low);
             }
-        }
+            let total = c.cur;
+            QUEUE_SIZE_GAUGE.update(total);
+            total
+        };
+        drop(c);
 
-        trace!(
-            "throttling.on_dequeue: queue size = {}",
-            self.cur_queue_size
-        );
+        trace!("throttling.on_dequeue: queue size = {}", new_total);
+        new_total
+    }
 
-        QUEUE_SIZE_GAUGE.update(self.cur_queue_size);
-        HIGH_QUEUE_SIZE_GAUGE.update(self.high_queue_size);
-        LOW_QUEUE_SIZE_GAUGE.update(self.low_queue_size);
-
-        self.cur_queue_size
+    #[cfg(test)]
+    pub(crate) fn current_queue_size(&self) -> usize {
+        self.counters.lock().cur
     }
 
     /// Validate the throttling queue size for any data size sensitive
     /// operations. If the queue size exceeds the `max_throttle_queue_size`,
     /// return error with concrete reason.
     pub fn check_throttling(&self) -> Result<(), Error> {
-        if self.cur_queue_size > self.max_throttle_queue_size {
-            debug!("throttling.check_throttling: throttled, queue size = {}, max throttling size = {}", self.cur_queue_size, self.max_throttle_queue_size);
+        let cur = self.counters.lock().cur;
+        if cur > self.max_throttle_queue_size {
+            debug!("throttling.check_throttling: throttled, queue size = {}, max throttling size = {}", cur, self.max_throttle_queue_size);
             bail!(Error::Throttling(ThrottlingReason::Throttled));
         }
 
@@ -198,30 +276,89 @@ impl Service {
     /// Otherwise, the throttling works in manner of linear ratio (0, 1), in
     /// which case it allows to broadcast messages to partial peers.
     pub fn get_throttling_ratio(&self) -> f64 {
-        if self.cur_queue_size <= self.min_throttle_queue_size {
+        let cur = self.counters.lock().cur;
+        if cur <= self.min_throttle_queue_size {
             return 1.0;
         }
 
-        if self.cur_queue_size >= self.max_throttle_queue_size {
-            debug!("throttling.get_throttling_ratio: fully throttled, queue size = {}, max throttling size = {}", self.cur_queue_size, self.max_throttle_queue_size);
+        if cur >= self.max_throttle_queue_size {
+            debug!("throttling.get_throttling_ratio: fully throttled, queue size = {}, max throttling size = {}", cur, self.max_throttle_queue_size);
             return 0.0;
         }
 
-        let ratio = (self.max_throttle_queue_size - self.cur_queue_size) as f64
+        let ratio = (self.max_throttle_queue_size - cur) as f64
             / (self.max_throttle_queue_size - self.min_throttle_queue_size)
                 as f64;
 
-        debug!("throttling.get_throttling_ratio: partially throttled, queue size = {}, throttling ratio = {}", self.cur_queue_size, ratio);
+        debug!("throttling.get_throttling_ratio: partially throttled, queue size = {}, throttling ratio = {}", cur, ratio);
 
         ratio
     }
 }
 
+/// RAII token accounting for queued egress bytes in `THROTTLING_SERVICE`.
+///
+/// Releasing the guard on drop guarantees zero quota leaks across disconnects,
+/// delayed-send expirations, and channel closures.
+#[derive(Debug)]
+pub(crate) struct ThrottleGuard {
+    bytes: usize,
+    is_high_priority: bool,
+    #[cfg(test)]
+    service: Option<Arc<RwLock<Service>>>,
+}
+
+impl ThrottleGuard {
+    pub(crate) fn try_acquire(
+        bytes: usize, is_high_priority: bool,
+    ) -> Result<Self, Error> {
+        THROTTLING_SERVICE
+            .read()
+            .on_enqueue(bytes, is_high_priority)?;
+        Ok(Self {
+            bytes,
+            is_high_priority,
+            #[cfg(test)]
+            service: None,
+        })
+    }
+
+    #[cfg(test)]
+    fn try_acquire_with_service(
+        service: Arc<RwLock<Service>>, bytes: usize, is_high_priority: bool,
+    ) -> Result<Self, Error> {
+        service.read().on_enqueue(bytes, is_high_priority)?;
+        Ok(Self {
+            bytes,
+            is_high_priority,
+            service: Some(service),
+        })
+    }
+}
+
+impl Drop for ThrottleGuard {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            #[cfg(test)]
+            if let Some(ref service) = self.service {
+                service.read().on_dequeue(self.bytes, self.is_high_priority);
+                return;
+            }
+            THROTTLING_SERVICE
+                .read()
+                .on_dequeue(self.bytes, self.is_high_priority);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use std::thread;
+
     #[test]
     fn test_enqueue() {
-        let mut service = super::Service::new();
+        let service = Service::new();
         assert_eq!(service.on_enqueue(10, false).unwrap(), 10);
         assert_eq!(service.on_enqueue(20, false).unwrap(), 30);
 
@@ -231,7 +368,7 @@ mod tests {
 
     #[test]
     fn test_enqueue_too_large_data() {
-        let mut service = super::Service::new();
+        let service = Service::new();
         assert!(service.queue_capacity < usize::MAX);
         assert!(service
             .on_enqueue(service.queue_capacity + 1, false)
@@ -240,14 +377,14 @@ mod tests {
 
     #[test]
     fn test_enqueue_full() {
-        let mut service = super::Service::new();
+        let service = Service::new();
         assert!(service.on_enqueue(service.queue_capacity, false).is_ok());
         assert!(service.on_enqueue(1, false).is_err());
     }
 
     #[test]
     fn test_dequeue() {
-        let mut service = super::Service::new();
+        let service = Service::new();
         assert_eq!(service.on_enqueue(10, false).unwrap(), 10);
         assert_eq!(service.on_dequeue(6, false), 4);
         assert_eq!(service.on_dequeue(3, false), 1);
@@ -258,7 +395,7 @@ mod tests {
 
     #[test]
     fn test_throttle() {
-        let mut service = super::Service::new();
+        let service = Service::new();
 
         // not throttled by default.
         assert!(service.check_throttling().is_ok());
@@ -275,7 +412,7 @@ mod tests {
 
     #[test]
     fn test_get_throttling_ratio() {
-        let mut service = super::Service::new();
+        let service = Service::new();
 
         // default ratio is 1.0
         assert_throttling_ratio(&service, 100);
@@ -301,7 +438,73 @@ mod tests {
         assert_throttling_ratio(&service, 50);
     }
 
-    fn assert_throttling_ratio(service: &super::Service, percentage: usize) {
+    #[test]
+    fn test_serde_snapshot_compat() {
+        let service = Service::new();
+        service.on_enqueue(123, true).unwrap();
+        service.on_enqueue(456, false).unwrap();
+
+        let json = serde_json::to_value(&service).unwrap();
+        assert_eq!(json["curQueueSize"], 579);
+        assert_eq!(json["highQueueSize"], 123);
+        assert_eq!(json["lowQueueSize"], 456);
+        assert_eq!(json["queueCapacity"], service.queue_capacity);
+        assert_eq!(
+            json["minThrottleQueueSize"],
+            service.min_throttle_queue_size
+        );
+        assert_eq!(
+            json["maxThrottleQueueSize"],
+            service.max_throttle_queue_size
+        );
+
+        let decoded: Service = serde_json::from_value(json).unwrap();
+        assert_eq!(decoded.current_queue_size(), 579);
+        assert_eq!(decoded.counters.lock().high, 123);
+        assert_eq!(decoded.counters.lock().low, 456);
+    }
+
+    #[test]
+    fn test_concurrent_enqueue_dequeue() {
+        let service = Arc::new(Service::new());
+        let mut handles = Vec::new();
+        for t in 0..8 {
+            let s = service.clone();
+            handles.push(thread::spawn(move || {
+                let high = t % 2 == 0;
+                for _ in 0..1_000 {
+                    s.on_enqueue(1024, high).unwrap();
+                    s.on_dequeue(1024, high);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(service.current_queue_size(), 0);
+        let c = *service.counters.lock();
+        assert_eq!(c.high, 0);
+        assert_eq!(c.low, 0);
+    }
+
+    #[test]
+    fn test_throttle_guard_releases_on_drop() {
+        let service = Arc::new(RwLock::new(Service::new()));
+        assert_eq!(service.read().current_queue_size(), 0);
+        {
+            let guard = ThrottleGuard::try_acquire_with_service(
+                service.clone(),
+                2048,
+                true,
+            )
+            .unwrap();
+            assert_eq!(service.read().current_queue_size(), 2048);
+            drop(guard);
+        }
+        assert_eq!(service.read().current_queue_size(), 0);
+    }
+
+    fn assert_throttling_ratio(service: &Service, percentage: usize) {
         assert!(percentage <= 100);
         let ratio = service.get_throttling_ratio() * 100.0;
         assert_eq!(ratio as usize, percentage);

@@ -40,7 +40,6 @@ members = [
     "crates/util/delegate",
     "crates/util/heap-map",
     "crates/util/hibitset",
-    "crates/util/io",
     "crates/util/link-cut-tree",
     "crates/util/log_device",
     "crates/util/malloc_size_of",
@@ -144,7 +143,6 @@ cfx-vm-tracer-derive = { path = "./crates/execution/cfx-vm-tracer-derive" }
 parity-version = { path = "./crates/util/version" }
 #log-device = { path = "./crates/util/log_device" }
 solidity-abi-derive = { path = "./crates/execution/solidity-abi-derive" }
-io = { path = "./crates/util/io" }
 metrics = { path = "./crates/util/metrics" }
 cfx-bytes = { path = "./crates/cfx_bytes" }
 primitives = { path = "./crates/primitives" }
@@ -287,9 +285,6 @@ hyper = "1.8"
 hyper-util = "0.1"
 async-trait = "0.1"
 pin-project = "1.1"
-mio = { version = "1.0.4", features = ["os-ext", "net", "os-poll"] }
-mio-timer = { git = "https://github.com/Conflux-Chain/mio-timer", rev = "91a02cc" }
-mio-misc = { git = "https://github.com/Conflux-Chain/mio-misc", rev = "27ad80f" }
 reqwest = "0.12.24"
 axum = "0.8"
 mockito = "1.5.0"
