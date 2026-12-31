@@ -221,7 +221,6 @@ impl BlockStore {
         &self, qc: &QuorumCert, prefetched_blocks: Vec<Block>,
     ) -> (Vec<Block>, QuorumCert) {
         let mut pending = vec![];
-        let mut retrieve_qc = qc.clone();
         let mut expected_id = qc.certified_block().id();
         for block in prefetched_blocks {
             if self.block_exists(expected_id)
@@ -231,9 +230,10 @@ impl BlockStore {
                 break;
             }
             expected_id = block.parent_id();
-            retrieve_qc = block.quorum_cert().clone();
             pending.push(block);
         }
+        let retrieve_qc =
+            pending.last().map(Block::quorum_cert).unwrap_or(qc).clone();
         (pending, retrieve_qc)
     }
 

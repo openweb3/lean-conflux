@@ -168,6 +168,17 @@ async fn reserve_pow_lead_slot(
     }
 }
 
+fn record_failing_epoch_committed_pivot(
+    pending: &mut VecDeque<H256>, root_round_before: Round,
+    root_round_after: Round, root_pivot: Option<H256>,
+) {
+    if root_round_after > root_round_before {
+        if let Some(pivot) = root_pivot {
+            pending.push_back(pivot);
+        }
+    }
+}
+
 async fn drain_latest_pow_decision(
     pow_handler: &dyn PowInterface, pending: &mut VecDeque<H256>,
 ) {
@@ -523,6 +534,8 @@ impl EpochManager {
                     POS_CATCHUP_POW_LEAD_EPOCHS,
                 )
                 .await;
+                let root_round_before =
+                    self.processor_mut().block_store_root_round();
                 let sync_result = self
                     .processor_mut()
                     .sync_to_ledger_info_with_prefetched(
@@ -535,6 +548,18 @@ impl EpochManager {
                     .await;
                 if let Err(e) = sync_result {
                     drop(prefetch_queue);
+                    let root_round_after =
+                        self.processor_mut().block_store_root_round();
+                    let root_pivot = self
+                        .processor_mut()
+                        .block_store_root_pivot_decision()
+                        .map(|d| d.block_hash);
+                    record_failing_epoch_committed_pivot(
+                        &mut pending_pow_decisions,
+                        root_round_before,
+                        root_round_after,
+                        root_pivot,
+                    );
                     drain_latest_pow_decision(
                         self.pow_handler.as_ref(),
                         &mut pending_pow_decisions,
@@ -1206,6 +1231,49 @@ mod tests {
             .await;
         drain_latest_pow_decision(&pow, &mut pending).await;
         assert_eq!(pow.waited(), vec![hashes[2]]);
+        assert!(pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn failing_epoch_committed_pivot_is_drained_on_error() {
+        let hashes: Vec<H256> =
+            (1u64..=4).map(H256::from_low_u64_be).collect();
+
+        // Case 1: First epoch (pending empty) fails after committing a QC.
+        let pow = RecordingPowHandler::new();
+        let mut pending = VecDeque::new();
+        record_failing_epoch_committed_pivot(&mut pending, 0, 5, Some(hashes[0]));
+        drain_latest_pow_decision(&pow, &mut pending).await;
+        assert_eq!(pow.waited(), vec![hashes[0]]);
+        assert!(pending.is_empty());
+
+        // Case 2: Later epoch fails after committing a QC with earlier epochs pending.
+        let pow = RecordingPowHandler::new();
+        let mut pending = VecDeque::from(vec![hashes[0], hashes[1]]);
+        record_failing_epoch_committed_pivot(
+            &mut pending,
+            5,
+            10,
+            Some(hashes[2]),
+        );
+        drain_latest_pow_decision(&pow, &mut pending).await;
+        assert_eq!(pow.waited(), vec![hashes[2]]);
+        assert!(pending.is_empty());
+
+        // Case 3a: First epoch fails before any commit.
+        let pow = RecordingPowHandler::new();
+        let mut pending = VecDeque::new();
+        record_failing_epoch_committed_pivot(&mut pending, 10, 10, Some(hashes[3]));
+        drain_latest_pow_decision(&pow, &mut pending).await;
+        assert!(pow.waited().is_empty());
+        assert!(pending.is_empty());
+
+        // Case 3b: Later epoch fails before any commit; drain latest earlier epoch.
+        let pow = RecordingPowHandler::new();
+        let mut pending = VecDeque::from(vec![hashes[0], hashes[1]]);
+        record_failing_epoch_committed_pivot(&mut pending, 10, 10, Some(hashes[3]));
+        drain_latest_pow_decision(&pow, &mut pending).await;
+        assert_eq!(pow.waited(), vec![hashes[1]]);
         assert!(pending.is_empty());
     }
 

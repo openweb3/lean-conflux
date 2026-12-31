@@ -538,6 +538,14 @@ impl RoundManager {
         self.block_store.root().round()
     }
 
+    pub fn block_store_root_pivot_decision(&self) -> Option<PivotBlockDecision> {
+        self.block_store
+            .root()
+            .compute_result()
+            .pivot_decision()
+            .clone()
+    }
+
     pub fn block_exists(&self, block_id: HashValue) -> bool {
         self.block_store.block_exists(block_id)
     }
