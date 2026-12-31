@@ -498,6 +498,17 @@ impl SynchronizationGraphInner {
                 self.arena[referrer].referees.retain(|&x| x != index);
             }
 
+            let parent_hash = *self.arena[index].block_header.parent_hash();
+            let mut remove_parent_hash = false;
+            if let Some(children) = self.children_by_hash.get_mut(&parent_hash)
+            {
+                children.retain(|&x| x != index);
+                remove_parent_hash = children.is_empty();
+            }
+            if remove_parent_hash {
+                self.children_by_hash.remove(&parent_hash);
+            }
+
             self.not_ready_blocks_frontier.remove(&index);
             self.pos_not_ready_blocks_frontier.remove(&index);
             self.old_era_blocks_frontier_set.remove(&index);

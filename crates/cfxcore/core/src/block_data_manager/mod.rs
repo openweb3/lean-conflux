@@ -57,7 +57,7 @@ use primitives::pos::PosBlockId;
 use std::{
     hash::Hash,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::Duration,
 };
 
@@ -156,6 +156,8 @@ pub struct BlockDataManager {
     freeze_in_progress: AtomicBool,
     #[ignore_malloc_size_of = "small deferred epoch set"]
     deferred_prune_epochs: Mutex<BTreeSet<u64>>,
+    #[ignore_malloc_size_of = "atomic cursor"]
+    deferred_prune_cursor: AtomicU64,
 
     /// This maintains the boundary height of available state and commitments
     /// (executed but not deleted or in `ExecutionTaskQueue`).
@@ -273,6 +275,7 @@ impl BlockDataManager {
             ))),
             freeze_in_progress: AtomicBool::new(false),
             deferred_prune_epochs: Mutex::new(initial_deferred_prune_epochs),
+            deferred_prune_cursor: AtomicU64::new(0),
         };
 
         data_man.initialize_instance_id();
@@ -2095,23 +2098,72 @@ impl BlockDataManager {
     pub fn database_gc_with_protected<F>(
         &self, best_epoch: u64, is_protected: F,
     ) where F: Fn(&H256) -> bool {
-        self.database_gc_with_epoch_pruner(best_epoch, |epoch_to_prune| {
-            self.prune_old_era_metadata_for_epoch(epoch_to_prune, &is_protected)
+        self.database_gc_with_batch_pruner(best_epoch, |epochs_to_prune| {
+            epochs_to_prune
+                .iter()
+                .copied()
+                .filter(|&epoch_to_prune| {
+                    self.prune_old_era_metadata_for_epoch(
+                        epoch_to_prune,
+                        &is_protected,
+                    )
+                })
+                .collect()
         });
     }
 
-    pub fn database_gc_with_epoch_pruner<F>(
-        &self, best_epoch: u64, mut prune_epoch: F,
-    ) where F: FnMut(u64) -> bool {
+    pub fn database_gc_with_batch_pruner<F>(
+        &self, best_epoch: u64, mut prune_batch: F,
+    ) where F: FnMut(&[u64]) -> Vec<u64> {
+        const MAX_DEFERRED_PRUNE_RETRIES_PER_TICK: usize = 64;
+        const PRUNE_METADATA_BATCH_SIZE: usize = 16;
+
         let metadata_pruning_enabled = self.config.prune_old_era_metadata
             && self.config.static_files_era_epoch_count > 0;
         let mut completed = Vec::new();
         if metadata_pruning_enabled {
-            let pending_deferred: Vec<u64> =
-                self.deferred_prune_epochs.lock().iter().copied().collect();
-            for epoch_to_prune in pending_deferred {
-                if !prune_epoch(epoch_to_prune) {
-                    completed.push(epoch_to_prune);
+            let pending_deferred: Vec<u64> = {
+                let deferred = self.deferred_prune_epochs.lock();
+                if deferred.is_empty() {
+                    Vec::new()
+                } else {
+                    let cursor =
+                        self.deferred_prune_cursor.load(Ordering::Relaxed);
+                    let mut batch = Vec::with_capacity(
+                        deferred.len().min(MAX_DEFERRED_PRUNE_RETRIES_PER_TICK),
+                    );
+                    for &ep in deferred.range(cursor..) {
+                        batch.push(ep);
+                        if batch.len() >= MAX_DEFERRED_PRUNE_RETRIES_PER_TICK {
+                            break;
+                        }
+                    }
+                    if batch.len() < MAX_DEFERRED_PRUNE_RETRIES_PER_TICK {
+                        for &ep in deferred.range(..cursor) {
+                            batch.push(ep);
+                            if batch.len()
+                                >= MAX_DEFERRED_PRUNE_RETRIES_PER_TICK
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    let next_cursor = batch
+                        .last()
+                        .map(|ep| ep.saturating_add(1))
+                        .unwrap_or(0);
+                    self.deferred_prune_cursor
+                        .store(next_cursor, Ordering::Relaxed);
+                    batch
+                }
+            };
+            for chunk in pending_deferred.chunks(PRUNE_METADATA_BATCH_SIZE) {
+                let deferred_in_chunk: HashSet<u64> =
+                    prune_batch(chunk).into_iter().collect();
+                for &ep in chunk {
+                    if !deferred_in_chunk.contains(&ep) {
+                        completed.push(ep);
+                    }
                 }
             }
         }
@@ -2120,12 +2172,16 @@ impl BlockDataManager {
         debug!("Start database GC, range={:?}", maybe_range);
         let mut newly_deferred = Vec::new();
         if let Some((start, end)) = maybe_range {
+            let mut range_epochs_to_prune = Vec::new();
             for base_epoch in start..end {
-                if let Some(ep) =
-                    self.gc_base_epoch_with_pruner(base_epoch, &mut prune_epoch)
-                {
-                    newly_deferred.push(ep);
-                }
+                self.gc_base_epoch_with_pruner(base_epoch, &mut |ep| {
+                    range_epochs_to_prune.push(ep);
+                    false
+                });
+            }
+            for chunk in range_epochs_to_prune.chunks(PRUNE_METADATA_BATCH_SIZE)
+            {
+                newly_deferred.extend(prune_batch(chunk));
             }
             if !completed.is_empty() || !newly_deferred.is_empty() {
                 let to_persist = {
@@ -2271,10 +2327,7 @@ impl BlockDataManager {
 
         if self.config.prune_old_era_metadata {
             let era_len = self.config.static_files_era_epoch_count;
-            if self.config.prune_old_era_metadata
-                && era_len > 0
-                && base_epoch > 2 * era_len
-            {
+            if era_len > 0 && base_epoch > 2 * era_len {
                 let threshold = 2 * era_len;
                 let epoch_to_prune = base_epoch - threshold;
                 if prune_epoch(epoch_to_prune) {
@@ -2286,9 +2339,9 @@ impl BlockDataManager {
     }
 
     pub fn prune_old_era_metadata_for_epoch<F>(
-        &self, epoch_to_prune: u64, is_protected: F,
+        &self, epoch_to_prune: u64, mut is_protected: F,
     ) -> bool
-    where F: Fn(&H256) -> bool {
+    where F: FnMut(&H256) -> bool {
         if !self.config.prune_old_era_metadata
             || self.config.static_files_era_epoch_count == 0
         {
@@ -2312,26 +2365,24 @@ impl BlockDataManager {
             let true_genesis = self.true_genesis.hash();
             let cur_era_genesis = self.get_cur_consensus_era_genesis_hash();
             let cur_era_stable = self.get_cur_consensus_era_stable_hash();
-            let mut has_permanent_protected = false;
+            let mut has_true_genesis = false;
             // Check all hashes before issuing any delete so a single protected
-            // hash defers the whole epoch without repeatedly deleting siblings.
+            // hash or movable era anchor defers the whole epoch without
+            // repeatedly deleting siblings or losing track after era advance.
             for h in &epoch_blocks {
-                if *h == true_genesis
-                    || *h == cur_era_genesis
-                    || *h == cur_era_stable
-                {
-                    has_permanent_protected = true;
+                if *h == true_genesis {
+                    has_true_genesis = true;
                     continue;
                 }
-                if is_protected(h) {
+                if *h == cur_era_genesis
+                    || *h == cur_era_stable
+                    || is_protected(h)
+                {
                     return true;
                 }
             }
             for h in epoch_blocks {
-                if h == true_genesis
-                    || h == cur_era_genesis
-                    || h == cur_era_stable
-                {
+                if h == true_genesis {
                     continue;
                 }
                 self.remove_epoch_execution_context(&h);
@@ -2343,7 +2394,7 @@ impl BlockDataManager {
                     self.remove_block_header(&h, true /* remove_db */);
                 }
             }
-            if !has_permanent_protected && safe_to_remove_epoch_set {
+            if !has_true_genesis && safe_to_remove_epoch_set {
                 self.db_manager
                     .remove_all_epoch_set_hashes_from_db(epoch_to_prune);
             }
@@ -2642,11 +2693,24 @@ mod tests {
         assert!(dm.db_manager.local_block_info_from_db(&h1_sibling).is_none());
         assert!(dm.all_epoch_set_hashes_from_db(1).is_none());
 
-        // Pruning epoch 3 (cur_era_genesis) and epoch 4 (cur_era_stable) preserves them.
-        dm.gc_base_epoch(11);
+        // Pruning epoch 3 (cur_era_genesis) and epoch 4 (cur_era_stable)
+        // preserves and defers them until consensus era advances.
+        {
+            let mut gc = dm.gc_progress.lock();
+            gc.next_to_process = 11;
+            gc.gc_end = 12;
+            gc.last_consensus_best_epoch = 11;
+            gc.expected_end_consensus_best_epoch = 12;
+        }
+        dm.database_gc_with_protected(12, |_| false);
         assert!(dm.db_manager.block_header_from_db(&h3_era_genesis).is_some());
         assert!(dm.db_manager.local_block_info_from_db(&h3_era_genesis).is_some());
         assert!(dm.all_epoch_set_hashes_from_db(3).is_some());
+        assert!(dm
+            .db_manager
+            .deferred_prune_epochs_from_db()
+            .unwrap_or_default()
+            .contains(&3));
 
         dm.gc_base_epoch(12);
         assert!(dm.db_manager.block_header_from_db(&h4_era_stable).is_some());
@@ -2661,5 +2725,46 @@ mod tests {
             .db_manager
             .block_header_from_db(&genesis.hash())
             .is_some());
+
+        // Once consensus era advances past epoch 3, the deferred epoch is
+        // retried and cleaned up.
+        dm.set_cur_consensus_era_genesis_hash(&h5_recent, &h5_recent);
+        dm.database_gc_with_protected(12, |_| false);
+        assert!(dm.db_manager.block_header_from_db(&h3_era_genesis).is_none());
+        assert!(dm.db_manager.local_block_info_from_db(&h3_era_genesis).is_none());
+        assert!(dm.all_epoch_set_hashes_from_db(3).is_none());
+        assert!(!dm
+            .db_manager
+            .deferred_prune_epochs_from_db()
+            .unwrap_or_default()
+            .contains(&3));
+
+        // Deferred prune retries are bounded and rotate across ticks.
+        {
+            let mut deferred = dm.deferred_prune_epochs.lock();
+            deferred.clear();
+            for ep in 1..=100 {
+                deferred.insert(ep);
+            }
+        }
+        dm.deferred_prune_cursor.store(0, Ordering::Relaxed);
+        let mut seen1 = Vec::new();
+        dm.database_gc_with_batch_pruner(12, |batch| {
+            seen1.extend_from_slice(batch);
+            batch.to_vec()
+        });
+        assert_eq!(seen1.len(), 64);
+        assert_eq!(seen1[0], 1);
+        assert_eq!(seen1[63], 64);
+
+        let mut seen2 = Vec::new();
+        dm.database_gc_with_batch_pruner(12, |batch| {
+            seen2.extend_from_slice(batch);
+            batch.to_vec()
+        });
+        assert_eq!(seen2.len(), 64);
+        assert_eq!(seen2[0], 65);
+        assert!(seen2.contains(&100));
+        assert!(seen2.contains(&1));
     }
 }

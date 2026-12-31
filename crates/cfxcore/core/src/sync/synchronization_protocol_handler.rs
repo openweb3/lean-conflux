@@ -1718,21 +1718,27 @@ impl SynchronizationProtocolHandler {
         self.graph.data_man.cache_gc();
         let best_epoch = self.graph.consensus.best_epoch_number();
         let graph = &self.graph;
-        self.graph.data_man.database_gc_with_epoch_pruner(
+        self.graph.data_man.database_gc_with_batch_pruner(
             best_epoch,
-            |epoch_to_prune| {
+            |epochs_to_prune| {
                 let inner = graph.inner.read();
-                let protected =
-                    SynchronizationGraph::protected_hashes_for_gc_locked(
-                        &inner,
-                    );
-                graph.data_man.prune_old_era_metadata_for_epoch(
-                    epoch_to_prune,
-                    |hash| {
-                        protected.contains(hash)
-                            || graph.future_blocks.contains(hash)
-                    },
-                )
+                let mut protected: Option<HashSet<H256>> = None;
+                let mut deferred = Vec::new();
+                for &epoch_to_prune in epochs_to_prune {
+                    if graph.data_man.prune_old_era_metadata_for_epoch(
+                        epoch_to_prune,
+                        |hash| {
+                            let set = protected.get_or_insert_with(|| {
+                                SynchronizationGraph::protected_hashes_for_gc_locked(&inner)
+                            });
+                            set.contains(hash)
+                                || graph.future_blocks.contains(hash)
+                        },
+                    ) {
+                        deferred.push(epoch_to_prune);
+                    }
+                }
+                deferred
             },
         );
     }
