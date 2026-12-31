@@ -129,11 +129,16 @@ impl TestRpcServer for TestHandler {
             .max_block_size_in_bytes;
         let mut hashes = Vec::new();
         for _i in 0..num_blocks {
-            hashes.push(
-                self.block_gen
-                    .generate_block(0, max_block_size, vec![])
-                    .map_err(internal_error_with_data)?,
-            );
+            match self.block_gen.generate_block(0, max_block_size, vec![]) {
+                Ok(hash) => hashes.push(hash),
+                Err(err) => {
+                    return Err(internal_error_with_data(serde_json::json!({
+                        "error": err,
+                        "generated_count": hashes.len(),
+                        "generated_hashes": hashes,
+                    })));
+                }
+            }
         }
         Ok(hashes)
     }

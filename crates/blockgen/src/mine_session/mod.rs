@@ -23,6 +23,7 @@ pub(crate) struct MiningSession<'a> {
     miner: &'a dyn MineWorker,
     solution_rx: SolutionReceiver,
     state: MineState,
+    worker_has_problem: bool,
 }
 
 impl<'a> MiningSession<'a> {
@@ -38,6 +39,7 @@ impl<'a> MiningSession<'a> {
             miner,
             solution_rx,
             state,
+            worker_has_problem: false,
         }
     }
 
@@ -69,9 +71,12 @@ impl<'a> MiningSession<'a> {
         let consensus_tip = self.consensus.best_block_hash();
         let txpool_tip = self.assembler.txpool_best_block_hash();
         if Self::should_backoff_failed_assemble(&self.state, txpool_tip) {
-            if self.state.invalidate_stale_job(consensus_tip) {
-                self.miner.clear_problem();
-            }
+            Self::sync_worker_during_backoff(
+                &mut self.state,
+                &mut self.worker_has_problem,
+                self.miner,
+                consensus_tip,
+            );
             return false;
         }
 
@@ -90,6 +95,24 @@ impl<'a> MiningSession<'a> {
         // just enforce a time here.
 
         self.state.last_assemble_elapsed() > BLOCK_FORCE_UPDATE_INTERVAL
+    }
+
+    fn sync_worker_during_backoff(
+        state: &mut MineState, worker_has_problem: &mut bool,
+        miner: &dyn MineWorker, consensus_tip: cfx_types::H256,
+    ) {
+        state.invalidate_stale_job(consensus_tip);
+        if state.mining_block().is_none() && *worker_has_problem {
+            miner.clear_problem();
+            *worker_has_problem = false;
+        }
+    }
+
+    fn clear_miner_problem(&mut self) {
+        if self.worker_has_problem {
+            self.miner.clear_problem();
+            self.worker_has_problem = false;
+        }
     }
 
     fn should_backoff_failed_assemble(
@@ -117,7 +140,7 @@ impl<'a> MiningSession<'a> {
                 self.state
                     .record_failed_assemble(e.best_block_hash, consensus_tip);
                 if self.state.mining_block().is_none() {
-                    self.miner.clear_problem();
+                    self.clear_miner_problem();
                 }
                 return;
             }
@@ -177,6 +200,7 @@ impl<'a> MiningSession<'a> {
 
     fn send_problem(&mut self, problem: ProofOfWorkProblem) {
         self.miner.receive_problem(problem);
+        self.worker_has_problem = true;
 
         trace!("send problem: {:?}", problem);
         self.state.touch_last_notify();
@@ -260,5 +284,73 @@ mod tests {
             |p, _| p.block_hash == problem_a.block_hash,
         );
         assert!(claimed.is_some());
+    }
+
+    #[test]
+    fn test_backoff_clears_worker_once_after_solution_consumes_retained_job() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingMiner {
+            clears: AtomicUsize,
+        }
+
+        impl MineWorker for CountingMiner {
+            fn receive_problem(&self, _problem: ProofOfWorkProblem) {}
+            fn clear_problem(&self) {
+                self.clears.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let mut state = MineState::with_capacity(4);
+        let tip_a = H256::from_low_u64_be(1);
+        let tip_b = H256::from_low_u64_be(2);
+        let block_a = primitives::Block::new(
+            primitives::BlockHeaderBuilder::new()
+                .with_parent_hash(tip_a)
+                .with_height(1)
+                .with_difficulty(1.into())
+                .build(),
+            vec![],
+        );
+        let problem_a =
+            ProofOfWorkProblem::from_block_header(&block_a.block_header);
+        state.update_job(block_a, problem_a);
+        let mut worker_has_problem = true;
+        let miner = CountingMiner {
+            clears: AtomicUsize::new(0),
+        };
+
+        // Failed assemble on lagging txpool tip B keeps active job A intact.
+        assert!(!state.record_failed_assemble(tip_b, tip_a));
+        assert!(state.mining_block().is_some());
+
+        // A valid solution consumes job A while backoff stays active.
+        assert!(state
+            .validate_and_claim_solution(
+                &cfxcore::pow::ProofOfWorkSolution { nonce: 0.into() },
+                |p, _| p.block_hash == problem_a.block_hash,
+            )
+            .is_some());
+        assert!(state.mining_block().is_none());
+
+        // Next backoff tick pauses the worker once even though
+        // `invalidate_stale_job` returns false, and subsequent ticks do not
+        // send redundant clears.
+        MiningSession::sync_worker_during_backoff(
+            &mut state,
+            &mut worker_has_problem,
+            &miner,
+            tip_a,
+        );
+        assert_eq!(miner.clears.load(Ordering::SeqCst), 1);
+        assert!(!worker_has_problem);
+
+        MiningSession::sync_worker_during_backoff(
+            &mut state,
+            &mut worker_has_problem,
+            &miner,
+            tip_b,
+        );
+        assert_eq!(miner.clears.load(Ordering::SeqCst), 1);
     }
 }

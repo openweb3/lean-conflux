@@ -256,7 +256,7 @@ impl BlockDataManager {
             }
         }
         let previous_db_progress =
-            db_manager.gc_progress_from_db().unwrap_or(0);
+            db_manager.try_gc_progress_from_db()?.unwrap_or(0);
         let checkpoint_bootstrap_range =
             db_manager.checkpoint_bootstrap_range_from_db()?;
 
@@ -314,7 +314,7 @@ impl BlockDataManager {
         data_man.initialize_instance_id();
 
         let cur_era_genesis_hash =
-            match data_man.db_manager.checkpoint_hashes_from_db() {
+            match data_man.db_manager.try_checkpoint_hashes_from_db()? {
                 None => true_genesis.hash(),
                 Some((checkpoint_hash, stable_hash)) => {
                     *data_man.cur_consensus_era_genesis_hash.write() =
@@ -1878,7 +1878,7 @@ impl BlockDataManager {
         }
         *self.checkpoint_bootstrap_range.write() = None;
         self.gc_progress.lock().next_to_process =
-            self.db_manager.gc_progress_from_db().unwrap_or(0);
+            self.db_manager.try_gc_progress_from_db()?.unwrap_or(0);
         Ok(true)
     }
 
@@ -4256,5 +4256,276 @@ mod tests {
         );
         assert!(dm.has_incomplete_checkpoint_bootstrap().unwrap());
         assert_eq!(dm.db_manager.gc_progress_from_db(), Some(21));
+    }
+
+    #[test]
+    fn test_try_new_returns_err_on_missing_sqlite_misc_table() {
+        let dir = TempDir::new("bdm_missing_sqlite_table");
+        let db_dir = dir.0.join("block_db");
+        let storage_dir = dir.0.join("storage");
+        let sqlite_dir = dir.0.join("sqlite_db");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        std::fs::create_dir_all(&storage_dir).unwrap();
+        std::fs::create_dir_all(&sqlite_dir).unwrap();
+        // Create an empty 0-byte SQLite file for `misc` without the `misc`
+        // table, simulating an interrupted startup before table creation.
+        std::fs::write(sqlite_dir.join("misc"), b"").unwrap();
+
+        let ledger_db = db::open_database(
+            db_dir.to_str().unwrap(),
+            &db::db_config(
+                &db_dir,
+                Some(32),
+                db::DatabaseCompactionProfile::default(),
+                crate::db::NUM_COLUMNS,
+                false,
+            ),
+        )
+        .unwrap();
+        let storage_manager = Arc::new(
+            StorageManager::new(StorageConfiguration::new_default(
+                storage_dir.to_str().unwrap(),
+                10,
+                4,
+            ))
+            .unwrap(),
+        );
+        let worker_pool = Arc::new(Mutex::new(ThreadPool::with_name(
+            "test_missing_sqlite_table".into(),
+            1,
+        )));
+        let machine = Arc::new(cfx_executor::machine::Machine::new_with_builtin(
+            Default::default(),
+            cfx_executor::machine::VmFactory::default(),
+        ));
+        let genesis = Arc::new(crate::genesis_block::genesis_block(
+            &storage_manager,
+            Default::default(),
+            cfx_types::Address::zero(),
+            cfx_types::U256::from(10),
+            machine,
+            false,
+            None,
+            &Some(crate::genesis_block::GenesisPosState {
+                initial_nodes: vec![],
+                initial_committee: vec![],
+                initial_seed: Default::default(),
+            }),
+        ));
+        let mut config = DataManagerConfiguration::new(
+            false,
+            false,
+            Duration::from_secs(60),
+            DbType::Sqlite,
+        );
+        config.sqlite_db_path = Some(sqlite_dir);
+        let res = BlockDataManager::try_new(
+            CacheConfig::default(),
+            genesis,
+            ledger_db,
+            storage_manager,
+            worker_pool,
+            config,
+            Arc::new(PowComputer::new(true)),
+        );
+        assert!(
+            res.is_err(),
+            "expected try_new to return Err instead of panicking on missing misc table"
+        );
+    }
+
+    #[test]
+    fn test_try_new_returns_err_on_corrupt_gc_progress_and_checkpoint() {
+        let dir = TempDir::new("bdm_corrupt_meta");
+        let db_dir = dir.0.join("block_db");
+        let storage_dir = dir.0.join("storage");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        std::fs::create_dir_all(&storage_dir).unwrap();
+
+        let ledger_db = db::open_database(
+            db_dir.to_str().unwrap(),
+            &db::db_config(
+                &db_dir,
+                Some(32),
+                db::DatabaseCompactionProfile::default(),
+                crate::db::NUM_COLUMNS,
+                false,
+            ),
+        )
+        .unwrap();
+        let storage_manager = Arc::new(
+            StorageManager::new(StorageConfiguration::new_default(
+                storage_dir.to_str().unwrap(),
+                10,
+                4,
+            ))
+            .unwrap(),
+        );
+        let worker_pool = Arc::new(Mutex::new(ThreadPool::with_name(
+            "test_corrupt_meta".into(),
+            1,
+        )));
+        let machine = Arc::new(cfx_executor::machine::Machine::new_with_builtin(
+            Default::default(),
+            cfx_executor::machine::VmFactory::default(),
+        ));
+        let genesis = Arc::new(crate::genesis_block::genesis_block(
+            &storage_manager,
+            Default::default(),
+            cfx_types::Address::zero(),
+            cfx_types::U256::from(10),
+            machine,
+            false,
+            None,
+            &Some(crate::genesis_block::GenesisPosState {
+                initial_nodes: vec![],
+                initial_committee: vec![],
+                initial_seed: Default::default(),
+            }),
+        ));
+        let dm = BlockDataManager::new(
+            CacheConfig::default(),
+            genesis.clone(),
+            ledger_db.clone(),
+            storage_manager.clone(),
+            worker_pool.clone(),
+            DataManagerConfiguration::new(
+                false,
+                false,
+                Duration::from_secs(60),
+                DbType::Rocksdb,
+            ),
+            Arc::new(PowComputer::new(true)),
+        );
+        // Write invalid RLP bytes to `gc_progress` and verify `try_new` fails
+        // cleanly instead of panicking.
+        let mut tx = ledger_db.key_value().transaction();
+        tx.put(crate::db::COL_MISC, b"gc_progress", &[0xff]);
+        ledger_db.key_value().write(tx).unwrap();
+        drop(dm);
+
+        let err = BlockDataManager::try_new(
+            CacheConfig::default(),
+            genesis.clone(),
+            ledger_db.clone(),
+            storage_manager.clone(),
+            worker_pool.clone(),
+            DataManagerConfiguration::new(
+                false,
+                false,
+                Duration::from_secs(60),
+                DbType::Rocksdb,
+            ),
+            Arc::new(PowComputer::new(true)),
+        )
+        .err()
+        .expect("expected corrupt gc_progress to fail try_new");
+        assert!(err.contains("gc_progress"), "unexpected error: {}", err);
+
+        // Fix `gc_progress`, corrupt `checkpoint`, and verify `try_new` fails cleanly.
+        let mut tx = ledger_db.key_value().transaction();
+        tx.delete(crate::db::COL_MISC, b"gc_progress");
+        tx.put(crate::db::COL_MISC, b"checkpoint", &[0xff]);
+        ledger_db.key_value().write(tx).unwrap();
+
+        let err = BlockDataManager::try_new(
+            CacheConfig::default(),
+            genesis,
+            ledger_db,
+            storage_manager,
+            worker_pool,
+            DataManagerConfiguration::new(
+                false,
+                false,
+                Duration::from_secs(60),
+                DbType::Rocksdb,
+            ),
+            Arc::new(PowComputer::new(true)),
+        )
+        .err()
+        .expect("expected corrupt checkpoint metadata to fail try_new");
+        assert!(err.contains("checkpoint"), "unexpected error: {}", err);
+    }
+
+    #[test]
+    fn test_freshness_scan_falls_back_when_mutation_in_flight() {
+        let dir = TempDir::new("bdm_fresh_inflight");
+        let db_dir = dir.0.join("block_db");
+        let storage_dir = dir.0.join("storage");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        std::fs::create_dir_all(&storage_dir).unwrap();
+
+        let ledger_db = db::open_database(
+            db_dir.to_str().unwrap(),
+            &db::db_config(
+                &db_dir,
+                Some(32),
+                db::DatabaseCompactionProfile::default(),
+                crate::db::NUM_COLUMNS,
+                false,
+            ),
+        )
+        .unwrap();
+        let storage_manager = Arc::new(
+            StorageManager::new(StorageConfiguration::new_default(
+                storage_dir.to_str().unwrap(),
+                10,
+                4,
+            ))
+            .unwrap(),
+        );
+        let worker_pool = Arc::new(Mutex::new(ThreadPool::with_name(
+            "test_fresh_inflight".into(),
+            1,
+        )));
+        let machine = Arc::new(cfx_executor::machine::Machine::new_with_builtin(
+            Default::default(),
+            cfx_executor::machine::VmFactory::default(),
+        ));
+        let genesis = Arc::new(crate::genesis_block::genesis_block(
+            &storage_manager,
+            Default::default(),
+            cfx_types::Address::zero(),
+            cfx_types::U256::from(10),
+            machine,
+            false,
+            None,
+            &Some(crate::genesis_block::GenesisPosState {
+                initial_nodes: vec![],
+                initial_committee: vec![],
+                initial_seed: Default::default(),
+            }),
+        ));
+        let dm = Arc::new(BlockDataManager::new(
+            CacheConfig::default(),
+            genesis.clone(),
+            ledger_db,
+            storage_manager,
+            worker_pool,
+            DataManagerConfiguration::new(
+                false,
+                false,
+                Duration::from_secs(60),
+                DbType::Rocksdb,
+            ),
+            Arc::new(PowComputer::new(true)),
+        ));
+
+        // Prime fresh cache on clean DB.
+        assert!(!dm
+            .db_manager
+            .has_any_non_genesis_bootstrap_state(&genesis)
+            .unwrap());
+
+        // Insert a non-genesis key and ensure mutation invalidates the cache.
+        dm.db_manager.insert_gc_progress_to_db(1);
+        dm.db_manager.insert_executed_epoch_set_hashes_to_db(
+            1,
+            &vec![H256::from_low_u64_be(9)],
+        );
+        assert!(dm
+            .db_manager
+            .has_any_non_genesis_bootstrap_state(&genesis)
+            .unwrap());
     }
 }

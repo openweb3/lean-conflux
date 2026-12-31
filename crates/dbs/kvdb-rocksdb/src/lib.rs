@@ -585,11 +585,57 @@ impl Database {
 
     /// Commit transaction atomically with WAL enabled and fsynced, even if the
     /// database was opened with `disable_wal = true`.
+    ///
+    /// Serializes with `flush()` via `flushing_lock` and removes conflicting
+    /// keys from both `overlay` and `flushing` only after RocksDB commits so a
+    /// concurrent flush cannot overwrite durable values with stale buffered
+    /// entries.
     pub fn write_durable(&self, tr: DBTransaction) -> io::Result<()> {
         let mut opts = WriteOptions::default();
         opts.disable_wal(false);
         opts.set_sync(true);
-        self.write_with_opts(tr, &opts)
+
+        let lock = self.flushing_lock.lock();
+        if *lock {
+            return Err(other_io_err(
+                "Database write failure. Running low on memory perhaps?",
+            ));
+        }
+        match *self.db.read() {
+            Some(ref cfs) => {
+                let mut overlay = self.overlay.write();
+                let mut flushing = self.flushing.write();
+                let batch = WriteBatch::default();
+                let ops = tr.ops;
+                for op in &ops {
+                    match op {
+                        DBOp::Insert { col, key, value } => batch
+                            .put_cf(cfs.get_cf(*col as usize), key, value)
+                            .map_err(other_io_err)?,
+                        DBOp::Delete { col, key } => batch
+                            .delete_cf(cfs.get_cf(*col as usize), key)
+                            .map_err(other_io_err)?,
+                        DBOp::DeletePrefix { .. } => {
+                            unimplemented!("DeletePrefix is not supported")
+                        }
+                    }
+                }
+
+                check_for_corruption(
+                    &self.path,
+                    cfs.db.write_opt(&batch, &opts),
+                )?;
+
+                for op in &ops {
+                    let col = op.col() as usize;
+                    let key = op.key();
+                    overlay[col].remove(key);
+                    flushing[col].remove(key);
+                }
+                Ok(())
+            }
+            None => Err(other_io_err("Database is closed")),
+        }
     }
 
     fn write_with_opts(
@@ -648,17 +694,21 @@ impl Database {
         match *self.db.read() {
             Some(ref cfs) => {
                 let mut shadowed = std::collections::HashSet::new();
-                if self.has_overlay.load(Ordering::Acquire) {
-                    for (key, state) in &self.overlay.read()[col as usize] {
-                        shadowed.insert(key.to_vec());
-                        if let KeyState::Insert(_) = state {
-                            if pred(key) {
-                                return Ok(true);
-                            }
+                // Hold both buffered-layer read locks in canonical order
+                // (`db -> overlay -> flushing`) while reading them and taking
+                // the RocksDB iterator snapshot so mutations cannot slip past
+                // one layer before the next is observed.
+                let overlay = self.overlay.read();
+                let flushing = self.flushing.read();
+                for (key, state) in &overlay[col as usize] {
+                    shadowed.insert(key.to_vec());
+                    if let KeyState::Insert(_) = state {
+                        if pred(key) {
+                            return Ok(true);
                         }
                     }
                 }
-                for (key, state) in &self.flushing.read()[col as usize] {
+                for (key, state) in &flushing[col as usize] {
                     if shadowed.contains(key.as_ref()) {
                         continue;
                     }
@@ -671,6 +721,8 @@ impl Database {
                 }
                 let cf = cfs.get_cf(col as usize);
                 let mut iter = cfs.db.iter_cf(cf);
+                drop(flushing);
+                drop(overlay);
                 let mut valid =
                     iter.seek(SeekKey::Start).map_err(other_io_err)?;
                 while valid {
@@ -1114,5 +1166,87 @@ mod tests {
             db.get(0, b"cold_key").unwrap().as_deref(),
             Some(&b"cold_val"[..])
         );
+    }
+
+    #[test]
+    fn write_durable_clears_overlay_and_flushing() {
+        let tempdir = tempdir().unwrap();
+        let config = DatabaseConfig {
+            disable_wal: true,
+            ..DatabaseConfig::default()
+        };
+        let db =
+            Database::open(&config, tempdir.path().to_str().unwrap()).unwrap();
+
+        // Populate `flushing` directly to simulate an in-progress flush that
+        // already swapped `overlay` into `flushing`.
+        db.flushing.write()[0].insert(
+            b"k1".to_vec().into(),
+            KeyState::Insert(b"stale_flushing".to_vec()),
+        );
+        // Also populate `overlay` for the same key.
+        let mut buf_tx = db.transaction();
+        buf_tx.put(0, b"k1", b"stale_overlay");
+        buf_tx.put(0, b"k2", b"keep_overlay");
+        db.write_buffered(buf_tx);
+
+        // Durable write supersedes `k1` and must clear it from both layers.
+        let mut durable_tx = db.transaction();
+        durable_tx.put(0, b"k1", b"durable_val");
+        db.write_durable(durable_tx).unwrap();
+
+        assert!(!db.flushing.read()[0].contains_key(&b"k1"[..]));
+        assert!(!db.overlay.read()[0].contains_key(&b"k1"[..]));
+        assert!(db.overlay.read()[0].contains_key(&b"k2"[..]));
+        assert_eq!(
+            db.get(0, b"k1").unwrap().as_deref(),
+            Some(&b"durable_val"[..])
+        );
+
+        // A subsequent flush must not overwrite the durable value.
+        db.flush().unwrap();
+        assert_eq!(
+            db.get(0, b"k1").unwrap().as_deref(),
+            Some(&b"durable_val"[..])
+        );
+        assert_eq!(
+            db.get(0, b"k2").unwrap().as_deref(),
+            Some(&b"keep_overlay"[..])
+        );
+    }
+
+    #[test]
+    fn any_key_matching_respects_overlay_flushing_and_tombstones() {
+        let tempdir = tempdir().unwrap();
+        let db = Database::open(
+            &DatabaseConfig::default(),
+            tempdir.path().to_str().unwrap(),
+        )
+        .unwrap();
+
+        let mut base = db.transaction();
+        base.put(0, b"db_only", b"1");
+        base.put(0, b"deleted_in_overlay", b"1");
+        base.put(0, b"deleted_in_flushing", b"1");
+        db.write(base).unwrap();
+
+        db.flushing.write()[0]
+            .insert(b"deleted_in_flushing".to_vec().into(), KeyState::Delete);
+        db.flushing.write()[0].insert(
+            b"flushing_only".to_vec().into(),
+            KeyState::Insert(b"1".to_vec()),
+        );
+
+        let mut ov = db.transaction();
+        ov.delete(0, b"deleted_in_overlay");
+        ov.put(0, b"overlay_only", b"1");
+        db.write_buffered(ov);
+
+        assert!(db.any_key_matching(0, |k| k == b"db_only").unwrap());
+        assert!(db.any_key_matching(0, |k| k == b"flushing_only").unwrap());
+        assert!(db.any_key_matching(0, |k| k == b"overlay_only").unwrap());
+        assert!(!db.any_key_matching(0, |k| k == b"deleted_in_overlay").unwrap());
+        assert!(!db.any_key_matching(0, |k| k == b"deleted_in_flushing").unwrap());
+        assert!(!db.any_key_matching(0, |k| k == b"missing").unwrap());
     }
 }

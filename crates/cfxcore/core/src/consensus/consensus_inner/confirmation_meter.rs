@@ -262,6 +262,12 @@ impl ConfirmationMeter {
     /// `ConsensusGraphInner` invokes this function to recompute confirmation
     /// risk of all epochs periodically
     pub fn update_confirmation_risks(&self, g_inner: &ConsensusGraphInner) {
+        if g_inner.has_deferred_difficulty() {
+            debug!(
+                "Deferring confirmation risk update while target difficulty is unavailable"
+            );
+            return;
+        }
         if g_inner.pivot_chain.len() > DEFERRED_STATE_EPOCH_COUNT as usize {
             let w_0 = g_inner
                 .weight_tree

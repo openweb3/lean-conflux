@@ -572,6 +572,28 @@ impl CheckpointStatus {
     }
 }
 
+fn encode_checked_checkpoint_header(
+    header: &BlockHeader, label: &str, total_header_bytes: &mut usize,
+) -> Result<Vec<u8>, String> {
+    let bytes = rlp::encode(header).to_vec();
+    if bytes.len() > MAX_CHECKPOINT_HEADER_RLP_BYTES {
+        return Err(format!(
+            "{} exceeds maximum encoded header size: {} > {} bytes",
+            label,
+            bytes.len(),
+            MAX_CHECKPOINT_HEADER_RLP_BYTES
+        ));
+    }
+    *total_header_bytes = total_header_bytes.saturating_add(bytes.len());
+    if *total_header_bytes > MAX_CHECKPOINT_BUNDLE_HEADER_BYTES {
+        return Err(format!(
+            "checkpoint bundle total header bytes ({}) exceed maximum ({} bytes)",
+            *total_header_bytes, MAX_CHECKPOINT_BUNDLE_HEADER_BYTES
+        ));
+    }
+    Ok(bytes)
+}
+
 /// Self-contained era checkpoint bundle served over HTTP (analogous to
 /// Ethereum consensus checkpoint sync) so a fresh node can anchor directly at
 /// `era_epoch` and skip historical header sync for `0..era_epoch`.
@@ -830,6 +852,18 @@ impl EraCheckpointBundle {
         seen_hashes.insert(era_pivot_hash);
         seen_hashes.insert(stable_hash);
 
+        let mut total_header_bytes = 0usize;
+        let era_genesis_header_rlp = encode_checked_checkpoint_header(
+            era_genesis_header.as_ref(),
+            "era_genesis_header_rlp",
+            &mut total_header_bytes,
+        )?;
+        let stable_header_rlp = encode_checked_checkpoint_header(
+            stable_header.as_ref(),
+            "stable_header_rlp",
+            &mut total_header_bytes,
+        )?;
+
         let mut boundary_headers = Vec::new();
         let mut bfs_queue = VecDeque::new();
         bfs_queue.push_back(era_genesis_header.clone());
@@ -879,9 +913,14 @@ impl EraCheckpointBundle {
 
                 parent_pivot_chain.insert(expected_height, cur_hash);
                 if seen_hashes.insert(cur_hash) {
+                    let header_rlp = encode_checked_checkpoint_header(
+                        header.as_ref(),
+                        "boundary_headers.header_rlp",
+                        &mut total_header_bytes,
+                    )?;
                     boundary_headers.push(CheckpointBoundaryHeader {
                         hash: cur_hash,
-                        header_rlp: rlp::encode(header.as_ref()).to_vec(),
+                        header_rlp,
                         local_info: CheckpointLocalBlockInfo::from(local_info),
                     });
                     if expected_height >= boundary_start || expected_height == 1
@@ -1107,10 +1146,14 @@ impl EraCheckpointBundle {
                                         cur, epoch
                                     )
                                 })?;
+                            let header_rlp = encode_checked_checkpoint_header(
+                                c_hdr.as_ref(),
+                                "boundary_headers.header_rlp",
+                                &mut total_header_bytes,
+                            )?;
                             boundary_headers.push(CheckpointBoundaryHeader {
                                 hash: cur,
-                                header_rlp: rlp::encode(c_hdr.as_ref())
-                                    .to_vec(),
+                                header_rlp,
                                 local_info: CheckpointLocalBlockInfo::from(
                                     c_info,
                                 ),
@@ -1176,10 +1219,14 @@ impl EraCheckpointBundle {
                                 ));
                             }
                             seen_hashes.insert(parent_hash);
+                            let header_rlp = encode_checked_checkpoint_header(
+                                child_hdr.as_ref(),
+                                "boundary_headers.header_rlp",
+                                &mut total_header_bytes,
+                            )?;
                             boundary_headers.push(CheckpointBoundaryHeader {
                                 hash: parent_hash,
-                                header_rlp: rlp::encode(child_hdr.as_ref())
-                                    .to_vec(),
+                                header_rlp,
                                 local_info: CheckpointLocalBlockInfo::from(
                                     local_info,
                                 ),
@@ -1246,9 +1293,14 @@ impl EraCheckpointBundle {
                     ));
                 }
                 seen_hashes.insert(h);
+                let header_rlp = encode_checked_checkpoint_header(
+                    child_hdr.as_ref(),
+                    "boundary_headers.header_rlp",
+                    &mut total_header_bytes,
+                )?;
                 boundary_headers.push(CheckpointBoundaryHeader {
                     hash: h,
-                    header_rlp: rlp::encode(child_hdr.as_ref()).to_vec(),
+                    header_rlp,
                     local_info: CheckpointLocalBlockInfo::from(local_info),
                 });
                 bfs_queue.push_back(child_hdr);
@@ -1326,7 +1378,6 @@ impl EraCheckpointBundle {
             }
         }
 
-        let stable_header_rlp = rlp::encode(stable_header.as_ref()).to_vec();
         let stable_local_info =
             CheckpointLocalBlockInfo::from(stable_local_info);
         let epoch_sets_for_commitment: BTreeMap<u64, Vec<H256>> =
@@ -1362,8 +1413,7 @@ impl EraCheckpointBundle {
             stable_epoch,
             stable_hash,
             trusted_blame_block,
-            era_genesis_header_rlp: rlp::encode(era_genesis_header.as_ref())
-                .to_vec(),
+            era_genesis_header_rlp,
             era_genesis_local_info: CheckpointLocalBlockInfo::from(
                 era_genesis_local_info,
             ),
@@ -1430,6 +1480,16 @@ impl EraCheckpointBundle {
             {
                 return Err(ExtractCheckpointError::EraChanged);
             }
+        }
+        if is_cancelled(cancel) {
+            return Err(ExtractCheckpointError::Cancelled);
+        }
+        if data_man.get_cur_consensus_era_genesis_hash()
+            != bundle.era_pivot_hash
+            || data_man.get_cur_consensus_era_stable_hash()
+                != bundle.stable_hash
+        {
+            return Err(ExtractCheckpointError::EraChanged);
         }
         Ok(bundle)
     }
@@ -1524,35 +1584,30 @@ impl EraCheckpointBundle {
             ));
         }
         // Bound per-header encoded RLP sizes and total bundle header bytes
-        // before computing commitment hashes or calling `rlp::decode`.
-        let max_header_rlp_bytes = 2048usize
-            .saturating_add(verification_config.referee_bound.saturating_mul(36))
-            .saturating_add(
-                cfx_parameters::block::HEADER_CUSTOM_LENGTH_BOUND
-                    .saturating_mul(4),
-            )
-            .min(MAX_CHECKPOINT_HEADER_RLP_BYTES);
+        // using the same explicit wire-size limit as extraction and JSON
+        // deserialization, leaving custom-data length validation to
+        // `verify_header_params`.
         let mut total_header_bytes = 0usize;
         for (label, bytes) in [
             ("era_genesis_header_rlp", self.era_genesis_header_rlp.as_slice()),
             ("stable_header_rlp", self.stable_header_rlp.as_slice()),
         ] {
-            if bytes.len() > max_header_rlp_bytes {
+            if bytes.len() > MAX_CHECKPOINT_HEADER_RLP_BYTES {
                 return Err(format!(
                     "{} exceeds maximum encoded header size: {} > {} bytes",
                     label,
                     bytes.len(),
-                    max_header_rlp_bytes
+                    MAX_CHECKPOINT_HEADER_RLP_BYTES
                 ));
             }
             total_header_bytes = total_header_bytes.saturating_add(bytes.len());
         }
         for (idx, entry) in self.boundary_headers.iter().enumerate() {
             let len = entry.header_rlp.len();
-            if len > max_header_rlp_bytes {
+            if len > MAX_CHECKPOINT_HEADER_RLP_BYTES {
                 return Err(format!(
                     "boundary_headers[{}].header_rlp ({:?}) exceeds maximum encoded header size: {} > {} bytes",
-                    idx, entry.hash, len, max_header_rlp_bytes
+                    idx, entry.hash, len, MAX_CHECKPOINT_HEADER_RLP_BYTES
                 ));
             }
             total_header_bytes = total_header_bytes.saturating_add(len);
@@ -7500,5 +7555,260 @@ mod tests {
         .expect("try_with_era_genesis must not read live era genesis hash");
         assert_eq!(inner.best_block_hash(), era_hash);
         assert_eq!(inner.cur_era_genesis_height(), era_epoch);
+    }
+
+    #[test]
+    fn test_catchup_imported_body_rejects_ready_block_and_permanent_basic_failures()
+    {
+        let pow = make_pow();
+        let pow_cfg = make_pow_config();
+        let vc = make_verification_config();
+        let era_epoch_count = 20u64;
+        let src_dir = TempDir::new();
+        let (_, bundle) =
+            build_sample_checkpoint_source(src_dir.path(), era_epoch_count);
+        let era_hash = bundle.era_pivot_hash;
+
+        // Case 1: ready-block failure (packed tx gas > gas_limit) is fatal and
+        // never persisted even though transactions_root matches.
+        let dst_dir = TempDir::new();
+        let dst_dm = make_data_man(dst_dir.path());
+        assert!(bundle
+            .apply_to_fresh_db(
+                &dst_dm,
+                era_epoch_count,
+                bundle.checkpoint_commitment,
+                &vc,
+                &pow_cfg,
+                &pow,
+                false,
+            )
+            .expect("apply bundle"));
+        let target_hash = bundle.boundary_headers[0].hash;
+        let target_header = dst_dm.block_header_by_hash(&target_hash).unwrap();
+        let kp = cfxkey::Generator::generate(&mut cfxkey::Random).unwrap();
+        let raw_tx: primitives::Transaction =
+            primitives::transaction::native_transaction::NativeTransaction {
+                nonce: U256::zero(),
+                gas_price: U256::one(),
+                gas: *target_header.gas_limit() + 1,
+                value: U256::zero(),
+                action: primitives::Action::Call(cfx_types::Address::zero()),
+                storage_limit: 0,
+                epoch_height: target_header.height(),
+                chain_id: 0,
+                data: vec![],
+            }
+            .into();
+        let txs = vec![Arc::new(raw_tx.sign(kp.secret()))];
+        let tx_root = crate::verification::compute_transaction_root(&txs);
+        let mut bad_header = primitives::BlockHeaderBuilder::new()
+            .with_parent_hash(*target_header.parent_hash())
+            .with_height(target_header.height())
+            .with_timestamp(target_header.timestamp())
+            .with_difficulty(*target_header.difficulty())
+            .with_gas_limit(*target_header.gas_limit())
+            .with_transactions_root(tx_root)
+            .build();
+        bad_header.compute_hash();
+        let bad_hash = bad_header.hash();
+        dst_dm.insert_block_header(
+            bad_hash,
+            Arc::new(bad_header.clone()),
+            true,
+        );
+        let bad_block = primitives::Block::new(bad_header, txs);
+
+        let (sync, _consensus) =
+            initialize_synchronization_graph_with_data_manager(
+                dst_dm.clone(),
+                50,
+                20000,
+                500,
+                50,
+                era_epoch_count,
+                make_pow(),
+                VmFactory::new(1024 * 32),
+            );
+        {
+            let mut inner = sync.inner.write();
+            inner.locked_for_catchup = true;
+            inner.block_to_fill_set.insert(bad_hash);
+        }
+        let res = sync.insert_catchup_imported_block_body(bad_block, true, true);
+        assert!(res.is_invalid());
+        assert!(dst_dm.block_by_hash(&bad_hash, false).is_none());
+        assert!(sync.catchup_fatal_error().is_some());
+        assert!(sync.complete_filling_block_bodies().is_err());
+
+        // Case 2: permanent basic verification failure (InvalidBlockSize with
+        // matching transactions_root) returns Invalid and sets fatal error.
+        let dst_dir2 = TempDir::new();
+        let dst_dm2 = make_data_man(dst_dir2.path());
+        assert!(bundle
+            .apply_to_fresh_db(
+                &dst_dm2,
+                era_epoch_count,
+                bundle.checkpoint_commitment,
+                &vc,
+                &pow_cfg,
+                &pow,
+                false,
+            )
+            .expect("apply bundle"));
+        let (sync2, _consensus2) =
+            initialize_synchronization_graph_with_data_manager(
+                dst_dm2.clone(),
+                50,
+                1, // max_block_size_in_bytes = 1 to trigger InvalidBlockSize
+                500,
+                50,
+                era_epoch_count,
+                make_pow(),
+                VmFactory::new(1024 * 32),
+            );
+        let era_hdr = dst_dm2.block_header_by_hash(&era_hash).unwrap();
+        let kp2 = cfxkey::Generator::generate(&mut cfxkey::Random).unwrap();
+        let raw_tx2: primitives::Transaction =
+            primitives::transaction::native_transaction::NativeTransaction {
+                nonce: U256::zero(),
+                gas_price: U256::one(),
+                gas: 21_000.into(),
+                value: U256::zero(),
+                action: primitives::Action::Call(cfx_types::Address::zero()),
+                storage_limit: 0,
+                epoch_height: era_hdr.height(),
+                chain_id: 0,
+                data: vec![0u8; 64],
+            }
+            .into();
+        let txs2 = vec![Arc::new(raw_tx2.sign(kp2.secret()))];
+        let tx_root2 = crate::verification::compute_transaction_root(&txs2);
+        let mut oversized_hdr = primitives::BlockHeaderBuilder::new()
+            .with_parent_hash(*era_hdr.parent_hash())
+            .with_height(era_hdr.height())
+            .with_timestamp(era_hdr.timestamp())
+            .with_difficulty(*era_hdr.difficulty())
+            .with_gas_limit(*era_hdr.gas_limit())
+            .with_transactions_root(tx_root2)
+            .build();
+        oversized_hdr.compute_hash();
+        let oversized_hash = oversized_hdr.hash();
+        dst_dm2.insert_block_header(
+            oversized_hash,
+            Arc::new(oversized_hdr.clone()),
+            true,
+        );
+        let oversized_block = primitives::Block::new(oversized_hdr, txs2);
+        {
+            let mut inner = sync2.inner.write();
+            inner.locked_for_catchup = true;
+            inner.block_to_fill_set.insert(oversized_hash);
+        }
+        let res2 = sync2.insert_catchup_imported_block_body(
+            oversized_block,
+            true,
+            true,
+        );
+        assert!(res2.is_invalid());
+        assert!(sync2.catchup_fatal_error().is_some());
+        assert!(dst_dm2.block_by_hash(&oversized_hash, false).is_none());
+    }
+
+    #[test]
+    fn test_encode_checked_checkpoint_header_allows_large_valid_custom_items_and_caps_wire_size()
+    {
+        let cip112_height = *primitives::block_header::CIP112_TRANSITION_HEIGHT
+            .get_or_init(|| u64::MAX);
+        let mut total = 0usize;
+        // CIP-112 counts only custom item payloads, not empty item prefixes.
+        let empty_custom: Vec<Vec<u8>> = vec![vec![]; 10_000];
+        let mut hdr = primitives::BlockHeaderBuilder::new()
+            .with_height(cip112_height)
+            .with_custom(empty_custom)
+            .build();
+        hdr.compute_hash();
+        let encoded = encode_checked_checkpoint_header(
+            &hdr,
+            "test_header_rlp",
+            &mut total,
+        )
+        .expect("RLP with >9504 empty custom items within 32 KiB wire cap must pass");
+        assert!(encoded.len() > 9504);
+        assert!(encoded.len() <= MAX_CHECKPOINT_HEADER_RLP_BYTES);
+
+        let too_many_custom: Vec<Vec<u8>> =
+            vec![vec![]; MAX_CHECKPOINT_HEADER_RLP_BYTES + 1];
+        let mut oversized_hdr = primitives::BlockHeaderBuilder::new()
+            .with_height(cip112_height)
+            .with_custom(too_many_custom)
+            .build();
+        oversized_hdr.compute_hash();
+        let mut total2 = 0usize;
+        let err = encode_checked_checkpoint_header(
+            &oversized_hdr,
+            "test_header_rlp",
+            &mut total2,
+        )
+        .unwrap_err();
+        assert!(err.contains("exceeds maximum encoded header size"));
+    }
+
+    #[test]
+    fn test_deferred_difficulty_skips_same_tip_and_refreshes_confirmation_risks()
+    {
+        let pow = make_pow();
+        let pow_cfg = make_pow_config();
+        let dir = TempDir::new();
+        let dm = make_data_man(dir.path());
+        let genesis_hash = dm.true_genesis.hash();
+        let pos_verifier = make_dummy_pos_verifier();
+        let inner_conf = crate::consensus::ConsensusInnerConfig {
+            adaptive_weight_beta: 1,
+            heavy_block_difficulty_ratio: 1000,
+            timer_chain_block_difficulty_ratio: 20,
+            timer_chain_beta: 180,
+            era_epoch_count: 20,
+            enable_optimistic_execution: false,
+            enable_state_expose: false,
+            pos_pivot_decision_defer_epoch_count: 50,
+            cip113_pivot_decision_defer_epoch_count: 50,
+            cip113_transition_height: u64::MAX,
+            debug_dump_dir_invalid_state_root: None,
+            debug_invalid_state_root_epoch: None,
+            force_recompute_height_during_construct_pivot: None,
+            recovery_latest_mpt_snapshot: false,
+            use_isolated_db_for_mpt_table: false,
+        };
+        let mut inner = crate::consensus::ConsensusGraphInner::try_with_era_genesis(
+            pow_cfg,
+            pow,
+            pos_verifier,
+            dm,
+            inner_conf,
+            &genesis_hash,
+            &genesis_hash,
+        )
+        .expect("init consensus inner at true genesis");
+        let best_hash = inner.best_block_hash();
+        inner.deferred_difficulty_tip = Some(best_hash);
+        assert!(inner.has_deferred_difficulty());
+
+        let meter = crate::consensus::consensus_inner::confirmation_meter::ConfirmationMeter::new();
+        // Calling update_confirmation_risks while difficulty is deferred is a
+        // no-op and must not panic or publish a confirmed epoch.
+        meter.update_confirmation_risks(&inner);
+        assert_eq!(meter.get_confirmed_epoch_num(), 0);
+
+        // adjust_difficulty returns early without changing state for the same
+        // deferred tip hash.
+        let prev_diff = inner.current_difficulty;
+        inner.test_adjust_difficulty_for_best();
+        assert_eq!(inner.deferred_difficulty_tip, Some(best_hash));
+        assert_eq!(inner.current_difficulty, prev_diff);
+
+        // Refreshing clears deferred_difficulty_tip when history is available.
+        assert!(inner.try_refresh_deferred_difficulty());
+        assert!(!inner.has_deferred_difficulty());
     }
 }

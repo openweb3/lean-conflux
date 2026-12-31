@@ -36,7 +36,7 @@ use std::{
     fs,
     path::Path,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
 };
@@ -235,6 +235,8 @@ pub struct DBManager {
     /// cached freshness checks are invalidated without holding the exclusive
     /// lock during full scans.
     db_write_generation: AtomicU64,
+    /// Number of DB mutations currently in progress under the shared lock.
+    active_db_mutations: AtomicUsize,
     /// Last `db_write_generation` proven to contain no non-genesis ledger keys.
     verified_fresh_db_generation: AtomicU64,
 }
@@ -243,13 +245,17 @@ struct DbMutationGuard<'a>(&'a DBManager);
 
 impl<'a> DbMutationGuard<'a> {
     fn new(db: &'a DBManager) -> Self {
+        db.active_db_mutations.fetch_add(1, Ordering::AcqRel);
         db.note_db_mutation();
         Self(db)
     }
 }
 
 impl Drop for DbMutationGuard<'_> {
-    fn drop(&mut self) { self.0.note_db_mutation(); }
+    fn drop(&mut self) {
+        self.0.note_db_mutation();
+        self.0.active_db_mutations.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl DBManager {
@@ -278,6 +284,7 @@ impl DBManager {
             pow,
             bootstrap_write_lock: parking_lot::RwLock::new(()),
             db_write_generation: AtomicU64::new(1),
+            active_db_mutations: AtomicUsize::new(0),
             verified_fresh_db_generation: AtomicU64::new(0),
         }
     }
@@ -354,6 +361,7 @@ impl DBManager {
             pow,
             bootstrap_write_lock: parking_lot::RwLock::new(()),
             db_write_generation: AtomicU64::new(1),
+            active_db_mutations: AtomicUsize::new(0),
             verified_fresh_db_generation: AtomicU64::new(0),
         })
     }
@@ -820,6 +828,16 @@ impl DBManager {
         self.load_decodable_val(DBTable::Misc, GC_PROGRESS_KEY)
     }
 
+    pub fn try_gc_progress_from_db(&self) -> Result<Option<u64>, String> {
+        let _guard = self.bootstrap_write_lock.read();
+        let Some(raw) = self.raw_gc_progress_locked()? else {
+            return Ok(None);
+        };
+        <u64 as DatabaseDecodable>::db_decode(&raw)
+            .map(Some)
+            .map_err(|e| format!("failed to decode gc_progress: {}", e))
+    }
+
     pub fn batch_insert_gc_progress(
         &self, batch: &mut EpochDbBatch, next_to_process: u64,
     ) {
@@ -1105,10 +1123,45 @@ impl DBManager {
     /// Returns `true` if any ledger table contains state beyond the entries
     /// written for `true_genesis` and the local `instance` identifier by
     /// `BlockDataManager::new`.
+    ///
+    /// Retries if a concurrent mutation races with the shared-lock scan, and
+    /// falls back to the exclusive `bootstrap_write_lock` so a non-atomic scan
+    /// can never falsely report freshness.
     pub fn has_any_non_genesis_bootstrap_state(
         &self, true_genesis: &Block,
     ) -> Result<bool, String> {
-        let _guard = self.bootstrap_write_lock.read();
+        const MAX_SHARED_SCAN_ATTEMPTS: usize = 4;
+        {
+            let _guard = self.bootstrap_write_lock.read();
+            for _ in 0..MAX_SHARED_SCAN_ATTEMPTS {
+                if let Some(store) = &self.static_files {
+                    if store.has_any_state()? {
+                        return Ok(true);
+                    }
+                }
+                if self.active_db_mutations.load(Ordering::Acquire) != 0 {
+                    break;
+                }
+                let gen = self.db_write_generation.load(Ordering::Acquire);
+                if self.verified_fresh_db_generation.load(Ordering::Acquire)
+                    == gen
+                    && self.active_db_mutations.load(Ordering::Acquire) == 0
+                {
+                    return Ok(false);
+                }
+                if self.scan_non_genesis_bootstrap_state_once(true_genesis)? {
+                    return Ok(true);
+                }
+                if self.active_db_mutations.load(Ordering::Acquire) == 0
+                    && self.db_write_generation.load(Ordering::Acquire) == gen
+                {
+                    self.verified_fresh_db_generation
+                        .store(gen, Ordering::Release);
+                    return Ok(false);
+                }
+            }
+        }
+        let _guard = self.bootstrap_write_lock.write();
         self.has_any_non_genesis_bootstrap_state_locked(true_genesis)
     }
 
@@ -1121,10 +1174,26 @@ impl DBManager {
             }
         }
         let gen = self.db_write_generation.load(Ordering::Acquire);
-        if self.verified_fresh_db_generation.load(Ordering::Acquire) == gen {
+        if self.active_db_mutations.load(Ordering::Acquire) == 0
+            && self.verified_fresh_db_generation.load(Ordering::Acquire) == gen
+        {
             return Ok(false);
         }
+        if self.scan_non_genesis_bootstrap_state_once(true_genesis)? {
+            return Ok(true);
+        }
+        if self.active_db_mutations.load(Ordering::Acquire) == 0
+            && self.db_write_generation.load(Ordering::Acquire) == gen
+        {
+            self.verified_fresh_db_generation
+                .store(gen, Ordering::Release);
+        }
+        Ok(false)
+    }
 
+    fn scan_non_genesis_bootstrap_state_once(
+        &self, true_genesis: &Block,
+    ) -> Result<bool, String> {
         let genesis_hash = true_genesis.hash();
         let allowed_block_keys = [
             genesis_hash.as_bytes().to_vec(),
@@ -1172,10 +1241,6 @@ impl DBManager {
             if has_extra {
                 return Ok(true);
             }
-        }
-        if self.db_write_generation.load(Ordering::Acquire) == gen {
-            self.verified_fresh_db_generation
-                .store(gen, Ordering::Release);
         }
         Ok(false)
     }

@@ -110,12 +110,7 @@ pub fn load_auth_token_from_file(path: &str) -> Result<String, String> {
             path
         ));
     }
-    if !trimmed.bytes().all(|b| b.is_ascii_graphic()) {
-        return Err(
-            "checkpoint_sync_auth_token must contain only printable non-whitespace ASCII characters"
-                .into(),
-        );
-    }
+    validate_auth_token(trimmed)?;
     Ok(trimmed.to_string())
 }
 
@@ -3055,7 +3050,14 @@ mod tests {
                 .acquire_owned()
                 .await
                 .unwrap();
-            let e2 = get_or_build_snapshot(&state).await;
+            let e2 = tokio::time::timeout(
+                Duration::from_secs(1),
+                get_or_build_snapshot(&state),
+            )
+            .await
+            .expect(
+                "second lookup should hit failure cache without waiting on blocking_permits",
+            );
             assert!(matches!(e2, Err(SnapshotFetchError::Unavailable(_, _))));
             match state.snapshot_cache.read().as_ref() {
                 Some(CachedSnapshotEntry::Failed { fetched_at, .. }) => {
@@ -3123,7 +3125,14 @@ mod tests {
                 .acquire_owned()
                 .await
                 .unwrap();
-            let e2 = get_or_build_snapshot(&state).await;
+            let e2 = tokio::time::timeout(
+                Duration::from_secs(1),
+                get_or_build_snapshot(&state),
+            )
+            .await
+            .expect(
+                "second lookup should hit failure cache without waiting on blocking_permits",
+            );
             assert!(matches!(e2, Err(SnapshotFetchError::Unavailable(_, _))));
             match state.snapshot_cache.read().as_ref() {
                 Some(CachedSnapshotEntry::Failed { fetched_at, .. }) => {
@@ -3491,6 +3500,13 @@ mod tests {
         fs::write(&empty_path, "\n").unwrap();
         assert!(load_auth_token_from_file(empty_path.to_str().unwrap()).is_err());
 
+        let short_path = dir.path().join("short.token");
+        fs::write(&short_path, "short-token\n").unwrap();
+        let short_err = load_auth_token_from_file(short_path.to_str().unwrap())
+            .unwrap_err();
+        assert!(short_err.contains(&MIN_AUTH_TOKEN_LEN.to_string()));
+        assert!(!short_err.contains("short-token"));
+
         let non_ascii_path = dir.path().join("non_ascii.token");
         fs::write(&non_ascii_path, "secret-token-\u{00e9}-0123456\n").unwrap();
         let err = load_auth_token_from_file(non_ascii_path.to_str().unwrap())
@@ -3559,7 +3575,6 @@ mod tests {
 
     #[test]
     fn test_cancellation_aborts_extraction_and_serde_writer_as_cancelled() {
-        use std::io::Write;
         let era_epoch_count = 20;
         let dir = TempDir::new();
         let dm = make_data_man(dir.path());

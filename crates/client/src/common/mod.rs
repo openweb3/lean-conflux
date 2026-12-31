@@ -551,52 +551,11 @@ pub fn initialize_not_light_node_modules(
     ));
     sync.register().unwrap();
 
-    if let Some(print_memory_usage_period_s) =
-        conf.raw_conf.print_memory_usage_period_s
-    {
-        let secret_store = secret_store.clone();
-        let data_man = data_man.clone();
-        let txpool = txpool.clone();
-        let consensus = consensus.clone();
-        let sync = sync.clone();
-        thread::Builder::new().name("MallocSizeOf".into()).spawn(
-            move || loop {
-                let start = Instant::now();
-                let mb = 1_000_000;
-                let mut ops = new_malloc_size_ops();
-                let secret_store_size = secret_store.size_of(&mut ops) / mb;
-                // Note `db_manager` is not wrapped in Arc, so it will still be included
-                // in `data_man_size`.
-                let data_manager_db_cache_size = data_man.db_manager.size_of(&mut ops) / mb;
-                let storage_manager_size = data_man.storage_manager.size_of(&mut ops) / mb;
-                let data_man_size = data_man.size_of(&mut ops) / mb;
-                let tx_pool_size = txpool.size_of(&mut ops) / mb;
-                let consensus_graph_size = consensus.size_of(&mut ops) / mb;
-                let sync_graph_size =
-                    sync.get_synchronization_graph().size_of(&mut ops) / mb;
-                let sync_service_size = sync.size_of(&mut ops) / mb;
-                info!(
-                    "Malloc Size(MB): secret_store={} data_manager_db_cache_size={} \
-                    storage_manager_size={} data_man={} txpool={} consensus={} sync_graph={}\
-                    sync_service={}, \
-                    time elapsed={:?}",
-                    secret_store_size,data_manager_db_cache_size,storage_manager_size,
-                    data_man_size, tx_pool_size, consensus_graph_size, sync_graph_size,
-                    sync_service_size, start.elapsed(),
-                );
-                thread::sleep(Duration::from_secs(
-                    print_memory_usage_period_s,
-                ));
-            },
-        ).expect("Memory usage thread start fails");
-    }
-
-    let (maybe_txgen, maybe_direct_txgen) = initialize_txgens(
+    let (maybe_txgen, maybe_direct_txgen) = create_txgens(
         consensus.clone(),
         txpool.clone(),
         sync.clone(),
         secret_store.clone(),
-        genesis_accounts,
         conf,
         network.net_key_pair().unwrap(),
     );
@@ -724,6 +683,48 @@ pub fn initialize_not_light_node_modules(
 
     metrics::initialize(conf.metrics_config(), task_executor.clone());
 
+    if let Some(print_memory_usage_period_s) =
+        conf.raw_conf.print_memory_usage_period_s
+    {
+        let secret_store = secret_store.clone();
+        let data_man = data_man.clone();
+        let txpool = txpool.clone();
+        let consensus = consensus.clone();
+        let sync = sync.clone();
+        thread::Builder::new().name("MallocSizeOf".into()).spawn(
+            move || loop {
+                let start = Instant::now();
+                let mb = 1_000_000;
+                let mut ops = new_malloc_size_ops();
+                let secret_store_size = secret_store.size_of(&mut ops) / mb;
+                // Note `db_manager` is not wrapped in Arc, so it will still be included
+                // in `data_man_size`.
+                let data_manager_db_cache_size = data_man.db_manager.size_of(&mut ops) / mb;
+                let storage_manager_size = data_man.storage_manager.size_of(&mut ops) / mb;
+                let data_man_size = data_man.size_of(&mut ops) / mb;
+                let tx_pool_size = txpool.size_of(&mut ops) / mb;
+                let consensus_graph_size = consensus.size_of(&mut ops) / mb;
+                let sync_graph_size =
+                    sync.get_synchronization_graph().size_of(&mut ops) / mb;
+                let sync_service_size = sync.size_of(&mut ops) / mb;
+                info!(
+                    "Malloc Size(MB): secret_store={} data_manager_db_cache_size={} \
+                    storage_manager_size={} data_man={} txpool={} consensus={} sync_graph={}\
+                    sync_service={}, \
+                    time elapsed={:?}",
+                    secret_store_size,data_manager_db_cache_size,storage_manager_size,
+                    data_man_size, tx_pool_size, consensus_graph_size, sync_graph_size,
+                    sync_service_size, start.elapsed(),
+                );
+                thread::sleep(Duration::from_secs(
+                    print_memory_usage_period_s,
+                ));
+            },
+        ).expect("Memory usage thread start fails");
+    }
+
+    spawn_txgen_worker(maybe_txgen.as_ref(), conf, genesis_accounts);
+
     if conf.is_dev_mode() {
         // If `dev_block_interval_ms` is None, blocks are generated after
         // receiving RPC `cfx_sendRawTransaction`.
@@ -776,6 +777,26 @@ pub fn initialize_txgens(
     Option<Arc<TransactionGenerator>>,
     Option<Arc<Mutex<DirectTransactionGenerator>>>,
 ) {
+    let (maybe_txgen, maybe_direct_txgen) = create_txgens(
+        consensus,
+        txpool,
+        sync,
+        secret_store,
+        conf,
+        network_key_pair,
+    );
+    spawn_txgen_worker(maybe_txgen.as_ref(), conf, genesis_accounts);
+    (maybe_txgen, maybe_direct_txgen)
+}
+
+fn create_txgens(
+    consensus: Arc<ConsensusGraph>, txpool: Arc<TransactionPool>,
+    sync: Arc<SynchronizationService>, secret_store: SharedSecretStore,
+    conf: &Configuration, network_key_pair: KeyPair,
+) -> (
+    Option<Arc<TransactionGenerator>>,
+    Option<Arc<Mutex<DirectTransactionGenerator>>>,
+) {
     // This tx generator directly push simple transactions and erc20
     // transactions into blocks.
     let maybe_direct_txgen_with_contract = if conf.is_test_or_dev_mode() {
@@ -791,34 +812,41 @@ pub fn initialize_txgens(
 
     // This tx generator generates transactions from preconfigured multiple
     // genesis accounts and it pushes transactions into transaction pool.
-    let maybe_multi_genesis_txgen = if let Some(txgen_conf) =
-        conf.tx_gen_config()
-    {
-        let multi_genesis_txgen = Arc::new(TransactionGenerator::new(
-            consensus.clone(),
-            txpool.clone(),
-            sync.clone(),
-            secret_store.clone(),
-        ));
-        if txgen_conf.generate_tx {
-            let txgen_clone = multi_genesis_txgen.clone();
-            let join_handle =
-                thread::Builder::new()
-                    .name("txgen".into())
-                    .spawn(move || {
-                        TransactionGenerator::generate_transactions_with_multiple_genesis_accounts(
-                            txgen_clone,
-                            txgen_conf,
-                            genesis_accounts,
-                        );
-                    })
-                    .expect("should succeed");
-            multi_genesis_txgen.set_join_handle(join_handle);
-        }
-        Some(multi_genesis_txgen)
+    let maybe_multi_genesis_txgen = if conf.tx_gen_config().is_some() {
+        Some(Arc::new(TransactionGenerator::new(
+            consensus,
+            txpool,
+            sync,
+            secret_store,
+        )))
     } else {
         None
     };
 
     (maybe_multi_genesis_txgen, maybe_direct_txgen_with_contract)
+}
+
+fn spawn_txgen_worker(
+    maybe_txgen: Option<&Arc<TransactionGenerator>>, conf: &Configuration,
+    genesis_accounts: HashMap<Address, U256>,
+) {
+    let (Some(multi_genesis_txgen), Some(txgen_conf)) =
+        (maybe_txgen, conf.tx_gen_config())
+    else {
+        return;
+    };
+    if txgen_conf.generate_tx {
+        let txgen_clone = multi_genesis_txgen.clone();
+        let join_handle = thread::Builder::new()
+            .name("txgen".into())
+            .spawn(move || {
+                TransactionGenerator::generate_transactions_with_multiple_genesis_accounts(
+                    txgen_clone,
+                    txgen_conf,
+                    genesis_accounts,
+                );
+            })
+            .expect("should succeed");
+        multi_genesis_txgen.set_join_handle(join_handle);
+    }
 }

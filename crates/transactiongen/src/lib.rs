@@ -614,6 +614,7 @@ mod tests {
 
     #[test]
     fn direct_txgen_rollback_restores_accounts_and_index() {
+        // Case 1: simple transfers only (deterministic, no ERC20 loop).
         let kp = Random.generate().unwrap();
         let contract_creator = Address::zero();
         let mut txgen = DirectTransactionGenerator::new(
@@ -631,8 +632,8 @@ mod tests {
 
         let mut limit = 1024 * 1024;
         let (txs, rollback) =
-            txgen.generate_transactions_staged(&mut limit, 8, 2, 1);
-        assert_eq!(txs.len(), 10);
+            txgen.generate_transactions_staged(&mut limit, 8, 0, 1);
+        assert_eq!(txs.len(), 8);
         txgen.rollback(rollback);
 
         assert_eq!(txgen.address_by_index, initial_index);
@@ -642,5 +643,43 @@ mod tests {
             .map(|(a, (_, acc, erc20))| (*a, (acc.balance, acc.nonce, *erc20)))
             .collect();
         assert_eq!(restored_accounts, initial_accounts);
+
+        // Case 2: ERC20 transfers with two funded accounts and zero simple
+        // transfers so the ERC20 holder can never be drained/evicted.
+        let kp2 = Random.generate().unwrap();
+        let addr2 = public_to_address(kp2.public(), true);
+        let acc2 = Account::new_empty_with_balance(
+            &addr2.with_native_space(),
+            &U256::from(1_000_000_000_000u64),
+            &0.into(),
+        );
+        txgen.accounts.insert(addr2, (kp2, acc2, 0.into()));
+        txgen.address_by_index.push(addr2);
+        let erc20_initial_index = txgen.address_by_index.clone();
+        let erc20_initial_accounts: HashMap<Address, (U256, U256, U256)> =
+            txgen
+                .accounts
+                .iter()
+                .map(|(a, (_, acc, erc20))| {
+                    (*a, (acc.balance, acc.nonce, *erc20))
+                })
+                .collect();
+
+        let mut limit = 1024 * 1024;
+        let (txs, rollback) =
+            txgen.generate_transactions_staged(&mut limit, 0, 2, 1);
+        assert_eq!(txs.len(), 2);
+        txgen.rollback(rollback);
+
+        assert_eq!(txgen.address_by_index, erc20_initial_index);
+        let erc20_restored_accounts: HashMap<Address, (U256, U256, U256)> =
+            txgen
+                .accounts
+                .iter()
+                .map(|(a, (_, acc, erc20))| {
+                    (*a, (acc.balance, acc.nonce, *erc20))
+                })
+                .collect();
+        assert_eq!(erc20_restored_accounts, erc20_initial_accounts);
     }
 }

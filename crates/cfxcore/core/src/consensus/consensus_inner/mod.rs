@@ -521,10 +521,12 @@ pub struct ConsensusGraphInner {
     deferred_retry_last_probe: Instant,
     /// It maintains the expected difficulty of the next local mined block.
     pub current_difficulty: U256,
-    /// True when `current_difficulty` could not be computed from DB history
-    /// (e.g. during nonzero era genesis initialization or adjustment) and
-    /// should be refreshed once the history window becomes available.
-    pub(crate) current_difficulty_deferred: bool,
+    /// Tip block hash whose `current_difficulty` adjustment could not be
+    /// computed from DB history (e.g. during nonzero era genesis initialization
+    /// or adjustment) and should be refreshed once the history window becomes
+    /// available. Storing the hash skips repeated failed history walks for the
+    /// same unchanged tip on side-branch activations.
+    pub(crate) deferred_difficulty_tip: Option<H256>,
     /// The cache to store Anticone information of each node. This could be
     /// very large so we periodically remove old ones in the cache.
     anticone_cache: AnticoneCache,
@@ -666,7 +668,7 @@ impl ConsensusGraphInner {
             pow_config,
             pow,
             current_difficulty: initial_difficulty.into(),
-            current_difficulty_deferred: false,
+            deferred_difficulty_tip: None,
             data_man: data_man.clone(),
             pos_verifier,
             inner_conf,
@@ -780,7 +782,7 @@ impl ConsensusGraphInner {
             match inner.try_expected_difficulty(cur_era_genesis_block_hash) {
                 Some(diff) => {
                     inner.current_difficulty = diff;
-                    inner.current_difficulty_deferred = false;
+                    inner.deferred_difficulty_tip = None;
                 }
                 None => {
                     warn!(
@@ -791,7 +793,8 @@ impl ConsensusGraphInner {
                     );
                     inner.current_difficulty =
                         *genesis_block_header.difficulty();
-                    inner.current_difficulty_deferred = true;
+                    inner.deferred_difficulty_tip =
+                        Some(*cur_era_genesis_block_hash);
                 }
             }
         }
@@ -840,19 +843,26 @@ impl ConsensusGraphInner {
     }
 
     pub(crate) fn has_deferred_difficulty(&self) -> bool {
-        self.current_difficulty_deferred
+        self.deferred_difficulty_tip.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_adjust_difficulty_for_best(&mut self) {
+        let best_idx = *self.pivot_chain.last().expect("not empty");
+        self.adjust_difficulty(best_idx);
     }
 
     pub(crate) fn try_refresh_deferred_difficulty(&mut self) -> bool {
-        if !self.current_difficulty_deferred {
+        if self.deferred_difficulty_tip.is_none() {
             return false;
         }
         let best_hash = self.best_block_hash();
         if let Some(diff) = self.try_expected_difficulty(&best_hash) {
             self.current_difficulty = diff;
-            self.current_difficulty_deferred = false;
+            self.deferred_difficulty_tip = None;
             true
         } else {
+            self.deferred_difficulty_tip = Some(best_hash);
             false
         }
     }
@@ -2187,10 +2197,16 @@ impl ConsensusGraphInner {
     }
 
     fn adjust_difficulty(&mut self, new_best_arena_index: usize) {
-        let new_best_hash = self.arena[new_best_arena_index].hash.clone();
+        let new_best_hash = self.arena[new_best_arena_index].hash;
+        if self.deferred_difficulty_tip == Some(new_best_hash) {
+            // Avoid repeating the failed history walk on side-branch
+            // activations while the tip has not changed; scheduled retries use
+            // `try_refresh_deferred_difficulty`.
+            return;
+        }
         let new_best_difficulty = self.arena[new_best_arena_index].difficulty;
         let old_best_arena_index = *self.pivot_chain.last().expect("not empty");
-        if !self.current_difficulty_deferred
+        if self.deferred_difficulty_tip.is_none()
             && old_best_arena_index == self.arena[new_best_arena_index].parent
         {
             // Pivot chain prolonged
@@ -2202,7 +2218,7 @@ impl ConsensusGraphInner {
             // This may happen since the block at height 1 may have wrong
             // state root and do not update the pivot chain.
             self.current_difficulty = self.pow_config.initial_difficulty.into();
-            self.current_difficulty_deferred = false;
+            self.deferred_difficulty_tip = None;
         } else if epoch
             == (epoch
                 / self.pow_config.difficulty_adjustment_epoch_period(epoch))
@@ -2216,19 +2232,19 @@ impl ConsensusGraphInner {
             ) {
                 Some(diff) => {
                     self.current_difficulty = diff;
-                    self.current_difficulty_deferred = false;
+                    self.deferred_difficulty_tip = None;
                 }
                 None => {
                     warn!(
                         "Missing difficulty history when adjusting difficulty at epoch {} ({:?}); retaining current_difficulty {} (deferred)",
                         epoch, new_best_hash, self.current_difficulty
                     );
-                    self.current_difficulty_deferred = true;
+                    self.deferred_difficulty_tip = Some(new_best_hash);
                 }
             }
         } else {
             self.current_difficulty = new_best_difficulty;
-            self.current_difficulty_deferred = false;
+            self.deferred_difficulty_tip = None;
         }
     }
 

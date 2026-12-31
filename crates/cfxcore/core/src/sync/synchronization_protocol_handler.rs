@@ -1195,8 +1195,11 @@ impl SynchronizationProtocolHandler {
                     false, /* recover_from_db */
                 )
             };
-            if insert_result.is_valid() {
-                // The requested block is correctly received
+            if insert_result.is_valid()
+                || (is_catchup_imported && insert_result.is_invalid())
+            {
+                // The requested block is correctly received (or permanently
+                // failed as an imported catch-up body and must not be retried).
                 received_blocks.insert(hash);
             }
             if insert_result.should_relay() {

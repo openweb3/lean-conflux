@@ -220,6 +220,9 @@ pub struct SynchronizationGraphInner {
     /// the consensus graph, and cleared only after `ConsensusGraph::reset()`
     /// succeeds.
     pub needs_consensus_reset: bool,
+    /// Fatal error encountered while verifying a catch-up imported block body
+    /// (missing parent header, ready-block failure, or permanent basic error).
+    pub catchup_fatal_error: Option<String>,
     machine: Arc<Machine>,
     pub pos_verifier: Arc<PosVerifier>,
 }
@@ -264,6 +267,7 @@ impl SynchronizationGraphInner {
             block_to_fill_set: Default::default(),
             catchup_buffered_headers: Default::default(),
             needs_consensus_reset: false,
+            catchup_fatal_error: None,
             locked_for_catchup: false,
             machine,
             pos_verifier,
@@ -1896,12 +1900,36 @@ impl SynchronizationGraph {
         self.data_man.block_header_by_hash(hash).map(|h| (*h).clone())
     }
 
+    pub fn catchup_fatal_error(&self) -> Option<String> {
+        self.inner.read().catchup_fatal_error.clone()
+    }
+
+    pub fn clear_catchup_fatal_error(&self) {
+        self.inner.write().catchup_fatal_error = None;
+    }
+
+    fn record_catchup_fatal_error(
+        &self, hash: H256, msg: String,
+    ) -> BlockInsertionResult {
+        error!("{}", msg);
+        let mut inner = self.inner.write();
+        self.data_man.invalidate_block(hash);
+        inner.block_to_fill_set.remove(&hash);
+        if inner.catchup_fatal_error.is_none() {
+            inner.catchup_fatal_error = Some(msg);
+        }
+        BlockInsertionResult::Invalid
+    }
+
     pub(super) fn insert_catchup_imported_block_body(
         &self, block: Block, need_to_verify: bool, persistent: bool,
     ) -> BlockInsertionResult {
         let hash = block.hash();
         {
             let inner = self.inner.read();
+            if inner.catchup_fatal_error.is_some() {
+                return BlockInsertionResult::Invalid;
+            }
             if !inner.locked_for_catchup
                 || !inner.block_to_fill_set.contains(&hash)
             {
@@ -1916,15 +1944,59 @@ impl SynchronizationGraph {
         }
 
         if need_to_verify {
-            if let Err(e) = self.verification_config.verify_sync_graph_block_basic(
+            match self.verification_config.verify_sync_graph_block_basic(
                 &block,
                 self.consensus.best_chain_id(),
             ) {
-                warn!(
-                    "Discarding body for catch-up imported header {:?}: {:?}",
-                    hash, e
+                Ok(()) => {}
+                Err(
+                    e @ Error::Block(
+                        BlockError::InvalidTransactionsRoot(_)
+                        | BlockError::AmbiguousTransactionSize,
+                    ),
+                ) => {
+                    warn!(
+                        "Discarding body for catch-up imported header {:?}: {:?}",
+                        hash, e
+                    );
+                    return BlockInsertionResult::RequestAgain;
+                }
+                Err(e) => {
+                    return self.record_catchup_fatal_error(
+                        hash,
+                        format!(
+                            "permanent basic verification failure for catch-up imported block {:?}: {:?}",
+                            hash, e
+                        ),
+                    );
+                }
+            }
+
+            let Some(parent) = self
+                .data_man
+                .block_header_by_hash(block.block_header.parent_hash())
+            else {
+                return self.record_catchup_fatal_error(
+                    hash,
+                    format!(
+                        "missing parent header {:?} while verifying catch-up imported block {:?}",
+                        block.block_header.parent_hash(),
+                        hash
+                    ),
                 );
-                return BlockInsertionResult::RequestAgain;
+            };
+
+            if let Err(e) = self
+                .verification_config
+                .verify_sync_graph_ready_block(&block, &parent)
+            {
+                return self.record_catchup_fatal_error(
+                    hash,
+                    format!(
+                        "ready-block verification failed for catch-up imported block {:?}: {:?}",
+                        hash, e
+                    ),
+                );
             }
         }
 
@@ -1933,6 +2005,9 @@ impl SynchronizationGraph {
             persistent.then(|| block.encode_body_with_tx_public());
 
         let mut inner = self.inner.write();
+        if inner.catchup_fatal_error.is_some() {
+            return BlockInsertionResult::Invalid;
+        }
         if !inner.locked_for_catchup || !inner.block_to_fill_set.contains(&hash)
         {
             return BlockInsertionResult::AlreadyProcessed;
@@ -2200,6 +2275,9 @@ impl SynchronizationGraph {
         let start = Instant::now();
         {
             let mut inner = self.inner.write();
+            if let Some(err) = inner.catchup_fatal_error.clone() {
+                return Err(err);
+            }
 
             // Bodies received while locked skipped `propagate_graph_status`,
             // so they have not been checked against their parent headers.

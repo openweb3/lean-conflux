@@ -426,6 +426,17 @@ impl SynchronizationPhaseTrait for CatchUpFillBlockBodyPhase {
         if self.reset_failed.load(AtomicOrdering::Acquire) {
             return self.phase_type();
         }
+        if let Some(err) = self.graph.catchup_fatal_error() {
+            self.reset_failed.store(true, AtomicOrdering::Release);
+            error!(
+                "CatchUpFillBlockBodyPhase: fatal catch-up imported body error ({}); \
+                 requesting graceful node shutdown. Restore missing data or resync from a complete checkpoint.",
+                err
+            );
+            *self.exit.0.lock() = true;
+            self.exit.1.notify_all();
+            return self.phase_type();
+        }
         if self.graph.is_fill_block_completed() {
             match self.graph.complete_filling_block_bodies() {
                 Ok(true) => {
@@ -458,6 +469,7 @@ impl SynchronizationPhaseTrait for CatchUpFillBlockBodyPhase {
         sync_handler: &SynchronizationProtocolHandler,
     ) {
         self.reset_failed.store(false, AtomicOrdering::Release);
+        self.graph.clear_catchup_fatal_error();
         info!("start phase {:?}", self.name());
         {
             let full_state_start_height = self
