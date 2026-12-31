@@ -18,7 +18,9 @@ use crate::{
         },
         request_manager::{try_get_block_hashes, Request},
         state::SnapshotChunkSync,
-        synchronization_graph::BlockHeaderInsertionResult,
+        synchronization_graph::{
+            BlockHeaderInsertionResult, SynchronizationGraph,
+        },
         synchronization_phases::{SyncPhaseType, SynchronizationPhaseManager},
         synchronization_state::PeerFilter,
         EraCheckpointConfig, StateSyncConfiguration,
@@ -1715,21 +1717,22 @@ impl SynchronizationProtocolHandler {
         self.graph.clear_old_era_blocks();
         self.graph.data_man.cache_gc();
         let best_epoch = self.graph.consensus.best_epoch_number();
-        let protected = if self
-            .graph
-            .data_man
-            .has_old_era_metadata_prune_work(best_epoch)
-        {
-            Some(self.graph.protected_hashes_for_gc())
-        } else {
-            None
-        };
         let graph = &self.graph;
-        self.graph.data_man.database_gc_with_protected(
+        self.graph.data_man.database_gc_with_epoch_pruner(
             best_epoch,
-            |hash| {
-                protected.as_ref().is_some_and(|set| set.contains(hash))
-                    || graph.contains_block_header(hash)
+            |epoch_to_prune| {
+                let inner = graph.inner.read();
+                let protected =
+                    SynchronizationGraph::protected_hashes_for_gc_locked(
+                        &inner,
+                    );
+                graph.data_man.prune_old_era_metadata_for_epoch(
+                    epoch_to_prune,
+                    |hash| {
+                        protected.contains(hash)
+                            || graph.future_blocks.contains(hash)
+                    },
+                )
             },
         );
     }

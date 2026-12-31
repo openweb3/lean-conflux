@@ -305,7 +305,7 @@ impl SynchronizationGraphInner {
 
     pub(super) fn try_clear_old_era_blocks(
         &mut self, max_num_of_cleared_blocks: usize,
-    ) {
+    ) -> usize {
         const MAX_DEFERRED_PER_CALL: usize = 16;
         let mut num_cleared = 0;
         let mut deferred = Vec::new();
@@ -523,6 +523,8 @@ impl SynchronizationGraphInner {
         if era_genesis_in_frontier {
             self.old_era_blocks_frontier.push_front(era_genesis);
         }
+
+        num_cleared
     }
 
     pub fn insert_invalid(&mut self, header: Arc<BlockHeader>) -> usize {
@@ -1914,11 +1916,27 @@ impl SynchronizationGraph {
     }
 
     pub fn clear_old_era_blocks(&self) {
-        self.inner.write().try_clear_old_era_blocks(4096);
+        const TOTAL_BUDGET: usize = 4096;
+        const BATCH_SIZE: usize = 64;
+        let mut total_cleared = 0;
+        while total_cleared < TOTAL_BUDGET {
+            let batch = (TOTAL_BUDGET - total_cleared).min(BATCH_SIZE);
+            let cleared = self.inner.write().try_clear_old_era_blocks(batch);
+            total_cleared += cleared;
+            if cleared == 0 {
+                break;
+            }
+        }
     }
 
     pub fn protected_hashes_for_gc(&self) -> HashSet<H256> {
         let inner = self.inner.read();
+        Self::protected_hashes_for_gc_locked(&inner)
+    }
+
+    pub(crate) fn protected_hashes_for_gc_locked(
+        inner: &SynchronizationGraphInner,
+    ) -> HashSet<H256> {
         let mut protected: HashSet<H256> =
             inner.hash_to_arena_indices.keys().copied().collect();
         for (_, node) in inner.arena.iter() {
@@ -1929,6 +1947,18 @@ impl SynchronizationGraph {
                 for referee_hash in node.block_header.referee_hashes() {
                     if !inner.hash_to_arena_indices.contains_key(referee_hash) {
                         protected.insert(*referee_hash);
+                    }
+                }
+                if let Some(pos_reference) = node.block_header.pos_reference() {
+                    if let Some(pivot_decision) =
+                        inner.pos_verifier.get_pivot_decision(pos_reference)
+                    {
+                        if !inner
+                            .hash_to_arena_indices
+                            .contains_key(&pivot_decision)
+                        {
+                            protected.insert(pivot_decision);
+                        }
                     }
                 }
             }
