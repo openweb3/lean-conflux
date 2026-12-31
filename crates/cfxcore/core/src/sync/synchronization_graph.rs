@@ -1942,14 +1942,48 @@ impl SynchronizationGraph {
 
     pub fn protected_hashes_for_gc(&self) -> HashSet<H256> {
         let inner = self.inner.read();
-        Self::protected_hashes_for_gc_locked(&inner)
+        let mut pos_pivot_cache = HashMap::new();
+        Self::protected_hashes_for_gc_locked(&inner, &mut pos_pivot_cache)
     }
 
     pub(crate) fn protected_hashes_for_gc_locked(
         inner: &SynchronizationGraphInner,
+        pos_pivot_cache: &mut HashMap<PosBlockId, H256>,
     ) -> HashSet<H256> {
         let mut protected: HashSet<H256> =
             inner.hash_to_arena_indices.keys().copied().collect();
+        let mut batch_uncommitted_pos: HashSet<PosBlockId> = HashSet::new();
+        let mut protect_pos_pivot =
+            |pos_reference: &Option<PosBlockId>, protected: &mut HashSet<H256>| {
+                if let Some(pos_ref) = pos_reference {
+                    let resolved = if let Some(&pivot) =
+                        pos_pivot_cache.get(pos_ref)
+                    {
+                        Some(pivot)
+                    } else if batch_uncommitted_pos.contains(pos_ref) {
+                        None
+                    } else {
+                        match inner.pos_verifier.get_pivot_decision(pos_ref) {
+                            Some(pivot) => {
+                                pos_pivot_cache.insert(*pos_ref, pivot);
+                                Some(pivot)
+                            }
+                            None => {
+                                batch_uncommitted_pos.insert(*pos_ref);
+                                None
+                            }
+                        }
+                    };
+                    if let Some(pivot_decision) = resolved {
+                        if !inner
+                            .hash_to_arena_indices
+                            .contains_key(&pivot_decision)
+                        {
+                            protected.insert(pivot_decision);
+                        }
+                    }
+                }
+            };
         for (_, node) in inner.arena.iter() {
             if node.graph_status < BLOCK_GRAPH_READY {
                 if node.parent == NULL {
@@ -1960,19 +1994,21 @@ impl SynchronizationGraph {
                         protected.insert(*referee_hash);
                     }
                 }
-                if let Some(pos_reference) = node.block_header.pos_reference() {
-                    if let Some(pivot_decision) =
-                        inner.pos_verifier.get_pivot_decision(pos_reference)
-                    {
-                        if !inner
-                            .hash_to_arena_indices
-                            .contains_key(&pivot_decision)
-                        {
-                            protected.insert(pivot_decision);
-                        }
-                    }
+                protect_pos_pivot(
+                    node.block_header.pos_reference(),
+                    &mut protected,
+                );
+            }
+        }
+        for header in inner.catchup_buffered_headers.iter() {
+            protected.insert(header.hash());
+            protected.insert(*header.parent_hash());
+            for referee_hash in header.referee_hashes() {
+                if !inner.hash_to_arena_indices.contains_key(referee_hash) {
+                    protected.insert(*referee_hash);
                 }
             }
+            protect_pos_pivot(header.pos_reference(), &mut protected);
         }
         protected
     }
@@ -2470,14 +2506,21 @@ impl SynchronizationGraph {
         );
         let construct_start = Instant::now();
         self.consensus.construct_pivot_state();
-        let buffered_headers = {
+        let buffered_count = {
             let mut inner = self.inner.write();
             inner.locked_for_catchup = false;
-            std::mem::take(&mut inner.catchup_buffered_headers)
+            inner.catchup_buffered_headers.len()
         };
-        let buffered_count = buffered_headers.len();
-        for mut header in buffered_headers {
+        for _ in 0..buffered_count {
+            let mut header = {
+                let inner = self.inner.read();
+                match inner.catchup_buffered_headers.front() {
+                    Some(h) => h.clone(),
+                    None => break,
+                }
+            };
             self.insert_block_header(&mut header, true, false, false, true);
+            self.inner.write().catchup_buffered_headers.pop_front();
         }
         info!(
             "Finish constructing pivot chain state in {:?}, \

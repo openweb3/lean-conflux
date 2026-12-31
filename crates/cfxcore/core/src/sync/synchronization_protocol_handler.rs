@@ -43,7 +43,9 @@ use network::{
     NetworkContext, NetworkProtocolHandler, UpdateNodeOperation,
 };
 use parking_lot::{Mutex, RwLock};
-use primitives::{Block, BlockHeader, EpochId, SignedTransaction};
+use primitives::{
+    pos::PosBlockId, Block, BlockHeader, EpochId, SignedTransaction,
+};
 use rand::{prelude::SliceRandom, Rng};
 use rlp::Rlp;
 use std::{
@@ -1718,6 +1720,7 @@ impl SynchronizationProtocolHandler {
         self.graph.data_man.cache_gc();
         let best_epoch = self.graph.consensus.best_epoch_number();
         let graph = &self.graph;
+        let mut pos_pivot_cache: HashMap<PosBlockId, H256> = HashMap::new();
         self.graph.data_man.database_gc_with_batch_pruner(
             best_epoch,
             |epochs_to_prune| {
@@ -1729,7 +1732,10 @@ impl SynchronizationProtocolHandler {
                         epoch_to_prune,
                         |hash| {
                             let set = protected.get_or_insert_with(|| {
-                                SynchronizationGraph::protected_hashes_for_gc_locked(&inner)
+                                SynchronizationGraph::protected_hashes_for_gc_locked(
+                                    &inner,
+                                    &mut pos_pivot_cache,
+                                )
                             });
                             set.contains(hash)
                                 || graph.future_blocks.contains(hash)

@@ -158,6 +158,8 @@ pub struct BlockDataManager {
     deferred_prune_epochs: Mutex<BTreeSet<u64>>,
     #[ignore_malloc_size_of = "atomic cursor"]
     deferred_prune_cursor: AtomicU64,
+    #[ignore_malloc_size_of = "database gc mutex"]
+    database_gc_lock: Mutex<()>,
 
     /// This maintains the boundary height of available state and commitments
     /// (executed but not deleted or in `ExecutionTaskQueue`).
@@ -276,6 +278,7 @@ impl BlockDataManager {
             freeze_in_progress: AtomicBool::new(false),
             deferred_prune_epochs: Mutex::new(initial_deferred_prune_epochs),
             deferred_prune_cursor: AtomicU64::new(0),
+            database_gc_lock: Mutex::new(()),
         };
 
         data_man.initialize_instance_id();
@@ -2116,30 +2119,46 @@ impl BlockDataManager {
         &self, best_epoch: u64, mut prune_batch: F,
     ) where F: FnMut(&[u64]) -> Vec<u64> {
         const MAX_DEFERRED_PRUNE_RETRIES_PER_TICK: usize = 64;
-        const PRUNE_METADATA_BATCH_SIZE: usize = 16;
+        const MAX_FRESH_GC_EPOCHS_PER_TICK: u64 = 256;
+        const PRUNE_METADATA_BATCH_SIZE: usize = 32;
+
+        let Some(_gc_guard) = self.database_gc_lock.try_lock() else {
+            debug!("Skip overlapping database GC tick");
+            return;
+        };
 
         let metadata_pruning_enabled = self.config.prune_old_era_metadata
             && self.config.static_files_era_epoch_count > 0;
         let mut completed = Vec::new();
         if metadata_pruning_enabled {
-            let pending_deferred: Vec<u64> = {
+            let next_to_process = self.gc_progress.lock().next_to_process;
+            let threshold = 2 * self.config.static_files_era_epoch_count;
+            let eligible_end = next_to_process.saturating_sub(threshold);
+            let pending_deferred: Vec<u64> = if eligible_end == 0 {
+                Vec::new()
+            } else {
                 let deferred = self.deferred_prune_epochs.lock();
                 if deferred.is_empty() {
                     Vec::new()
                 } else {
                     let cursor =
                         self.deferred_prune_cursor.load(Ordering::Relaxed);
+                    let start_cursor = if cursor < eligible_end {
+                        cursor
+                    } else {
+                        0
+                    };
                     let mut batch = Vec::with_capacity(
                         deferred.len().min(MAX_DEFERRED_PRUNE_RETRIES_PER_TICK),
                     );
-                    for &ep in deferred.range(cursor..) {
+                    for &ep in deferred.range(start_cursor..eligible_end) {
                         batch.push(ep);
                         if batch.len() >= MAX_DEFERRED_PRUNE_RETRIES_PER_TICK {
                             break;
                         }
                     }
                     if batch.len() < MAX_DEFERRED_PRUNE_RETRIES_PER_TICK {
-                        for &ep in deferred.range(..cursor) {
+                        for &ep in deferred.range(..start_cursor) {
                             batch.push(ep);
                             if batch.len()
                                 >= MAX_DEFERRED_PRUNE_RETRIES_PER_TICK
@@ -2148,12 +2167,10 @@ impl BlockDataManager {
                             }
                         }
                     }
-                    let next_cursor = batch
-                        .last()
-                        .map(|ep| ep.saturating_add(1))
-                        .unwrap_or(0);
-                    self.deferred_prune_cursor
-                        .store(next_cursor, Ordering::Relaxed);
+                    if let Some(last) = batch.last() {
+                        self.deferred_prune_cursor
+                            .store(last.saturating_add(1), Ordering::Relaxed);
+                    }
                     batch
                 }
             };
@@ -2171,7 +2188,14 @@ impl BlockDataManager {
         let maybe_range = self.gc_progress.lock().get_gc_base_range(best_epoch);
         debug!("Start database GC, range={:?}", maybe_range);
         let mut newly_deferred = Vec::new();
-        if let Some((start, end)) = maybe_range {
+        if let Some((start, raw_end)) = maybe_range {
+            let capped =
+                raw_end.saturating_sub(start) > MAX_FRESH_GC_EPOCHS_PER_TICK;
+            let end = if capped {
+                start + MAX_FRESH_GC_EPOCHS_PER_TICK
+            } else {
+                raw_end
+            };
             let mut range_epochs_to_prune = Vec::new();
             for base_epoch in start..end {
                 self.gc_base_epoch_with_pruner(base_epoch, &mut |ep| {
@@ -2198,7 +2222,10 @@ impl BlockDataManager {
                     .insert_deferred_prune_epochs_to_db(&to_persist);
             }
             let mut gc_progress = self.gc_progress.lock();
-            gc_progress.last_consensus_best_epoch = best_epoch;
+            if !capped {
+                gc_progress.last_consensus_best_epoch =
+                    best_epoch.max(gc_progress.last_consensus_best_epoch);
+            }
             gc_progress.next_to_process = end;
             self.db_manager.insert_gc_progress_to_db(end);
             debug!("Database GC progress: {:?}", gc_progress);
@@ -2739,13 +2766,20 @@ mod tests {
             .unwrap_or_default()
             .contains(&3));
 
-        // Deferred prune retries are bounded and rotate across ticks.
+        // Deferred prune retries are age-checked, bounded, and rotate across ticks.
+        {
+            let mut gc = dm.gc_progress.lock();
+            gc.next_to_process = 200;
+            gc.gc_end = 200;
+        }
         {
             let mut deferred = dm.deferred_prune_epochs.lock();
             deferred.clear();
             for ep in 1..=100 {
                 deferred.insert(ep);
             }
+            // Too recent under current threshold (195 + 8 >= 200).
+            deferred.insert(195);
         }
         dm.deferred_prune_cursor.store(0, Ordering::Relaxed);
         let mut seen1 = Vec::new();
@@ -2756,6 +2790,8 @@ mod tests {
         assert_eq!(seen1.len(), 64);
         assert_eq!(seen1[0], 1);
         assert_eq!(seen1[63], 64);
+        assert!(!seen1.contains(&195));
+        assert!(dm.deferred_prune_epochs.lock().contains(&195));
 
         let mut seen2 = Vec::new();
         dm.database_gc_with_batch_pruner(12, |batch| {
@@ -2766,5 +2802,40 @@ mod tests {
         assert_eq!(seen2[0], 65);
         assert!(seen2.contains(&100));
         assert!(seen2.contains(&1));
+        assert!(!seen2.contains(&195));
+
+        // Overlapping GC ticks are skipped without calling the pruner.
+        let mut called_while_locked = false;
+        {
+            let _guard = dm.database_gc_lock.lock();
+            dm.database_gc_with_batch_pruner(12, |_| {
+                called_while_locked = true;
+                Vec::new()
+            });
+        }
+        assert!(!called_while_locked);
+
+        // Fresh GC range is capped at 256 epochs per tick; last_consensus_best_epoch
+        // only advances once the full range completes.
+        dm.deferred_prune_epochs.lock().clear();
+        {
+            let mut gc = dm.gc_progress.lock();
+            gc.next_to_process = 200;
+            gc.gc_end = 500;
+            gc.last_consensus_best_epoch = 500;
+            gc.expected_end_consensus_best_epoch = 510;
+        }
+        dm.database_gc_with_batch_pruner(510, |_| Vec::new());
+        {
+            let gc = dm.gc_progress.lock();
+            assert_eq!(gc.next_to_process, 456);
+            assert_eq!(gc.last_consensus_best_epoch, 500);
+        }
+        dm.database_gc_with_batch_pruner(510, |_| Vec::new());
+        {
+            let gc = dm.gc_progress.lock();
+            assert_eq!(gc.next_to_process, 500);
+            assert_eq!(gc.last_consensus_best_epoch, 510);
+        }
     }
 }
