@@ -5,7 +5,7 @@
 use crate::{
     bytecode_cache::BytecodeCache,
     convert::{
-        addr_from_revm, addr_to_revm, revm_u256_to_h256_be, split_gas_limit,
+        addr_from_revm, addr_to_revm, gas_limit_to_u64, revm_u256_to_h256_be,
         u256_from_revm, u256_to_gas_u64, u256_to_revm,
     },
     error::{map_instruction_result, HaltContext},
@@ -47,10 +47,11 @@ pub struct RevmExec {
     interpreter: Interpreter<CfxWire>,
     params: ActionParams,
     depth: usize,
-    /// Frame gas above `u64::MAX`. REVM meters gas as `u64`, so the excess is
-    /// carried here and added back to every successful `gas_left` instead of
-    /// being discarded.
-    gas_reservoir: U256,
+    /// Whether `params.gas` exceeded `u64::MAX` (REVM meters gas as `u64`).
+    /// Such frames are rejected in `exec()` instead of running with a
+    /// truncated limit, which would make `GAS` and CALL/CREATE forwarding
+    /// disagree with the accounted gas.
+    gas_limit_overflow: bool,
     pending_call_return_range: Option<Range<usize>>,
     pending_create_gas_limit: u64,
 }
@@ -94,7 +95,11 @@ impl RevmExec {
         };
 
         let spec_id = spec_to_revm_spec_id(spec);
-        let (gas_limit, gas_reservoir) = split_gas_limit(params.gas);
+        let (gas_limit, gas_limit_overflow) =
+            match gas_limit_to_u64(params.gas) {
+                Some(gas) => (gas, false),
+                None => (0, true),
+            };
 
         // `is_static` is refreshed from `context.is_static_or_reentrancy()` in
         // `exec()` because `VmFactory::create` does not receive it.
@@ -111,16 +116,10 @@ impl RevmExec {
             interpreter,
             params,
             depth,
-            gas_reservoir,
+            gas_limit_overflow,
             pending_call_return_range: None,
             pending_create_gas_limit: 0,
         }
-    }
-
-    /// Remaining gas of this frame, including the unmetered reservoir.
-    #[inline]
-    fn total_gas_left(&self, metered_remaining: u64) -> U256 {
-        U256::from(metered_remaining) + self.gas_reservoir
     }
 
     /// Interpreter state used to build detailed halt errors.
@@ -224,8 +223,7 @@ impl RevmExec {
                         self.params.address,
                         pc,
                         opcode,
-                    )
-                    .with_gas_reservoir(self.gas_reservoir);
+                    );
                     host.context.trace_step(&info);
                 }
 
@@ -243,8 +241,7 @@ impl RevmExec {
                         self.params.address,
                         pc,
                         opcode,
-                    )
-                    .with_gas_reservoir(self.gas_reservoir);
+                    );
                     host.context.trace_step_end(&info);
                 }
             }
@@ -264,6 +261,18 @@ impl vm::Exec for RevmExec {
     ) -> ExecTrapResult<GasLeft> {
         self.interpreter.runtime_flag.is_static =
             context.is_static_or_reentrancy();
+
+        if self.gas_limit_overflow {
+            // Unreachable from consensus (transaction gas is bounded by the
+            // block gas limit) and from RPC (`max_estimation_gas_limit` is a
+            // `u64`). Reject explicitly rather than executing with a
+            // truncated limit that `GAS` / CALL forwarding could observe.
+            log::warn!(
+                "Rejecting frame with gas limit {} above u64::MAX",
+                self.params.gas
+            );
+            return TrapResult::Return(Err(vm::Error::OutOfGas));
+        }
 
         loop {
             let (action, pending_err) = self.run_interpreter_action(context);
@@ -292,16 +301,15 @@ impl vm::Exec for RevmExec {
                     return match res.result {
                         InstructionResult::Stop
                         | InstructionResult::SelfDestruct => {
-                            TrapResult::Return(Ok(GasLeft::Known(
-                                self.total_gas_left(res.gas.remaining()),
-                            )))
+                            TrapResult::Return(Ok(GasLeft::Known(U256::from(
+                                res.gas.remaining(),
+                            ))))
                         }
                         InstructionResult::Return => {
                             let data = res.output.to_vec();
                             let len = data.len();
                             TrapResult::Return(Ok(GasLeft::NeedsReturn {
-                                gas_left: self
-                                    .total_gas_left(res.gas.remaining()),
+                                gas_left: U256::from(res.gas.remaining()),
                                 data: ReturnData::new(data, 0, len),
                                 apply_state: true,
                             }))
@@ -310,8 +318,7 @@ impl vm::Exec for RevmExec {
                             let data = res.output.to_vec();
                             let len = data.len();
                             TrapResult::Return(Ok(GasLeft::NeedsReturn {
-                                gas_left: self
-                                    .total_gas_left(res.gas.remaining()),
+                                gas_left: U256::from(res.gas.remaining()),
                                 data: ReturnData::new(data, 0, len),
                                 apply_state: false,
                             }))
@@ -1397,31 +1404,43 @@ mod tests {
     }
 
     #[test]
-    fn gas_limit_above_u64_max_is_not_discarded() {
-        // PUSH1 1, STOP
-        let mut ctx = TestContext::new(Space::Ethereum);
-        let mut params = make_params(vec![0x60, 0x01, 0x00], 0, Space::Ethereum);
-        let gas = U256::from(u64::MAX) + U256::from(1_000u64);
-        params.gas = gas;
-        let exec = RevmFactory::new(64).create(params, &ctx.spec, 0);
-        match exec.exec(&mut ctx) {
-            TrapResult::Return(Ok(GasLeft::Known(left))) => {
-                assert_eq!(left, gas - U256::from(3u64));
+    fn gas_limit_above_u64_max_is_rejected() {
+        // PUSH1 1, PUSH1 0, SSTORE, PUSH1 0, PUSH1 0, LOG0, STOP
+        let code = vec![
+            0x60, 0x01, 0x60, 0x00, 0x55, 0x60, 0x00, 0x60, 0x00, 0xa0, 0x00,
+        ];
+        for gas in [U256::from(u64::MAX) + U256::one(), U256::MAX] {
+            let mut ctx = TestContext::new(Space::Ethereum);
+            ctx.trace_enabled = true;
+            let mut params = make_params(code.clone(), 0, Space::Ethereum);
+            params.gas = gas;
+            let exec = RevmFactory::new(64).create(params, &ctx.spec, 0);
+            match exec.exec(&mut ctx) {
+                TrapResult::Return(Err(vm::Error::OutOfGas)) => {}
+                _ => panic!("expected OutOfGas rejection"),
             }
-            _ => panic!("expected clean Known return"),
+            // Nothing executed.
+            assert!(ctx.store.is_empty());
+            assert_eq!(ctx.log_count, 0);
+            assert!(ctx.traced_steps.is_empty());
         }
+    }
 
-        // RETURN path.
-        let mut params = make_params(
-            vec![0x60, 0x00, 0x60, 0x00, 0xf3],
-            0,
-            Space::Ethereum,
-        );
-        params.gas = U256::MAX;
+    #[test]
+    fn gas_opcode_sees_full_u64_max_limit() {
+        // GAS, PUSH1 0, MSTORE, PUSH1 32, PUSH1 0, RETURN
+        let code = vec![0x5a, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3];
+        let mut ctx = TestContext::new(Space::Ethereum);
+        let mut params = make_params(code, 0, Space::Ethereum);
+        params.gas = U256::from(u64::MAX);
         let exec = RevmFactory::new(64).create(params, &ctx.spec, 0);
         match exec.exec(&mut ctx) {
-            TrapResult::Return(Ok(GasLeft::NeedsReturn { gas_left, .. })) => {
-                assert_eq!(gas_left, U256::MAX - U256::from(6u64));
+            TrapResult::Return(Ok(GasLeft::NeedsReturn { data, .. })) => {
+                // GAS costs 2 and reports the remaining gas after charging.
+                assert_eq!(
+                    U256::from_big_endian(&data),
+                    U256::from(u64::MAX - 2)
+                );
             }
             _ => panic!("expected NeedsReturn"),
         }

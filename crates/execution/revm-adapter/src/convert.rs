@@ -32,8 +32,8 @@ pub fn revm_u256_to_h256_be(v: RevmU256) -> H256 {
 ///
 /// Only use this for values that are already bounded by a `u64` gas limit
 /// (e.g. the `gas_left` reported by a sub-call/sub-create whose gas was
-/// forwarded from a REVM `u64` gas counter). Use [`split_gas_limit`] for the
-/// frame's initial gas, which may legitimately exceed `u64::MAX`.
+/// forwarded from a REVM `u64` gas counter). Use [`gas_limit_to_u64`] for the
+/// frame's initial gas.
 #[inline]
 pub fn u256_to_gas_u64(v: U256) -> u64 {
     if v > U256::from(u64::MAX) {
@@ -43,17 +43,14 @@ pub fn u256_to_gas_u64(v: U256) -> u64 {
     }
 }
 
-/// Splits a `U256` frame gas limit into the `u64` part REVM's interpreter can
-/// meter and the excess above `u64::MAX` that must be carried alongside the
-/// frame (and returned with the frame's `gas_left`) so no gas is silently
-/// discarded.
+/// Converts a frame gas limit to REVM's `u64` gas, or `None` if it does not
+/// fit (such limits are rejected rather than silently truncated).
 #[inline]
-pub fn split_gas_limit(v: U256) -> (u64, U256) {
-    let max = U256::from(u64::MAX);
-    if v > max {
-        (u64::MAX, v - max)
+pub fn gas_limit_to_u64(v: U256) -> Option<u64> {
+    if v > U256::from(u64::MAX) {
+        None
     } else {
-        (v.as_u64(), U256::zero())
+        Some(v.as_u64())
     }
 }
 
@@ -96,19 +93,11 @@ mod tests {
     }
 
     #[test]
-    fn split_gas_limit_preserves_excess() {
-        assert_eq!(split_gas_limit(U256::from(42u64)), (42, U256::zero()));
-        assert_eq!(
-            split_gas_limit(U256::from(u64::MAX)),
-            (u64::MAX, U256::zero())
-        );
-        assert_eq!(
-            split_gas_limit(U256::from(u64::MAX) + 1),
-            (u64::MAX, U256::one())
-        );
-        let (metered, excess) = split_gas_limit(U256::MAX);
-        assert_eq!(metered, u64::MAX);
-        assert_eq!(U256::from(metered) + excess, U256::MAX);
+    fn gas_limit_to_u64_rejects_overflow() {
+        assert_eq!(gas_limit_to_u64(U256::from(42u64)), Some(42));
+        assert_eq!(gas_limit_to_u64(U256::from(u64::MAX)), Some(u64::MAX));
+        assert_eq!(gas_limit_to_u64(U256::from(u64::MAX) + 1), None);
+        assert_eq!(gas_limit_to_u64(U256::MAX), None);
     }
 
     #[test]
