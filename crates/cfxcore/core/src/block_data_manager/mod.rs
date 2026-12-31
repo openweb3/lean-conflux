@@ -76,6 +76,8 @@ struct CheckpointBootstrapJournal {
     epochs: Vec<u64>,
     #[serde(default)]
     prev_gc_progress: Option<Vec<u8>>,
+    #[serde(default)]
+    prev_metadata_gc_progress: Option<Vec<u8>>,
 }
 
 #[derive(DeriveMallocSizeOf)]
@@ -598,6 +600,13 @@ impl BlockDataManager {
             self.db_manager.remove_block_body_from_db(hash);
         }
         self.blocks.write().remove(hash);
+    }
+
+    /// Check whether a block body exists in memory cache, RocksDB/SQLite, or
+    /// static files without loading or decoding the header.
+    pub fn has_block_body(&self, hash: &H256) -> bool {
+        self.blocks.read().contains_key(hash)
+            || self.db_manager.has_block_body_in_db(hash)
     }
 
     /// TODO Also set block header
@@ -1946,6 +1955,17 @@ impl BlockDataManager {
                                 )
                             })?;
                     }
+                    if let Some(ref raw_meta_gc) =
+                        journal.prev_metadata_gc_progress
+                    {
+                        <u64 as cfx_internal_common::DatabaseDecodable>::db_decode(raw_meta_gc)
+                            .map_err(|e| {
+                                format!(
+                                    "invalid prev_metadata_gc_progress in checkpoint bootstrap journal: {:?}",
+                                    e
+                                )
+                            })?;
+                    }
                     if journal.era_pivot_hash == true_genesis_hash
                         || journal.era_pivot_hash == H256::zero()
                     {
@@ -2008,6 +2028,7 @@ impl BlockDataManager {
                         journal.boundary_hashes,
                         journal.epochs,
                         journal.prev_gc_progress,
+                        journal.prev_metadata_gc_progress,
                     ))
                 },
             )?
@@ -2037,8 +2058,17 @@ impl BlockDataManager {
             }
         }
         *self.checkpoint_bootstrap_range.write() = None;
-        self.gc_progress.lock().next_to_process =
-            self.db_manager.try_gc_progress_from_db()?.unwrap_or(0);
+        {
+            let next_to_process =
+                self.db_manager.try_gc_progress_from_db()?.unwrap_or(0);
+            let next_metadata_prune_epoch = self
+                .db_manager
+                .try_metadata_gc_progress_from_db()?
+                .unwrap_or(1);
+            let mut gc_progress = self.gc_progress.lock();
+            gc_progress.next_to_process = next_to_process;
+            gc_progress.next_metadata_prune_epoch = next_metadata_prune_epoch;
+        }
         Ok(true)
     }
 
@@ -2089,6 +2119,20 @@ impl BlockDataManager {
                     .into(),
             );
         }
+        let true_genesis_hash = self.true_genesis.hash();
+        let mut supplied_headers =
+            HashSet::with_capacity(boundary_headers.len() + 2);
+        supplied_headers.insert(true_genesis_hash);
+        supplied_headers.insert(era_pivot_hash);
+        for (hash, _, _) in boundary_headers {
+            supplied_headers.insert(*hash);
+        }
+
+        let first_imported_epoch = executed_epoch_sets
+            .keys()
+            .next()
+            .copied()
+            .expect("validated non-empty executed_epoch_sets");
         for (&epoch, hashes) in executed_epoch_sets {
             if epoch == 0 || epoch > era_epoch {
                 return Err(format!(
@@ -2102,18 +2146,37 @@ impl BlockDataManager {
                     epoch
                 ));
             }
+            for hash in hashes {
+                if !supplied_headers.contains(hash) {
+                    return Err(format!(
+                        "refusing checkpoint bootstrap: executed epoch {} references block {:?} without a supplied header",
+                        epoch, hash
+                    ));
+                }
+            }
         }
-        if !executed_epoch_sets
-            .get(&era_epoch)
-            .is_some_and(|hashes| hashes.contains(&era_pivot_hash))
+        if executed_epoch_sets.len() as u64
+            != era_epoch - first_imported_epoch + 1
+            || !executed_epoch_sets.contains_key(&era_epoch)
         {
             return Err(format!(
-                "refusing checkpoint bootstrap: executed_epoch_sets for era epoch {} must contain era_pivot_hash {:?}",
+                "refusing checkpoint bootstrap: executed_epoch_sets must be contiguous over {}..={} (got {} epochs)",
+                first_imported_epoch,
+                era_epoch,
+                executed_epoch_sets.len()
+            ));
+        }
+        if executed_epoch_sets
+            .get(&era_epoch)
+            .and_then(|hashes| hashes.last())
+            != Some(&era_pivot_hash)
+        {
+            return Err(format!(
+                "refusing checkpoint bootstrap: executed_epoch_sets for era epoch {} must end with era_pivot_hash {:?}",
                 era_epoch, era_pivot_hash
             ));
         }
 
-        let true_genesis_hash = self.true_genesis.hash();
         let mut batch = EpochDbBatch::new();
         let mut boundary_hashes = Vec::with_capacity(boundary_headers.len());
 
@@ -2227,12 +2290,14 @@ impl BlockDataManager {
         let boundary_for_journal = boundary_hashes.clone();
         let epochs_for_journal = epochs.clone();
         let build_journal = (!has_atomic).then(move || {
-            move |prev_gc_progress: Option<Vec<u8>>| {
+            move |prev_gc_progress: Option<Vec<u8>>,
+                  prev_metadata_gc_progress: Option<Vec<u8>>| {
                 let journal = CheckpointBootstrapJournal {
                     era_pivot_hash,
                     boundary_hashes: boundary_for_journal,
                     epochs: epochs_for_journal,
                     prev_gc_progress,
+                    prev_metadata_gc_progress,
                 };
                 serde_json::to_vec(&journal).map_err(|e| {
                     format!("failed to encode checkpoint bootstrap journal: {}", e)
@@ -2845,6 +2910,7 @@ impl BlockDataManager {
         if prune_start >= eligible_end {
             return;
         }
+        let mut next_cursor = eligible_end;
         for epoch_to_prune in prune_start..eligible_end {
             if self.is_before_checkpoint_bootstrap(epoch_to_prune) {
                 continue;
@@ -2853,12 +2919,16 @@ impl BlockDataManager {
                 self.epoch_set_hashes_for_gc(epoch_to_prune)
             {
                 let mut has_protected = false;
+                let mut has_era_protected = false;
                 for h in epoch_blocks {
                     if h == true_genesis
                         || h == cur_era_genesis
                         || h == cur_era_stable
                     {
                         has_protected = true;
+                        if h != true_genesis {
+                            has_era_protected = true;
+                        }
                         continue;
                     }
                     self.remove_epoch_execution_context(&h);
@@ -2870,15 +2940,20 @@ impl BlockDataManager {
                         self.remove_block_header(&h, true /* remove_db */);
                     }
                 }
+                if has_era_protected {
+                    next_cursor = next_cursor.min(epoch_to_prune);
+                }
                 if !has_protected && safe_to_remove_epoch_set {
                     self.db_manager
                         .remove_all_epoch_set_hashes_from_db(epoch_to_prune);
                 }
             }
         }
-        self.gc_progress.lock().next_metadata_prune_epoch = eligible_end;
-        self.db_manager
-            .insert_metadata_gc_progress_to_db(eligible_end);
+        if next_cursor > prune_start {
+            self.gc_progress.lock().next_metadata_prune_epoch = next_cursor;
+            self.db_manager
+                .insert_metadata_gc_progress_to_db(next_cursor);
+        }
     }
 
     fn gc_epoch_with_defer<F>(
@@ -3142,6 +3217,13 @@ mod tests {
         assert!(dm.db_manager.block_header_from_db(&h4_era_stable).is_some());
         assert!(dm.db_manager.local_block_info_from_db(&h4_era_stable).is_some());
         assert!(dm.all_epoch_set_hashes_from_db(4).is_some());
+        // Cursor must stay pinned at the first protected era epoch (3) instead
+        // of advancing past it to eligible_end (5).
+        assert_eq!(dm.gc_progress.lock().next_metadata_prune_epoch, 3);
+        assert_eq!(
+            dm.db_manager.try_metadata_gc_progress_from_db().unwrap(),
+            Some(3)
+        );
 
         // Recent epoch 5 (> 12 - 8) and true genesis remain untouched.
         assert!(dm.db_manager.block_header_from_db(&h5_recent).is_some());
@@ -3151,6 +3233,20 @@ mod tests {
             .db_manager
             .block_header_from_db(&genesis.hash())
             .is_some());
+
+        // Once era/stable advance to epoch 5, the previously pinned epochs 3
+        // and 4 must be revisited and pruned even without advancing gc_end.
+        dm.set_cur_consensus_era_genesis_hash(&h5_recent, &h5_recent);
+        dm.gc_old_era_metadata_up_to(13);
+        assert!(dm.db_manager.block_header_from_db(&h3_era_genesis).is_none());
+        assert!(dm.all_epoch_set_hashes_from_db(3).is_none());
+        assert!(dm.db_manager.block_header_from_db(&h4_era_stable).is_none());
+        assert!(dm.all_epoch_set_hashes_from_db(4).is_none());
+        assert_eq!(dm.gc_progress.lock().next_metadata_prune_epoch, 5);
+        assert_eq!(
+            dm.db_manager.try_metadata_gc_progress_from_db().unwrap(),
+            Some(5)
+        );
     }
 
     #[test]
@@ -3879,7 +3975,9 @@ mod tests {
                 H256::from_low_u64_be(99),
                 &[1],
                 EpochDbBatch::new(),
-                None::<fn(Option<Vec<u8>>) -> Result<Vec<u8>, String>>,
+                None::<
+                    fn(Option<Vec<u8>>, Option<Vec<u8>>) -> Result<Vec<u8>, String>,
+                >,
             )
             .unwrap_err();
         assert!(
@@ -4518,6 +4616,7 @@ mod tests {
             boundary_hashes: vec![],
             epochs: vec![],
             prev_gc_progress: Some(vec![]),
+            prev_metadata_gc_progress: None,
         };
         dm.db_manager
             .insert_checkpoint_sync_in_progress_to_db(
@@ -5093,6 +5192,9 @@ mod tests {
         dm.db_manager
             .insert_checkpoint_hashes_to_db(&era_hash, &era_hash);
         dm.db_manager.insert_gc_progress_to_db(10);
+        dm.db_manager.insert_metadata_gc_progress_to_db(9);
+        let prev_meta_gc_encoded =
+            cfx_internal_common::DatabaseEncodable::db_encode(&5u64);
 
         dm.db_manager
             .try_rollback_checkpoint_bootstrap_keys(
@@ -5100,6 +5202,7 @@ mod tests {
                 Some(era_hash),
                 &[10],
                 Some(&prev_gc_encoded),
+                Some(&prev_meta_gc_encoded),
             )
             .unwrap();
 
@@ -5117,6 +5220,10 @@ mod tests {
             .is_none());
         assert!(dm.db_manager.checkpoint_hashes_from_db().is_none());
         assert_eq!(dm.db_manager.gc_progress_from_db(), Some(7));
+        assert_eq!(
+            dm.db_manager.try_metadata_gc_progress_from_db().unwrap(),
+            Some(5)
+        );
     }
 
     #[test]
@@ -5333,21 +5440,79 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("empty block hash list"), "unexpected error: {}", err);
 
-        // Era epoch missing era_pivot_hash.
-        let mut bad_missing_pivot = BTreeMap::new();
-        bad_missing_pivot.insert(10, vec![H256::from_low_u64_be(0x123)]);
+        // Era epoch missing era_pivot_hash / referencing unsupplied header.
+        let mut bad_missing_header = BTreeMap::new();
+        bad_missing_header.insert(10, vec![H256::from_low_u64_be(0x123)]);
         let err = dm
             .commit_checkpoint_bootstrap(
                 &[],
                 era_hash,
                 era_hash,
+                era_header.clone(),
+                info.clone(),
+                ctx.clone(),
+                &bad_missing_header,
+            )
+            .unwrap_err();
+        assert!(
+            err.contains("without a supplied header"),
+            "unexpected error: {}",
+            err
+        );
+
+        // Era epoch contains era_pivot_hash but not as last element.
+        let mut other_hdr = primitives::BlockHeaderBuilder::new()
+            .with_parent_hash(genesis.hash())
+            .with_height(10)
+            .with_nonce(cfx_types::U256::from(1))
+            .build();
+        other_hdr.compute_hash();
+        let other_hash = other_hdr.hash();
+        let mut bad_pivot_order = BTreeMap::new();
+        bad_pivot_order.insert(10, vec![era_hash, other_hash]);
+        let err = dm
+            .commit_checkpoint_bootstrap(
+                &[(other_hash, other_hdr.clone(), info.clone())],
+                era_hash,
+                era_hash,
+                era_header.clone(),
+                info.clone(),
+                ctx.clone(),
+                &bad_pivot_order,
+            )
+            .unwrap_err();
+        assert!(
+            err.contains("must end with era_pivot_hash"),
+            "unexpected error: {}",
+            err
+        );
+
+        // Non-contiguous epoch sets (8 and 10, missing 9).
+        let mut ep8_hdr = primitives::BlockHeaderBuilder::new()
+            .with_parent_hash(genesis.hash())
+            .with_height(8)
+            .build();
+        ep8_hdr.compute_hash();
+        let ep8_hash = ep8_hdr.hash();
+        let mut bad_non_contiguous = BTreeMap::new();
+        bad_non_contiguous.insert(8, vec![ep8_hash]);
+        bad_non_contiguous.insert(10, vec![era_hash]);
+        let err = dm
+            .commit_checkpoint_bootstrap(
+                &[(ep8_hash, ep8_hdr, info.clone())],
+                era_hash,
+                era_hash,
                 era_header,
                 info,
                 ctx,
-                &bad_missing_pivot,
+                &bad_non_contiguous,
             )
             .unwrap_err();
-        assert!(err.contains("era_pivot_hash"), "unexpected error: {}", err);
+        assert!(
+            err.contains("contiguous"),
+            "unexpected error: {}",
+            err
+        );
 
         assert!(!dm
             .db_manager
@@ -5749,18 +5914,21 @@ mod tests {
                 boundary_hashes: vec![victim_hash],
                 epochs: vec![1, 2],
                 prev_gc_progress: None,
+                prev_metadata_gc_progress: None,
             },
             CheckpointBootstrapJournal {
                 era_pivot_hash: H256::from_low_u64_be(0xabc),
                 boundary_hashes: vec![victim_hash],
                 epochs: vec![0, 1],
                 prev_gc_progress: None,
+                prev_metadata_gc_progress: None,
             },
             CheckpointBootstrapJournal {
                 era_pivot_hash: H256::from_low_u64_be(0xabc),
                 boundary_hashes: vec![victim_hash],
                 epochs: vec![1, 3],
                 prev_gc_progress: None,
+                prev_metadata_gc_progress: None,
             },
         ];
         for bad in bad_journals {
@@ -5788,6 +5956,7 @@ mod tests {
             boundary_hashes: vec![victim_hash],
             epochs: vec![5, 6],
             prev_gc_progress: None,
+            prev_metadata_gc_progress: None,
         };
         dm.db_manager
             .insert_checkpoint_sync_in_progress_to_db(
@@ -5796,5 +5965,124 @@ mod tests {
             .unwrap();
         assert!(dm.recover_incomplete_checkpoint_bootstrap().is_err());
         assert!(dm.db_manager.block_header_from_db(&victim_hash).is_some());
+    }
+
+    #[test]
+    fn test_recover_incomplete_bootstrap_restores_and_validates_metadata_gc_progress()
+    {
+        let dir = TempDir::new("bdm_recover_metadata_gc_progress");
+        let db_dir = dir.0.join("block_db");
+        let storage_dir = dir.0.join("storage");
+        let sqlite_dir = dir.0.join("sqlite_db");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        std::fs::create_dir_all(&storage_dir).unwrap();
+        std::fs::create_dir_all(&sqlite_dir).unwrap();
+        let ledger_db = db::open_database(
+            db_dir.to_str().unwrap(),
+            &db::db_config(
+                &db_dir,
+                Some(32),
+                db::DatabaseCompactionProfile::default(),
+                crate::db::NUM_COLUMNS,
+                false,
+            ),
+        )
+        .unwrap();
+        let worker_pool = Arc::new(Mutex::new(ThreadPool::with_name(
+            "bdm_recover_meta_gc_test".into(),
+            1,
+        )));
+        let storage_manager = Arc::new(
+            StorageManager::new(StorageConfiguration::new_default(
+                storage_dir.to_str().unwrap(),
+                5000,
+                5000,
+            ))
+            .unwrap(),
+        );
+        let mut config = DataManagerConfiguration::new(
+            false,
+            false,
+            Duration::from_secs(60),
+            DbType::Sqlite,
+        );
+        config.sqlite_db_path = Some(sqlite_dir);
+        let machine = Arc::new(cfx_executor::machine::Machine::new_with_builtin(
+            Default::default(),
+            cfx_executor::machine::VmFactory::default(),
+        ));
+        let genesis = Arc::new(crate::genesis_block::genesis_block(
+            &storage_manager,
+            Default::default(),
+            cfx_types::Address::zero(),
+            cfx_types::U256::from(10),
+            machine,
+            false,
+            None,
+            &Some(crate::genesis_block::GenesisPosState {
+                initial_nodes: vec![],
+                initial_committee: vec![],
+                initial_seed: Default::default(),
+            }),
+        ));
+        let dm = BlockDataManager::try_new(
+            CacheConfig::default(),
+            genesis,
+            ledger_db,
+            storage_manager,
+            worker_pool,
+            config,
+            Arc::new(PowComputer::new(true)),
+        )
+        .unwrap();
+
+        dm.db_manager.insert_gc_progress_to_db(12);
+        dm.db_manager.insert_metadata_gc_progress_to_db(9);
+
+        let corrupt_journal = CheckpointBootstrapJournal {
+            era_pivot_hash: H256::from_low_u64_be(0x1234),
+            boundary_hashes: vec![],
+            epochs: vec![10],
+            prev_gc_progress: None,
+            prev_metadata_gc_progress: Some(vec![]),
+        };
+        dm.db_manager
+            .insert_checkpoint_sync_in_progress_to_db(
+                serde_json::to_vec(&corrupt_journal).unwrap(),
+            )
+            .unwrap();
+        let err = dm.recover_incomplete_checkpoint_bootstrap().unwrap_err();
+        assert!(
+            err.contains("prev_metadata_gc_progress"),
+            "unexpected error: {}",
+            err
+        );
+        assert_eq!(
+            dm.db_manager.try_metadata_gc_progress_from_db().unwrap(),
+            Some(9)
+        );
+
+        let prev_gc = cfx_internal_common::DatabaseEncodable::db_encode(&7u64);
+        let prev_meta_gc =
+            cfx_internal_common::DatabaseEncodable::db_encode(&5u64);
+        let valid_journal = CheckpointBootstrapJournal {
+            era_pivot_hash: H256::from_low_u64_be(0x1234),
+            boundary_hashes: vec![],
+            epochs: vec![10],
+            prev_gc_progress: Some(prev_gc),
+            prev_metadata_gc_progress: Some(prev_meta_gc),
+        };
+        dm.db_manager
+            .insert_checkpoint_sync_in_progress_to_db(
+                serde_json::to_vec(&valid_journal).unwrap(),
+            )
+            .unwrap();
+        assert!(dm.recover_incomplete_checkpoint_bootstrap().unwrap());
+        assert_eq!(dm.db_manager.gc_progress_from_db(), Some(7));
+        assert_eq!(
+            dm.db_manager.try_metadata_gc_progress_from_db().unwrap(),
+            Some(5)
+        );
+        assert_eq!(dm.gc_progress.lock().next_metadata_prune_epoch, 5);
     }
 }

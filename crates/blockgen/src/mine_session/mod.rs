@@ -55,6 +55,9 @@ impl<'a> MiningSession<'a> {
                 continue;
             }
 
+            if self.drain_pending_solutions() {
+                continue;
+            }
             if self.is_mining_block_outdated() {
                 // Compute new mining task and send to workers
                 self.update_mining_task();
@@ -126,17 +129,17 @@ impl<'a> MiningSession<'a> {
     ) {
         state.invalidate_stale_job(consensus_tip);
         if state.mining_block().is_none() && *worker_has_problem {
-            state.mark_active_jobs_for_grace(IN_FLIGHT_SOLUTION_GRACE_PERIOD);
             miner.clear_problem();
+            state.mark_active_jobs_for_grace(IN_FLIGHT_SOLUTION_GRACE_PERIOD);
             *worker_has_problem = false;
         }
     }
 
     fn clear_miner_problem(&mut self) {
         if self.worker_has_problem {
+            self.miner.clear_problem();
             self.state
                 .mark_active_jobs_for_grace(IN_FLIGHT_SOLUTION_GRACE_PERIOD);
-            self.miner.clear_problem();
             self.worker_has_problem = false;
         }
     }
@@ -162,7 +165,7 @@ impl<'a> MiningSession<'a> {
                         now,
                         DIFFICULTY_PROBE_INTERVAL,
                     )
-                    && is_difficulty_ready(failed.txpool_tip)
+                    && is_difficulty_ready(failed.difficulty_parent)
                 {
                     return false;
                 }
@@ -187,7 +190,8 @@ impl<'a> MiningSession<'a> {
                     .read_recursive()
                     .try_best_state_block_hash();
                 self.state.record_failed_assemble(AssembleFailureMeta {
-                    txpool_tip: e.best_block_hash,
+                    txpool_tip: e.txpool_tip,
+                    difficulty_parent: e.best_block_hash,
                     consensus_tip,
                     consensus_state_tip,
                     missing_difficulty_history: e.kind
@@ -199,6 +203,9 @@ impl<'a> MiningSession<'a> {
                 return;
             }
         };
+        if self.drain_pending_solutions() {
+            return;
+        }
         self.state.touch_last_assemble();
 
         let problem = ProofOfWorkProblem::from_block_header(
@@ -209,9 +216,7 @@ impl<'a> MiningSession<'a> {
         self.send_problem(problem);
     }
 
-    /// Pull mining solution from the workers, returns whether a valid solution
-    /// is found
-    fn process_pending_solutions(&mut self) {
+    fn drain_pending_solutions(&mut self) -> bool {
         while let Ok(submitted) = self.solution_rx.try_recv() {
             debug!("new solution: {:?}", submitted);
 
@@ -224,13 +229,22 @@ impl<'a> MiningSession<'a> {
                 mined_block.block_header.compute_hash();
 
                 self.on_mined_block(mined_block);
-                return;
+                return true;
             } else {
                 warn!(
                     "Received invalid solution from miner: nonce = {}!",
                     &submitted.solution.nonce
                 );
             }
+        }
+        self.state.prune_expired_grace_jobs(Instant::now());
+        false
+    }
+
+    /// Pull mining solution from the workers
+    fn process_pending_solutions(&mut self) {
+        if self.drain_pending_solutions() {
+            return;
         }
 
         // The solution channel is empty, or all pending solutions were invalid.
@@ -294,6 +308,7 @@ mod tests {
 
         let meta = AssembleFailureMeta {
             txpool_tip: tip_a,
+            difficulty_parent: H256::from_low_u64_be(99),
             consensus_tip: tip_b,
             consensus_state_tip: state_a,
             missing_difficulty_history: true,
@@ -336,20 +351,21 @@ mod tests {
             |_| false,
         ));
         // Once the probe throttle interval elapses, missing difficulty history
-        // is probed and clears backoff immediately when ready.
-        let mut probed = 0usize;
+        // is probed on `difficulty_parent` (not `txpool_tip`) and clears
+        // backoff immediately when ready.
+        let mut probed = Vec::new();
         assert!(!MiningSession::should_backoff_failed_assemble(
             &mut state,
             tip_a,
             tip_b,
             state_a,
             now + DIFFICULTY_PROBE_INTERVAL,
-            |_| {
-                probed += 1;
+            |parent| {
+                probed.push(parent);
                 true
             },
         ));
-        assert_eq!(probed, 1);
+        assert_eq!(probed, vec![H256::from_low_u64_be(99)]);
 
         // After backoff interval elapses, retry is allowed on the same tips.
         assert!(!MiningSession::should_backoff_failed_assemble(
@@ -401,6 +417,7 @@ mod tests {
                     solution: cfxcore::pow::ProofOfWorkSolution {
                         nonce: 1.into(),
                     },
+                    submitted_at: Instant::now(),
                 },
                 |p, _| p.block_hash == problem_a.block_hash,
             )
@@ -414,6 +431,19 @@ mod tests {
                 .height(),
             2
         );
+        // Second valid share for already-claimed template A must be rejected.
+        assert!(state
+            .validate_and_claim_solution(
+                &SubmittedSolution {
+                    job_hash: Some(problem_a.block_hash),
+                    solution: cfxcore::pow::ProofOfWorkSolution {
+                        nonce: 3.into(),
+                    },
+                    submitted_at: Instant::now(),
+                },
+                |p, _| p.block_hash == problem_a.block_hash,
+            )
+            .is_none());
         // Mismatched job_hash must not match job B.
         assert!(state
             .validate_and_claim_solution(
@@ -422,6 +452,7 @@ mod tests {
                     solution: cfxcore::pow::ProofOfWorkSolution {
                         nonce: 2.into(),
                     },
+                    submitted_at: Instant::now(),
                 },
                 |_, _| true,
             )
@@ -454,6 +485,7 @@ mod tests {
         // keeps the valid job on A intact without resetting its age.
         assert!(!state.record_failed_assemble(AssembleFailureMeta {
             txpool_tip: tip_b,
+            difficulty_parent: tip_b,
             consensus_tip: tip_a,
             consensus_state_tip: state_a,
             missing_difficulty_history: false,
@@ -466,6 +498,7 @@ mod tests {
         // re-broadcast, while preserving job_history for in-flight solutions.
         assert!(state.record_failed_assemble(AssembleFailureMeta {
             txpool_tip: tip_a,
+            difficulty_parent: tip_a,
             consensus_tip: tip_b,
             consensus_state_tip: state_a,
             missing_difficulty_history: false,
@@ -480,6 +513,7 @@ mod tests {
                 solution: cfxcore::pow::ProofOfWorkSolution {
                     nonce: 0.into(),
                 },
+                submitted_at: Instant::now(),
             },
             |p, _| p.block_hash == problem_a.block_hash,
         );
@@ -524,6 +558,7 @@ mod tests {
         // Failed assemble on lagging txpool tip B keeps active job A intact.
         assert!(!state.record_failed_assemble(AssembleFailureMeta {
             txpool_tip: tip_b,
+            difficulty_parent: tip_b,
             consensus_tip: tip_a,
             consensus_state_tip: state_a,
             missing_difficulty_history: false,
@@ -538,6 +573,7 @@ mod tests {
                     solution: cfxcore::pow::ProofOfWorkSolution {
                         nonce: 0.into()
                     },
+                    submitted_at: Instant::now(),
                 },
                 |p, _| p.block_hash == problem_a.block_hash,
             )
@@ -563,5 +599,72 @@ mod tests {
             tip_b,
         );
         assert_eq!(miner.clears.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn test_zero_capacity_normalizes_to_one_and_checks_submitted_at_deadline() {
+        let mut state = MineState::with_capacity(0);
+        let make_block = |h: u64| {
+            let block = primitives::Block::new(
+                primitives::BlockHeaderBuilder::new()
+                    .with_parent_hash(H256::from_low_u64_be(h))
+                    .with_height(h)
+                    .with_difficulty(1.into())
+                    .build(),
+                vec![],
+            );
+            let prob = ProofOfWorkProblem::from_block_header(&block.block_header);
+            (block, prob)
+        };
+
+        let (b0, p0) = make_block(1);
+        state.update_job(b0, p0);
+        let submitted_before = Instant::now();
+        state.mark_active_jobs_for_grace(Duration::from_millis(2));
+        // Sleep past the grace deadline before dequeueing.
+        std::thread::sleep(Duration::from_millis(5));
+        let submitted_after = Instant::now();
+
+        // A share accepted after the deadline must be rejected.
+        assert!(state
+            .validate_and_claim_solution(
+                &SubmittedSolution {
+                    job_hash: Some(p0.block_hash),
+                    solution: cfxcore::pow::ProofOfWorkSolution { nonce: 1.into() },
+                    submitted_at: submitted_after,
+                },
+                |p, _| p.block_hash == p0.block_hash,
+            )
+            .is_none());
+
+        // A share accepted before the deadline must still be claimed.
+        assert!(state
+            .validate_and_claim_solution(
+                &SubmittedSolution {
+                    job_hash: Some(p0.block_hash),
+                    solution: cfxcore::pow::ProofOfWorkSolution { nonce: 2.into() },
+                    submitted_at: submitted_before,
+                },
+                |p, _| p.block_hash == p0.block_hash,
+            )
+            .is_some());
+
+        // >8 rapid grace transitions preserve all unexpired grace templates.
+        let jobs: Vec<_> = (10..22).map(make_block).collect();
+        for (b, p) in &jobs {
+            state.update_job(b.clone(), *p);
+            state.mark_active_jobs_for_grace(Duration::from_secs(5));
+        }
+        let earliest = jobs[0].1;
+        assert!(state
+            .validate_and_claim_solution(
+                &SubmittedSolution {
+                    job_hash: Some(earliest.block_hash),
+                    solution: cfxcore::pow::ProofOfWorkSolution { nonce: 9.into() },
+                    submitted_at: Instant::now(),
+                },
+                |p, _| p.block_hash == earliest.block_hash,
+            )
+            .is_some());
     }
 }

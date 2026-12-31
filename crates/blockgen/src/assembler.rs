@@ -34,11 +34,13 @@ pub enum AssembleBlockErrorKind {
 }
 
 /// Error returned by [`BlockAssembler::try_assemble_new_block`] carrying the
-/// txpool snapshot tip that was selected when assembly failed, the error
-/// category, diagnostic message, and optional underlying source error.
+/// selected parent hash that failed (`best_block_hash`), the pre-selection
+/// txpool snapshot tip (`txpool_tip`), the error category, diagnostic message,
+/// and optional underlying source error.
 #[derive(Debug, Clone)]
 pub struct AssembleBlockError {
     pub best_block_hash: H256,
+    pub txpool_tip: H256,
     pub kind: AssembleBlockErrorKind,
     pub message: String,
     source: Option<Arc<dyn std::error::Error + Send + Sync>>,
@@ -51,6 +53,7 @@ impl AssembleBlockError {
     ) -> Self {
         Self {
             best_block_hash,
+            txpool_tip: best_block_hash,
             kind,
             message: message.into(),
             source: None,
@@ -65,6 +68,7 @@ impl AssembleBlockError {
     ) -> Self {
         Self {
             best_block_hash,
+            txpool_tip: best_block_hash,
             kind,
             message: message.into(),
             source: Some(source),
@@ -366,6 +370,10 @@ impl BlockAssembler {
             maybe_pos_reference,
             maybe_base_price,
         )
+        .map_err(|mut err| {
+            err.txpool_tip = best_block_hash;
+            err
+        })
     }
 
     pub fn try_assemble_new_mining_block(
@@ -436,6 +444,10 @@ impl BlockAssembler {
             self.get_pos_reference(&best_block_hash),
             maybe_base_price,
         )
+        .map_err(|mut err| {
+            err.txpool_tip = best_block_hash;
+            err
+        })
     }
 
     pub fn assemble_custom_block(
@@ -495,6 +507,10 @@ impl BlockAssembler {
             self.get_pos_reference(&best_block_hash),
             maybe_base_price,
         )
+        .map_err(|mut err| {
+            err.txpool_tip = best_block_hash;
+            err
+        })
     }
 
     pub fn assemble_custom_block_with_parent(
@@ -611,14 +627,16 @@ mod tests {
     fn assemble_block_error_preserves_selected_parent_hash() {
         let selected_parent = H256::from_low_u64_be(0x42);
         let pre_selection_tip = H256::from_low_u64_be(0x01);
-        let err = AssembleBlockError::new(
+        let mut err = AssembleBlockError::new(
             selected_parent,
             AssembleBlockErrorKind::MissingDifficultyHistory,
             "missing difficulty history",
         );
+        err.txpool_tip = pre_selection_tip;
         let res: Result<(), AssembleBlockError> = Err(err);
         let propagated = res.unwrap_err();
         assert_eq!(propagated.best_block_hash, selected_parent);
+        assert_eq!(propagated.txpool_tip, pre_selection_tip);
         assert_ne!(propagated.best_block_hash, pre_selection_tip);
         assert_eq!(
             propagated.kind,

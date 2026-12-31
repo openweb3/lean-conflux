@@ -1955,7 +1955,7 @@ impl SynchronizationGraph {
             }
         }
 
-        if self.data_man.block_by_hash(&hash, false).is_some() {
+        if self.data_man.has_block_body(&hash) {
             let mut inner = self.inner.write();
             inner.block_to_fill_set.remove(&hash);
             return BlockInsertionResult::AlreadyProcessed;

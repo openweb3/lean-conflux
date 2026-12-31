@@ -179,6 +179,7 @@ impl JobDispatcher for StratumJobDispatcher {
             match self.solution_sender.lock().send(SubmittedSolution {
                 job_hash: Some(payload.pow_hash),
                 solution: sol,
+                submitted_at: now,
             }) {
                 Ok(_) => {}
                 Err(e) => {
@@ -201,14 +202,11 @@ impl StratumJobDispatcher {
             recent_problems: Mutex::new(vec![]),
             solution_sender: Mutex::new(solution_sender),
             pow,
-            window_size: pow_window_size,
+            window_size: pow_window_size.max(1),
         }
     }
 
     fn notify_new_problem(&self, current_problem: &ProofOfWorkProblem) {
-        if self.window_size == 0 {
-            return;
-        }
         let mut probs = self.recent_problems.lock();
         let now = Instant::now();
         probs.retain(|(_, _, expires_at)| {
@@ -233,20 +231,6 @@ impl StratumJobDispatcher {
             {
                 probs.remove(pos);
                 active_count -= 1;
-            } else {
-                break;
-            }
-        }
-
-        // Bound retained grace entries against pathological churn.
-        let max_grace = self.window_size.max(1).saturating_mul(8);
-        let mut grace_count =
-            probs.iter().filter(|(_, _, exp)| exp.is_some()).count();
-        while grace_count > max_grace {
-            if let Some(pos) = probs.iter().position(|(_, _, exp)| exp.is_some())
-            {
-                probs.remove(pos);
-                grace_count -= 1;
             } else {
                 break;
             }
@@ -710,5 +694,45 @@ mod tests {
             }
             other => panic!("unexpected error: {:?}", other),
         }
+    }
+
+    #[test]
+    fn zero_window_normalizes_to_one_and_preserves_all_unexpired_grace_jobs() {
+        let (solution_sender, solution_receiver) = mpsc::channel();
+        let dispatcher = StratumJobDispatcher::new(
+            solution_sender,
+            Arc::new(PowComputer::new(false)),
+            0,
+        );
+        let make_prob = |id: u64| ProofOfWorkProblem {
+            block_height: id,
+            block_hash: H256::from_low_u64_be(0x5000 + id),
+            difficulty: U256::one(),
+            boundary: U256::MAX,
+        };
+        let payload = |nonce: u64, hash: H256| {
+            vec![
+                "worker".into(),
+                String::new(),
+                format!("0x{:x}", nonce),
+                format!("0x{:x}", hash),
+            ]
+        };
+
+        // Even with >8 rapid pause/resume cycles, every unexpired grace job
+        // remains accepted.
+        let probs: Vec<_> = (1..=12).map(make_prob).collect();
+        for p in &probs {
+            dispatcher.notify_new_problem(p);
+            dispatcher.clear_active_problem_with_grace(Duration::from_secs(5));
+        }
+        let first = probs[0];
+        dispatcher
+            .submit(payload(1, first.block_hash))
+            .expect("earliest unexpired grace job must not be evicted");
+        let received = solution_receiver
+            .try_recv()
+            .expect("submitted solution must be forwarded");
+        assert_eq!(received.job_hash, Some(first.block_hash));
     }
 }

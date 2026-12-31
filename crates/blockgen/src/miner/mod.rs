@@ -18,6 +18,7 @@ use crate::{BlockGenerator, SolutionReceiver};
 pub(crate) struct SubmittedSolution {
     pub job_hash: Option<H256>,
     pub solution: ProofOfWorkSolution,
+    pub submitted_at: std::time::Instant,
 }
 
 pub(crate) fn has_zero_high_nonce(solution: &ProofOfWorkSolution) -> bool {

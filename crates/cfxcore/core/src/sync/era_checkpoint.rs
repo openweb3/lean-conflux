@@ -1278,127 +1278,327 @@ impl EraCheckpointBundle {
         // non-genesis referees when `boundary_start <= 1` or at height 1) are
         // required by the verifier, so fail loudly instead of silently
         // omitting them.
-        while let Some(hdr) = bfs_queue.pop_front() {
-            check_cancelled_str(cancel)?;
-            let parent_hash = *hdr.parent_hash();
-            let parent_required =
-                hdr.height() > boundary_start && parent_hash != true_genesis_hash;
-            if parent_hash != true_genesis_hash
-                && !seen_hashes.contains(&parent_hash)
-            {
-                match (
-                    data_man.block_header_by_hash(&parent_hash),
-                    data_man.local_block_info_by_hash(&parent_hash),
-                ) {
-                    (Some(child_hdr), Some(local_info)) => {
-                        if child_hdr.height() < boundary_start
-                            || !matches!(
-                                local_info.get_status(),
-                                BlockStatus::Valid | BlockStatus::PartialInvalid
-                            )
-                            || local_info.get_seq_num() >= era_seq_num
-                        {
+        let drain_bfs = |bfs_queue: &mut VecDeque<Arc<BlockHeader>>,
+                             seen_hashes: &mut HashSet<H256>,
+                             boundary_headers: &mut Vec<CheckpointBoundaryHeader>,
+                             total_header_bytes: &mut usize|
+         -> Result<(), String> {
+            while let Some(hdr) = bfs_queue.pop_front() {
+                check_cancelled_str(cancel)?;
+                let parent_hash = *hdr.parent_hash();
+                let parent_required = hdr.height() > boundary_start
+                    && parent_hash != true_genesis_hash;
+                if parent_hash != true_genesis_hash
+                    && !seen_hashes.contains(&parent_hash)
+                {
+                    match (
+                        data_man.block_header_by_hash(&parent_hash),
+                        data_man.local_block_info_by_hash(&parent_hash),
+                    ) {
+                        (Some(child_hdr), Some(local_info)) => {
+                            if child_hdr.height() < boundary_start
+                                || !matches!(
+                                    local_info.get_status(),
+                                    BlockStatus::Valid
+                                        | BlockStatus::PartialInvalid
+                                )
+                                || local_info.get_seq_num() >= era_seq_num
+                            {
+                                if parent_required {
+                                    return Err(format!(
+                                        "required parent header {:?} for boundary header {:?} (height {}) cannot be included in boundary window",
+                                        parent_hash,
+                                        hdr.hash(),
+                                        hdr.height()
+                                    ));
+                                }
+                            } else {
+                                if boundary_headers.len()
+                                    >= MAX_BOUNDARY_HEADERS
+                                {
+                                    return Err(format!(
+                                        "boundary_headers exceeded MAX_BOUNDARY_HEADERS ({}) during DAG traversal",
+                                        MAX_BOUNDARY_HEADERS
+                                    ));
+                                }
+                                seen_hashes.insert(parent_hash);
+                                let header_rlp =
+                                    encode_checked_checkpoint_header(
+                                        child_hdr.as_ref(),
+                                        "boundary_headers.header_rlp",
+                                        total_header_bytes,
+                                    )?;
+                                boundary_headers.push(
+                                    CheckpointBoundaryHeader {
+                                        hash: parent_hash,
+                                        header_rlp,
+                                        local_info:
+                                            CheckpointLocalBlockInfo::from(
+                                                local_info,
+                                            ),
+                                    },
+                                );
+                                bfs_queue.push_back(child_hdr);
+                            }
+                        }
+                        _ => {
                             if parent_required {
                                 return Err(format!(
-                                    "required parent header {:?} for boundary header {:?} (height {}) cannot be included in boundary window",
+                                    "missing required parent header/local_info {:?} for boundary header {:?} at height {}",
                                     parent_hash,
                                     hdr.hash(),
                                     hdr.height()
                                 ));
                             }
-                        } else {
-                            if boundary_headers.len() >= MAX_BOUNDARY_HEADERS {
-                                return Err(format!(
-                                    "boundary_headers exceeded MAX_BOUNDARY_HEADERS ({}) during DAG traversal",
-                                    MAX_BOUNDARY_HEADERS
-                                ));
-                            }
-                            seen_hashes.insert(parent_hash);
-                            let header_rlp = encode_checked_checkpoint_header(
-                                child_hdr.as_ref(),
-                                "boundary_headers.header_rlp",
-                                &mut total_header_bytes,
-                            )?;
-                            boundary_headers.push(CheckpointBoundaryHeader {
-                                hash: parent_hash,
-                                header_rlp,
-                                local_info: CheckpointLocalBlockInfo::from(
-                                    local_info,
-                                ),
-                            });
-                            bfs_queue.push_back(child_hdr);
+                            // Parent is optional at boundary_start; fall
+                            // through so all in-window referees of `hdr` are
+                            // still traversed.
                         }
                     }
-                    _ => {
-                        if parent_required {
+                }
+
+                let referee_required = hdr.height() == 1 || boundary_start <= 1;
+                for h in hdr.referee_hashes().iter().copied() {
+                    if h == true_genesis_hash || seen_hashes.contains(&h) {
+                        continue;
+                    }
+                    let (Some(child_hdr), Some(local_info)) = (
+                        data_man.block_header_by_hash(&h),
+                        data_man.local_block_info_by_hash(&h),
+                    ) else {
+                        if referee_required {
                             return Err(format!(
-                                "missing required parent header/local_info {:?} for boundary header {:?} at height {}",
-                                parent_hash,
+                                "missing required referee header/local_info {:?} for boundary header {:?} at height {}",
+                                h,
                                 hdr.hash(),
                                 hdr.height()
                             ));
                         }
-                        // Parent is optional at boundary_start; fall through so
-                        // all in-window referees of `hdr` are still traversed.
+                        continue;
+                    };
+                    let height_ok =
+                        child_hdr.height() >= boundary_start || referee_required;
+                    let status_ok = matches!(
+                        local_info.get_status(),
+                        BlockStatus::Valid | BlockStatus::PartialInvalid
+                    );
+                    let seq_ok = local_info.get_seq_num() < era_seq_num;
+                    if !height_ok || !status_ok || !seq_ok {
+                        if referee_required {
+                            return Err(format!(
+                                "required referee header {:?} for boundary header {:?} (height {}) cannot be included in boundary window",
+                                h,
+                                hdr.hash(),
+                                hdr.height()
+                            ));
+                        }
+                        continue;
                     }
+                    if boundary_headers.len() >= MAX_BOUNDARY_HEADERS {
+                        return Err(format!(
+                            "boundary_headers exceeded MAX_BOUNDARY_HEADERS ({}) during DAG traversal",
+                            MAX_BOUNDARY_HEADERS
+                        ));
+                    }
+                    seen_hashes.insert(h);
+                    let header_rlp = encode_checked_checkpoint_header(
+                        child_hdr.as_ref(),
+                        "boundary_headers.header_rlp",
+                        total_header_bytes,
+                    )?;
+                    boundary_headers.push(CheckpointBoundaryHeader {
+                        hash: h,
+                        header_rlp,
+                        local_info: CheckpointLocalBlockInfo::from(local_info),
+                    });
+                    bfs_queue.push_back(child_hdr);
                 }
             }
+            Ok(())
+        };
 
-            let referee_required = hdr.height() == 1 || boundary_start <= 1;
-            for h in hdr.referee_hashes().iter().copied() {
-                if h == true_genesis_hash || seen_hashes.contains(&h) {
-                    continue;
-                }
-                let (Some(child_hdr), Some(local_info)) = (
-                    data_man.block_header_by_hash(&h),
-                    data_man.local_block_info_by_hash(&h),
-                ) else {
-                    if referee_required {
-                        return Err(format!(
-                            "missing required referee header/local_info {:?} for boundary header {:?} at height {}",
-                            h,
-                            hdr.hash(),
-                            hdr.height()
-                        ));
+        drain_bfs(
+            &mut bfs_queue,
+            &mut seen_hashes,
+            &mut boundary_headers,
+            &mut total_header_bytes,
+        )?;
+
+        // Preserve witness paths from `pre_window_pivot` to any already
+        // included header that executed before the window (and is therefore
+        // not in `epoch_sets_map`) but was previously only reachable from
+        // `pre_window_pivot` through connectors below `boundary_start`.
+        // Without that witness path, the verifier cannot add the header to
+        // `past_of_prev_pivot` and falsely treats it as newly executed when a
+        // later in-window block references it.
+        if required_epoch_set_start > 1 {
+            if let Some(pre_window_pivot) =
+                parent_pivot_chain.get(&(required_epoch_set_start - 1)).copied()
+            {
+                let in_window_epoch_members: HashSet<H256> = epoch_sets_map
+                    .values()
+                    .flat_map(|hs| hs.iter().copied())
+                    .collect();
+                for _iter in 0..4 {
+                    check_cancelled_str(cancel)?;
+                    let mut reachable_from_pre: HashSet<H256> = HashSet::new();
+                    if seen_hashes.contains(&pre_window_pivot) {
+                        let mut q = VecDeque::new();
+                        reachable_from_pre.insert(pre_window_pivot);
+                        q.push_back(pre_window_pivot);
+                        while let Some(cur_h) = q.pop_front() {
+                            let Some(cur_hdr) =
+                                data_man.block_header_by_hash(&cur_h)
+                            else {
+                                continue;
+                            };
+                            for next_h in std::iter::once(*cur_hdr.parent_hash())
+                                .chain(cur_hdr.referee_hashes().iter().copied())
+                            {
+                                if next_h != true_genesis_hash
+                                    && seen_hashes.contains(&next_h)
+                                    && reachable_from_pre.insert(next_h)
+                                {
+                                    q.push_back(next_h);
+                                }
+                            }
+                        }
                     }
-                    continue;
-                };
-                let height_ok =
-                    child_hdr.height() >= boundary_start || referee_required;
-                let status_ok = matches!(
-                    local_info.get_status(),
-                    BlockStatus::Valid | BlockStatus::PartialInvalid
-                );
-                let seq_ok = local_info.get_seq_num() < era_seq_num;
-                if !height_ok || !status_ok || !seq_ok {
-                    if referee_required {
-                        return Err(format!(
-                            "required referee header {:?} for boundary header {:?} (height {}) cannot be included in boundary window",
-                            h,
-                            hdr.hash(),
-                            hdr.height()
-                        ));
+
+                    let needed_targets: HashSet<H256> = boundary_headers
+                        .iter()
+                        .map(|e| e.hash)
+                        .filter(|h| {
+                            !reachable_from_pre.contains(h)
+                                && !in_window_epoch_members.contains(h)
+                        })
+                        .collect();
+                    if needed_targets.is_empty()
+                        || reachable_from_pre.is_empty()
+                    {
+                        break;
                     }
-                    continue;
+
+                    let mut visited: HashSet<H256> =
+                        reachable_from_pre.clone();
+                    let mut parent_edge: HashMap<H256, H256> = HashMap::new();
+                    let mut found_targets: Vec<H256> = Vec::new();
+                    let mut q: VecDeque<H256> =
+                        reachable_from_pre.iter().copied().collect();
+                    let max_visit = MAX_BOUNDARY_HEADERS.saturating_mul(4);
+                    while let Some(cur_h) = q.pop_front() {
+                        check_cancelled_str(cancel)?;
+                        if visited.len() > max_visit {
+                            break;
+                        }
+                        let Some(cur_hdr) =
+                            data_man.block_header_by_hash(&cur_h)
+                        else {
+                            continue;
+                        };
+                        for next_h in std::iter::once(*cur_hdr.parent_hash())
+                            .chain(cur_hdr.referee_hashes().iter().copied())
+                        {
+                            if next_h == true_genesis_hash
+                                || visited.contains(&next_h)
+                            {
+                                continue;
+                            }
+                            let (Some(_), Some(local_info)) = (
+                                data_man.block_header_by_hash(&next_h),
+                                data_man.local_block_info_by_hash(&next_h),
+                            ) else {
+                                continue;
+                            };
+                            if !matches!(
+                                local_info.get_status(),
+                                BlockStatus::Valid | BlockStatus::PartialInvalid
+                            ) || local_info.get_seq_num() >= era_seq_num
+                            {
+                                continue;
+                            }
+                            visited.insert(next_h);
+                            parent_edge.insert(next_h, cur_h);
+                            if needed_targets.contains(&next_h) {
+                                found_targets.push(next_h);
+                                if found_targets.len() == needed_targets.len() {
+                                    q.clear();
+                                    break;
+                                }
+                            }
+                            q.push_back(next_h);
+                        }
+                    }
+
+                    let mut added_any = false;
+                    for target in found_targets {
+                        let mut cur = target;
+                        while !reachable_from_pre.contains(&cur) {
+                            if seen_hashes.insert(cur) {
+                                if boundary_headers.len()
+                                    >= MAX_BOUNDARY_HEADERS
+                                {
+                                    return Err(format!(
+                                        "boundary_headers exceeded MAX_BOUNDARY_HEADERS ({}) while capturing pre-window connector headers",
+                                        MAX_BOUNDARY_HEADERS
+                                    ));
+                                }
+                                let c_hdr = data_man
+                                    .block_header_by_hash(&cur)
+                                    .ok_or_else(|| {
+                                        format!(
+                                            "missing pre-window connector header {:?}",
+                                            cur
+                                        )
+                                    })?;
+                                let c_info = data_man
+                                    .local_block_info_by_hash(&cur)
+                                    .ok_or_else(|| {
+                                        format!(
+                                            "missing pre-window connector local_info {:?}",
+                                            cur
+                                        )
+                                    })?;
+                                let header_rlp =
+                                    encode_checked_checkpoint_header(
+                                        c_hdr.as_ref(),
+                                        "boundary_headers.header_rlp",
+                                        &mut total_header_bytes,
+                                    )?;
+                                boundary_headers.push(
+                                    CheckpointBoundaryHeader {
+                                        hash: cur,
+                                        header_rlp,
+                                        local_info:
+                                            CheckpointLocalBlockInfo::from(
+                                                c_info,
+                                            ),
+                                    },
+                                );
+                                if c_hdr.height() >= boundary_start
+                                    || c_hdr.height() == 1
+                                {
+                                    bfs_queue.push_back(c_hdr);
+                                }
+                                added_any = true;
+                            }
+                            let Some(prev) = parent_edge.get(&cur).copied()
+                            else {
+                                break;
+                            };
+                            cur = prev;
+                        }
+                    }
+                    if !added_any {
+                        break;
+                    }
+                    drain_bfs(
+                        &mut bfs_queue,
+                        &mut seen_hashes,
+                        &mut boundary_headers,
+                        &mut total_header_bytes,
+                    )?;
                 }
-                if boundary_headers.len() >= MAX_BOUNDARY_HEADERS {
-                    return Err(format!(
-                        "boundary_headers exceeded MAX_BOUNDARY_HEADERS ({}) during DAG traversal",
-                        MAX_BOUNDARY_HEADERS
-                    ));
-                }
-                seen_hashes.insert(h);
-                let header_rlp = encode_checked_checkpoint_header(
-                    child_hdr.as_ref(),
-                    "boundary_headers.header_rlp",
-                    &mut total_header_bytes,
-                )?;
-                boundary_headers.push(CheckpointBoundaryHeader {
-                    hash: h,
-                    header_rlp,
-                    local_info: CheckpointLocalBlockInfo::from(local_info),
-                });
-                bfs_queue.push_back(child_hdr);
             }
         }
 
@@ -8399,5 +8599,214 @@ mod tests {
             .checkpoint_commitment_hash()
             .unwrap_err()
             .contains("duplicate boundary header"));
+    }
+
+    #[test]
+    fn test_indirect_pre_window_connector_preserved_in_round_trip() {
+        let pow = make_pow();
+        let pow_cfg = make_pow_config();
+        let vc = make_verification_config();
+        let era_epoch = 80u64; // > DEFAULT_BOUNDARY_HEADER_WINDOW (64)
+        let dir = TempDir::new();
+        let dm = make_data_man(dir.path());
+        let genesis_hash = dm.true_genesis.hash();
+
+        let mut pivots: HashMap<u64, H256> = HashMap::new();
+        pivots.insert(0, genesis_hash);
+        let mut parent = genesis_hash;
+        let mut seq = 1u64;
+        let mut side_s_hash = H256::zero();
+        let mut conn_c15_hash = H256::zero();
+        let mut child_hash = H256::zero();
+
+        // Build 80-epoch chain where:
+        // - S extends P16 (in-window height 16+)
+        // - C15 (height 15, below boundary floor 16) references S
+        // - P59 (pre-window pivot) references C15 (so S executed at epoch 59)
+        // - Child extends S (height 18) and is referenced by P75
+        // Extraction must preserve C15 so the verifier proves S was already in
+        // Past(P59) rather than falsely requiring S at epoch 75.
+        for height in 1..=era_epoch * 2 {
+            let mut refs = vec![];
+            if height == 59 {
+                let (s_hash, s_block) = mine_simple_block(
+                    &pow,
+                    &vc,
+                    pivots[&16],
+                    vec![],
+                    17,
+                    900_017,
+                    U256::from(10),
+                );
+                side_s_hash = s_hash;
+                dm.insert_block_header(
+                    s_hash,
+                    Arc::new(s_block.block_header.clone()),
+                    true,
+                );
+                dm.insert_local_block_info(
+                    &s_hash,
+                    LocalBlockInfo::new(
+                        BlockStatus::Valid,
+                        seq,
+                        dm.get_instance_id(),
+                    ),
+                );
+                seq += 1;
+
+                let (c15_hash, c15_block) = mine_simple_block(
+                    &pow,
+                    &vc,
+                    pivots[&14],
+                    vec![s_hash],
+                    15,
+                    900_015,
+                    U256::from(10),
+                );
+                conn_c15_hash = c15_hash;
+                dm.insert_block_header(
+                    c15_hash,
+                    Arc::new(c15_block.block_header.clone()),
+                    true,
+                );
+                dm.insert_local_block_info(
+                    &c15_hash,
+                    LocalBlockInfo::new(
+                        BlockStatus::Valid,
+                        seq,
+                        dm.get_instance_id(),
+                    ),
+                );
+                seq += 1;
+
+                refs.push(c15_hash);
+            } else if height == 75 {
+                let (ch_hash, ch_block) = mine_simple_block(
+                    &pow,
+                    &vc,
+                    side_s_hash,
+                    vec![],
+                    18,
+                    900_018,
+                    U256::from(10),
+                );
+                child_hash = ch_hash;
+                dm.insert_block_header(
+                    ch_hash,
+                    Arc::new(ch_block.block_header.clone()),
+                    true,
+                );
+                dm.insert_local_block_info(
+                    &ch_hash,
+                    LocalBlockInfo::new(
+                        BlockStatus::Valid,
+                        seq,
+                        dm.get_instance_id(),
+                    ),
+                );
+                seq += 1;
+
+                refs.push(ch_hash);
+            }
+
+            let (hash, block) = mine_simple_block(
+                &pow,
+                &vc,
+                parent,
+                refs,
+                height,
+                height * 1000,
+                U256::from(10),
+            );
+            dm.insert_block_header(
+                hash,
+                Arc::new(block.block_header.clone()),
+                true,
+            );
+            dm.insert_local_block_info(
+                &hash,
+                LocalBlockInfo::new(
+                    BlockStatus::Valid,
+                    seq,
+                    dm.get_instance_id(),
+                ),
+            );
+            seq += 1;
+            let epoch_set = if height == 59 {
+                vec![side_s_hash, conn_c15_hash, hash]
+            } else if height == 75 {
+                vec![child_hash, hash]
+            } else {
+                vec![hash]
+            };
+            dm.insert_executed_epoch_set_hashes_to_db(height, &epoch_set);
+            if height == era_epoch {
+                dm.insert_epoch_execution_context(
+                    hash,
+                    EpochExecutionContext {
+                        start_block_number: era_epoch + 3,
+                    },
+                    true,
+                );
+            }
+            pivots.insert(height, hash);
+            parent = hash;
+        }
+
+        let era_hash = pivots[&era_epoch];
+        let stable_hash = pivots[&(era_epoch * 2)];
+        dm.set_cur_consensus_era_genesis_hash(&era_hash, &stable_hash);
+
+        let bundle = EraCheckpointBundle::extract_from_data_manager(
+            &dm,
+            era_epoch,
+            &pow_cfg,
+            None,
+            None,
+        )
+        .expect("extract bundle with indirect pre-window connector");
+
+        assert!(
+            bundle
+                .boundary_headers
+                .iter()
+                .any(|h| h.hash == conn_c15_hash),
+            "expected pre-window connector C15 to be preserved in boundary_headers"
+        );
+        bundle
+            .validate_and_verify(
+                genesis_hash,
+                era_epoch,
+                bundle.checkpoint_commitment,
+                &vc,
+                &pow_cfg,
+                &pow,
+                false,
+            )
+            .expect("bundle with preserved indirect pre-window connector must verify");
+
+        // Dropping C15 must cause the verifier to falsely see S as newly
+        // executed at epoch 75 and reject the bundle.
+        let mut bad = bundle.clone();
+        bad.boundary_headers
+            .retain(|h| h.hash != conn_c15_hash);
+        bad.checkpoint_commitment = bad.checkpoint_commitment_hash().unwrap();
+        let err = bad
+            .validate_and_verify(
+                genesis_hash,
+                era_epoch,
+                bad.checkpoint_commitment,
+                &vc,
+                &pow_cfg,
+                &pow,
+                false,
+            )
+            .err()
+            .expect("dropping indirect pre-window connector must fail verification");
+        assert!(
+            err.contains("missing same-era block"),
+            "unexpected error: {}",
+            err
+        );
     }
 }

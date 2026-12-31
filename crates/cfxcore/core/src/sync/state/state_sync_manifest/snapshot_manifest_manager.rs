@@ -430,16 +430,11 @@ impl SnapshotManifestManager {
                 .data_man
                 .block_header_by_hash(&parent_snapshot_epoch)
         };
-        let parent_snapshot_height = if parent_snapshot_epoch == NULL_EPOCH {
-            0
-        } else {
-            match &parent_snapshot_header {
-                Some(h) => h.height(),
-                None => snapshot_block_header
-                    .height()
-                    .saturating_sub(pivot_chain_parts.len() as u64),
-            }
-        };
+        let parent_snapshot_height = resolve_parent_snapshot_height(
+            snapshot_block_header.height(),
+            parent_snapshot_header.as_ref().map(|h| h.height()),
+            pivot_chain_parts.len(),
+        );
         let snapshot_state_root = state_root_vec[offset].clone();
         let state_root_hash = state_root_vec[offset].compute_state_root_hash();
 
@@ -456,21 +451,19 @@ impl SnapshotManifestManager {
             if grandparent_pivot_chain_parts.is_empty() {
                 None
             } else {
-                let grandparent_snapshot_height =
+                let grandparent_snapshot_height = resolve_parent_snapshot_height(
+                    parent_snapshot_height,
                     if grandparent_snapshot_epoch == NULL_EPOCH {
-                        0
+                        None
                     } else {
                         ctx.manager
                             .graph
                             .data_man
                             .block_header_by_hash(&grandparent_snapshot_epoch)
                             .map(|h| h.height())
-                            .unwrap_or_else(|| {
-                                parent_snapshot_height.saturating_sub(
-                                    grandparent_pivot_chain_parts.len() as u64,
-                                )
-                            })
-                    };
+                    },
+                    grandparent_pivot_chain_parts.len(),
+                );
                 debug!(
                     "grandparent snapshot epoch {:?}, height {}",
                     grandparent_snapshot_epoch, grandparent_snapshot_height
@@ -639,4 +632,44 @@ impl Debug for SnapshotManifestManager {
 
 pub struct SnapshotManifestConfig {
     pub manifest_request_timeout: Duration,
+}
+
+fn resolve_parent_snapshot_height(
+    snapshot_height: u64, parent_header_height: Option<u64>,
+    pivot_chain_parts_len: usize,
+) -> u64 {
+    parent_header_height.unwrap_or_else(|| {
+        snapshot_height.saturating_sub(pivot_chain_parts_len as u64)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_parent_snapshot_height_handles_nonzero_era_genesis_null_parent()
+    {
+        let era_height = 2_000u64;
+        let era_hash = H256::from_low_u64_be(0x2000);
+        let parent_height = resolve_parent_snapshot_height(era_height, None, 1);
+        assert_eq!(parent_height, era_height - 1);
+
+        let info = SnapshotInfo {
+            snapshot_info_kept_to_provide_sync:
+                SnapshotKeptToProvideSyncStatus::InfoOnly,
+            serve_one_step_sync: false,
+            merkle_root: Default::default(),
+            height: era_height,
+            parent_snapshot_epoch_id: NULL_EPOCH,
+            parent_snapshot_height: parent_height,
+            pivot_chain_parts: vec![era_hash],
+        };
+        assert_eq!(info.get_epoch_id_at_height(era_height), Some(&era_hash));
+        assert_eq!(info.get_epoch_id_at_height(1), None);
+        assert_eq!(
+            info.get_epoch_id_at_height(parent_height),
+            Some(&NULL_EPOCH)
+        );
+    }
 }

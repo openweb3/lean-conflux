@@ -186,6 +186,7 @@ impl ConsensusNewBlockHandler {
             }
         }
         // reassign the parent for outside era blocks
+        let instance_id = inner.data_man.get_instance_id();
         for v in new_era_legacy_block_arena_index_set {
             let me = *v;
             let mut parent = inner.arena[me].parent;
@@ -197,6 +198,24 @@ impl ConsensusNewBlockHandler {
             }
             inner.arena[me].parent = parent;
             inner.arena[me].era_block = NULL;
+            if !inner.arena[me].data.activated {
+                let hash = inner.arena[me].hash;
+                if inner.data_man.local_block_info_by_hash(&hash).is_none() {
+                    let status = if inner.arena[me].data.partial_invalid {
+                        BlockStatus::PartialInvalid
+                    } else {
+                        BlockStatus::Pending
+                    };
+                    inner.data_man.insert_local_block_info(
+                        &hash,
+                        LocalBlockInfo::new(
+                            status,
+                            inner.arena[me].data.sequence_number,
+                            instance_id,
+                        ),
+                    );
+                }
+            }
             inner.terminal_hashes.remove(&inner.arena[me].hash);
         }
         // Now we are ready to cleanup outside blocks in inner data structures
@@ -205,6 +224,23 @@ impl ConsensusNewBlockHandler {
             .intersect_update(&outside_block_arena_indices);
         for index in outside_block_arena_indices {
             let hash = inner.arena[index].hash;
+            if !inner.arena[index].data.activated
+                && inner.data_man.local_block_info_by_hash(&hash).is_none()
+            {
+                let status = if inner.arena[index].data.partial_invalid {
+                    BlockStatus::PartialInvalid
+                } else {
+                    BlockStatus::Pending
+                };
+                inner.data_man.insert_local_block_info(
+                    &hash,
+                    LocalBlockInfo::new(
+                        status,
+                        inner.arena[index].data.sequence_number,
+                        instance_id,
+                    ),
+                );
+            }
             inner.hash_to_arena_indices.remove(&hash);
             inner.terminal_hashes.remove(&hash);
             inner.arena.remove(index);
@@ -2029,9 +2065,7 @@ impl ConsensusNewBlockHandler {
         coalesce_known_deferred_parents: bool,
     ) -> bool {
         let mut activated_any = false;
-        let mut queued: HashSet<usize> = queue.iter().copied().collect();
         while let Some(me) = queue.pop_front() {
-            queued.remove(&me);
             if !inner.arena.contains(me) || inner.arena[me].data.activated {
                 continue;
             }
@@ -2086,44 +2120,7 @@ impl ConsensusNewBlockHandler {
                         me, inner.arena[me].hash
                     );
                 }
-                let prev_len = queue.len();
                 self.activate_block(inner, me, meter, queue);
-                for &pushed in queue.iter().skip(prev_len) {
-                    queued.insert(pushed);
-                }
-                if let Some(mut deferred_children) =
-                    inner.deferred_preactivation_by_parent.remove(&me_hash)
-                {
-                    let mut still_deferred = HashSet::new();
-                    let mut unblocked = Vec::new();
-                    for idx in deferred_children.drain() {
-                        if !inner.arena.contains(idx)
-                            || inner.arena[idx].data.activated
-                            || inner.arena[idx].data.partial_invalid
-                        {
-                            continue;
-                        }
-                        if inner.arena[idx].data.inactive_dependency_cnt == 0 {
-                            if queued.insert(idx) {
-                                unblocked.push(idx);
-                            }
-                        } else {
-                            still_deferred.insert(idx);
-                        }
-                    }
-                    if !still_deferred.is_empty() {
-                        inner
-                            .deferred_preactivation_by_parent
-                            .insert(me_hash, still_deferred);
-                    }
-                    unblocked.sort_by_key(|&idx| {
-                        (
-                            inner.arena[idx].height,
-                            inner.arena[idx].data.sequence_number,
-                        )
-                    });
-                    queue.extend(unblocked);
-                }
             }
             // Now we are going to check all invalid blocks in the delay
             // queue Activate them if the timer is up
@@ -2145,11 +2142,7 @@ impl ConsensusNewBlockHandler {
                     inner.arena[x].data.inactive_dependency_cnt == NULL
                 );
                 inner.arena[x].data.inactive_dependency_cnt = 0;
-                let prev_len = queue.len();
                 self.activate_block(inner, x, meter, queue);
-                for &pushed in queue.iter().skip(prev_len) {
-                    queued.insert(pushed);
-                }
             }
         }
         activated_any
@@ -2988,6 +2981,21 @@ fn make_checkpoint_drops_pruned_parent_deferred_entries() {
         .build();
     let child_hash = child_of_b1.hash();
     let child_idx = consensus.test_enqueue_deferred_preactivation(&child_of_b1);
+    let grandchild_of_b1 = BlockHeaderBuilder::new()
+        .with_parent_hash(child_hash)
+        .with_height(3)
+        .with_nonce(10.into())
+        .with_difficulty(1.into())
+        .build();
+    let grandchild_hash = grandchild_of_b1.hash();
+    let grandchild_idx = {
+        let mut inner = consensus.inner.write();
+        let (idx, _) = inner.insert(&grandchild_of_b1);
+        consensus.new_block_handler.update_lcts_initial(&mut inner, idx);
+        idx
+    };
+    assert!(data_man.local_block_info_by_hash(&child_hash).is_none());
+    assert!(data_man.local_block_info_by_hash(&grandchild_hash).is_none());
 
     let mut inner = consensus.inner.write();
     let b2_idx = *inner.hash_to_arena_indices.get(&b2_hash).unwrap();
@@ -3006,6 +3014,20 @@ fn make_checkpoint_drops_pruned_parent_deferred_entries() {
         ready_legacy.contains(&child_idx),
         "surviving legacy child of pruned parent must be scheduled for activation"
     );
+    let child_info = data_man
+        .local_block_info_by_hash(&child_hash)
+        .expect("ready deferred legacy block must persist LocalBlockInfo on checkpoint conversion");
+    assert!(matches!(child_info.get_status(), BlockStatus::Pending));
+    assert_eq!(child_info.get_instance_id(), data_man.get_instance_id());
+    let grandchild_info = data_man
+        .local_block_info_by_hash(&grandchild_hash)
+        .expect("unactivated legacy descendant must persist LocalBlockInfo on checkpoint conversion");
+    assert!(matches!(grandchild_info.get_status(), BlockStatus::Pending));
+    assert_eq!(
+        grandchild_info.get_instance_id(),
+        data_man.get_instance_id()
+    );
+    let _ = grandchild_idx;
 
     // Activate the scheduled legacy child as out-of-era and verify a new-era
     // block referencing it activates instead of stalling on dependencies.

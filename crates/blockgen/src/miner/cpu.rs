@@ -121,6 +121,7 @@ impl CpuMiner {
                 let send_res = self.solution_tx.send(SubmittedSolution {
                     job_hash: Some(block_hash),
                     solution: ProofOfWorkSolution { nonce },
+                    submitted_at: std::time::Instant::now(),
                 });
                 if let Err(e) = send_res {
                     warn!("Proof of work send error {}", e);

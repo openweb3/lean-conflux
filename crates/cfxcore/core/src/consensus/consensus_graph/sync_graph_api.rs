@@ -88,9 +88,9 @@ impl ConsensusGraph {
                     == Some(genesis_seq_num);
             if same_era {
                 *old_consensus_inner = new_consensus_inner;
+                self.confirmation_meter.clear();
                 drop(old_consensus_inner);
                 debug!("Build new consensus graph for sync-recovery with identified genesis {} stable block {}", cur_era_genesis_hash, cur_era_stable_hash);
-                self.confirmation_meter.clear();
                 self.update_best_info(
                     self.ready_for_mining.load(Ordering::SeqCst),
                 );

@@ -8,6 +8,8 @@ use std::{
 };
 use time::Duration;
 
+const GRACE_RETENTION_SLACK: Duration = Duration::from_secs(5);
+
 #[derive(Clone, Debug)]
 pub(crate) struct MineJob {
     block: Block,
@@ -17,6 +19,7 @@ pub(crate) struct MineJob {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct AssembleFailureMeta {
     pub txpool_tip: H256,
+    pub difficulty_parent: H256,
     pub consensus_tip: H256,
     pub consensus_state_tip: Option<H256>,
     pub missing_difficulty_history: bool,
@@ -35,6 +38,7 @@ pub(crate) struct MineState {
 impl MineState {
     /// Creates a new job cache with the specified history capacity.
     pub fn with_capacity(capacity: usize) -> Self {
+        let capacity = capacity.max(1);
         MineState {
             job_history: VecDeque::with_capacity(capacity),
             mining_job: None,
@@ -90,16 +94,18 @@ impl MineState {
     }
 
     pub fn mark_active_jobs_for_grace(&mut self, grace: Duration) {
-        let now = Instant::now();
-        self.job_history.retain(|(_, expires_at)| {
-            expires_at.is_none_or(|deadline| now < deadline)
-        });
-        let deadline = now + grace;
+        let deadline = Instant::now() + grace;
         for (_, expires_at) in self.job_history.iter_mut() {
             if expires_at.is_none() {
                 *expires_at = Some(deadline);
             }
         }
+    }
+
+    pub fn prune_expired_grace_jobs(&mut self, now: Instant) {
+        self.job_history.retain(|(_, expires_at)| {
+            expires_at.is_none_or(|deadline| now < deadline + GRACE_RETENTION_SLACK)
+        });
     }
 
     pub fn record_failed_assemble(&mut self, meta: AssembleFailureMeta) -> bool {
@@ -131,11 +137,6 @@ impl MineState {
         self.last_difficulty_probe_at = Some(at);
     }
 
-    #[cfg(test)]
-    pub fn set_last_difficulty_probe_at_for_test(&mut self, at: Instant) {
-        self.last_difficulty_probe_at = Some(at);
-    }
-
     pub fn touch_last_assemble(&mut self) {
         self.last_assemble_at = Instant::now();
     }
@@ -149,9 +150,6 @@ impl MineState {
     /// This should be called whenever a new block template is created.
     pub fn update_job(&mut self, block: Block, problem: ProofOfWorkProblem) {
         let now = Instant::now();
-        self.job_history.retain(|(_, expires_at)| {
-            expires_at.is_none_or(|deadline| now < deadline)
-        });
         // Coalesce duplicate problem hashes so active updates don't leave
         // duplicate templates behind.
         if let Some(pos) = self
@@ -168,8 +166,7 @@ impl MineState {
             .iter()
             .filter(|(_, exp)| exp.is_none())
             .count();
-        while active_count >= self.history_capacity && self.history_capacity > 0
-        {
+        while active_count >= self.history_capacity {
             if let Some(pos) =
                 self.job_history.iter().position(|(_, exp)| exp.is_none())
             {
@@ -179,71 +176,43 @@ impl MineState {
                 break;
             }
         }
-        if self.history_capacity > 0 {
-            let max_grace = self.history_capacity.max(1).saturating_mul(8);
-            let mut grace_count = self
-                .job_history
-                .iter()
-                .filter(|(_, exp)| exp.is_some())
-                .count();
-            while grace_count > max_grace {
-                if let Some(pos) =
-                    self.job_history.iter().position(|(_, exp)| exp.is_some())
-                {
-                    self.job_history.remove(pos);
-                    grace_count -= 1;
-                } else {
-                    break;
-                }
-            }
-        }
         let new_job = MineJob { block, problem };
-        if self.history_capacity > 0 {
-            self.job_history.push_back((new_job.clone(), None));
-        }
+        self.job_history.push_back((new_job.clone(), None));
         self.mining_job = Some(new_job);
         self.last_failed_assemble = None;
         self.last_difficulty_probe_at = None;
         self.last_assemble_at = now;
     }
 
-    /// Validates a proof-of-work solution against the unexpired job history.
+    /// Validates a proof-of-work solution against job history using the
+    /// solution's submission timestamp (`submitted.submitted_at`) so solutions
+    /// accepted before a grace deadline are never dropped by dequeue latency.
     ///
-    /// When `submitted.job_hash` is present, only the matching job template is
-    /// considered. If the claimed job is the current `mining_job`, clears
-    /// `mining_job`; claiming a late grace template leaves any newer active job
-    /// intact.
+    /// Removes the matched template from `job_history` so distinct shares for
+    /// the same template cannot submit the same block repeatedly. If the
+    /// claimed job is the current `mining_job`, clears `mining_job`; claiming
+    /// a late grace template leaves any newer active job intact.
     pub fn validate_and_claim_solution(
         &mut self, submitted: &SubmittedSolution,
         validate: impl Fn(&ProofOfWorkProblem, &ProofOfWorkSolution) -> bool,
     ) -> Option<Block> {
-        let now = Instant::now();
-        self.job_history.retain(|(_, expires_at)| {
-            expires_at.is_none_or(|deadline| now < deadline)
-        });
-        let matched = self
-            .job_history
-            .iter()
-            .find(|(job, _)| {
-                submitted
+        let pos = self.job_history.iter().position(|(job, expires_at)| {
+            expires_at.is_none_or(|deadline| submitted.submitted_at < deadline)
+                && submitted
                     .job_hash
                     .is_none_or(|h| job.problem.block_hash == h)
-                    && validate(&job.problem, &submitted.solution)
-            })
-            .map(|(job, _)| (job.problem.block_hash, job.block.clone()));
-
-        if let Some((claimed_hash, block)) = matched {
-            if self
-                .mining_job
-                .as_ref()
-                .is_some_and(|job| job.problem.block_hash == claimed_hash)
-            {
-                self.mining_job = None;
-            }
-            Some(block)
-        } else {
-            None
+                && validate(&job.problem, &submitted.solution)
+        })?;
+        let (job, _) = self.job_history.remove(pos)?;
+        let claimed_hash = job.problem.block_hash;
+        if self
+            .mining_job
+            .as_ref()
+            .is_some_and(|active| active.problem.block_hash == claimed_hash)
+        {
+            self.mining_job = None;
         }
+        Some(job.block)
     }
 
     /// Checks if it's time to re-notify miners of the current proof-of-work

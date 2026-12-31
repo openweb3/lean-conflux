@@ -1160,9 +1160,8 @@ impl Configuration {
             db_type,
             sqlite_db_path: matches!(db_type, DbType::Sqlite)
                 .then(|| db_dir.clone()),
-            legacy_sqlite_db_path: (matches!(db_type, DbType::Sqlite)
-                && self.raw_conf.block_db_dir.is_none())
-            .then(|| PathBuf::from("./sqlite_db")),
+            legacy_sqlite_db_path: matches!(db_type, DbType::Sqlite)
+                .then(|| PathBuf::from("./sqlite_db")),
             additional_maintained_block_body_epoch_count: self
                 .raw_conf
                 .additional_maintained_block_body_epoch_count,
@@ -2053,6 +2052,9 @@ mod tests {
             conf.data_mananger_config().sqlite_db_path,
             Some(PathBuf::from("/tmp/cfx-custom-db"))
         );
-        assert_eq!(conf.data_mananger_config().legacy_sqlite_db_path, None);
+        assert_eq!(
+            conf.data_mananger_config().legacy_sqlite_db_path,
+            Some(PathBuf::from("./sqlite_db"))
+        );
     }
 }

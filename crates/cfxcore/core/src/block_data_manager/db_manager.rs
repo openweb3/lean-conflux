@@ -590,6 +590,16 @@ impl DBManager {
         )
     }
 
+    pub fn has_block_body_in_db(&self, hash: &H256) -> bool {
+        self.load_from_db(DBTable::Blocks, &block_body_key(hash))
+            .is_some()
+            || self
+                .static_files
+                .as_ref()
+                .and_then(|sf| sf.get(StaticFileKind::Bodies, hash))
+                .is_some()
+    }
+
     pub fn block_body_from_db(
         &self, hash: &H256,
     ) -> Option<Vec<Arc<SignedTransaction>>> {
@@ -1208,6 +1218,17 @@ impl DBManager {
             .map_err(|e| format!("failed to read gc_progress: {}", e))
     }
 
+    fn raw_metadata_gc_progress_locked(
+        &self,
+    ) -> Result<Option<Vec<u8>>, String> {
+        self.table_db
+            .get(&DBTable::Misc)
+            .unwrap()
+            .get(METADATA_GC_PROGRESS_KEY)
+            .map(|opt| opt.map(|b| b.to_vec()))
+            .map_err(|e| format!("failed to read metadata_gc_progress: {}", e))
+    }
+
     fn try_checkpoint_hashes_locked(
         &self,
     ) -> Result<Option<(H256, H256)>, String> {
@@ -1421,7 +1442,7 @@ impl DBManager {
         build_journal: Option<F>,
     ) -> Result<(), String>
     where
-        F: FnOnce(Option<Vec<u8>>) -> Result<Vec<u8>, String>,
+        F: FnOnce(Option<Vec<u8>>, Option<Vec<u8>>) -> Result<Vec<u8>, String>,
     {
         // Pre-check freshness under the shared lock so any full scan happens
         // without blocking normal DB writers; the write-locked re-check below
@@ -1462,17 +1483,18 @@ impl DBManager {
         }
 
         let has_atomic = self.has_atomic_batch();
-        let prev_gc_progress = if !has_atomic {
+        let (prev_gc_progress, prev_metadata_gc_progress) = if !has_atomic {
             let prev = self.raw_gc_progress_locked()?;
+            let prev_meta = self.raw_metadata_gc_progress_locked()?;
             let builder = build_journal.ok_or_else(|| {
                 "missing checkpoint bootstrap journal builder for non-atomic DB"
                     .to_string()
             })?;
-            let encoded = builder(prev.clone())?;
+            let encoded = builder(prev.clone(), prev_meta.clone())?;
             self.insert_checkpoint_sync_in_progress_locked(encoded)?;
-            prev
+            (prev, prev_meta)
         } else {
-            None
+            (None, None)
         };
 
         if let Err(err) =
@@ -1485,6 +1507,7 @@ impl DBManager {
                         Some(era_pivot_hash),
                         epochs,
                         prev_gc_progress.as_deref(),
+                        prev_metadata_gc_progress.as_deref(),
                     )
                 {
                     return Err(format!(
@@ -1515,14 +1538,28 @@ impl DBManager {
     where
         F: FnOnce(
             &[u8],
-        ) -> Result<(H256, Vec<H256>, Vec<u64>, Option<Vec<u8>>), String>,
+        ) -> Result<
+            (
+                H256,
+                Vec<H256>,
+                Vec<u64>,
+                Option<Vec<u8>>,
+                Option<Vec<u8>>,
+            ),
+            String,
+        >,
     {
         let _guard = self.bootstrap_write_lock.write();
         let Some(raw) = self.try_checkpoint_sync_in_progress_locked()? else {
             return Ok(None);
         };
-        let (era_pivot_hash, boundary_hashes, epochs, prev_gc_progress) =
-            decode_journal(&raw)?;
+        let (
+            era_pivot_hash,
+            boundary_hashes,
+            epochs,
+            prev_gc_progress,
+            prev_metadata_gc_progress,
+        ) = decode_journal(&raw)?;
         let first_epoch = *epochs.first().ok_or_else(|| {
             "refusing checkpoint bootstrap recovery: journal has empty epochs"
                 .to_string()
@@ -1566,6 +1603,7 @@ impl DBManager {
             era_opt,
             &epochs,
             prev_gc_progress.as_deref(),
+            prev_metadata_gc_progress.as_deref(),
         )?;
         Ok(Some((filtered_boundary, era_opt)))
     }
@@ -1574,11 +1612,12 @@ impl DBManager {
     /// `local_block_info`, `epoch_execution_context`,
     /// `executed_epoch_set_hashes` — never `skipped_epoch_set_hashes` — and
     /// `Misc` metadata keys `checkpoint`, `checkpoint_bootstrap_range`,
-    /// `checkpoint_sync_in_progress`, restoring `gc_progress` to its prior
-    /// value if one was recorded).
+    /// `checkpoint_sync_in_progress`, restoring `gc_progress` and
+    /// `metadata_gc_progress` to their prior values if recorded).
     pub fn try_rollback_checkpoint_bootstrap_keys(
         &self, boundary_hashes: &[H256], era_pivot_hash: Option<H256>,
         epochs: &[u64], prev_gc_progress: Option<&[u8]>,
+        prev_metadata_gc_progress: Option<&[u8]>,
     ) -> Result<(), String> {
         let _guard = self.bootstrap_write_lock.read();
         self.try_rollback_checkpoint_bootstrap_keys_locked(
@@ -1586,12 +1625,14 @@ impl DBManager {
             era_pivot_hash,
             epochs,
             prev_gc_progress,
+            prev_metadata_gc_progress,
         )
     }
 
     fn try_rollback_checkpoint_bootstrap_keys_locked(
         &self, boundary_hashes: &[H256], era_pivot_hash: Option<H256>,
         epochs: &[u64], prev_gc_progress: Option<&[u8]>,
+        prev_metadata_gc_progress: Option<&[u8]>,
     ) -> Result<(), String> {
         let _mutation = DbMutationGuard::new(self);
         let mut block_keys = Vec::with_capacity(
@@ -1616,12 +1657,16 @@ impl DBManager {
             b"checkpoint".to_vec(),
             CHECKPOINT_BOOTSTRAP_RANGE_KEY.to_vec(),
             CHECKPOINT_SYNC_IN_PROGRESS_KEY.to_vec(),
-            METADATA_GC_PROGRESS_KEY.to_vec(),
         ];
         if let Some(prev) = prev_gc_progress {
             misc_puts.push((GC_PROGRESS_KEY.to_vec(), prev.to_vec()));
         } else {
             misc_deletes.push(GC_PROGRESS_KEY.to_vec());
+        }
+        if let Some(prev) = prev_metadata_gc_progress {
+            misc_puts.push((METADATA_GC_PROGRESS_KEY.to_vec(), prev.to_vec()));
+        } else {
+            misc_deletes.push(METADATA_GC_PROGRESS_KEY.to_vec());
         }
 
         if let Some(ref db) = self.system_db {

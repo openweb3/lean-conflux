@@ -403,25 +403,19 @@ fn run_dev_pack_retry_loop<G, W, R, B, P>(
                                 st.unpacked_txs.remove(tx_hash);
                             }
                         }
-                        if packed_set.is_empty() {
-                            // Empty block means the snapshotted tracked txs are
-                            // not currently packable (e.g. nonce gap); remove
-                            // only the snapshot so concurrently queued txs are
-                            // preserved.
-                            for tx_hash in &tracked_snapshot {
-                                st.unpacked_txs.remove(tx_hash);
+                        if !packed_set.is_empty() {
+                            if !st.unpacked_txs.is_empty()
+                                && unpacked_extensions
+                                    < MAX_DEV_PACK_UNPACKED_EXTENSIONS
+                            {
+                                unpacked_extensions += 1;
+                                st.pending_epochs =
+                                    st.pending_epochs.max(deferred_epochs);
+                            } else if packed_any_tracked {
+                                st.pending_epochs = st
+                                    .pending_epochs
+                                    .max(deferred_epochs.saturating_sub(1));
                             }
-                        } else if !st.unpacked_txs.is_empty()
-                            && unpacked_extensions
-                                < MAX_DEV_PACK_UNPACKED_EXTENSIONS
-                        {
-                            unpacked_extensions += 1;
-                            st.pending_epochs =
-                                st.pending_epochs.max(deferred_epochs);
-                        } else if packed_any_tracked {
-                            st.pending_epochs = st
-                                .pending_epochs
-                                .max(deferred_epochs.saturating_sub(1));
                         }
                     }
                     if st.pending_epochs == 0 {
@@ -515,100 +509,6 @@ impl CfxHandler {
             pos_handler,
             block_gen,
             dev_pack_retry: Arc::new(Mutex::new(DevPackRetryState::default())),
-        }
-    }
-
-    fn schedule_dev_pack_retry(
-        &self, remaining: u64, unpacked_tx: Option<H256>,
-    ) {
-        if remaining == 0 {
-            return;
-        }
-        {
-            let mut state = self.dev_pack_retry.lock();
-            state.pending_epochs = state.pending_epochs.max(remaining);
-            if let Some(tx_hash) = unpacked_tx {
-                state.unpacked_txs.insert(tx_hash);
-            }
-            if state.worker_active {
-                return;
-            }
-            state.worker_active = true;
-        }
-        let state = self.dev_pack_retry.clone();
-        let block_gen = self.block_gen.clone();
-        let consensus = self.consensus.clone();
-        let tx_pool = self.tx_pool.clone();
-        let max_block_size = self
-            .sync
-            .get_synchronization_graph()
-            .verification_config
-            .max_block_size_in_bytes;
-        let make_task = move || -> Box<dyn FnOnce() + Send + 'static> {
-            let state = state.clone();
-            let block_gen = block_gen.clone();
-            let consensus = consensus.clone();
-            let tx_pool = tx_pool.clone();
-            Box::new(move || {
-                run_dev_pack_retry_loop(
-                    &state,
-                    DEV_PACK_RETRY_INITIAL_BACKOFF,
-                    DEV_PACK_RETRY_MAX_BACKOFF,
-                    DEFERRED_STATE_EPOCH_COUNT,
-                    || {
-                        block_gen.generate_block(
-                            DEV_PACK_RETRY_MAX_TXS,
-                            max_block_size,
-                            vec![],
-                        )
-                    },
-                    |generated| {
-                        wait_for_generated_block_on_pivot(
-                            &consensus,
-                            &block_gen,
-                            generated,
-                        )
-                    },
-                    || block_gen.is_running(),
-                    |hash| {
-                        consensus
-                            .data_manager()
-                            .block_by_hash(&hash, false)
-                            .map(|block| {
-                                block
-                                    .transactions
-                                    .iter()
-                                    .map(|tx| tx.hash())
-                                    .collect()
-                            })
-                            .unwrap_or_default()
-                    },
-                    |tx_hash| tx_pool.get_transaction(tx_hash).is_some(),
-                );
-            })
-        };
-        let block_gen_for_spawn = self.block_gen.clone();
-        if let Err(err) = spawn_dev_pack_retry_worker_with(
-            DEV_PACK_SPAWN_MAX_ATTEMPTS,
-            DEV_PACK_SPAWN_INITIAL_DELAY,
-            || block_gen_for_spawn.is_running(),
-            |task| {
-                thread::Builder::new()
-                    .name("dev-pack-retry".into())
-                    .spawn(task)
-                    .map(|_| ())
-            },
-            |task| {
-                let handle = tokio::runtime::Handle::try_current()
-                    .map_err(|e| format!("no active tokio runtime: {}", e))?;
-                handle.spawn_blocking(task);
-                Ok(())
-            },
-            make_task,
-        ) {
-            let mut st = self.dev_pack_retry.lock();
-            st.worker_active = false;
-            log::error!("{} — queued dev-mode pack work remains pending", err);
         }
     }
 
@@ -1056,14 +956,97 @@ impl CfxHandler {
         }
         Ok(())
     }
+}
 
-    fn generate_one_block(
-        &self, num_txs: usize, block_size_limit: usize,
-    ) -> CoreResult<H256> {
-        info!("RPC Request: generate_one_block()");
-        self.block_gen
-            .generate_block(num_txs, block_size_limit, vec![])
-            .map_err(|e| internal_error_with_data(e).into())
+fn schedule_dev_pack_retry_with(
+    dev_pack_retry: Arc<Mutex<DevPackRetryState>>,
+    block_gen: BlockGeneratorTestApi, consensus: SharedConsensusGraph,
+    tx_pool: SharedTransactionPool, max_block_size: usize, remaining: u64,
+    unpacked_tx: Option<H256>,
+) {
+    if remaining == 0 {
+        return;
+    }
+    {
+        let mut state = dev_pack_retry.lock();
+        state.pending_epochs = state.pending_epochs.max(remaining);
+        if let Some(tx_hash) = unpacked_tx {
+            state.unpacked_txs.insert(tx_hash);
+        }
+        if state.worker_active {
+            return;
+        }
+        state.worker_active = true;
+    }
+    let state = dev_pack_retry.clone();
+    let block_gen_task = block_gen.clone();
+    let consensus_task = consensus.clone();
+    let tx_pool_task = tx_pool.clone();
+    let make_task = move || -> Box<dyn FnOnce() + Send + 'static> {
+        let state = state.clone();
+        let block_gen = block_gen_task.clone();
+        let consensus = consensus_task.clone();
+        let tx_pool = tx_pool_task.clone();
+        Box::new(move || {
+            run_dev_pack_retry_loop(
+                &state,
+                DEV_PACK_RETRY_INITIAL_BACKOFF,
+                DEV_PACK_RETRY_MAX_BACKOFF,
+                DEFERRED_STATE_EPOCH_COUNT,
+                || {
+                    block_gen.generate_block(
+                        DEV_PACK_RETRY_MAX_TXS,
+                        max_block_size,
+                        vec![],
+                    )
+                },
+                |generated| {
+                    wait_for_generated_block_on_pivot(
+                        &consensus,
+                        &block_gen,
+                        generated,
+                    )
+                },
+                || block_gen.is_running(),
+                |hash| {
+                    consensus
+                        .data_manager()
+                        .block_by_hash(&hash, false)
+                        .map(|block| {
+                            block
+                                .transactions
+                                .iter()
+                                .map(|tx| tx.hash())
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                },
+                |tx_hash| tx_pool.get_transaction(tx_hash).is_some(),
+            );
+        })
+    };
+    let block_gen_for_spawn = block_gen.clone();
+    if let Err(err) = spawn_dev_pack_retry_worker_with(
+        DEV_PACK_SPAWN_MAX_ATTEMPTS,
+        DEV_PACK_SPAWN_INITIAL_DELAY,
+        || block_gen_for_spawn.is_running(),
+        |task| {
+            thread::Builder::new()
+                .name("dev-pack-retry".into())
+                .spawn(task)
+                .map(|_| ())
+        },
+        |task| {
+            let handle = tokio::runtime::Handle::try_current()
+                .map_err(|e| format!("no active tokio runtime: {}", e))?;
+            handle.spawn_blocking(task);
+            Ok(())
+        },
+        make_task,
+    ) {
+        let mut st = dev_pack_retry.lock();
+        st.worker_active = false;
+        log::error!("{} — queued dev-mode pack work remains pending", err);
     }
 }
 
@@ -1530,41 +1513,64 @@ impl CfxRpcServer for CfxHandler {
                 .get_synchronization_graph()
                 .verification_config
                 .max_block_size_in_bytes;
-            // Try to pack and execute this new tx.
-            run_dev_immediate_pack_loop(
-                accepted_tx_hash,
-                DEFERRED_STATE_EPOCH_COUNT,
-                MAX_DEV_PACK_UNPACKED_EXTENSIONS,
-                || self.block_gen.is_running(),
-                || {
-                    self.generate_one_block(1, /* num_txs */ max_block_size)
-                        .map_err(|err| format!("{:?}", err))
-                },
-                |generated| {
-                    wait_for_generated_block_on_pivot(
-                        &self.consensus,
-                        &self.block_gen,
-                        generated,
-                    )
-                },
-                |hash| {
-                    self.consensus
-                        .data_manager()
-                        .block_by_hash(&hash, false)
-                        .map(|block| {
-                            block
-                                .transactions
-                                .iter()
-                                .map(|tx| tx.hash())
-                                .collect()
-                        })
-                        .unwrap_or_default()
-                },
-                |tx_hash| self.tx_pool.get_transaction(tx_hash).is_some(),
-                |remaining, unpacked_tx| {
-                    self.schedule_dev_pack_retry(remaining, unpacked_tx);
-                },
-            );
+            let block_gen = self.block_gen.clone();
+            let consensus = self.consensus.clone();
+            let tx_pool = self.tx_pool.clone();
+            let dev_pack_retry = self.dev_pack_retry.clone();
+            // Run blocking PoW generation and pivot waits off the async RPC
+            // worker thread while preserving immediate execution semantics.
+            if let Err(err) = tokio::task::spawn_blocking(move || {
+                run_dev_immediate_pack_loop(
+                    accepted_tx_hash,
+                    DEFERRED_STATE_EPOCH_COUNT,
+                    MAX_DEV_PACK_UNPACKED_EXTENSIONS,
+                    || block_gen.is_running(),
+                    || {
+                        block_gen
+                            .generate_block(1, max_block_size, vec![])
+                            .map_err(|err| format!("{:?}", err))
+                    },
+                    |generated| {
+                        wait_for_generated_block_on_pivot(
+                            &consensus,
+                            &block_gen,
+                            generated,
+                        )
+                    },
+                    |hash| {
+                        consensus
+                            .data_manager()
+                            .block_by_hash(&hash, false)
+                            .map(|block| {
+                                block
+                                    .transactions
+                                    .iter()
+                                    .map(|tx| tx.hash())
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    },
+                    |tx_hash| tx_pool.get_transaction(tx_hash).is_some(),
+                    |remaining, unpacked_tx| {
+                        schedule_dev_pack_retry_with(
+                            dev_pack_retry.clone(),
+                            block_gen.clone(),
+                            consensus.clone(),
+                            tx_pool.clone(),
+                            max_block_size,
+                            remaining,
+                            unpacked_tx,
+                        );
+                    },
+                );
+            })
+            .await
+            {
+                log::warn!(
+                    "dev_pack_tx_immediately blocking task failed: {}",
+                    err
+                );
+            }
         }
 
         r
@@ -3129,11 +3135,51 @@ mod tests {
                     vec![new_tx]
                 }
             },
-            |tx| *tx == old_tx || *tx == new_tx,
+            |tx| {
+                *tx == new_tx
+                    || (*tx == old_tx && gen.load(Ordering::SeqCst) <= 1)
+            },
         );
-        // Block 1 was empty -> removes only old_tx; new_tx survives and is
-        // packed in block 2, followed by deferred execution in block 3.
+        // Block 1 was empty -> old_tx remains pending without extending the
+        // budget while new_tx survives; old_tx leaves the pool before block 2,
+        // where new_tx is packed, followed by deferred execution in block 3.
         assert_eq!(gen.load(Ordering::SeqCst), 3);
+        assert!(state.lock().unpacked_txs.is_empty());
+    }
+
+    #[test]
+    fn dev_pack_retry_empty_then_packed_executes_deferred_epochs() {
+        let tx = H256::from_low_u64_be(0x333);
+        let state = Mutex::new(DevPackRetryState {
+            pending_epochs: 5,
+            worker_active: true,
+            unpacked_txs: [tx].into_iter().collect(),
+        });
+        let gen = AtomicUsize::new(0);
+        run_dev_pack_retry_loop(
+            &state,
+            Duration::from_millis(1),
+            Duration::from_millis(5),
+            5,
+            || {
+                let n = gen.fetch_add(1, Ordering::SeqCst);
+                Ok(H256::from_low_u64_be(n as u64 + 1))
+            },
+            |_| true,
+            || true,
+            |hash| {
+                if hash == H256::from_low_u64_be(2) {
+                    vec![tx]
+                } else {
+                    vec![]
+                }
+            },
+            |tx_hash| *tx_hash == tx,
+        );
+        // Block 1 is empty (keeps tx tracked, consumes 1 budget epoch -> 4 left).
+        // Block 2 packs tx (restores deferred_epochs - 1 = 4 epochs left).
+        // Blocks 3, 4, 5, 6 execute deferred epochs -> 6 total blocks.
+        assert_eq!(gen.load(Ordering::SeqCst), 6);
         assert!(state.lock().unpacked_txs.is_empty());
     }
 
