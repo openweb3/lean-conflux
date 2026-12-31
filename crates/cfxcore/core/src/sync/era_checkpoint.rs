@@ -423,9 +423,45 @@ pub struct CheckpointStatus {
     pub bundle_hash: Option<H256>,
 }
 
+fn validate_pow_alignment(
+    era_epoch: u64, pow_config: &ProofOfWorkConfig,
+) -> Result<(), String> {
+    let period_at_era =
+        pow_config.difficulty_adjustment_epoch_period(era_epoch);
+    let period_after_era =
+        pow_config.difficulty_adjustment_epoch_period(era_epoch.saturating_add(1));
+    if period_at_era == 0 || era_epoch % period_at_era != 0 {
+        return Err(format!(
+            "era_epoch ({}) must be a multiple of PoW difficulty adjustment period ({})",
+            era_epoch, period_at_era
+        ));
+    }
+    if period_after_era == 0 || era_epoch % period_after_era != 0 {
+        return Err(format!(
+            "era_epoch ({}) must be a multiple of next-epoch PoW difficulty adjustment period ({})",
+            era_epoch, period_after_era
+        ));
+    }
+    Ok(())
+}
+
+fn validate_era_snapshot_span(
+    data_man: &BlockDataManager, era_epoch_count: u64,
+) -> Result<(), String> {
+    let min_era_epoch_count = 2 * data_man.get_snapshot_epoch_count() as u64;
+    if era_epoch_count < min_era_epoch_count {
+        return Err(format!(
+            "era_epoch_count ({}) must be >= 2 * snapshot_epoch_count ({}) for checkpoint sync",
+            era_epoch_count, min_era_epoch_count
+        ));
+    }
+    Ok(())
+}
+
 impl CheckpointStatus {
     pub fn from_data_manager(
         data_man: &BlockDataManager, era_epoch_count: u64,
+        pow_config: &ProofOfWorkConfig,
     ) -> Self {
         let true_genesis_hash = data_man.true_genesis.hash();
         let (era_pivot_hash, _) = read_atomic_checkpoint_hashes(data_man);
@@ -433,6 +469,7 @@ impl CheckpointStatus {
             if let Ok(bundle) = EraCheckpointBundle::extract_from_data_manager(
                 data_man,
                 era_epoch_count,
+                pow_config,
             ) {
                 let bundle_hash = bundle.bundle_hash();
                 return Self {
@@ -552,10 +589,12 @@ impl EraCheckpointBundle {
     /// Extract the current era checkpoint bundle from a synced node's database.
     pub fn extract_from_data_manager(
         data_man: &BlockDataManager, era_epoch_count: u64,
+        pow_config: &ProofOfWorkConfig,
     ) -> Result<Self, String> {
         if era_epoch_count == 0 {
             return Err("era_epoch_count must be > 0".into());
         }
+        validate_era_snapshot_span(data_man, era_epoch_count)?;
         let true_genesis_hash = data_man.true_genesis.hash();
         let (era_pivot_hash, _) = read_atomic_checkpoint_hashes(data_man);
         if era_pivot_hash == true_genesis_hash {
@@ -577,6 +616,7 @@ impl EraCheckpointBundle {
                 era_epoch, era_epoch_count
             ));
         }
+        validate_pow_alignment(era_epoch, pow_config)?;
         let era_genesis_local_info = data_man
             .local_block_info_by_hash(&era_pivot_hash)
             .ok_or_else(|| {
@@ -962,22 +1002,7 @@ impl EraCheckpointBundle {
                 self.era_epoch, expected_era_epoch_count
             ));
         }
-        let period_at_era =
-            pow_config.difficulty_adjustment_epoch_period(self.era_epoch);
-        let period_after_era = pow_config
-            .difficulty_adjustment_epoch_period(self.era_epoch.saturating_add(1));
-        if period_at_era == 0 || self.era_epoch % period_at_era != 0 {
-            return Err(format!(
-                "era_epoch ({}) must be a multiple of PoW difficulty adjustment period ({})",
-                self.era_epoch, period_at_era
-            ));
-        }
-        if period_after_era == 0 || self.era_epoch % period_after_era != 0 {
-            return Err(format!(
-                "era_epoch ({}) must be a multiple of next-epoch PoW difficulty adjustment period ({})",
-                self.era_epoch, period_after_era
-            ));
-        }
+        validate_pow_alignment(self.era_epoch, pow_config)?;
         if self.era_pivot_hash.is_zero() {
             return Err("era_pivot_hash must be non-zero".into());
         }
@@ -1356,14 +1381,7 @@ impl EraCheckpointBundle {
                     .into(),
             );
         }
-        let min_era_epoch_count =
-            2 * data_man.get_snapshot_epoch_count() as u64;
-        if era_epoch_count < min_era_epoch_count {
-            return Err(format!(
-                "era_epoch_count ({}) must be >= 2 * snapshot_epoch_count ({}) for checkpoint sync",
-                era_epoch_count, min_era_epoch_count
-            ));
-        }
+        validate_era_snapshot_span(data_man, era_epoch_count)?;
 
         let verified = self.validate_and_verify(
             data_man.true_genesis.hash(),
@@ -1721,8 +1739,12 @@ mod tests {
         let (genesis_hash, era_hash, _stable_hash) =
             populate_source_db(&data_man, era_epoch_count);
 
-        let status =
-            CheckpointStatus::from_data_manager(&data_man, era_epoch_count);
+        let pow_conf = test_pow_config();
+        let status = CheckpointStatus::from_data_manager(
+            &data_man,
+            era_epoch_count,
+            &pow_conf,
+        );
         assert!(status.ready);
         assert_eq!(status.era_epoch, era_epoch_count);
         assert_eq!(status.era_pivot_hash, era_hash);
@@ -1731,6 +1753,7 @@ mod tests {
         let bundle = EraCheckpointBundle::extract_from_data_manager(
             &data_man,
             era_epoch_count,
+            &pow_conf,
         )
         .expect("extract bundle");
         assert_eq!(status.bundle_hash, Some(bundle.bundle_hash()));
@@ -2136,6 +2159,7 @@ mod tests {
         let reexported = EraCheckpointBundle::extract_from_data_manager(
             &reopened_dm,
             era_epoch_count,
+            &test_pow_config(),
         )
         .expect("re-export after import must succeed");
         assert_eq!(reexported.bundle_hash(), bundle.bundle_hash());
@@ -2173,8 +2197,9 @@ mod tests {
             bundle.era_genesis_next_difficulty
         );
         // Right after checkpoint import, stable == era genesis with no
-        // execution commitment; catch_up_completed must stay false until
-        // stable advances by at least two snapshot intervals.
+        // execution commitment; both catch_up_completed and the direct
+        // ancestry prerequisite (used by no-peer transition) must return false.
+        assert!(!consensus.has_snapshot_sync_ancestry());
         assert!(!consensus.catch_up_completed(era_epoch_count));
         assert!(!consensus.catch_up_completed(era_epoch_count + 1));
         let needing_bodies = consensus.get_blocks_needing_bodies();
@@ -2578,8 +2603,12 @@ mod tests {
         dm1.db_manager
             .remove_all_epoch_set_hashes_from_db(missing_epoch);
         assert!(
-            EraCheckpointBundle::extract_from_data_manager(&dm1, era_epoch_count)
-                .is_err()
+            EraCheckpointBundle::extract_from_data_manager(
+                &dm1,
+                era_epoch_count,
+                &test_pow_config(),
+            )
+            .is_err()
         );
 
         // 2. Missing a header referenced by an epoch in the boundary window.
@@ -2591,8 +2620,12 @@ mod tests {
             .expect("boundary epoch set exists")[0];
         dm2.remove_block_header(&missing_header_hash, true);
         assert!(
-            EraCheckpointBundle::extract_from_data_manager(&dm2, era_epoch_count)
-                .is_err()
+            EraCheckpointBundle::extract_from_data_manager(
+                &dm2,
+                era_epoch_count,
+                &test_pow_config(),
+            )
+            .is_err()
         );
     }
 
@@ -2679,14 +2712,17 @@ mod tests {
             }
         }
 
+        let pow_conf = test_pow_config();
         let b1 = EraCheckpointBundle::extract_from_data_manager(
             &dm1,
             era_epoch_count,
+            &pow_conf,
         )
         .expect("extract b1");
         let b2 = EraCheckpointBundle::extract_from_data_manager(
             &dm2,
             era_epoch_count,
+            &pow_conf,
         )
         .expect("extract b2");
         assert_eq!(b1.bundle_hash(), b2.bundle_hash());
@@ -2739,6 +2775,7 @@ mod tests {
         let bundle = EraCheckpointBundle::extract_from_data_manager(
             &dm,
             era_epoch_count,
+            &test_pow_config(),
         )
         .expect("taller non-pivot block must be accepted");
         assert!(bundle
@@ -2819,6 +2856,7 @@ mod tests {
         let err = EraCheckpointBundle::extract_from_data_manager(
             &dm,
             era_epoch_count,
+            &test_pow_config(),
         )
         .expect_err("invalid direct referee must fail extraction");
         assert!(
@@ -2833,12 +2871,27 @@ mod tests {
         primitives::block_header::CIP112_TRANSITION_HEIGHT
             .get_or_init(|| u64::MAX);
 
-        // 1. Misaligned pre-CIP86 PoW period (5000) rejects era_epoch = 1000.
+        // 0. Export rejects era_epoch_count < 2 * snapshot_epoch_count.
+        let dir0 = TempDir::new();
+        let dm0 = make_data_man(dir0.path());
+        populate_source_db(&dm0, 1_000);
+        let span_err = EraCheckpointBundle::extract_from_data_manager(
+            &dm0,
+            1_000,
+            &test_pow_config(),
+        )
+        .expect_err("era_epoch_count < 2 * snapshot_epoch_count must fail");
+        assert!(
+            span_err.contains("snapshot_epoch_count"),
+            "unexpected error: {}",
+            span_err
+        );
+
+        // 1. Misaligned pre-CIP86 PoW period (5000) rejects era_epoch = 4000
+        //    on both export and import, while post-CIP86 (250) accepts export.
         let dir1 = TempDir::new();
         let dm1 = make_data_man(dir1.path());
-        let (genesis1, _, _) = populate_source_db(&dm1, 1_000);
-        let b1 = EraCheckpointBundle::extract_from_data_manager(&dm1, 1_000)
-            .expect("extract 1000");
+        let (genesis1, _, _) = populate_source_db(&dm1, 4_000);
         let pre_cip86 = ProofOfWorkConfig::new(
             false,
             false,
@@ -2850,27 +2903,71 @@ mod tests {
             100,
             u64::MAX,
         );
+        let export_err1 = EraCheckpointBundle::extract_from_data_manager(
+            &dm1,
+            4_000,
+            &pre_cip86,
+        )
+        .expect_err("export must reject misaligned pre-CIP86 era_epoch=4000");
+        assert!(
+            export_err1.contains("PoW difficulty adjustment period"),
+            "unexpected error: {}",
+            export_err1
+        );
+        let b1 = EraCheckpointBundle::extract_from_data_manager(
+            &dm1,
+            4_000,
+            &test_pow_config(),
+        )
+        .expect("extract 4000 under post-CIP86");
         let err1 = b1
-            .validate_and_verify(genesis1, 1_000, &pre_cip86, b1.bundle_hash())
+            .validate_and_verify(genesis1, 4_000, &pre_cip86, b1.bundle_hash())
             .err()
-            .expect("era_epoch=1000 not aligned to period 5000");
+            .expect("era_epoch=4000 not aligned to period 5000");
         assert!(
             err1.contains("PoW difficulty adjustment period"),
             "unexpected error: {}",
             err1
         );
 
-        // 2. Misaligned post-CIP86 PoW period (250) rejects era_epoch = 100.
+        // 2. Misaligned post-CIP86 PoW period (250) rejects era_epoch = 4100
+        //    on both export and import, while test_mode (period 20) extracts it.
         let dir2 = TempDir::new();
         let dm2 = make_data_man(dir2.path());
-        let (genesis2, _, _) = populate_source_db(&dm2, 100);
-        let b2 = EraCheckpointBundle::extract_from_data_manager(&dm2, 100)
-            .expect("extract 100");
+        let (genesis2, _, _) = populate_source_db(&dm2, 4_100);
         let post_cip86 = test_pow_config();
+        let export_err2 = EraCheckpointBundle::extract_from_data_manager(
+            &dm2,
+            4_100,
+            &post_cip86,
+        )
+        .expect_err("export must reject misaligned post-CIP86 era_epoch=4100");
+        assert!(
+            export_err2.contains("PoW difficulty adjustment period"),
+            "unexpected error: {}",
+            export_err2
+        );
+        let test_mode_pow = ProofOfWorkConfig::new(
+            true,
+            false,
+            "disable",
+            None,
+            String::new(),
+            0,
+            None,
+            100,
+            0,
+        );
+        let b2 = EraCheckpointBundle::extract_from_data_manager(
+            &dm2,
+            4_100,
+            &test_mode_pow,
+        )
+        .expect("extract 4100 under test_mode period 20");
         let err2 = b2
-            .validate_and_verify(genesis2, 100, &post_cip86, b2.bundle_hash())
+            .validate_and_verify(genesis2, 4_100, &post_cip86, b2.bundle_hash())
             .err()
-            .expect("era_epoch=100 not aligned to period 250");
+            .expect("era_epoch=4100 not aligned to period 250");
         assert!(
             err2.contains("PoW difficulty adjustment period"),
             "unexpected error: {}",
@@ -2927,6 +3024,7 @@ mod tests {
         let bundle = EraCheckpointBundle::extract_from_data_manager(
             &src_dm,
             era_epoch_count,
+            &test_pow_config(),
         )
         .expect("source extract");
         assert!(!bundle
@@ -2952,9 +3050,79 @@ mod tests {
         let reexported = EraCheckpointBundle::extract_from_data_manager(
             &dst_dm,
             era_epoch_count,
+            &test_pow_config(),
         )
         .expect("re-export must tolerate absent optional skipped block");
         assert_eq!(reexported.bundle_hash(), bundle.bundle_hash());
         assert_eq!(reexported, bundle);
+    }
+
+    #[test]
+    fn test_ordinary_node_with_full_ancestry_passes_catch_up_guard() {
+        primitives::block_header::CIP112_TRANSITION_HEIGHT
+            .get_or_init(|| u64::MAX);
+        // Simulate an ordinary non-checkpoint node with era_epoch_count <
+        // 2 * snapshot_epoch_count (e.g., 2000 < 4000) that retains headers
+        // all the way back to true genesis.
+        let era_epoch_count = 4;
+        let dir = TempDir::new();
+        let pow = Arc::new(PowComputer::new(true));
+        let (dm, _genesis) = initialize_data_manager(
+            dir.path().to_str().unwrap(),
+            DbType::Rocksdb,
+            pow.clone(),
+            VmFactory::new(1024 * 32),
+        );
+        let mut parent = dm.true_genesis.hash();
+        let mut era_hash = parent;
+        let mut stable_hash = parent;
+        for height in 1..=8u64 {
+            let (h, blk) = create_simple_block_impl(
+                parent,
+                vec![],
+                height,
+                U256::from(1),
+                U256::from(10),
+                1,
+                false,
+            );
+            dm.insert_block_header(h, Arc::new(blk.block_header), true);
+            dm.insert_local_block_info(
+                &h,
+                LocalBlockInfo::new(
+                    BlockStatus::Valid,
+                    height,
+                    dm.get_instance_id(),
+                ),
+            );
+            dm.insert_executed_epoch_set_hashes_to_db(height, &vec![h]);
+            dm.insert_skipped_epoch_set_hashes_to_db(height, &vec![]);
+            if height == 4 {
+                dm.insert_epoch_execution_context(
+                    h,
+                    EpochExecutionContext {
+                        start_block_number: height,
+                    },
+                    true,
+                );
+                era_hash = h;
+                stable_hash = h;
+            }
+            parent = h;
+        }
+        dm.set_cur_consensus_era_genesis_hash(&era_hash, &stable_hash);
+        let (_sync_graph, consensus) =
+            initialize_synchronization_graph_with_data_manager(
+                dm,
+                1,
+                1,
+                1,
+                1,
+                era_epoch_count,
+                pow,
+                VmFactory::new(1024 * 32),
+            );
+        assert!(consensus.has_snapshot_sync_ancestry());
+        assert!(consensus.catch_up_completed(4));
     }
 }

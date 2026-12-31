@@ -15,6 +15,7 @@ use cfx_tasks::TaskExecutor;
 use cfx_types::H256;
 use cfxcore::{
     block_data_manager::BlockDataManager,
+    pow::ProofOfWorkConfig,
     sync::{
         era_checkpoint::CHECKPOINT_BUNDLE_VERSION,
         is_fresh_for_checkpoint_sync, CheckpointStatus, EraCheckpointBundle,
@@ -70,9 +71,25 @@ struct LatestBundleCacheState {
 struct CheckpointServerState {
     data_man: Arc<BlockDataManager>,
     era_epoch_count: u64,
+    pow_config: ProofOfWorkConfig,
     latest_cache: Arc<std::sync::Mutex<LatestBundleCacheState>>,
     #[cfg(test)]
     on_export_start: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+fn serialize_bundle_with_limit(
+    bundle: &EraCheckpointBundle, max_bytes: usize,
+) -> Result<Bytes, String> {
+    let json_bytes = serde_json::to_vec(bundle)
+        .map_err(|e| format!("failed to serialize checkpoint bundle: {}", e))?;
+    if json_bytes.len() > max_bytes {
+        return Err(format!(
+            "serialized checkpoint bundle exceeds limit ({} > {} bytes)",
+            json_bytes.len(),
+            max_bytes
+        ));
+    }
+    Ok(Bytes::from(json_bytes))
 }
 
 fn redact_url_for_display(raw_url: &str) -> String {
@@ -399,10 +416,12 @@ pub fn bootstrap_from_checkpoint_sync_url(
 
 pub fn build_checkpoint_sync_router(
     data_man: Arc<BlockDataManager>, era_epoch_count: u64,
+    pow_config: ProofOfWorkConfig,
 ) -> Router {
     let state = CheckpointServerState {
         data_man,
         era_epoch_count,
+        pow_config,
         latest_cache: Arc::new(std::sync::Mutex::new(LatestBundleCacheState {
             cached: None,
             last_not_ready: None,
@@ -465,6 +484,7 @@ async fn get_or_build_latest_bundle(
 
             let data_man = state.data_man.clone();
             let era_epoch_count = state.era_epoch_count;
+            let pow_config = state.pow_config.clone();
             let cache = state.latest_cache.clone();
             #[cfg(test)]
             let on_export_start = state.on_export_start.clone();
@@ -480,25 +500,26 @@ async fn get_or_build_latest_bundle(
                     match EraCheckpointBundle::extract_from_data_manager(
                         &blocking_data_man,
                         era_epoch_count,
+                        &pow_config,
                     ) {
                         Ok(bundle) => {
                             let bundle_hash = bundle.bundle_hash();
-                            match serde_json::to_vec(&bundle) {
+                            match serialize_bundle_with_limit(
+                                &bundle,
+                                MAX_BUNDLE_RESPONSE_BYTES,
+                            ) {
                                 Ok(json_bytes) => LatestBundleOutcome::Ready(
                                     CachedLatestBundle {
                                         era_pivot_hash: bundle.era_pivot_hash,
                                         era_epoch: bundle.era_epoch,
                                         bundle_hash,
-                                        json_bytes: Bytes::from(json_bytes),
+                                        json_bytes,
                                     },
                                 ),
-                                Err(e) => LatestBundleOutcome::NotReady {
+                                Err(error) => LatestBundleOutcome::NotReady {
                                     era_pivot_hash: bundle.era_pivot_hash,
                                     era_epoch: bundle.era_epoch,
-                                    error: format!(
-                                        "failed to serialize checkpoint bundle: {}",
-                                        e
-                                    ),
+                                    error,
                                 },
                             }
                         }
@@ -658,9 +679,10 @@ async fn handle_status(
 
 pub async fn start_checkpoint_sync_server(
     addr: &str, data_man: Arc<BlockDataManager>, era_epoch_count: u64,
-    task_executor: TaskExecutor,
+    pow_config: ProofOfWorkConfig, task_executor: TaskExecutor,
 ) -> Result<SocketAddr, String> {
-    let router = build_checkpoint_sync_router(data_man, era_epoch_count);
+    let router =
+        build_checkpoint_sync_router(data_man, era_epoch_count, pow_config);
     let listener = tokio::net::TcpListener::bind(addr).await.map_err(|e| {
         format!("failed to bind checkpoint sync server {}: {}", addr, e)
     })?;
@@ -736,6 +758,20 @@ mod tests {
         .0
     }
 
+    fn test_pow_config() -> ProofOfWorkConfig {
+        ProofOfWorkConfig::new(
+            false,
+            false,
+            "disable",
+            None,
+            String::new(),
+            0,
+            None,
+            100,
+            0,
+        )
+    }
+
     async fn start_test_server(
         data_man: Arc<BlockDataManager>, era_epoch_count: u64,
     ) -> (
@@ -743,7 +779,11 @@ mod tests {
         tokio::sync::oneshot::Sender<()>,
         tokio::task::JoinHandle<()>,
     ) {
-        let router = build_checkpoint_sync_router(data_man, era_epoch_count);
+        let router = build_checkpoint_sync_router(
+            data_man,
+            era_epoch_count,
+            test_pow_config(),
+        );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind test server");
@@ -1447,6 +1487,7 @@ mod tests {
         let state = CheckpointServerState {
             data_man: src_dm,
             era_epoch_count,
+            pow_config: test_pow_config(),
             latest_cache: Arc::new(std::sync::Mutex::new(
                 LatestBundleCacheState {
                     cached: None,
@@ -1520,6 +1561,7 @@ mod tests {
         let state = CheckpointServerState {
             data_man: src_dm.clone(),
             era_epoch_count,
+            pow_config: test_pow_config(),
             latest_cache: Arc::new(std::sync::Mutex::new(
                 LatestBundleCacheState {
                     cached: None,
@@ -1639,6 +1681,7 @@ mod tests {
         let state = CheckpointServerState {
             data_man: src_dm.clone(),
             era_epoch_count,
+            pow_config: test_pow_config(),
             latest_cache: Arc::new(std::sync::Mutex::new(
                 LatestBundleCacheState {
                     cached: None,
@@ -1675,5 +1718,68 @@ mod tests {
             ));
             assert_eq!(calls.load(Ordering::SeqCst), 2);
         });
+    }
+
+    #[test]
+    fn test_server_enforces_bundle_size_limit_and_pow_compatibility() {
+        let era_epoch_count = 4_000;
+        let src_dir = TempDir::new();
+        let src_dm = make_data_man(src_dir.path());
+        anchor_sample_source(&src_dm, era_epoch_count);
+
+        // 1. Misaligned PoW config (pre-CIP86 period 5000 vs era_epoch 4000)
+        //    must report NotReady via /status and 503 via /latest.
+        let pre_cip86 = ProofOfWorkConfig::new(
+            false,
+            false,
+            "disable",
+            None,
+            String::new(),
+            0,
+            None,
+            100,
+            u64::MAX,
+        );
+        let state_misaligned = CheckpointServerState {
+            data_man: src_dm.clone(),
+            era_epoch_count,
+            pow_config: pre_cip86,
+            latest_cache: Arc::new(std::sync::Mutex::new(
+                LatestBundleCacheState {
+                    cached: None,
+                    last_not_ready: None,
+                    in_flight: None,
+                },
+            )),
+            on_export_start: None,
+        };
+        let rt = TokioRuntime::new().unwrap();
+        rt.block_on(async {
+            match get_or_build_latest_bundle(&state_misaligned).await {
+                LatestBundleOutcome::NotReady { error, .. } => {
+                    assert!(
+                        error.contains("PoW difficulty adjustment period"),
+                        "unexpected error: {}",
+                        error
+                    );
+                }
+                _ => panic!("expected NotReady for misaligned PoW config"),
+            }
+        });
+
+        // 2. Oversized serialized JSON must fail instead of being cached ready.
+        let bundle = EraCheckpointBundle::extract_from_data_manager(
+            &src_dm,
+            era_epoch_count,
+            &test_pow_config(),
+        )
+        .expect("extract valid bundle");
+        let err = serialize_bundle_with_limit(&bundle, 16)
+            .expect_err("oversized serialized bundle must be rejected");
+        assert!(
+            err.contains("exceeds limit"),
+            "unexpected error: {}",
+            err
+        );
     }
 }

@@ -735,6 +735,7 @@ pub fn initialize_not_light_node_modules(
                 addr,
                 data_man.clone(),
                 conf.raw_conf.era_epoch_count,
+                conf.pow_config(),
                 task_executor.clone(),
             ),
         )?;

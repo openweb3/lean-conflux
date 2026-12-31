@@ -3,7 +3,7 @@ pub use crate::consensus::consensus_inner::ConsensusGraphInner;
 use cfx_parameters::consensus_internal::REWARD_EPOCH_COUNT;
 use cfx_types::{H256, U256};
 use metrics::{register_meter_with_group, Meter, MeterTimer};
-use primitives::EpochId;
+use primitives::{EpochId, NULL_EPOCH};
 
 use std::{
     collections::HashSet,
@@ -143,6 +143,67 @@ impl ConsensusGraph {
         self.inner.read().get_to_sync_epoch_id()
     }
 
+    /// Return `true` when `CatchUpCheckpointPhase` has the header ancestry
+    /// required by `SnapshotManifestManager::get_parent_epochs_for` (or when
+    /// the current stable epoch already has an execution commitment in DB).
+    pub fn has_snapshot_sync_ancestry(&self) -> bool {
+        let stable_hash = self.data_man.get_cur_consensus_era_stable_hash();
+        if self
+            .data_man
+            .load_epoch_execution_commitment_from_db(&stable_hash)
+            .is_some()
+        {
+            return true;
+        }
+        let Some(stable_height) =
+            self.data_man.block_height_by_hash(&stable_hash)
+        else {
+            return false;
+        };
+        let cur_era_genesis_hash =
+            self.data_man.get_cur_consensus_era_genesis_hash();
+        let Some(cur_era_genesis_height) =
+            self.data_man.block_height_by_hash(&cur_era_genesis_hash)
+        else {
+            return false;
+        };
+        let snapshot_epoch_count =
+            self.data_man.get_snapshot_epoch_count() as u64;
+        if cur_era_genesis_height > 0 {
+            let min_stable_height = cur_era_genesis_height
+                .saturating_add(2u64.saturating_mul(snapshot_epoch_count))
+                .max(cur_era_genesis_height.saturating_add(1));
+            if stable_height >= min_stable_height {
+                return true;
+            }
+        }
+        let walk = |mut block: H256, mut count: u64| -> Option<H256> {
+            while count > 0 {
+                let header = self.data_man.block_header_by_hash(&block)?;
+                block = *header.parent_hash();
+                if block == NULL_EPOCH || block == cur_era_genesis_hash {
+                    break;
+                }
+                count -= 1;
+            }
+            if block != NULL_EPOCH {
+                self.data_man.block_header_by_hash(&block)?;
+            }
+            Some(block)
+        };
+        let Some(parent_snapshot_epoch) =
+            walk(stable_hash, snapshot_epoch_count)
+        else {
+            return false;
+        };
+        if stable_height > snapshot_epoch_count
+            && walk(parent_snapshot_epoch, snapshot_epoch_count).is_none()
+        {
+            return false;
+        }
+        true
+    }
+
     /// Check if we have downloaded all the headers to find the lowest needed
     /// checkpoint. We can enter `CatchUpCheckpoint` if it's true.
     pub fn catch_up_completed(&self, peer_median_epoch: u64) -> bool {
@@ -151,12 +212,6 @@ impl ConsensusGraph {
             .data_man
             .block_height_by_hash(&stable_hash)
             .expect("stable exists");
-        let cur_era_genesis_hash =
-            self.data_man.get_cur_consensus_era_genesis_hash();
-        let cur_era_genesis_height = self
-            .data_man
-            .block_height_by_hash(&cur_era_genesis_hash)
-            .expect("era genesis exists");
 
         if self.best_epoch_number() < stable_genesis_height {
             // For an archive node, if its terminals are overwritten with
@@ -166,25 +221,8 @@ impl ConsensusGraph {
             // after the overwritten terminals.
             return false;
         }
-        // After a checkpoint-sync import (or any non-zero era genesis whose
-        // stable epoch still lacks an execution commitment), entering
-        // CatchUpCheckpointPhase before stable advances by two snapshot
-        // intervals causes SnapshotManifestManager -> get_parent_epochs_for to
-        // walk past cur_consensus_era_genesis_hash into absent history.
-        if cur_era_genesis_height > 0
-            && self
-                .data_man
-                .load_epoch_execution_commitment_from_db(&stable_hash)
-                .is_none()
-        {
-            let min_stable_height = cur_era_genesis_height
-                .saturating_add(
-                    2 * self.data_man.get_snapshot_epoch_count() as u64,
-                )
-                .max(cur_era_genesis_height.saturating_add(1));
-            if stable_genesis_height < min_stable_height {
-                return false;
-            }
+        if !self.has_snapshot_sync_ancestry() {
+            return false;
         }
         if let Some(target_epoch) = self.config.sync_state_starting_epoch {
             if stable_genesis_height < target_epoch {
