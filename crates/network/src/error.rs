@@ -2,7 +2,7 @@
 // Conflux is free software and distributed under GNU General Public License.
 // See http://www.gnu.org/licenses/
 
-use crate::{iolib::IoError, service::ProtocolVersion, ProtocolId};
+use crate::{service::ProtocolVersion, ProtocolId};
 use rlp::{self, Decodable, DecoderError, Encodable, Rlp, RlpStream};
 use std::{fmt, io, net};
 use thiserror::Error;
@@ -113,9 +113,6 @@ impl fmt::Display for ThrottlingReason {
 
 #[derive(Debug, Error)]
 pub enum Error {
-    #[error(transparent)]
-    SocketIo(#[from] IoError),
-
     #[error("Failed to parse network address")]
     AddressParse,
 

@@ -1,0 +1,930 @@
+// Copyright 2026 Conflux Foundation. All rights reserved.
+// Conflux is free software and distributed under GNU General Public License.
+// See http://www.gnu.org/licenses/
+
+use crate::{
+    runtime::{
+        dispatch::{SessionCallback, ShardHandle, DISPATCH_SHARD_BYTE_BUDGET},
+        session_router::{
+            ActiveSessionHandle, OutboundFrame,
+            HIGH_PACKET_SEND_TO_WRITE_ELAPSED_TIME,
+            LOW_PACKET_SEND_TO_WRITE_ELAPSED_TIME, READ_METER, WRITE_METER,
+        },
+        swarm::SwarmEvent,
+        TokioSharedState,
+    },
+    wire::{
+        frame::{read_frame_with_progress, write_frame, ConfluxFrameCodec},
+        packet::{
+            SessionPacket, PACKET_DISCONNECT, PACKET_HELLO, PACKET_USER,
+        },
+    },
+    DisconnectReason, UpdateNodeOperation,
+};
+use bytes::BytesMut;
+use diem_types::validator_config::{ConsensusPublicKey, ConsensusVRFPublicKey};
+use log::{debug, trace, warn};
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+use tokio::{
+    io::AsyncWriteExt,
+    net::TcpStream,
+    sync::{mpsc, watch},
+};
+
+const WRITER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
+const WRITE_FRAME_TIMEOUT: Duration = Duration::from_secs(30);
+const HIGH_BURST_LIMIT: usize = 8;
+const NORMAL_BURST_LIMIT: usize = 8;
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_active_session(
+    mut stream: TcpStream, mut read_buf: BytesMut,
+    handle: Arc<ActiveSessionHandle>,
+    mut high_rx: mpsc::Receiver<OutboundFrame>,
+    mut normal_rx: mpsc::Receiver<OutboundFrame>,
+    mut low_rx: mpsc::Receiver<OutboundFrame>,
+    disconnect_rx: watch::Receiver<Option<DisconnectReason>>,
+    shard: ShardHandle,
+    swarm_tx: mpsc::UnboundedSender<SwarmEvent>,
+    shared: Arc<TokioSharedState>,
+    pos_public_key: Option<(ConsensusPublicKey, ConsensusVRFPublicKey)>,
+    prev_done: Option<watch::Receiver<bool>>,
+    done_tx: watch::Sender<bool>,
+) {
+    struct SessionDoneGuard(watch::Sender<bool>);
+    impl Drop for SessionDoneGuard {
+        fn drop(&mut self) { let _ = self.0.send(true); }
+    }
+    let done_guard = SessionDoneGuard(done_tx);
+
+    let peer_id = handle.peer_id;
+    let session_id = handle.session_id.clone();
+    let node_id = handle.node_id;
+    let peer_protocols = handle.peer_protocols.clone();
+    let peer_header_version = handle.peer_header_version;
+
+    let mut reader_stop_rx = disconnect_rx.clone();
+
+    // 0. Wait for any previous session for the same NodeId to finish enqueueing
+    //    its Disconnected callback on the shared NodeId FIFO shard before we
+    //    enqueue Connected.
+    if let Some(mut prev_rx) = prev_done {
+        let cancelled_while_waiting = tokio::select! {
+            biased;
+            res = wait_disconnect(&mut reader_stop_rx) => Some(res),
+            _ = wait_done(&mut prev_rx) => None,
+        };
+        if let Some(maybe_reason) = cancelled_while_waiting {
+            handle.mark_expired();
+            let reason = maybe_reason.unwrap_or_else(|| {
+                DisconnectReason::Custom("disconnect requested".into())
+            });
+            let codec = ConfluxFrameCodec::default();
+            let disc =
+                SessionPacket::encode_disconnect(&reason, peer_header_version);
+            let _ = tokio::time::timeout(
+                Duration::from_millis(500),
+                write_frame(&mut stream, &codec, disc),
+            )
+            .await;
+            let _ = stream.shutdown().await;
+            // Preserve the transitive A -> B -> C ordering chain so any
+            // replacement waiting on B's done_guard still waits until A
+            // finishes enqueueing Disconnected.
+            wait_done(&mut prev_rx).await;
+            drop(done_guard);
+            let _ = swarm_tx.send(SwarmEvent::SessionClosed {
+                peer_id,
+                node_id,
+                op: None,
+                reason: reason.to_string(),
+            });
+            return;
+        }
+    }
+
+    let cancelled_reason = disconnect_rx.borrow().clone();
+    if let Some(reason) = cancelled_reason {
+        handle.mark_expired();
+        let codec = ConfluxFrameCodec::default();
+        let disc =
+            SessionPacket::encode_disconnect(&reason, peer_header_version);
+        let _ = tokio::time::timeout(
+            Duration::from_millis(500),
+            write_frame(&mut stream, &codec, disc),
+        )
+        .await;
+        let _ = stream.shutdown().await;
+        drop(done_guard);
+        let _ = swarm_tx.send(SwarmEvent::SessionClosed {
+            peer_id,
+            node_id,
+            op: None,
+            reason: reason.to_string(),
+        });
+        return;
+    }
+
+    // 1. Reserve a guaranteed slot for `Disconnected` BEFORE publishing
+    //    `Connected` so teardown can never block on a full dispatch shard,
+    //    holding up Swarm slot release or replacement sessions.
+    let disconnect_permit = tokio::select! {
+        biased;
+        res = wait_disconnect(&mut reader_stop_rx) => {
+            handle.mark_expired();
+            let reason = res.unwrap_or_else(|| {
+                DisconnectReason::Custom("disconnect requested".into())
+            });
+            let codec = ConfluxFrameCodec::default();
+            let disc =
+                SessionPacket::encode_disconnect(&reason, peer_header_version);
+            let _ = tokio::time::timeout(
+                Duration::from_millis(500),
+                write_frame(&mut stream, &codec, disc),
+            )
+            .await;
+            let _ = stream.shutdown().await;
+            drop(done_guard);
+            let _ = swarm_tx.send(SwarmEvent::SessionClosed {
+                peer_id,
+                node_id,
+                op: None,
+                reason: reason.to_string(),
+            });
+            return;
+        }
+        res = shard.tx.clone().reserve_owned() => {
+            match res {
+                Ok(permit) => permit,
+                Err(_) => {
+                    drop(done_guard);
+                    let _ = swarm_tx.send(SwarmEvent::SessionClosed {
+                        peer_id,
+                        node_id,
+                        op: None,
+                        reason: "dispatch closed".to_string(),
+                    });
+                    return;
+                }
+            }
+        }
+    };
+
+    // Emit Connected strictly before entering the reader loop so
+    // `on_peer_connected` always precedes `on_message`. Interrupt if
+    // disconnected while waiting for a full dispatch shard.
+    let connect_cb = SessionCallback::Connected {
+        handle: handle.clone(),
+        session_id: session_id.clone(),
+        node_id,
+        peer_protocols: peer_protocols.clone(),
+        pos_public_key,
+    };
+    let cancelled_during_connect = tokio::select! {
+        biased;
+        res = wait_disconnect(&mut reader_stop_rx) => Some(res),
+        sent = shard.tx.send(connect_cb) => {
+            if sent.is_err() {
+                drop(disconnect_permit);
+                drop(done_guard);
+                let _ = swarm_tx.send(SwarmEvent::SessionClosed {
+                    peer_id,
+                    node_id,
+                    op: None,
+                    reason: "dispatch closed".to_string(),
+                });
+                return;
+            }
+            None
+        }
+    };
+    if let Some(maybe_reason) = cancelled_during_connect {
+        drop(disconnect_permit);
+        handle.mark_expired();
+        let reason = maybe_reason
+            .unwrap_or_else(|| DisconnectReason::Custom("disconnect requested".into()));
+        let codec = ConfluxFrameCodec::default();
+        let disc =
+            SessionPacket::encode_disconnect(&reason, peer_header_version);
+        let _ = tokio::time::timeout(
+            Duration::from_millis(500),
+            write_frame(&mut stream, &codec, disc),
+        )
+        .await;
+        let _ = stream.shutdown().await;
+        drop(done_guard);
+        let _ = swarm_tx.send(SwarmEvent::SessionClosed {
+            peer_id,
+            node_id,
+            op: None,
+            reason: reason.to_string(),
+        });
+        return;
+    }
+
+    let (mut reader, mut writer) = stream.into_split();
+    let codec = ConfluxFrameCodec::default();
+    let mut writer_stop_rx = disconnect_rx;
+    let writer_handle = handle.clone();
+    let writer_failed = Arc::new(AtomicBool::new(false));
+    let writer_failed_tx = writer_failed.clone();
+
+    // 2. Writer task: `write_frame` always runs outside `select!` so frames
+    //    are never truncated mid-write. Prefers High > Normal > Low with
+    //    bounded burst limits so lower queues cannot be starved.
+    let writer_task = tokio::spawn(async move {
+        let mut disconnect_reason: Option<DisconnectReason> = None;
+        let mut high_streak = 0usize;
+        let mut normal_since_low = 0usize;
+        loop {
+            let action = poll_next_write(
+                &mut writer_stop_rx,
+                &mut high_rx,
+                &mut normal_rx,
+                &mut low_rx,
+                &mut high_streak,
+                &mut normal_since_low,
+            )
+            .await;
+
+            let (frame, label) = match action {
+                WriteAction::Disconnect(reason) => {
+                    disconnect_reason = Some(reason);
+                    break;
+                }
+                WriteAction::Stop => break,
+                WriteAction::High(f) => (f, "high"),
+                WriteAction::Normal(f) => (f, "normal"),
+                WriteAction::Low(f) => (f, "low"),
+            };
+
+            let OutboundFrame {
+                bytes,
+                created_at,
+                is_high_priority,
+                _guard,
+                _queue_guard,
+            } = frame;
+            // Dropping `_queue_guard` immediately decrements the queue counter
+            // and updates `NETWORK_SEND_QUEUE_SIZE`.
+            drop(_queue_guard);
+            let len = bytes.len();
+            writer_handle.record_write(len);
+            let res = tokio::time::timeout(
+                WRITE_FRAME_TIMEOUT,
+                write_frame(&mut writer, &codec, bytes),
+            )
+            .await;
+            if is_high_priority {
+                HIGH_PACKET_SEND_TO_WRITE_ELAPSED_TIME.update_since(created_at);
+            } else {
+                LOW_PACKET_SEND_TO_WRITE_ELAPSED_TIME.update_since(created_at);
+            }
+            drop(_guard); // release ThrottleGuard
+            let write_ok = matches!(res, Ok(Ok(())));
+            if write_ok {
+                WRITE_METER.mark(len);
+            }
+            writer_handle.record_write(0);
+            if !write_ok {
+                trace!(
+                    "Session write error ({}): peer={}, err={:?}",
+                    label,
+                    peer_id,
+                    res
+                );
+                writer_failed_tx.store(true, Ordering::Release);
+                let reason = if res.is_err() {
+                    "write timeout"
+                } else {
+                    "write error"
+                };
+                writer_handle
+                    .trigger_disconnect(DisconnectReason::Custom(reason.into()));
+                break;
+            }
+        }
+
+        if let Some(reason) = disconnect_reason {
+            let disc =
+                SessionPacket::encode_disconnect(&reason, peer_header_version);
+            let _ = tokio::time::timeout(
+                Duration::from_millis(500),
+                write_frame(&mut writer, &codec, disc),
+            )
+            .await;
+        }
+        let _ = writer.shutdown().await;
+        // Dropping `high_rx`, `normal_rx`, and `low_rx` releases all remaining
+        // ThrottleGuards and QueueLenGuards immediately.
+        drop(high_rx);
+        drop(normal_rx);
+        drop(low_rx);
+    });
+
+    // 3. Reader loop.
+    let (close_op, close_reason): (Option<UpdateNodeOperation>, String) = loop {
+        let maybe_frame = tokio::select! {
+            biased;
+            res = wait_disconnect(&mut reader_stop_rx) => {
+                let reason = res
+                    .map(|r| r.to_string())
+                    .unwrap_or_else(|| "disconnect requested".to_string());
+                let op = if writer_failed.load(Ordering::Acquire) {
+                    Some(UpdateNodeOperation::Failure)
+                } else {
+                    None
+                };
+                break (op, reason);
+            }
+            frame_res = read_frame_with_progress(
+                &mut reader,
+                &mut read_buf,
+                &codec,
+                |buf_len| handle.record_read(buf_len),
+            ) => frame_res,
+        };
+
+        let frame = match maybe_frame {
+            Ok(Some(f)) => {
+                handle.set_recv_buf_bytes(read_buf.len());
+                READ_METER.mark(f.len());
+                f
+            }
+            Ok(None) => {
+                break (
+                    Some(UpdateNodeOperation::Failure),
+                    "connection closed".to_string(),
+                );
+            }
+            Err(e) => {
+                debug!(
+                    "Failed to read session frame: peer={}, node={:?}, err={:?}",
+                    peer_id, node_id, e
+                );
+                break (
+                    Some(UpdateNodeOperation::Failure),
+                    "session readable error".to_string(),
+                );
+            }
+        };
+
+        let packet = match SessionPacket::parse(frame.freeze()) {
+            Ok(p) => p,
+            Err(e) => {
+                debug!(
+                    "Failed to parse session packet: peer={}, node={:?}, err={:?}",
+                    peer_id, node_id, e
+                );
+                break (
+                    Some(UpdateNodeOperation::Failure),
+                    "session readable error".to_string(),
+                );
+            }
+        };
+
+        match packet.id {
+            PACKET_USER => {
+                let Some(protocol) = packet.protocol else {
+                    break (
+                        Some(UpdateNodeOperation::Failure),
+                        "session readable error".to_string(),
+                    );
+                };
+                let negotiated =
+                    peer_protocols.iter().any(|p| p.protocol == protocol);
+                if negotiated && shared.handlers.read().contains_key(&protocol) {
+                    let permit_bytes = packet
+                        .data
+                        .len()
+                        .max(1)
+                        .min(DISPATCH_SHARD_BYTE_BUDGET)
+                        as u32;
+                    let byte_permit = tokio::select! {
+                        biased;
+                        res = wait_disconnect(&mut reader_stop_rx) => {
+                            let reason = res
+                                .map(|r| r.to_string())
+                                .unwrap_or_else(|| "disconnect requested".to_string());
+                            let op = if writer_failed.load(Ordering::Acquire) {
+                                Some(UpdateNodeOperation::Failure)
+                            } else {
+                                None
+                            };
+                            break (op, reason);
+                        }
+                        permit_res = shard.byte_budget.clone().acquire_many_owned(permit_bytes) => {
+                            match permit_res {
+                                Ok(p) => p,
+                                Err(_) => break (None, "dispatch closed".to_string()),
+                            }
+                        }
+                    };
+                    let msg = SessionCallback::Message {
+                        protocol,
+                        peer_id,
+                        session_id: session_id.clone(),
+                        node_id,
+                        data: packet.data,
+                        _byte_permit: Some(byte_permit),
+                    };
+                    let send_ok = tokio::select! {
+                        biased;
+                        res = wait_disconnect(&mut reader_stop_rx) => {
+                            let reason = res
+                                .map(|r| r.to_string())
+                                .unwrap_or_else(|| "disconnect requested".to_string());
+                            let op = if writer_failed.load(Ordering::Acquire) {
+                                Some(UpdateNodeOperation::Failure)
+                            } else {
+                                None
+                            };
+                            break (op, reason);
+                        }
+                        sent = shard.tx.send(msg) => sent.is_ok(),
+                    };
+                    if !send_ok {
+                        break (None, "dispatch closed".to_string());
+                    }
+                } else if !negotiated {
+                    debug!(
+                        "Ignoring message for unnegotiated protocol {:?} from peer={}",
+                        protocol, peer_id
+                    );
+                } else {
+                    warn!("No handler found for protocol: {:?}", protocol);
+                }
+            }
+            PACKET_HELLO => {
+                debug!("Duplicate HELLO on ready session: peer={}", peer_id);
+                break (
+                    Some(UpdateNodeOperation::Failure),
+                    "duplicate hello".to_string(),
+                );
+            }
+            PACKET_DISCONNECT => {
+                let reason = SessionPacket::decode_disconnect(&packet.data)
+                    .unwrap_or(DisconnectReason::Unknown);
+                debug!(
+                    "Read packet DISCONNECT: peer={}, reason={}",
+                    peer_id, reason
+                );
+                break (
+                    Some(UpdateNodeOperation::Failure),
+                    format!("peer disconnect: {}", reason),
+                );
+            }
+            other => {
+                debug!("Unknown session packet id={} on peer={}", other, peer_id);
+                break (
+                    Some(UpdateNodeOperation::Failure),
+                    "unknown packet".to_string(),
+                );
+            }
+        }
+    };
+
+    // 4. Mark expired and wake writer task.
+    handle.mark_expired();
+    handle.trigger_disconnect(DisconnectReason::Custom(close_reason.clone()));
+
+    let mut writer_task = writer_task;
+    if tokio::time::timeout(WRITER_SHUTDOWN_TIMEOUT, &mut writer_task)
+        .await
+        .is_err()
+    {
+        writer_task.abort();
+        let _ = writer_task.await;
+    }
+
+    // 5. Emit Disconnected strictly after the last Message on this NodeId's
+    //    shard using the pre-reserved permit (non-blocking even if the shard
+    //    is full), and before releasing `done_guard` / notifying Swarm, so any
+    //    subsequent session for the same NodeId always enqueues Connected
+    //    after Disconnected.
+    disconnect_permit.send(SessionCallback::Disconnected {
+        peer_id,
+        session_id,
+        node_id,
+        peer_protocols,
+    });
+
+    // Signal any queued replacement session immediately now that Disconnected
+    // is enqueued ahead of it in the same FIFO shard.
+    drop(done_guard);
+
+    // 6. Notify Swarm to release router/ip_limit/tag/reputation state.
+    let _ = swarm_tx.send(SwarmEvent::SessionClosed {
+        peer_id,
+        node_id,
+        op: close_op,
+        reason: close_reason,
+    });
+}
+
+enum WriteAction {
+    Disconnect(DisconnectReason),
+    High(OutboundFrame),
+    Normal(OutboundFrame),
+    Low(OutboundFrame),
+    Stop,
+}
+
+/// Select the next frame to write while preventing starvation of both
+/// `normal_rx` and `low_rx`. `normal_since_low` is intentionally NOT reset on
+/// `High` frames so alternating `High`/`Normal` bursts always yield to `Low`.
+async fn poll_next_write(
+    writer_stop_rx: &mut watch::Receiver<Option<DisconnectReason>>,
+    high_rx: &mut mpsc::Receiver<OutboundFrame>,
+    normal_rx: &mut mpsc::Receiver<OutboundFrame>,
+    low_rx: &mut mpsc::Receiver<OutboundFrame>,
+    high_streak: &mut usize,
+    normal_since_low: &mut usize,
+) -> WriteAction {
+    if let Some(reason) = writer_stop_rx.borrow().clone() {
+        return WriteAction::Disconnect(reason);
+    }
+
+    if *high_streak >= HIGH_BURST_LIMIT {
+        if *normal_since_low >= NORMAL_BURST_LIMIT {
+            if let Ok(f) = low_rx.try_recv() {
+                *high_streak = 0;
+                *normal_since_low = 0;
+                return WriteAction::Low(f);
+            }
+            if let Ok(f) = normal_rx.try_recv() {
+                *high_streak = 0;
+                *normal_since_low += 1;
+                return WriteAction::Normal(f);
+            }
+        } else {
+            if let Ok(f) = normal_rx.try_recv() {
+                *high_streak = 0;
+                *normal_since_low += 1;
+                return WriteAction::Normal(f);
+            }
+            if let Ok(f) = low_rx.try_recv() {
+                *high_streak = 0;
+                *normal_since_low = 0;
+                return WriteAction::Low(f);
+            }
+        }
+        *high_streak = 0;
+    } else if *normal_since_low >= NORMAL_BURST_LIMIT {
+        if let Ok(f) = low_rx.try_recv() {
+            *high_streak = 0;
+            *normal_since_low = 0;
+            return WriteAction::Low(f);
+        }
+        *normal_since_low = 0;
+    }
+
+    tokio::select! {
+        biased;
+        res = wait_disconnect(writer_stop_rx) => match res {
+            Some(reason) => WriteAction::Disconnect(reason),
+            None => WriteAction::Stop,
+        },
+        frame = high_rx.recv() => match frame {
+            Some(f) => {
+                *high_streak += 1;
+                WriteAction::High(f)
+            }
+            None => WriteAction::Stop,
+        },
+        frame = normal_rx.recv() => match frame {
+            Some(f) => {
+                *high_streak = 0;
+                *normal_since_low += 1;
+                WriteAction::Normal(f)
+            }
+            None => WriteAction::Stop,
+        },
+        frame = low_rx.recv() => match frame {
+            Some(f) => {
+                *high_streak = 0;
+                *normal_since_low = 0;
+                WriteAction::Low(f)
+            }
+            None => WriteAction::Stop,
+        },
+    }
+}
+
+async fn wait_done(rx: &mut watch::Receiver<bool>) {
+    while !*rx.borrow() {
+        if rx.changed().await.is_err() {
+            break;
+        }
+    }
+}
+
+async fn wait_disconnect(
+    rx: &mut watch::Receiver<Option<DisconnectReason>>,
+) -> Option<DisconnectReason> {
+    loop {
+        if let Some(reason) = rx.borrow().clone() {
+            return Some(reason);
+        }
+        if rx.changed().await.is_err() {
+            return None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        keylib::{Generator, Random},
+        node_table::{NodeEndpoint, NodeId},
+        runtime::nat::resolve_initial_public_endpoint,
+        NetworkConfiguration, ProtocolInfo, ProtocolVersion, SessionId,
+    };
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    #[tokio::test]
+    async fn full_dispatch_shard_does_not_block_teardown_or_reorder_disconnected() {
+        let cfg = NetworkConfiguration::new_with_port(
+            1,
+            0,
+            crate::DiscoveryConfiguration::default(),
+        );
+        let keys = Random.generate().unwrap();
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 32323);
+        let local_ep = NodeEndpoint {
+            address: addr,
+            udp_port: 32323,
+        };
+        let pub_ep = resolve_initial_public_endpoint(&cfg, &local_ep);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (swarm_tx, _swarm_rx) = mpsc::unbounded_channel();
+        let (_nat_tx, nat_ready) = watch::channel(true);
+        let shared = Arc::new(TokioSharedState {
+            network_id: 1,
+            keys,
+            config: cfg,
+            local_address: addr,
+            public_endpoint: Arc::new(parking_lot::RwLock::new(pub_ep)),
+            protocols: parking_lot::RwLock::new(vec![]),
+            minimum_peer_protocol_version: parking_lot::RwLock::new(vec![]),
+            handlers: parking_lot::RwLock::new(std::collections::HashMap::new()),
+            router: crate::runtime::session_router::SessionRouter::new(),
+            node_db: Arc::new(parking_lot::RwLock::new(
+                crate::node_database::NodeDatabase::new(None, 1),
+            )),
+            reserved_nodes: parking_lot::RwLock::new(
+                std::collections::HashSet::new(),
+            ),
+            pos_public_key: None,
+            delay: None,
+            swarm_tx,
+            dispatch: std::sync::OnceLock::new(),
+            rt_handle: tokio::runtime::Handle::current(),
+            shutdown_rx,
+            nat_ready,
+        });
+
+        // Capacity 2: 1 slot reserved for Disconnected, 1 slot for Connected.
+        let (shard_tx, mut shard_rx) = mpsc::channel(2);
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let (done_tx, done_rx) = watch::channel(false);
+        let (handle, high_rx, normal_rx, low_rx, disc_rx) =
+            ActiveSessionHandle::new(
+                7,
+                SessionId::default(),
+                NodeId::from_low_u64_be(9),
+                addr,
+                true,
+                vec![ProtocolInfo {
+                    protocol: *b"cfx",
+                    version: ProtocolVersion(1),
+                }],
+                0,
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let listen_addr = listener.local_addr().unwrap();
+        let client_fut = TcpStream::connect(listen_addr);
+        let server_fut = listener.accept();
+        let (client_res, server_res) = tokio::join!(client_fut, server_fut);
+        let _client = client_res.unwrap();
+        let (server, _) = server_res.unwrap();
+
+        let task = tokio::spawn(run_active_session(
+            server,
+            BytesMut::new(),
+            handle.clone(),
+            high_rx,
+            normal_rx,
+            low_rx,
+            disc_rx,
+            ShardHandle {
+                tx: shard_tx,
+                byte_budget: Arc::new(tokio::sync::Semaphore::new(
+                    DISPATCH_SHARD_BYTE_BUDGET,
+                )),
+            },
+            event_tx,
+            shared,
+            None,
+            None,
+            done_tx,
+        ));
+
+        // Give run_active_session a moment to reserve the permit and enqueue Connected.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // Shard is now full (1 Connected queued + 1 Disconnected permit held).
+        assert_eq!(shard_rx.len(), 1);
+
+        handle.trigger_disconnect(DisconnectReason::Custom("test".into()));
+
+        // Teardown must complete promptly without draining shard_rx.
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("teardown must not block on full shard")
+            .unwrap();
+        assert!(*done_rx.borrow());
+        assert!(matches!(
+            event_rx.try_recv().unwrap(),
+            SwarmEvent::SessionClosed { peer_id: 7, .. }
+        ));
+
+        assert!(matches!(
+            shard_rx.try_recv().unwrap(),
+            SessionCallback::Connected { .. }
+        ));
+        assert!(matches!(
+            shard_rx.try_recv().unwrap(),
+            SessionCallback::Disconnected { .. }
+        ));
+        drop(shutdown_tx);
+    }
+
+    #[tokio::test]
+    async fn writer_schedule_does_not_starve_low_under_high_and_normal_bursts() {
+        use crate::throttling::ThrottleGuard;
+        use std::time::Instant;
+
+        let (high_tx, mut high_rx) = mpsc::channel(256);
+        let (normal_tx, mut normal_rx) = mpsc::channel(256);
+        let (low_tx, mut low_rx) = mpsc::channel(256);
+        let (_disc_tx, mut disc_rx) = watch::channel(None);
+
+        let make_frame = |tag: u8| OutboundFrame {
+            bytes: vec![tag],
+            created_at: Instant::now(),
+            is_high_priority: tag == 0,
+            _guard: ThrottleGuard::try_acquire(1, tag == 0).unwrap(),
+            _queue_guard: None,
+        };
+
+        for _ in 0..200 {
+            high_tx.try_send(make_frame(0)).unwrap();
+            normal_tx.try_send(make_frame(1)).unwrap();
+            low_tx.try_send(make_frame(2)).unwrap();
+        }
+
+        let mut high_streak = 0usize;
+        let mut normal_since_low = 0usize;
+        let mut high_seen = 0usize;
+        let mut normal_seen = 0usize;
+        let mut low_seen = 0usize;
+
+        for _ in 0..200 {
+            match poll_next_write(
+                &mut disc_rx,
+                &mut high_rx,
+                &mut normal_rx,
+                &mut low_rx,
+                &mut high_streak,
+                &mut normal_since_low,
+            )
+            .await
+            {
+                WriteAction::High(_) => high_seen += 1,
+                WriteAction::Normal(_) => normal_seen += 1,
+                WriteAction::Low(_) => low_seen += 1,
+                other => panic!("unexpected write action: {:?}", matches!(other, WriteAction::Stop)),
+            }
+        }
+
+        assert!(high_seen > normal_seen, "high={high_seen} normal={normal_seen}");
+        assert!(normal_seen > 0, "normal starved");
+        assert!(low_seen > 0, "low starved: high={high_seen} normal={normal_seen}");
+    }
+
+    #[tokio::test]
+    async fn cancelling_waiter_preserves_prev_done_ordering_chain() {
+        let cfg = NetworkConfiguration::new_with_port(
+            1,
+            0,
+            crate::DiscoveryConfiguration::default(),
+        );
+        let keys = Random.generate().unwrap();
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 32323);
+        let local_ep = NodeEndpoint {
+            address: addr,
+            udp_port: 32323,
+        };
+        let pub_ep = resolve_initial_public_endpoint(&cfg, &local_ep);
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (swarm_tx, _swarm_rx) = mpsc::unbounded_channel();
+        let (_nat_tx, nat_ready) = watch::channel(true);
+        let shared = Arc::new(TokioSharedState {
+            network_id: 1,
+            keys,
+            config: cfg,
+            local_address: addr,
+            public_endpoint: Arc::new(parking_lot::RwLock::new(pub_ep)),
+            protocols: parking_lot::RwLock::new(vec![]),
+            minimum_peer_protocol_version: parking_lot::RwLock::new(vec![]),
+            handlers: parking_lot::RwLock::new(std::collections::HashMap::new()),
+            router: crate::runtime::session_router::SessionRouter::new(),
+            node_db: Arc::new(parking_lot::RwLock::new(
+                crate::node_database::NodeDatabase::new(None, 1),
+            )),
+            reserved_nodes: parking_lot::RwLock::new(
+                std::collections::HashSet::new(),
+            ),
+            pos_public_key: None,
+            delay: None,
+            swarm_tx,
+            dispatch: std::sync::OnceLock::new(),
+            rt_handle: tokio::runtime::Handle::current(),
+            shutdown_rx,
+            nat_ready,
+        });
+
+        let (a_done_tx, a_done_rx) = watch::channel(false);
+        let (b_done_tx, b_done_rx) = watch::channel(false);
+        let (shard_tx, _shard_rx) = mpsc::channel(4);
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let (handle, high_rx, normal_rx, low_rx, disc_rx) =
+            ActiveSessionHandle::new(
+                11,
+                SessionId::default(),
+                NodeId::from_low_u64_be(42),
+                addr,
+                true,
+                vec![],
+                0,
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let listen_addr = listener.local_addr().unwrap();
+        let (client_res, server_res) =
+            tokio::join!(TcpStream::connect(listen_addr), listener.accept());
+        let _client = client_res.unwrap();
+        let (server, _) = server_res.unwrap();
+
+        let task = tokio::spawn(run_active_session(
+            server,
+            BytesMut::new(),
+            handle.clone(),
+            high_rx,
+            normal_rx,
+            low_rx,
+            disc_rx,
+            ShardHandle {
+                tx: shard_tx,
+                byte_budget: Arc::new(tokio::sync::Semaphore::new(
+                    DISPATCH_SHARD_BYTE_BUDGET,
+                )),
+            },
+            event_tx,
+            shared,
+            None,
+            Some(a_done_rx),
+            b_done_tx,
+        ));
+
+        handle.trigger_disconnect(DisconnectReason::Custom("replaced".into()));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // B must NOT signal done or SessionClosed while A is still unfinished.
+        assert!(!*b_done_rx.borrow());
+        assert!(event_rx.try_recv().is_err());
+
+        // Once A finishes, B completes promptly.
+        let _ = a_done_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("B must finish after A")
+            .unwrap();
+        assert!(*b_done_rx.borrow());
+        assert!(matches!(
+            event_rx.try_recv().unwrap(),
+            SwarmEvent::SessionClosed { peer_id: 11, .. }
+        ));
+    }
+}

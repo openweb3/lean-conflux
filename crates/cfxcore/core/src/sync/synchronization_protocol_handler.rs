@@ -712,9 +712,6 @@ impl SynchronizationProtocolHandler {
                 network::Error::OversizedPacket => disconnect = false,
                 network::Error::Io(_) => disconnect = false,
                 network::Error::Throttling(_) => disconnect = false,
-                network::Error::SocketIo(_) => {
-                    op = Some(UpdateNodeOperation::Failure)
-                }
                 network::Error::Msg(_) => {
                     op = Some(UpdateNodeOperation::Failure)
                 }

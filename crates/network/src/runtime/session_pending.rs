@@ -1,0 +1,389 @@
+// Copyright 2026 Conflux Foundation. All rights reserved.
+// Conflux is free software and distributed under GNU General Public License.
+// See http://www.gnu.org/licenses/
+
+use crate::{
+    node_table::{NodeEndpoint, NodeEntry, NodeId},
+    runtime::{swarm::SwarmEvent, TokioSharedState},
+    wire::{
+        frame::{read_frame, write_frame, ConfluxFrameCodec, DATA_LEN_BYTES},
+        handshake::{
+            run_handshake, HandshakeRole, AUTH_PACKET_SIZE, HANDSHAKE_TIMEOUT,
+        },
+        hello::{HelloMessage, HelloValidationError},
+        packet::{SessionPacket, PACKET_HEADER_VERSION, PACKET_HELLO, PACKET_DISCONNECT},
+    },
+    DisconnectReason, Error, ProtocolInfo, UpdateNodeOperation,
+};
+use bytes::BytesMut;
+use diem_types::validator_config::{ConsensusPublicKey, ConsensusVRFPublicKey};
+use log::{debug, trace, warn};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
+use tokio::{
+    net::TcpStream,
+    sync::{mpsc, watch},
+};
+
+pub const HELLO_TIMEOUT: Duration = Duration::from_secs(15);
+
+pub struct PendingReadyInfo {
+    pub conn_id: usize,
+    pub stream: TcpStream,
+    pub read_buf: BytesMut,
+    pub remote_id: NodeId,
+    pub remote_addr: SocketAddr,
+    pub originated: bool,
+    pub peer_protocols: Vec<ProtocolInfo>,
+    pub peer_header_version: u8,
+    pub node_entry: NodeEntry,
+    pub pos_public_key: Option<(ConsensusPublicKey, ConsensusVRFPublicKey)>,
+}
+
+pub async fn run_pending_outbound(
+    conn_id: usize, remote_id: NodeId, remote_addr: SocketAddr,
+    shared: Arc<TokioSharedState>, swarm_tx: mpsc::UnboundedSender<SwarmEvent>,
+    mut cancel_rx: watch::Receiver<bool>,
+) {
+    let result = tokio::select! {
+        biased;
+        _ = wait_cancelled(&mut cancel_rx) => {
+            let _ = swarm_tx.send(SwarmEvent::PendingFailed {
+                conn_id,
+                remote_id: Some(remote_id),
+                originated: true,
+                op: None,
+            });
+            return;
+        }
+        res = pending_outbound_inner(conn_id, remote_id, remote_addr, &shared) => res,
+    };
+
+    match result {
+        Ok(info) => {
+            let _ = swarm_tx.send(SwarmEvent::PendingReady(info));
+        }
+        Err((err, op)) => {
+            debug!(
+                "Outbound pending session failed: addr={:?}, id={:?}, err={:?}",
+                remote_addr, remote_id, err
+            );
+            let _ = swarm_tx.send(SwarmEvent::PendingFailed {
+                conn_id,
+                remote_id: Some(remote_id),
+                originated: true,
+                op,
+            });
+        }
+    }
+}
+
+pub async fn run_pending_inbound(
+    conn_id: usize, stream: TcpStream, remote_addr: SocketAddr,
+    shared: Arc<TokioSharedState>, swarm_tx: mpsc::UnboundedSender<SwarmEvent>,
+    mut cancel_rx: watch::Receiver<bool>,
+) {
+    let mut observed_id: Option<NodeId> = None;
+    let result = tokio::select! {
+        biased;
+        _ = wait_cancelled(&mut cancel_rx) => {
+            let _ = swarm_tx.send(SwarmEvent::PendingFailed {
+                conn_id,
+                remote_id: observed_id,
+                originated: false,
+                op: None,
+            });
+            return;
+        }
+        res = pending_inbound_inner(conn_id, stream, remote_addr, &shared, &mut observed_id) => res,
+    };
+
+    match result {
+        Ok(info) => {
+            let _ = swarm_tx.send(SwarmEvent::PendingReady(info));
+        }
+        Err((err, op)) => {
+            debug!(
+                "Inbound pending session failed: addr={:?}, id={:?}, err={:?}",
+                remote_addr, observed_id, err
+            );
+            let _ = swarm_tx.send(SwarmEvent::PendingFailed {
+                conn_id,
+                remote_id: observed_id,
+                originated: false,
+                op,
+            });
+        }
+    }
+}
+
+async fn wait_cancelled(cancel_rx: &mut watch::Receiver<bool>) {
+    while !*cancel_rx.borrow() {
+        if cancel_rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+async fn pending_outbound_inner(
+    conn_id: usize, remote_id: NodeId, remote_addr: SocketAddr,
+    shared: &TokioSharedState,
+) -> Result<PendingReadyInfo, (Error, Option<UpdateNodeOperation>)> {
+    let mut stream =
+        match tokio::time::timeout(HANDSHAKE_TIMEOUT, TcpStream::connect(remote_addr))
+            .await
+        {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => {
+                return Err((Error::Io(e), Some(UpdateNodeOperation::Failure)));
+            }
+            Err(_) => {
+                return Err((
+                    Error::Msg("connect timeout".into()),
+                    Some(UpdateNodeOperation::Failure),
+                ));
+            }
+        };
+    let _ = stream.set_nodelay(true);
+
+    let handshake_codec = ConfluxFrameCodec::new(
+        DATA_LEN_BYTES,
+        Some(DATA_LEN_BYTES + AUTH_PACKET_SIZE),
+    );
+    let mut read_buf = BytesMut::new();
+    let bypass = shared.config.test_mode && remote_addr.ip().is_loopback();
+
+    let handshaked_id = tokio::time::timeout(
+        HANDSHAKE_TIMEOUT,
+        run_handshake(
+            &mut stream,
+            &mut read_buf,
+            &handshake_codec,
+            HandshakeRole::Outbound { remote_id },
+            *shared.keys.public(),
+            shared.keys.secret(),
+            bypass,
+        ),
+    )
+    .await
+    .map_err(|_| (Error::Msg("handshake timeout".into()), Some(UpdateNodeOperation::Failure)))?
+    .map_err(|e| (e, Some(UpdateNodeOperation::Failure)))?;
+
+    let codec = ConfluxFrameCodec::default();
+    complete_hello_exchange(
+        conn_id,
+        stream,
+        read_buf,
+        codec,
+        handshaked_id,
+        remote_addr,
+        true,
+        shared,
+    )
+    .await
+}
+
+async fn pending_inbound_inner(
+    conn_id: usize, mut stream: TcpStream, remote_addr: SocketAddr,
+    shared: &TokioSharedState, observed_id: &mut Option<NodeId>,
+) -> Result<PendingReadyInfo, (Error, Option<UpdateNodeOperation>)> {
+    let _ = stream.set_nodelay(true);
+    let handshake_codec = ConfluxFrameCodec::new(
+        DATA_LEN_BYTES,
+        Some(DATA_LEN_BYTES + AUTH_PACKET_SIZE),
+    );
+    let mut read_buf = BytesMut::new();
+    let bypass = shared.config.test_mode && remote_addr.ip().is_loopback();
+
+    let remote_id = tokio::time::timeout(
+        HANDSHAKE_TIMEOUT,
+        run_handshake(
+            &mut stream,
+            &mut read_buf,
+            &handshake_codec,
+            HandshakeRole::Inbound,
+            *shared.keys.public(),
+            shared.keys.secret(),
+            bypass,
+        ),
+    )
+    .await
+    .map_err(|_| (Error::Msg("handshake timeout".into()), Some(UpdateNodeOperation::Failure)))?
+    .map_err(|e| (e, Some(UpdateNodeOperation::Failure)))?;
+
+    *observed_id = Some(remote_id);
+
+    let codec = ConfluxFrameCodec::default();
+    if shared.node_db.write().evaluate_blacklisted(&remote_id) {
+        let disc = SessionPacket::encode_disconnect(
+            &DisconnectReason::Blacklisted,
+            PACKET_HEADER_VERSION,
+        );
+        let _ = write_frame(&mut stream, &codec, disc).await;
+        return Err((Error::Disconnect(DisconnectReason::Blacklisted), None));
+    }
+
+    complete_hello_exchange(
+        conn_id,
+        stream,
+        read_buf,
+        codec,
+        remote_id,
+        remote_addr,
+        false,
+        shared,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn complete_hello_exchange(
+    conn_id: usize, mut stream: TcpStream, mut read_buf: BytesMut,
+    codec: ConfluxFrameCodec, remote_id: NodeId, remote_addr: SocketAddr,
+    originated: bool, shared: &TokioSharedState,
+) -> Result<PendingReadyInfo, (Error, Option<UpdateNodeOperation>)> {
+    let mut nat_ready = shared.nat_ready.clone();
+    if !*nat_ready.borrow() {
+        let nat_res = tokio::time::timeout(Duration::from_secs(2), async {
+            while !*nat_ready.borrow() {
+                if nat_ready.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await;
+        if nat_res.is_err() {
+            warn!(
+                "NAT discovery did not finish within 2s before HELLO to {:?}; advertising fallback endpoint",
+                remote_addr
+            );
+        }
+    }
+    let hello_deadline = tokio::time::Instant::now() + HELLO_TIMEOUT;
+    let public_endpoint: NodeEndpoint = shared.public_endpoint.read().clone();
+    let hello = HelloMessage {
+        network_id: shared.network_id,
+        protocols: shared.protocols.read().clone(),
+        public_endpoint,
+        pos_public_key: shared.pos_public_key.clone(),
+    };
+    let hello_frame = SessionPacket::assemble(
+        PACKET_HELLO,
+        PACKET_HEADER_VERSION,
+        None,
+        hello.encode(),
+    );
+    tokio::time::timeout_at(
+        hello_deadline,
+        write_frame(&mut stream, &codec, hello_frame),
+    )
+    .await
+    .map_err(|_| (Error::Msg("hello timeout".into()), Some(UpdateNodeOperation::Failure)))?
+    .map_err(|e| (e, Some(UpdateNodeOperation::Failure)))?;
+
+    let raw_frame = tokio::time::timeout_at(
+        hello_deadline,
+        read_frame(&mut stream, &mut read_buf, &codec),
+    )
+    .await
+    .map_err(|_| (Error::Msg("hello timeout".into()), Some(UpdateNodeOperation::Failure)))?
+    .map_err(|e| (e, Some(UpdateNodeOperation::Failure)))?
+    .ok_or_else(|| (Error::Msg("connection closed before hello".into()), Some(UpdateNodeOperation::Failure)))?;
+
+    let packet = SessionPacket::parse(raw_frame.freeze())
+        .map_err(|e| (e, Some(UpdateNodeOperation::Failure)))?;
+
+    match packet.id {
+        PACKET_HELLO => {
+            trace!(
+                "Received HELLO from {:?} ({:?}), originated={}",
+                remote_id,
+                remote_addr,
+                originated
+            );
+            let peer_hello =
+                match HelloMessage::decode(&packet.data, shared.network_id) {
+                    Ok(h) => h,
+                    Err(HelloValidationError::Disconnect(reason)) => {
+                        send_disconnect_best_effort(&mut stream, &codec, &reason)
+                            .await;
+                        return Err((
+                            Error::Disconnect(reason),
+                            Some(UpdateNodeOperation::Failure),
+                        ));
+                    }
+                    Err(HelloValidationError::Protocol(e)) => {
+                        return Err((e, Some(UpdateNodeOperation::Failure)));
+                    }
+                };
+
+            let min_versions =
+                shared.minimum_peer_protocol_version.read().clone();
+            let peer_protocols = match peer_hello.intersect_protocols(&min_versions) {
+                Ok(caps) => caps,
+                Err(reason) => {
+                    send_disconnect_best_effort(&mut stream, &codec, &reason)
+                        .await;
+                    return Err((
+                        Error::Disconnect(reason),
+                        Some(UpdateNodeOperation::Failure),
+                    ));
+                }
+            };
+
+            let node_entry = match peer_hello.validate_endpoint(
+                remote_addr.ip(),
+                remote_id,
+                shared.keys.public(),
+                &shared.config.ip_filter,
+            ) {
+                Ok(entry) => entry,
+                Err(reason) => {
+                    send_disconnect_best_effort(&mut stream, &codec, &reason)
+                        .await;
+                    return Err((
+                        Error::Disconnect(reason),
+                        Some(UpdateNodeOperation::Failure),
+                    ));
+                }
+            };
+
+            Ok(PendingReadyInfo {
+                conn_id,
+                stream,
+                read_buf,
+                remote_id,
+                remote_addr,
+                originated,
+                peer_protocols,
+                peer_header_version: packet.header_version,
+                node_entry,
+                pos_public_key: peer_hello.pos_public_key,
+            })
+        }
+        PACKET_DISCONNECT => {
+            let reason = SessionPacket::decode_disconnect(&packet.data)
+                .unwrap_or(DisconnectReason::Unknown);
+            debug!(
+                "Received DISCONNECT before HELLO from {:?}: {}",
+                remote_id, reason
+            );
+            Err((
+                Error::Disconnect(reason),
+                Some(UpdateNodeOperation::Failure),
+            ))
+        }
+        _ => Err((Error::BadProtocol, Some(UpdateNodeOperation::Failure))),
+    }
+}
+
+pub async fn send_disconnect_best_effort(
+    stream: &mut TcpStream, codec: &ConfluxFrameCodec, reason: &DisconnectReason,
+) {
+    let disc =
+        SessionPacket::encode_disconnect(reason, PACKET_HEADER_VERSION);
+    let _ = tokio::time::timeout(
+        Duration::from_millis(500),
+        write_frame(stream, codec, disc),
+    )
+    .await;
+}
