@@ -7,7 +7,7 @@ use std::{
     fs,
     path::PathBuf,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     },
 };
@@ -26,12 +26,14 @@ use super::{
     flat_state::{EncodedEpochDiff, FlatCommitOutcome, FlatStateManager},
     rocksdb_store::{
         RocksDbSnapshotMpt, StagingSnapshotMpt, V2RocksDb, CF_CHANGE_SETS,
-        CF_FLAT_STATE, CF_HISTORY_INDEX, CF_REVERSE_DIFF, CF_SNAPSHOT_KV,
-        CF_SNAPSHOT_MPT, CF_WINDOW_DELTA, META_CURRENT_SNAPSHOT_EPOCH,
-        META_CURRENT_SNAPSHOT_ROOT, META_FLAT_EPOCH_DIFFS, META_FLAT_OVERLAY,
-        META_FLAT_TIP_EPOCH, META_RESTORED_INTERMEDIATE_ROOT,
-        META_RESTORE_IN_PROGRESS, META_REVERSE_DIFF_EPOCHS,
-        META_SNAPSHOT_ROOT_PREFIX,
+        CF_FLAT_STATE, CF_HISTORY_INDEX, CF_META, CF_REVERSE_DIFF,
+        CF_SNAPSHOT_KV, CF_SNAPSHOT_MPT, CF_WINDOW_DELTA,
+        META_ARCHIVE_EP_HEIGHT_PREFIX, META_ARCHIVE_MAX_HEIGHT,
+        META_CURRENT_SNAPSHOT_EPOCH, META_CURRENT_SNAPSHOT_ROOT,
+        META_FLAT_EPOCH_DIFFS, META_FLAT_OVERLAY, META_FLAT_TIP_EPOCH,
+        META_RESTORED_INTERMEDIATE_ROOT, META_RESTORE_IN_PROGRESS,
+        META_REVERSE_DIFF_BASE_EPOCH, META_REVERSE_DIFF_EPOCHS,
+        META_SNAPSHOT_ROOT_PREFIX, META_WINDOW_CHECKPOINT,
     },
     state::V2State,
 };
@@ -103,10 +105,12 @@ pub struct V2StateManager {
     pub current_snapshot_epoch: RwLock<EpochId>,
     pub current_snapshot_root: RwLock<MerkleHash>,
     pub reverse_diff_epochs: RwLock<VecDeque<EpochId>>,
+    pub reverse_diff_base_epoch: RwLock<EpochId>,
     /// `(restored_snapshot_epoch_id, intermediate_trie_root_merkle)` used when
     /// shifting past a streaming-restored snapshot boundary.
     pub restored_intermediate_trie_root_merkle: RwLock<Option<(EpochId, MerkleHash)>>,
     reverse_diff_pruned_since_compact: AtomicUsize,
+    unavailable: AtomicBool,
     pub(crate) snapshot_transition_lock: Mutex<()>,
 }
 
@@ -159,6 +163,11 @@ impl V2StateManager {
             .map(|b| decode_epoch_queue(&b))
             .transpose()?
             .unwrap_or_default();
+        let reverse_diff_base_epoch = db
+            .get_meta(META_REVERSE_DIFF_BASE_EPOCH)?
+            .map(|b| h256_from_bytes(&b))
+            .transpose()?
+            .unwrap_or(NULL_EPOCH);
 
         // Only restore flat overlay / diffs when they were persisted against
         // the exact current on-disk snapshot epoch.
@@ -204,7 +213,21 @@ impl V2StateManager {
             .transpose()?;
 
         let archive = if conf.v2_archive_history {
-            Some(RwLock::new(V2ArchiveStore::open(db.clone())?))
+            let store = V2ArchiveStore::open(db.clone())?;
+            if !overlay_match {
+                let has_archive_history = store.min_height().is_some()
+                    || db.get_meta(META_ARCHIVE_MAX_HEIGHT)?.is_some()
+                    || !db
+                        .scan_prefix_cf(CF_META, META_ARCHIVE_EP_HEIGHT_PREFIX)?
+                        .is_empty();
+                if has_archive_history {
+                    return Err(Error::Msg(format!(
+                        "v2 archive history cannot be served safely without a matching flat_overlay for current_snapshot_epoch={:?}; restore or resync v2_rocksdb",
+                        current_snapshot_epoch
+                    )));
+                }
+            }
+            Some(RwLock::new(store))
         } else {
             None
         };
@@ -219,12 +242,25 @@ impl V2StateManager {
             current_snapshot_epoch: RwLock::new(current_snapshot_epoch),
             current_snapshot_root: RwLock::new(current_snapshot_root),
             reverse_diff_epochs: RwLock::new(reverse_diff_epochs),
+            reverse_diff_base_epoch: RwLock::new(reverse_diff_base_epoch),
             restored_intermediate_trie_root_merkle: RwLock::new(
                 restored_intermediate_trie_root_merkle,
             ),
             reverse_diff_pruned_since_compact: AtomicUsize::new(0),
+            unavailable: AtomicBool::new(false),
             snapshot_transition_lock: Mutex::new(()),
         })
+    }
+
+    #[inline]
+    pub(crate) fn ensure_available(&self) -> Result<()> {
+        if self.unavailable.load(Ordering::Acquire) {
+            return Err(Error::Msg(
+                "v2 storage is unavailable due to an in-progress or failed destructive operation; wipe v2_rocksdb and resync from a snapshot"
+                    .into(),
+            ));
+        }
+        Ok(())
     }
 
     pub fn full_state_start_height(&self) -> Option<u64> {
@@ -242,6 +278,9 @@ impl V2StateManager {
     }
 
     pub fn has_live_state(&self, state_index: &StateIndex) -> bool {
+        if self.unavailable.load(Ordering::Acquire) {
+            return false;
+        }
         let cur_snap = *self.current_snapshot_epoch.read();
         let epochs_guard = self.epochs.read();
         match epochs_guard.get(&state_index.epoch_id) {
@@ -284,6 +323,7 @@ impl V2StateManager {
     pub fn get_state_no_commit_v2(
         self: &Arc<Self>, state_index: &StateIndex,
     ) -> Result<Option<V2ReadOnlyState>> {
+        self.ensure_available()?;
         let cur_snap = *self.current_snapshot_epoch.read();
         // Single read-lock acquisition on `self.epochs` to avoid parking_lot
         // writer-starvation deadlock from recursive read locks.
@@ -359,6 +399,7 @@ impl V2StateManager {
     pub fn archive_get_at_height(
         &self, height: u64, raw_key: &[u8],
     ) -> Result<Option<Box<[u8]>>> {
+        self.ensure_available()?;
         let Some(archive) = &self.archive else {
             return Ok(None);
         };
@@ -371,6 +412,7 @@ impl V2StateManager {
     pub fn get_state_for_next_epoch(
         self: &Arc<Self>, parent_state_index: &StateIndex,
     ) -> Result<Option<V2State>> {
+        self.ensure_available()?;
         let maybe_height = parent_state_index.maybe_height.map(|h| h + 1);
         let snapshot_epoch_count = self.snapshot_epoch_count();
 
@@ -382,17 +424,20 @@ impl V2StateManager {
             let new_intermediate_epoch_id = parent_state_index.epoch_id;
 
             let cur_snap = *self.current_snapshot_epoch.read();
-            let is_post_restore_special = new_snapshot_epoch_id != NULL_EPOCH
-                && cur_snap == new_intermediate_epoch_id
-                && !self.epochs.read().contains_key(&new_snapshot_epoch_id);
+            let is_post_restore_special = cur_snap == new_intermediate_epoch_id
+                && !self.epochs.read().contains_key(&new_intermediate_epoch_id);
 
             if is_post_restore_special {
-                let Some(new_snapshot_merkle_root) = self
+                let new_snapshot_merkle_root = if new_snapshot_epoch_id == NULL_EPOCH {
+                    MERKLE_NULL_NODE
+                } else if let Some(root) = self
                     .snapshot_roots_by_epoch
                     .read()
                     .get(&new_snapshot_epoch_id)
                     .copied()
-                else {
+                {
+                    root
+                } else {
                     warn!(
                         "v2 get_state_for_next_epoch (post-restore): snapshot root missing for {:?}",
                         new_snapshot_epoch_id
@@ -541,9 +586,33 @@ impl V2StateManager {
         }
     }
 
+    fn can_rollback_to(
+        &self, rev_q: &VecDeque<EpochId>, base: &EpochId, target: &EpochId,
+    ) -> bool {
+        if rev_q.contains(target) {
+            return true;
+        }
+        if rev_q.is_empty() || target != base {
+            return false;
+        }
+        if *target != NULL_EPOCH {
+            return true;
+        }
+        rev_q
+            .front()
+            .and_then(|first| {
+                self.epochs
+                    .read()
+                    .get(first)
+                    .map(|m| m.intermediate_epoch_id == NULL_EPOCH)
+            })
+            .unwrap_or(false)
+    }
+
     /// Merge `target_snapshot_epoch`'s DeltaMPT in-place into RocksDB's
     /// `CF_SNAPSHOT_MPT` + `CF_FLAT_STATE` with `CF_REVERSE_DIFF` rollback log.
     pub fn advance_snapshot_to(&self, target_snapshot_epoch: &EpochId) -> Result<MerkleHash> {
+        self.ensure_available()?;
         let _guard = self.snapshot_transition_lock.lock();
         let cur_snap = *self.current_snapshot_epoch.read();
         if &cur_snap == target_snapshot_epoch {
@@ -558,7 +627,8 @@ impl V2StateManager {
             // Target was already materialized earlier; check if it can be restored
             // via reverse_diff rollback.
             let rev_q = self.reverse_diff_epochs.read().clone();
-            if rev_q.contains(target_snapshot_epoch) {
+            let rev_base = *self.reverse_diff_base_epoch.read();
+            if self.can_rollback_to(&rev_q, &rev_base, target_snapshot_epoch) {
                 self.rollback_to_snapshot_locked(target_snapshot_epoch)?;
                 return Ok(existing);
             }
@@ -593,18 +663,8 @@ impl V2StateManager {
         let expected_base = inter_ep;
         if expected_base != cur_snap {
             let rev_q = self.reverse_diff_epochs.read().clone();
-            let can_rollback = rev_q.contains(&expected_base)
-                || (expected_base == NULL_EPOCH
-                    && rev_q
-                        .front()
-                        .and_then(|first| {
-                            self.epochs
-                                .read()
-                                .get(first)
-                                .map(|m| m.intermediate_epoch_id == NULL_EPOCH)
-                        })
-                        .unwrap_or(false));
-            if can_rollback {
+            let rev_base = *self.reverse_diff_base_epoch.read();
+            if self.can_rollback_to(&rev_q, &rev_base, &expected_base) {
                 self.rollback_to_snapshot_locked(&expected_base)?;
             } else {
                 return Err(Error::Msg(format!(
@@ -654,40 +714,49 @@ impl V2StateManager {
 
         let max_reverse_diff_windows =
             2 + self.conf.additional_maintained_snapshot_count as usize;
-        let (prune_reverse_diff_epochs, encoded_reverse_diff_epochs) = {
+        let (prune_reverse_diff_epochs, encoded_reverse_diff_epochs, new_reverse_diff_base) = {
             let mut q = self.reverse_diff_epochs.read().clone();
+            let mut base = *self.reverse_diff_base_epoch.read();
             q.push_back(*target_snapshot_epoch);
             let mut pruned = Vec::new();
             while q.len() > max_reverse_diff_windows {
                 if let Some(old_ep) = q.pop_front() {
                     pruned.push(old_ep);
+                    base = old_ep;
                 }
             }
-            (pruned, encode_epoch_queue(&q))
+            (pruned, encode_epoch_queue(&q), base)
         };
 
-        let old_snapshot_vals = self.db.commit_snapshot_transition(
-            target_snapshot_epoch,
-            &new_snapshot_root,
-            mpt_overlay,
-            mpt_reverse_diff,
-            &delete_keys,
-            &set_keys,
-            &prune_reverse_diff_epochs,
-            &encoded_reverse_diff_epochs,
-        )?;
         {
-            let mut q = self.reverse_diff_epochs.write();
-            q.push_back(*target_snapshot_epoch);
-            while q.len() > max_reverse_diff_windows {
-                q.pop_front();
+            // Hold flat_state write lock across the DB swap and overlay rebase
+            // so concurrent readers never observe mismatched CF_FLAT_STATE + dirty_keys.
+            let mut flat_guard = self.flat_state.write();
+            let old_snapshot_vals = self.db.commit_snapshot_transition(
+                target_snapshot_epoch,
+                &new_snapshot_root,
+                mpt_overlay,
+                mpt_reverse_diff,
+                &delete_keys,
+                &set_keys,
+                &prune_reverse_diff_epochs,
+                &encoded_reverse_diff_epochs,
+                &new_reverse_diff_base,
+            )?;
+            {
+                let mut q = self.reverse_diff_epochs.write();
+                q.push_back(*target_snapshot_epoch);
+                while q.len() > max_reverse_diff_windows {
+                    q.pop_front();
+                }
             }
+            *self.reverse_diff_base_epoch.write() = new_reverse_diff_base;
+            flat_guard.on_snapshot_advanced(
+                &delete_keys,
+                &set_keys,
+                &old_snapshot_vals,
+            );
         }
-        self.flat_state.write().on_snapshot_advanced(
-            &delete_keys,
-            &set_keys,
-            &old_snapshot_vals,
-        );
         if !prune_reverse_diff_epochs.is_empty() {
             let prev = self
                 .reverse_diff_pruned_since_compact
@@ -754,7 +823,8 @@ impl V2StateManager {
                 }
                 let mut next_q = q.clone();
                 next_q.pop_back();
-                let prev = next_q.back().copied().unwrap_or(NULL_EPOCH);
+                let base = *self.reverse_diff_base_epoch.read();
+                let prev = next_q.back().copied().unwrap_or(base);
                 (prev, encode_epoch_queue(&next_q))
             };
             let prev_root = self
@@ -763,23 +833,26 @@ impl V2StateManager {
                 .get(&prev_ep)
                 .copied()
                 .unwrap_or(MERKLE_NULL_NODE);
-            let (rollback_deletes, rollback_sets, pre_rollback_vals) = self
-                .db
-                .rollback_snapshot_transition(
-                    &cur,
-                    &prev_ep,
-                    &prev_root,
-                    &encoded_q,
-                )?;
-            self.reverse_diff_epochs.write().pop_back();
-            self.snapshot_roots_by_epoch.write().remove(&cur);
-            *self.current_snapshot_epoch.write() = prev_ep;
-            *self.current_snapshot_root.write() = prev_root;
-            self.flat_state.write().on_snapshot_advanced(
-                &rollback_deletes,
-                &rollback_sets,
-                &pre_rollback_vals,
-            );
+            {
+                let mut flat_guard = self.flat_state.write();
+                let (rollback_deletes, rollback_sets, pre_rollback_vals) = self
+                    .db
+                    .rollback_snapshot_transition(
+                        &cur,
+                        &prev_ep,
+                        &prev_root,
+                        &encoded_q,
+                    )?;
+                self.reverse_diff_epochs.write().pop_back();
+                self.snapshot_roots_by_epoch.write().remove(&cur);
+                *self.current_snapshot_epoch.write() = prev_ep;
+                *self.current_snapshot_root.write() = prev_root;
+                flat_guard.on_snapshot_advanced(
+                    &rollback_deletes,
+                    &rollback_sets,
+                    &pre_rollback_vals,
+                );
+            }
         }
     }
 
@@ -816,6 +889,7 @@ impl V2StateManager {
         meta: V2EpochMeta,
         flat_writes: Vec<(Vec<u8>, Option<Box<[u8]>>)>,
     ) -> Result<()> {
+        self.ensure_available()?;
         let epoch_id = meta.epoch_id;
         let parent_epoch_id = meta.parent_epoch_id;
         let height = meta.height;
@@ -835,6 +909,7 @@ impl V2StateManager {
                 FlatCommitOutcome::Aligned(record) => {
                     if let Err(e) = archive_guard.apply_commit_record(record) {
                         flat_guard.revert_epoch_commit(&epoch_id, &prev_tip);
+                        self.unavailable.store(true, Ordering::Release);
                         return Err(e);
                     }
                 }
@@ -944,21 +1019,21 @@ impl V2StateManager {
 
     pub fn graceful_shutdown(&self) {
         let cur_snap = *self.current_snapshot_epoch.read();
-        let (flat_overlay, flat_diffs, flat_tip) = {
-            let flat = self.flat_state.read();
-            (
-                flat.export_tip_overlay(),
-                flat.export_epoch_diffs(),
-                flat.tip_epoch(),
-            )
-        };
-        let encoded_overlay = encode_flat_overlay(&cur_snap, &flat_overlay);
-        let encoded_diffs = encode_flat_epoch_diffs(&cur_snap, &flat_diffs);
-        if let Err(e) =
-            self.db
-                .save_flat_overlay(&encoded_overlay, &encoded_diffs, &flat_tip)
         {
-            error!("v2 failed to persist flat_state overlay on shutdown: {:?}", e);
+            let (encoded_overlay, encoded_diffs, flat_tip) = {
+                let flat = self.flat_state.read();
+                (
+                    flat.encode_tip_overlay(FLAT_OVERLAY_MAGIC, &cur_snap),
+                    flat.encode_epoch_diffs(FLAT_DIFFS_MAGIC, &cur_snap),
+                    flat.tip_epoch(),
+                )
+            };
+            if let Err(e) =
+                self.db
+                    .save_flat_overlay(&encoded_overlay, &encoded_diffs, &flat_tip)
+            {
+                error!("v2 failed to persist flat_state overlay on shutdown: {:?}", e);
+            }
         }
         if let Some(archive) = &self.archive {
             if let Err(e) = archive.write().flush() {
@@ -1004,8 +1079,7 @@ impl V2StateManager {
     fn restore_window_epochs(
         db: &V2RocksDb, current_snapshot_epoch: &EpochId,
     ) -> Result<HashMap<EpochId, V2EpochMeta>> {
-        let (rows, maybe_checkpoint) = db.load_window_delta()?;
-        let Some(meta_buf) = maybe_checkpoint else {
+        let Some(meta_buf) = db.get_meta(META_WINDOW_CHECKPOINT)? else {
             return Ok(HashMap::new());
         };
         let mut cur = ByteCursor::new(&meta_buf, "v2 window checkpoint");
@@ -1026,6 +1100,7 @@ impl V2StateManager {
             return Ok(HashMap::new());
         }
 
+        let rows = db.load_window_delta_rows()?;
         let row_map: HashMap<u64, Vec<u8>> = rows.into_iter().collect();
         let mut node_cache: HashMap<u64, Arc<V2TrieNode>> = HashMap::new();
 
@@ -1085,7 +1160,7 @@ impl V2SnapshotRestorer {
 
     pub fn finalize(
         mut self,
-        snapshot_height: u64,
+        _snapshot_height: u64,
         parent_snapshot_info: Option<(EpochId, MerkleHash)>,
         intermediate_trie_root_merkle: MerkleHash,
     ) -> Result<MerkleHash> {
@@ -1114,8 +1189,10 @@ impl V2SnapshotRestorer {
             )));
         }
 
-        // 3. Copy verified state into the live DB behind META_RESTORE_IN_PROGRESS.
+        // 3. Copy verified state into the live DB behind META_RESTORE_IN_PROGRESS
+        // and mark this manager unavailable until in-memory state is reset.
         let _guard = self.manager.snapshot_transition_lock.lock();
+        self.manager.unavailable.store(true, Ordering::Release);
         self.manager.db.put_meta(META_RESTORE_IN_PROGRESS, b"1")?;
         self.manager.db.clear_cf(CF_FLAT_STATE)?;
         self.manager.db.clear_cf(CF_SNAPSHOT_KV)?;
@@ -1125,6 +1202,7 @@ impl V2SnapshotRestorer {
         self.manager.db.clear_cf(CF_CHANGE_SETS)?;
         self.manager.db.clear_cf(CF_HISTORY_INDEX)?;
         self.manager.db.clear_archive_meta()?;
+        self.manager.db.clear_snapshot_roots_meta()?;
         self.manager.db.copy_cf_from(staging, CF_FLAT_STATE)?;
         self.manager.db.copy_cf_from(staging, CF_SNAPSHOT_MPT)?;
 
@@ -1152,37 +1230,13 @@ impl V2SnapshotRestorer {
             roots.insert(self.snapshot_epoch_id, computed_root);
         }
         self.manager.reverse_diff_epochs.write().clear();
+        *self.manager.reverse_diff_base_epoch.write() = self.snapshot_epoch_id;
         *self.manager.restored_intermediate_trie_root_merkle.write() =
             Some((self.snapshot_epoch_id, intermediate_trie_root_merkle));
         *self.manager.flat_state.write() =
             FlatStateManager::new(self.manager.db.clone(), self.snapshot_epoch_id);
-        {
-            let mut epochs = self.manager.epochs.write();
-            epochs.clear();
-            let (parent_ep, parent_root) =
-                parent_snapshot_info.unwrap_or((NULL_EPOCH, MERKLE_NULL_NODE));
-            let delta_padding = StorageKeyWithSpace::delta_mpt_padding(
-                &parent_root,
-                &intermediate_trie_root_merkle,
-            );
-            epochs.insert(
-                self.snapshot_epoch_id,
-                V2EpochMeta {
-                    epoch_id: self.snapshot_epoch_id,
-                    parent_epoch_id: parent_ep,
-                    height: snapshot_height,
-                    delta_trie_height: self.manager.snapshot_epoch_count(),
-                    snapshot_epoch_id: parent_ep,
-                    snapshot_merkle_root: parent_root,
-                    intermediate_epoch_id: self.snapshot_epoch_id,
-                    intermediate_trie_root_merkle,
-                    maybe_intermediate_mpt_key_padding: None,
-                    delta_mpt_key_padding: delta_padding,
-                    delta_root: None,
-                    merkle_root: Some(MERKLE_NULL_NODE),
-                },
-            );
-        }
+        self.manager.epochs.write().clear();
+        self.manager.unavailable.store(false, Ordering::Release);
 
         // 5. Close and remove staging DB (also ensured by Drop).
         self.staging_db.take();
@@ -1231,28 +1285,6 @@ fn decode_epoch_queue(buf: &[u8]) -> Result<VecDeque<EpochId>> {
     Ok(q)
 }
 
-fn encode_flat_overlay(
-    base_snapshot_epoch: &EpochId, ops: &[(Vec<u8>, Option<Box<[u8]>>)],
-) -> Vec<u8> {
-    let mut buf = Vec::new();
-    buf.extend_from_slice(FLAT_OVERLAY_MAGIC);
-    buf.extend_from_slice(base_snapshot_epoch.as_bytes());
-    buf.extend_from_slice(&(ops.len() as u32).to_be_bytes());
-    for (k, v) in ops {
-        buf.extend_from_slice(&(k.len() as u32).to_be_bytes());
-        buf.extend_from_slice(k);
-        match v {
-            None => buf.push(0),
-            Some(bytes) => {
-                buf.push(1);
-                buf.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
-                buf.extend_from_slice(bytes);
-            }
-        }
-    }
-    buf
-}
-
 fn decode_flat_overlay(
     buf: &[u8],
 ) -> Result<Option<(EpochId, Vec<(Vec<u8>, Option<Box<[u8]>>)>)>> {
@@ -1286,22 +1318,6 @@ fn decode_flat_overlay(
     Ok(Some((base_snap, out)))
 }
 
-fn encode_kv_opt_vec(buf: &mut Vec<u8>, ops: &[(Vec<u8>, Option<Box<[u8]>>)]) {
-    buf.extend_from_slice(&(ops.len() as u32).to_be_bytes());
-    for (k, v) in ops {
-        buf.extend_from_slice(&(k.len() as u32).to_be_bytes());
-        buf.extend_from_slice(k);
-        match v {
-            None => buf.push(0),
-            Some(bytes) => {
-                buf.push(1);
-                buf.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
-                buf.extend_from_slice(bytes);
-            }
-        }
-    }
-}
-
 fn decode_kv_opt_vec(
     cur: &mut ByteCursor<'_>,
 ) -> Result<Vec<(Vec<u8>, Option<Box<[u8]>>)>> {
@@ -1321,23 +1337,6 @@ fn decode_kv_opt_vec(
         out.push((key, val));
     }
     Ok(out)
-}
-
-fn encode_flat_epoch_diffs(
-    base_snapshot_epoch: &EpochId, diffs: &[EncodedEpochDiff],
-) -> Vec<u8> {
-    let mut buf = Vec::new();
-    buf.extend_from_slice(FLAT_DIFFS_MAGIC);
-    buf.extend_from_slice(base_snapshot_epoch.as_bytes());
-    buf.extend_from_slice(&(diffs.len() as u32).to_be_bytes());
-    for (ep, parent, height, forward, reverse) in diffs {
-        buf.extend_from_slice(ep.as_bytes());
-        buf.extend_from_slice(parent.as_bytes());
-        buf.extend_from_slice(&height.to_be_bytes());
-        encode_kv_opt_vec(&mut buf, forward);
-        encode_kv_opt_vec(&mut buf, reverse);
-    }
-    buf
 }
 
 fn decode_flat_epoch_diffs(

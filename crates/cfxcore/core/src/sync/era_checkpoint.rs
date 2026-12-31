@@ -58,10 +58,12 @@ impl EraCheckpointConfig {
 
     /// Persist the minimum prerequisite records required by
     /// `ConsensusGraphInner::with_era_genesis` before anchoring a fresh DB.
+    #[allow(clippy::too_many_arguments)]
     pub fn bootstrap_fresh_db(
         &self, data_man: &BlockDataManager, era_epoch_count: u64,
         pivot_header: BlockHeader, stable_header: BlockHeader,
-        execution_context: EpochExecutionContext, pivot_seq_num: u64,
+        execution_context: EpochExecutionContext,
+        pivot_executed_epoch_set: Vec<H256>, pivot_seq_num: u64,
         stable_seq_num: u64,
     ) -> Result<bool, String> {
         self.validate(era_epoch_count)?;
@@ -93,34 +95,56 @@ impl EraCheckpointConfig {
                 self.era_epoch
             ));
         }
+        if pivot_executed_epoch_set.last() != Some(&self.era_pivot_hash) {
+            return Err(format!(
+                "pivot executed epoch set must be non-empty and end with pivot hash {:?}",
+                self.era_pivot_hash
+            ));
+        }
+        if self.stable_hash != self.era_pivot_hash
+            && stable_seq_num < pivot_seq_num
+        {
+            return Err(format!(
+                "stable_seq_num {} must be >= pivot_seq_num {}",
+                stable_seq_num, pivot_seq_num
+            ));
+        }
         let instance_id = data_man.get_instance_id();
         data_man.insert_block_header(
             self.era_pivot_hash,
             std::sync::Arc::new(pivot_header),
             true,
         );
-        data_man.insert_block_header(
-            self.stable_hash,
-            std::sync::Arc::new(stable_header),
-            true,
-        );
+        if self.stable_hash != self.era_pivot_hash {
+            data_man.insert_block_header(
+                self.stable_hash,
+                std::sync::Arc::new(stable_header),
+                true,
+            );
+        }
         data_man.insert_epoch_execution_context(
             self.era_pivot_hash,
             execution_context,
             true,
         );
+        data_man.insert_executed_epoch_set_hashes_to_db(
+            self.era_epoch,
+            &pivot_executed_epoch_set,
+        );
         data_man.insert_local_block_info(
             &self.era_pivot_hash,
             LocalBlockInfo::new(BlockStatus::Valid, pivot_seq_num, instance_id),
         );
-        data_man.insert_local_block_info(
-            &self.stable_hash,
-            LocalBlockInfo::new(
-                BlockStatus::Valid,
-                stable_seq_num,
-                instance_id,
-            ),
-        );
+        if self.stable_hash != self.era_pivot_hash {
+            data_man.insert_local_block_info(
+                &self.stable_hash,
+                LocalBlockInfo::new(
+                    BlockStatus::Valid,
+                    stable_seq_num,
+                    instance_id.wrapping_sub(1),
+                ),
+            );
+        }
         self.apply_to_fresh_db(data_man, era_epoch_count)
     }
 
@@ -183,19 +207,44 @@ impl EraCheckpointConfig {
                 self.era_pivot_hash
             ));
         }
-        if data_man
+        match data_man.executed_epoch_set_hashes_from_db(self.era_epoch) {
+            Some(set) if set.last() == Some(&self.era_pivot_hash) => {}
+            Some(_) => {
+                return Err(format!(
+                    "checkpoint executed epoch set at {} does not end with pivot {:?}",
+                    self.era_epoch, self.era_pivot_hash
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "missing checkpoint executed epoch set for epoch {} in DB",
+                    self.era_epoch
+                ));
+            }
+        }
+        let pivot_info = data_man
             .local_block_info_by_hash(&self.era_pivot_hash)
-            .is_none()
+            .ok_or_else(|| {
+                format!(
+                    "missing checkpoint local block info for pivot {:?} in DB",
+                    self.era_pivot_hash
+                )
+            })?;
+        let stable_info = data_man
+            .local_block_info_by_hash(&self.stable_hash)
+            .ok_or_else(|| {
+                format!(
+                    "missing checkpoint local block info for stable {:?} in DB",
+                    self.stable_hash
+                )
+            })?;
+        if self.stable_hash != self.era_pivot_hash
+            && stable_info.get_seq_num() < pivot_info.get_seq_num()
         {
             return Err(format!(
-                "missing checkpoint local block info for pivot {:?} in DB",
-                self.era_pivot_hash
-            ));
-        }
-        if data_man.local_block_info_by_hash(&self.stable_hash).is_none() {
-            return Err(format!(
-                "missing checkpoint local block info for stable {:?} in DB",
-                self.stable_hash
+                "checkpoint stable seq_num {} must be >= pivot seq_num {}",
+                stable_info.get_seq_num(),
+                pivot_info.get_seq_num()
             ));
         }
 
@@ -320,8 +369,9 @@ mod tests {
                 EpochExecutionContext {
                     start_block_number: 100
                 },
+                vec![pivot_header.hash()],
                 100,
-                80,
+                120,
             )
             .is_err());
         assert!(data_man.db_manager.checkpoint_hashes_from_db().is_none());
@@ -338,17 +388,48 @@ mod tests {
         assert!(ckpt1.apply_to_fresh_db(&data_man, 20_000).is_err());
         assert!(data_man.db_manager.checkpoint_hashes_from_db().is_none());
 
+        // Executed epoch set and seq_num validation must reject invalid inputs.
         assert!(ckpt1
             .bootstrap_fresh_db(
                 &data_man,
                 20_000,
-                pivot_header,
+                pivot_header.clone(),
+                stable_header.clone(),
+                EpochExecutionContext {
+                    start_block_number: 100
+                },
+                vec![],
+                100,
+                120,
+            )
+            .is_err());
+        assert!(ckpt1
+            .bootstrap_fresh_db(
+                &data_man,
+                20_000,
+                pivot_header.clone(),
+                stable_header.clone(),
+                EpochExecutionContext {
+                    start_block_number: 100
+                },
+                vec![pivot_header.hash()],
+                100,
+                80,
+            )
+            .is_err());
+
+        assert!(ckpt1
+            .bootstrap_fresh_db(
+                &data_man,
+                20_000,
+                pivot_header.clone(),
                 stable_header,
                 EpochExecutionContext {
                     start_block_number: 100
                 },
+                vec![pivot_header.hash()],
                 100,
-                80,
+                120,
             )
             .unwrap());
         assert_eq!(
@@ -379,8 +460,9 @@ mod tests {
                 EpochExecutionContext {
                     start_block_number: 200
                 },
+                vec![ckpt2_pivot.hash()],
                 200,
-                180,
+                220,
             )
             .unwrap());
         assert!(data_man
@@ -391,7 +473,8 @@ mod tests {
             ckpt1.era_pivot_hash
         );
 
-        // Reopening the DB sees the persisted checkpoint hashes and prerequisites.
+        // Reopening the DB sees the persisted checkpoint hashes and prerequisites,
+        // and initializes ConsensusGraphInner::with_era_genesis cleanly.
         drop(data_man);
         let reopened = make_data_man(dir.path());
         assert_eq!(
@@ -409,7 +492,29 @@ mod tests {
             .get_epoch_execution_context(&ckpt1.era_pivot_hash)
             .is_some());
         assert!(reopened
+            .executed_epoch_set_hashes_from_db(ckpt1.era_epoch)
+            .is_some());
+        assert!(reopened
             .local_block_info_by_hash(&ckpt1.era_pivot_hash)
             .is_some());
+        let stable_info = reopened
+            .local_block_info_by_hash(&ckpt1.stable_hash)
+            .expect("stable local_block_info");
+        assert_ne!(stable_info.get_instance_id(), reopened.get_instance_id());
+        let (_sync, consensus) =
+            crate::sync::utils::initialize_synchronization_graph_with_data_manager(
+                reopened.clone(),
+                150,
+                40,
+                60,
+                10,
+                20_000,
+                Arc::new(PowComputer::new(true)),
+                VmFactory::new(1024 * 32),
+            );
+        assert_eq!(
+            consensus.inner.read().get_cur_era_genesis_height(),
+            ckpt1.era_epoch
+        );
     }
 }

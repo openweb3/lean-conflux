@@ -859,16 +859,41 @@ impl StorageManager {
         state_availability_boundary: &RwLock<StateAvailabilityBoundary>,
     ) -> Result<()> {
         if self.storage_conf.storage_engine == crate::StorageEngine::V2 {
-            let keep_windows =
-                2u64 + self.storage_conf.additional_maintained_snapshot_count as u64;
             let snap_count = self.get_snapshot_epoch_count() as u64;
-            let retain_span = keep_windows * snap_count;
-            let current_lower = state_availability_boundary.read().lower_bound;
-            let current_upper = state_availability_boundary.read().upper_bound;
-            let new_lower_bound = confirmed_height
-                .saturating_sub(retain_span)
-                .min(current_upper);
-            if new_lower_bound >= current_lower.saturating_add(snap_count) {
+            let (current_lower, current_upper) = {
+                let boundary = state_availability_boundary.read();
+                (boundary.lower_bound, boundary.upper_bound)
+            };
+            let effective_height = confirmed_height.min(current_upper);
+            if effective_height == 0 {
+                return Ok(());
+            }
+            let pivot_hash = consensus_inner
+                .get_pivot_hash_from_epoch_number(effective_height)?;
+            let Some(commitment) = consensus_inner
+                .get_epoch_execution_commitment_with_db(&pivot_hash)
+            else {
+                return Ok(());
+            };
+            if commitment.state_root_with_aux_info.aux_info.snapshot_epoch_id
+                == primitives::NULL_EPOCH
+            {
+                return Ok(());
+            }
+            let confirmed_intermediate_height = effective_height.saturating_sub(
+                StateIndex::height_to_delta_height(
+                    effective_height,
+                    self.get_snapshot_epoch_count(),
+                ) as u64,
+            );
+            let first_live_height =
+                if confirmed_intermediate_height > 2 * snap_count {
+                    confirmed_intermediate_height + 1
+                } else {
+                    0
+                };
+            let new_lower_bound = first_live_height.min(current_upper);
+            if new_lower_bound > current_lower {
                 state_availability_boundary
                     .write()
                     .adjust_lower_bound(new_lower_bound);

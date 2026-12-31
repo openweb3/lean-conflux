@@ -301,13 +301,23 @@ fn main() {
         !args.staged_sync,
         "--staged-sync is unsupported and has been removed"
     );
+    let requested_engine = if args.verify_parity {
+        None
+    } else {
+        Some(
+            args.storage_engine
+                .parse::<StorageEngine>()
+                .expect("invalid --storage-engine"),
+        )
+    };
     let base_db_dir = args.db_dir.clone().unwrap_or_else(|| {
         format!("/tmp/cfx_sync_bench_{}_{}", std::process::id(), ts)
     });
-    prepare_clean_db_dir(&base_db_dir, args.force_clean_db_dir);
+    let owns_base_db_dir =
+        prepare_clean_db_dir(&base_db_dir, args.force_clean_db_dir);
     let _base_dir_guard = CleanupDirGuard {
         path: Path::new(&base_db_dir).to_path_buf(),
-        enabled: !args.keep_db,
+        enabled: !args.keep_db && owns_base_db_dir,
     };
     let era_epoch_count = args.snapshot_epoch_count as u64 * 10;
 
@@ -553,10 +563,7 @@ fn main() {
             }
         );
     } else {
-        let engine: StorageEngine = args
-            .storage_engine
-            .parse()
-            .expect("invalid --storage-engine");
+        let engine = requested_engine.expect("parsed storage engine");
         let run_dir = Path::new(&base_db_dir)
             .join("run")
             .to_string_lossy()
@@ -615,13 +622,40 @@ impl Drop for CleanupDirGuard {
     }
 }
 
-fn prepare_clean_db_dir(db_dir: &str, force_clean: bool) {
+fn prepare_clean_db_dir(db_dir: &str, force_clean: bool) -> bool {
+    if db_dir.trim().is_empty() {
+        panic!("refusing to use empty --db-dir");
+    }
     let path = Path::new(db_dir);
-    let canonical_target = path
+    if path.components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::ParentDir | std::path::Component::CurDir
+        )
+    }) {
+        panic!(
+            "refusing to use relative dot path ('.' or '..') as --db-dir: {:?}",
+            path
+        );
+    }
+    let abs_target = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .expect("failed to get current_dir")
+            .join(path)
+    };
+    let canonical_target = abs_target
         .canonicalize()
-        .unwrap_or_else(|_| path.to_path_buf());
+        .unwrap_or_else(|_| abs_target.clone());
     if canonical_target.parent().is_none() {
         panic!("refusing to use filesystem root as --db-dir: {:?}", path);
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        let canonical_cwd = cwd.canonicalize().unwrap_or(cwd);
+        if canonical_target == canonical_cwd {
+            panic!("refusing to use current directory as --db-dir: {:?}", path);
+        }
     }
     if let Some(home) = std::env::var_os("HOME") {
         let home_path = Path::new(&home);
@@ -632,7 +666,8 @@ fn prepare_clean_db_dir(db_dir: &str, force_clean: bool) {
             panic!("refusing to use $HOME as --db-dir: {:?}", path);
         }
     }
-    if path.exists() {
+    let existed_before = path.exists();
+    if existed_before {
         let is_non_empty = path
             .read_dir()
             .map(|mut it| it.next().is_some())
@@ -646,6 +681,7 @@ fn prepare_clean_db_dir(db_dir: &str, force_clean: bool) {
         fs::remove_dir_all(path).expect("failed to clean existing db_dir");
     }
     fs::create_dir_all(path).expect("failed to create db_dir");
+    !existed_before || force_clean
 }
 
 #[allow(clippy::too_many_arguments)]

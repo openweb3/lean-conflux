@@ -60,6 +60,7 @@ pub const META_FLAT_OVERLAY: &[u8] = b"flat_overlay";
 pub const META_FLAT_EPOCH_DIFFS: &[u8] = b"flat_epoch_diffs";
 pub const META_RESTORE_IN_PROGRESS: &[u8] = b"restore_in_progress";
 pub const META_REVERSE_DIFF_EPOCHS: &[u8] = b"reverse_diff_epochs";
+pub const META_REVERSE_DIFF_BASE_EPOCH: &[u8] = b"reverse_diff_base_epoch";
 pub const META_SNAPSHOT_ROOT_PREFIX: &[u8] = b"snapshot_root_";
 pub const META_STAGE_PROGRESS: &[u8] = b"stage_progress";
 pub const META_WINDOW_CHECKPOINT: &[u8] = b"window_checkpoint";
@@ -407,8 +408,7 @@ impl V2RocksDb {
             .map_err(map_rdb_err)
     }
 
-    pub fn load_window_delta(&self) -> Result<(Vec<(u64, Vec<u8>)>, Option<Box<[u8]>>)> {
-        let checkpoint = self.get_meta(META_WINDOW_CHECKPOINT)?;
+    pub fn load_window_delta_rows(&self) -> Result<Vec<(u64, Vec<u8>)>> {
         let cf_delta = self.cf(CF_WINDOW_DELTA);
         let mut iter = self.inner.iter_cf_opt(cf_delta, ReadOptions::default());
         iter.seek(SeekKey::Start).map_err(map_rdb_err)?;
@@ -423,6 +423,12 @@ impl V2RocksDb {
             }
             iter.next().map_err(map_rdb_err)?;
         }
+        Ok(entries)
+    }
+
+    pub fn load_window_delta(&self) -> Result<(Vec<(u64, Vec<u8>)>, Option<Box<[u8]>>)> {
+        let checkpoint = self.get_meta(META_WINDOW_CHECKPOINT)?;
+        let entries = self.load_window_delta_rows()?;
         Ok((entries, checkpoint))
     }
 
@@ -472,6 +478,7 @@ impl V2RocksDb {
         kv_sets: &[(Vec<u8>, Box<[u8]>)],
         prune_reverse_diff_epochs: &[EpochId],
         encoded_reverse_diff_epochs: &[u8],
+        reverse_diff_base_epoch: &EpochId,
     ) -> Result<HashMap<Vec<u8>, Option<Box<[u8]>>>> {
         let cf_mpt = self.cf(CF_SNAPSHOT_MPT);
         let cf_flat = self.cf(CF_FLAT_STATE);
@@ -547,6 +554,13 @@ impl V2RocksDb {
             .map_err(map_rdb_err)?;
         batch
             .put_cf(cf_meta, META_REVERSE_DIFF_EPOCHS, encoded_reverse_diff_epochs)
+            .map_err(map_rdb_err)?;
+        batch
+            .put_cf(
+                cf_meta,
+                META_REVERSE_DIFF_BASE_EPOCH,
+                reverse_diff_base_epoch.as_bytes(),
+            )
             .map_err(map_rdb_err)?;
         batch
             .put_cf(
@@ -845,6 +859,40 @@ impl V2RocksDb {
         Ok(())
     }
 
+    /// Delete all persisted `snapshot_root_*` metadata entries in bounded batches.
+    pub fn clear_snapshot_roots_meta(&self) -> Result<()> {
+        const CLEAR_BATCH_OPS: usize = 8192;
+        let cf_meta = self.cf(CF_META);
+        let mut batch = WriteBatch::default();
+        let mut pending = 0usize;
+
+        let mut iter = self.inner.iter_cf_opt(cf_meta, ReadOptions::default());
+        iter.seek(SeekKey::Key(META_SNAPSHOT_ROOT_PREFIX))
+            .map_err(map_rdb_err)?;
+        while iter.valid().map_err(map_rdb_err)? {
+            let k = iter.key();
+            if !k.starts_with(META_SNAPSHOT_ROOT_PREFIX) {
+                break;
+            }
+            batch.delete_cf(cf_meta, k).map_err(map_rdb_err)?;
+            pending += 1;
+            if pending >= CLEAR_BATCH_OPS {
+                self.inner
+                    .write_opt(&batch, &default_write_opts())
+                    .map_err(map_rdb_err)?;
+                batch = WriteBatch::default();
+                pending = 0;
+            }
+            iter.next().map_err(map_rdb_err)?;
+        }
+        if pending > 0 {
+            self.inner
+                .write_opt(&batch, &default_write_opts())
+                .map_err(map_rdb_err)?;
+        }
+        Ok(())
+    }
+
     /// Write a verified snapshot sync chunk directly into the single canonical
     /// `CF_FLAT_STATE` table in one atomic batch.
     pub fn write_snapshot_restore_chunk(
@@ -930,6 +978,13 @@ impl V2RocksDb {
             .map_err(map_rdb_err)?;
         batch
             .delete_cf(cf_meta, META_REVERSE_DIFF_EPOCHS)
+            .map_err(map_rdb_err)?;
+        batch
+            .put_cf(
+                cf_meta,
+                META_REVERSE_DIFF_BASE_EPOCH,
+                snapshot_epoch_id.as_bytes(),
+            )
             .map_err(map_rdb_err)?;
 
         self.inner

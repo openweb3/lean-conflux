@@ -1676,7 +1676,11 @@ impl SynchronizationProtocolHandler {
         }
         if self.need_requesting_blocks() {
             if !missing_body_hashes.is_empty() {
-                self.request_missing_blocks(io, None, missing_body_hashes);
+                for chunk in
+                    missing_body_hashes.chunks(MAX_BLOCKS_TO_SEND as usize)
+                {
+                    self.request_missing_blocks(io, None, chunk.to_vec());
+                }
             }
             if !need_to_relay.is_empty() {
                 self.relay_blocks(io, need_to_relay.into_iter().collect())

@@ -1190,3 +1190,134 @@ fn test_v2_restore_finalize_clears_archive_and_persists_intermediate_root() {
         Some((snap_epoch, inter_root))
     );
 }
+
+#[test]
+fn test_v2_restore_clears_obsolete_snapshot_roots_and_rolls_back_to_base() {
+    use crate::state::StateTrait;
+    use primitives::{StorageKeyWithSpace, MERKLE_NULL_NODE};
+
+    let d_ref = TempDir::new();
+    let m_ref = make_manager(d_ref.path().to_str().unwrap(), StorageEngine::V2, 4, false);
+    let a = addr_bytes(0x31);
+    let k = StorageKey::AccountKey(&a).with_native_space();
+    let mut s = m_ref.get_state_for_genesis_write();
+    s.set(k, b"base-val".to_vec().into_boxed_slice()).unwrap();
+    let mut sr = s.compute_state_root().unwrap();
+    let mut parent = epoch_id_from_u64(0x600);
+    s.commit(parent).unwrap();
+    for h in 1..=9u64 {
+        let mut st = m_ref
+            .get_state_for_next_epoch(
+                StateIndex::new_for_next_epoch(&parent, &sr, h - 1, 4),
+                false,
+            )
+            .unwrap()
+            .unwrap();
+        sr = st.compute_state_root().unwrap();
+        let ep = epoch_id_from_u64(0x600 + h);
+        st.commit(ep).unwrap();
+        parent = ep;
+    }
+    let v2_ref = m_ref.get_v2_manager().unwrap();
+    let snap_root = *v2_ref.current_snapshot_root.read();
+    let snap_epoch = *v2_ref.current_snapshot_epoch.read();
+    let all_kvs = v2_ref.db.scan_snapshot_kv_range(&[], None).unwrap();
+    let keys: Vec<Vec<u8>> = all_kvs.iter().map(|(k, _)| k.clone()).collect();
+    let vals: Vec<Vec<u8>> = all_kvs.iter().map(|(_, v)| v.to_vec()).collect();
+
+    // Target DB has an obsolete snapshot_root_* entry before restore.
+    let d_dst = TempDir::new();
+    let dst_dir = d_dst.path().to_str().unwrap();
+    let obsolete_snap = epoch_id_from_u64(0x999);
+    let inter_root = MerkleHash::from_low_u64_be(0x5555);
+    {
+        let m_dst = make_manager(dst_dir, StorageEngine::V2, 4, false);
+        let v2_dst = m_dst.get_v2_manager().unwrap();
+        v2_dst
+            .db
+            .put_meta(
+                &super::rocksdb_store::V2RocksDb::snapshot_root_meta_key(
+                    &obsolete_snap,
+                ),
+                MerkleHash::from_low_u64_be(0x7777).as_bytes(),
+            )
+            .unwrap();
+
+        let mut restorer = v2_dst
+            .begin_streaming_snapshot_restore(snap_epoch, snap_root)
+            .unwrap();
+        restorer.append_chunk(&keys, &vals).unwrap();
+        restorer.finalize(8, None, inter_root).unwrap();
+
+        assert!(v2_dst
+            .db
+            .get_meta(&super::rocksdb_store::V2RocksDb::snapshot_root_meta_key(
+                &obsolete_snap,
+            ))
+            .unwrap()
+            .is_none());
+        assert_eq!(*v2_dst.reverse_diff_base_epoch.read(), snap_epoch);
+        assert!(v2_dst.epochs.read().is_empty());
+
+        // Commit a delta epoch A anchored directly on restored snapshot S,
+        // advance S -> A, and then roll back A -> S using the persisted base.
+        let mut a_state = v2_dst
+            .get_state_for_next_epoch(&StateIndex::new_for_next_epoch(
+                &snap_epoch,
+                &cfx_internal_common::StateRootWithAuxInfo {
+                    state_root: primitives::StateRoot {
+                        snapshot_root: snap_root,
+                        intermediate_delta_root: inter_root,
+                        delta_root: MERKLE_NULL_NODE,
+                    },
+                    aux_info: cfx_internal_common::StateRootAuxInfo {
+                        snapshot_epoch_id: snap_epoch,
+                        intermediate_epoch_id: snap_epoch,
+                        maybe_intermediate_mpt_key_padding: None,
+                        delta_mpt_key_padding:
+                            StorageKeyWithSpace::delta_mpt_padding(
+                                &snap_root,
+                                &inter_root,
+                            ),
+                        state_root_hash: MerkleHash::zero(),
+                    },
+                },
+                8,
+                4,
+            ))
+            .unwrap()
+            .unwrap();
+        a_state
+            .set(k, b"after-restore-a".to_vec().into_boxed_slice())
+            .unwrap();
+        let _ = a_state.compute_state_root().unwrap();
+        let ep_a = epoch_id_from_u64(0x700);
+        a_state.commit(ep_a).unwrap();
+
+        let root_a = v2_dst.advance_snapshot_to(&ep_a).unwrap();
+        assert_eq!(*v2_dst.current_snapshot_epoch.read(), ep_a);
+        assert_eq!(*v2_dst.current_snapshot_root.read(), root_a);
+
+        // Now rolling back to the restored snapshot S must succeed via base.
+        let restored_s = v2_dst.advance_snapshot_to(&snap_epoch).unwrap();
+        assert_eq!(restored_s, snap_root);
+        assert_eq!(*v2_dst.current_snapshot_epoch.read(), snap_epoch);
+        assert_eq!(*v2_dst.current_snapshot_root.read(), snap_root);
+        assert_eq!(
+            v2_dst.db.get_snapshot_kv(&k.to_key_bytes()).unwrap().as_deref(),
+            Some(b"base-val".as_slice())
+        );
+    }
+
+    // Reopen and verify obsolete snapshot_root_* stayed deleted and base persisted.
+    let m_reopen = make_manager(dst_dir, StorageEngine::V2, 4, false);
+    let v2_reopen = m_reopen.get_v2_manager().unwrap();
+    assert!(v2_reopen
+        .db
+        .get_meta(&super::rocksdb_store::V2RocksDb::snapshot_root_meta_key(
+            &obsolete_snap,
+        ))
+        .unwrap()
+        .is_none());
+    assert_eq!(*v2_reopen.reverse_diff_base_epoch.read(), snap_epoch);
+}

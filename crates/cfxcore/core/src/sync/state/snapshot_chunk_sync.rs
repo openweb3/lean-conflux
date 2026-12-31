@@ -515,7 +515,14 @@ impl SnapshotChunkSync {
                                     return None;
                                 };
                             let min_blame_height = snapshot_height
-                                .checked_add(DEFERRED_STATE_EPOCH_COUNT)?;
+                                .checked_add(DEFERRED_STATE_EPOCH_COUNT)?
+                                .checked_add(
+                                    sync_handler
+                                        .graph
+                                        .data_man
+                                        .get_snapshot_blame_plus_depth()
+                                        as u64,
+                                )?;
                             let blame_hash = ckpt.trusted_blame_block?;
                             let header = sync_handler
                                 .graph

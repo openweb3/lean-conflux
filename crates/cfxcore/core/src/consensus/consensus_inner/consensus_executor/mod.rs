@@ -1993,7 +1993,11 @@ impl ConsensusExecutionHandler {
             let _profile = cfx_internal_common::sync_profiler::scope(
                 cfx_internal_common::sync_profiler::Stage::ExecNotifyTxpool,
             );
-            self.notify_txpool(&commit_result, epoch_hash);
+            self.notify_txpool(
+                &commit_result,
+                pivot_block.block_header.height(),
+                epoch_hash,
+            );
         };
 
         if cfx_internal_common::sync_profiler::is_enabled() {
@@ -2127,7 +2131,8 @@ impl ConsensusExecutionHandler {
     }
 
     fn notify_txpool(
-        &self, commit_result: &StateCommitResult, epoch_hash: &H256,
+        &self, commit_result: &StateCommitResult, pivot_height: u64,
+        epoch_hash: &H256,
     ) {
         // Hold `txpool_handoff_lock` across the readiness check and best state
         // update so `enter_normal_phase()` cannot miss a concurrent commit or
@@ -2137,6 +2142,18 @@ impl ConsensusExecutionHandler {
         // catch-up; `ConsensusGraph::enter_normal_phase()` syncs txpool once
         // the node reaches the tip.
         if !self.tx_pool.ready_for_mining() {
+            return;
+        }
+        if !self
+            .data_man
+            .state_availability_boundary
+            .read()
+            .check_availability(pivot_height, epoch_hash)
+        {
+            debug!(
+                "Skip notifying txpool for unavailable epoch {} at height {}",
+                epoch_hash, pivot_height
+            );
             return;
         }
 

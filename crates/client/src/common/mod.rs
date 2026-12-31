@@ -2,7 +2,7 @@
 // Conflux is free software and distributed under GNU General Public License.
 // See http://www.gnu.org/licenses/
 
-use log::{debug, info, warn};
+use log::{debug, info};
 use std::{
     collections::HashMap,
     fs::create_dir_all,
@@ -362,29 +362,20 @@ pub fn initialize_common_modules(
 
     if let Some(ckpt) = conf.era_checkpoint_config() {
         let era_epoch_count = conf.raw_conf.era_epoch_count;
-        if data_man.block_header_by_hash(&ckpt.era_pivot_hash).is_some() {
-            match ckpt.apply_to_fresh_db(&data_man, era_epoch_count) {
-                Ok(true) => info!(
-                    "Anchored fresh DB to weak-subjectivity era checkpoint epoch={} hash={:?}",
-                    ckpt.era_epoch, ckpt.era_pivot_hash
-                ),
-                Ok(false) => debug!(
-                    "Skipped weak-subjectivity era checkpoint: DB already anchored"
-                ),
-                Err(e) => {
-                    return Err(format!(
-                        "Failed to apply weak-subjectivity era checkpoint: {}",
-                        e
-                    ));
-                }
-            }
-        } else {
-            warn!(
-                "Weak-subjectivity era checkpoint epoch={} hash={:?} is configured, \
-                 but checkpoint headers are not present in the DB yet; header sync \
-                 will start from era_epoch without anchoring consensus genesis yet",
+        match ckpt.apply_to_fresh_db(&data_man, era_epoch_count) {
+            Ok(true) => info!(
+                "Anchored fresh DB to weak-subjectivity era checkpoint epoch={} hash={:?}",
                 ckpt.era_epoch, ckpt.era_pivot_hash
-            );
+            ),
+            Ok(false) => debug!(
+                "Skipped weak-subjectivity era checkpoint: DB already anchored"
+            ),
+            Err(e) => {
+                return Err(format!(
+                    "Failed to apply weak-subjectivity era checkpoint (offline pre-bootstrapping of checkpoint headers, execution context, executed epoch set, and local block info is required before startup): {}",
+                    e
+                ));
+            }
         }
     }
 

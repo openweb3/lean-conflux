@@ -293,6 +293,18 @@ impl<SnapshotDbManager: SnapshotDbManagerTrait>
     }
 }
 
+impl FullSyncVerifier<SnapshotDbManagerSqlite> {
+    /// Mark the underlying temporary SQLite snapshot databases for removal when
+    /// this verifier is dropped (e.g. when V2 chunk restoration fails after V1
+    /// succeeded).
+    pub fn mark_temp_snapshot_for_removal(&self) {
+        self.temp_snapshot_db.kv_snapshot_db.set_remove_on_last_close();
+        if let Some(mpt_db) = &self.temp_snapshot_db.mpt_snapshot_db {
+            mpt_db.set_remove_on_last_close();
+        }
+    }
+}
+
 use crate::{
     impls::{
         errors::*,
@@ -304,6 +316,7 @@ use crate::{
             BoundarySubtreeIndex, MptSliceVerifier,
         },
     },
+    SnapshotDbManagerSqlite,
     storage_db::{
         SnapshotDbManagerTrait, SnapshotDbWriteableTrait, SnapshotMptNode,
         SnapshotMptTraitRw, SubtreeMerkleWithSize,

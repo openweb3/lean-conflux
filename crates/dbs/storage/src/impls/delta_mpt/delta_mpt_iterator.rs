@@ -201,6 +201,8 @@ impl DeltaMptIterator {
             return Ok(());
         }
 
+        drop(allocator);
+
         if let Some(val) = root_val {
             assert!(CompressedPathRaw::has_second_nibble(root_path.path_mask()));
             let snapshot_key =
@@ -216,7 +218,6 @@ impl DeltaMptIterator {
             }
             flush_shard(shard, &mut sets, &mut deletes)?;
         }
-        drop(allocator);
 
         let mpt = &self.mpt;
         let mpt_id = mpt.get_mpt_id();
@@ -225,30 +226,46 @@ impl DeltaMptIterator {
                 let local_db = arc_db.clone_pinned();
                 let db = &mut *local_db.to_owned_read()?;
                 let local_owned = Default::default();
-                let mut cow_child =
+                let (key_prefix, child_val, child_children) = {
+                    let mut cow_child =
+                        CowNodeRef::new(child_ref.clone(), &local_owned, mpt_id);
+                    let allocator = mpt.get_node_memory_manager().get_allocator();
+                    let child_node = cow_child.get_trie_node(
+                        mpt.get_node_memory_manager(),
+                        &allocator,
+                        db,
+                    )?;
+                    let key_prefix = CompressedPathRaw::join_connected_paths(
+                        &root_path,
+                        i,
+                        &child_node.compressed_path_ref(),
+                    );
+                    let child_val = if child_node.has_value() {
+                        assert!(CompressedPathRaw::has_second_nibble(
+                            key_prefix.path_mask()
+                        ));
+                        Some(child_node.value_clone().unwrap())
+                    } else {
+                        None
+                    };
+                    let child_children = child_node.children_table.clone();
+                    drop(child_node);
+                    drop(allocator);
+                    (key_prefix, child_val, child_children)
+                };
+                let cow_child =
                     CowNodeRef::new(child_ref, &local_owned, mpt_id);
-                let allocator = mpt.get_node_memory_manager().get_allocator();
-                let child_node = cow_child.get_trie_node(
-                    mpt.get_node_memory_manager(),
-                    &allocator,
-                    db,
-                )?;
-                let key_prefix = CompressedPathRaw::join_connected_paths(
-                    &root_path,
-                    i,
-                    &child_node.compressed_path_ref(),
-                );
-                let child_node = GuardedValue::take(child_node);
                 let mut inserter = StreamingInserter::new(
                     num_shards,
                     batch_bytes_limit,
                     &flush_shard,
                 );
-                cow_child.iterate_internal(
+                cow_child.iterate_unpacked(
                     &local_owned,
                     mpt,
-                    child_node,
                     key_prefix,
+                    child_val,
+                    child_children,
                     &mut inserter,
                     db,
                 )?;

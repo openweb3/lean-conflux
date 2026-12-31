@@ -362,7 +362,16 @@ impl SegmentMeta {
             ([0u8; 32], [0u8; 32])
         };
 
-        let bloom = StaticBloom::read_if_exists(flt_path, actual_idx_len)?.map(Arc::new);
+        let bloom = match StaticBloom::read_if_exists(flt_path, actual_idx_len) {
+            Ok(opt) => opt.map(Arc::new),
+            Err(e) => {
+                log::warn!(
+                    "Failed to read static file bloom filter {:?}: {}; falling back to index-only lookup",
+                    flt_path, e
+                );
+                None
+            }
+        };
 
         Ok(Self {
             kind,
@@ -604,6 +613,7 @@ fn segment_paths(
 pub struct StaticFileStore {
     dir: PathBuf,
     segments: RwLock<HashMap<StaticFileKind, Vec<Arc<SegmentMeta>>>>,
+    staged_segments: RwLock<HashMap<(StaticFileKind, u64), Arc<SegmentMeta>>>,
     fd_cache: Mutex<SegmentFdCache>,
     /// Next era ID that has not yet been frozen (0 if none frozen yet).
     next_era_to_freeze: AtomicU64,
@@ -630,6 +640,26 @@ impl StaticFileStore {
     pub fn open(dir: &Path) -> io::Result<Self> {
         fs::create_dir_all(dir)?;
 
+        // Trust frozen_era.meta strictly; fail if corrupt, default to 0 if absent.
+        // Read it before loading segments so uncommitted eras are discarded.
+        let meta_path = dir.join(FROZEN_META_FILE);
+        let next_era_to_freeze = if meta_path.exists() {
+            let bytes = fs::read(&meta_path)?;
+            if bytes.len() != 8 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "corrupt {}: expected 8 bytes, got {}",
+                        FROZEN_META_FILE,
+                        bytes.len()
+                    ),
+                ));
+            }
+            u64::from_be_bytes(bytes[..8].try_into().unwrap())
+        } else {
+            0
+        };
+
         let mut segments: HashMap<StaticFileKind, Vec<Arc<SegmentMeta>>> =
             HashMap::new();
 
@@ -650,6 +680,18 @@ impl StaticFileStore {
                 continue;
             };
             let (seg_path, idx_path, flt_path) = segment_paths(dir, kind, era_id);
+            if era_id >= next_era_to_freeze {
+                log::warn!(
+                    "Removing uncommitted static file segment {:?} era {} (next_era_to_freeze={})",
+                    kind,
+                    era_id,
+                    next_era_to_freeze
+                );
+                let _ = fs::remove_file(&seg_path);
+                let _ = fs::remove_file(&idx_path);
+                let _ = fs::remove_file(&flt_path);
+                continue;
+            }
             if !seg_path.exists() {
                 continue;
             }
@@ -664,28 +706,10 @@ impl StaticFileStore {
             list.sort_unstable_by(|a, b| b.era_id.cmp(&a.era_id));
         }
 
-        // Trust frozen_era.meta strictly; fail if corrupt, default to 0 if absent.
-        let meta_path = dir.join(FROZEN_META_FILE);
-        let next_era_to_freeze = if meta_path.exists() {
-            let bytes = fs::read(&meta_path)?;
-            if bytes.len() != 8 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "corrupt {}: expected 8 bytes, got {}",
-                        FROZEN_META_FILE,
-                        bytes.len()
-                    ),
-                ));
-            }
-            u64::from_be_bytes(bytes[..8].try_into().unwrap())
-        } else {
-            0
-        };
-
         Ok(Self {
             dir: dir.to_path_buf(),
             segments: RwLock::new(segments),
+            staged_segments: RwLock::new(HashMap::new()),
             fd_cache: Mutex::new(SegmentFdCache::new(MAX_OPEN_SEGMENT_HANDLES)),
             next_era_to_freeze: AtomicU64::new(next_era_to_freeze),
         })
@@ -716,6 +740,31 @@ impl StaticFileStore {
         fs::rename(&tmp_path, &meta_path)?;
         sync_dir(&self.dir)?;
         self.next_era_to_freeze.store(next_era, Ordering::Release);
+
+        // Publish staged segments for all eras <= era_id now that they are committed.
+        let mut to_publish = Vec::new();
+        {
+            let mut staged = self.staged_segments.write();
+            let keys: Vec<(StaticFileKind, u64)> = staged
+                .keys()
+                .copied()
+                .filter(|&(_, e)| e <= era_id)
+                .collect();
+            for k in keys {
+                if let Some(meta) = staged.remove(&k) {
+                    to_publish.push(meta);
+                }
+            }
+        }
+        if !to_publish.is_empty() {
+            let mut segments = self.segments.write();
+            for meta in to_publish {
+                let list = segments.entry(meta.kind).or_default();
+                list.retain(|r| r.era_id != meta.era_id);
+                list.push(meta);
+                list.sort_unstable_by(|a, b| b.era_id.cmp(&a.era_id));
+            }
+        }
         Ok(())
     }
 
@@ -750,6 +799,12 @@ impl StaticFileStore {
         let (seg_path, idx_path, flt_path) = segment_paths(&self.dir, kind, era_id);
         let seg_tmp = seg_path.with_extension("seg.tmp");
         let idx_tmp = idx_path.with_extension("idx.tmp");
+        if era_id >= self.next_era_to_freeze.load(Ordering::Acquire) {
+            self.fd_cache.lock().invalidate(kind, era_id);
+            let _ = fs::remove_file(&seg_path);
+            let _ = fs::remove_file(&idx_path);
+            let _ = fs::remove_file(&flt_path);
+        }
 
         let mut seg_writer = BufWriter::new(
             OpenOptions::new()
@@ -897,11 +952,15 @@ impl StaticFileStore {
         let meta = Arc::new(SegmentMeta::open_meta(
             kind, era_id, seg_path, idx_path, &flt_path,
         )?);
-        let mut segments = self.segments.write();
-        let list = segments.entry(kind).or_default();
-        list.retain(|r| r.era_id != era_id);
-        list.push(meta);
-        list.sort_unstable_by(|a, b| b.era_id.cmp(&a.era_id));
+        if era_id < self.next_era_to_freeze.load(Ordering::Acquire) {
+            let mut segments = self.segments.write();
+            let list = segments.entry(kind).or_default();
+            list.retain(|r| r.era_id != era_id);
+            list.push(meta);
+            list.sort_unstable_by(|a, b| b.era_id.cmp(&a.era_id));
+        } else {
+            self.staged_segments.write().insert((kind, era_id), meta);
+        }
 
         Ok(written_count)
     }
@@ -925,16 +984,46 @@ impl StaticFileStore {
             Some(list) => list.clone(),
             None => return Ok(None),
         };
+        let mut first_err: Option<io::Error> = None;
         for meta in metas {
             if !meta.may_contain(&target) {
                 continue;
             }
-            let handles = self.fd_cache.lock().get_or_open(&meta)?;
-            if let Some(val) = meta.get_with_handles(&handles, &target)? {
-                return Ok(Some(val));
+            let handles = match self.fd_cache.lock().get_or_open(&meta) {
+                Ok(h) => h,
+                Err(e) => {
+                    log::warn!(
+                        "Failed to open static file segment {:?} era {}: {}",
+                        meta.kind,
+                        meta.era_id,
+                        e
+                    );
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                    continue;
+                }
+            };
+            match meta.get_with_handles(&handles, &target) {
+                Ok(Some(val)) => return Ok(Some(val)),
+                Ok(None) => {}
+                Err(e) => {
+                    log::warn!(
+                        "Failed to read static file segment {:?} era {}: {}",
+                        meta.kind,
+                        meta.era_id,
+                        e
+                    );
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
             }
         }
-        Ok(None)
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(None),
+        }
     }
 }
 
@@ -1216,6 +1305,7 @@ mod tests {
                 .unwrap(),
             500
         );
+        store.mark_era_frozen(1).unwrap();
         let (seg_path, _, _) = segment_paths(dir.path(), StaticFileKind::Receipts, 1);
         let seg_len = fs::metadata(&seg_path).unwrap().len() as usize;
         assert!(

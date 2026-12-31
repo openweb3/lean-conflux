@@ -67,7 +67,15 @@ impl Restorer {
         };
         if verified {
             if let Some(restorer) = self.v2_restorer.as_mut() {
-                restorer.append_chunk(&chunk.keys, &chunk.values)?;
+                if let Err(e) =
+                    restorer.append_chunk(&chunk.keys, &chunk.values)
+                {
+                    if let Some(verifier) = self.verifier.take() {
+                        verifier.mark_temp_snapshot_for_removal();
+                    }
+                    self.v2_restorer = None;
+                    return Err(e);
+                }
             }
         }
         Ok(verified)

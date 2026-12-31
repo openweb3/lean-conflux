@@ -245,8 +245,12 @@ impl V2ArchiveStore {
     /// Record pre-modification values from a `FlatStateManager::commit_epoch`
     /// result, automatically rolling back rewound fork epochs (in RAM and DB).
     pub fn apply_commit_record(&mut self, record: FlatCommitRecord) -> Result<()> {
-        for (ep, h) in record.rewound_epochs {
-            self.rewind_epoch(ep, h)?;
+        if self.pending_changesets.len() >= AUTO_FLUSH_THRESHOLD {
+            self.flush()?;
+        }
+
+        if !record.rewound_epochs.is_empty() {
+            self.rewind_epochs_batch(&record.rewound_epochs)?;
         }
 
         for (ep, h, pre_values) in record.applied {
@@ -271,91 +275,135 @@ impl V2ArchiveStore {
         Ok(())
     }
 
-    fn rewind_epoch(&mut self, epoch_id: EpochId, height: u64) -> Result<()> {
-        self.pending_epoch_heights.remove(&epoch_id);
-        self.rewound_epoch_ids.insert(epoch_id);
-
-        // 1. Drop pending in-memory changesets and index entries at `height`.
-        let lower = (height, Vec::new());
-        let upper = (height.saturating_add(1), Vec::new());
-        let pending_keys: Vec<(u64, Vec<u8>)> = if height == u64::MAX {
-            self.pending_changesets
-                .range(lower..)
-                .filter(|((h, _), _)| *h == height)
-                .map(|(k, _)| k.clone())
-                .collect()
-        } else {
-            self.pending_changesets
-                .range(lower..upper)
-                .map(|(k, _)| k.clone())
-                .collect()
-        };
-        for ck in pending_keys {
-            let storage_key = ck.1.clone();
-            self.pending_changesets.remove(&ck);
-            if let Some(list) = self.pending_index.get_mut(&storage_key) {
-                if let Ok(pos) = list.binary_search(&height) {
-                    list.remove(pos);
-                }
-                if list.is_empty() {
-                    self.pending_index.remove(&storage_key);
-                }
-            }
-        }
-
-        // 2. Roll back any already-flushed entries at `height` in RocksDB.
-        let h_prefix = height.to_be_bytes();
-        let persisted = self.db.scan_prefix_cf(CF_CHANGE_SETS, &h_prefix)?;
+    /// Persist all RocksDB deletions/index updates across `rewound_epochs` in a
+    /// single atomic batch before mutating any in-memory archive maps.
+    fn rewind_epochs_batch(&mut self, rewound_epochs: &[(EpochId, u64)]) -> Result<()> {
         let mut cs_ops = Vec::new();
-        let mut idx_ops = Vec::new();
         let mut meta_ops = Vec::new();
+        // Map orig_shard_key -> (storage_key, prefix_len, updated_heights)
+        let mut shard_edits: HashMap<Vec<u8>, (Vec<u8>, usize, Vec<u64>)> =
+            HashMap::new();
+        // Map storage_key -> list of orig_shard_keys already loaded into shard_edits
+        let mut loaded_shards_by_key: HashMap<Vec<u8>, Vec<Vec<u8>>> =
+            HashMap::new();
 
-        for (full_key, _) in persisted {
-            if full_key.len() < 8 {
-                continue;
-            }
-            let storage_key = &full_key[8..];
-            cs_ops.push((full_key.clone(), None));
+        for &(epoch_id, height) in rewound_epochs {
+            meta_ops.push((epoch_height_meta_key(&epoch_id), None));
+            let h_prefix = height.to_be_bytes();
+            let persisted = self.db.scan_prefix_cf(CF_CHANGE_SETS, &h_prefix)?;
+            for (full_key, _) in persisted {
+                if full_key.len() < 8 {
+                    continue;
+                }
+                let storage_key = full_key[8..].to_vec();
+                cs_ops.push((full_key, None));
 
-            let prefix = history_index_prefix(storage_key);
-            let start = history_index_key(storage_key, height);
-            let expected_len = Some(prefix.len() + 8);
-            if let Some((shard_key, shard_bytes)) = self.db.seek_first_with_prefix_cf(
-                CF_HISTORY_INDEX,
-                &start,
-                &prefix,
-                expected_len,
-            )? {
-                let mut heights = decode_height_list(&shard_bytes)?;
-                if let Ok(pos) = heights.binary_search(&height) {
-                    heights.remove(pos);
-                    let upper = u64::from_be_bytes(
-                        shard_key[prefix.len()..prefix.len() + 8]
-                            .try_into()
-                            .unwrap(),
-                    );
-                    if heights.is_empty() {
-                        idx_ops.push((shard_key, None));
-                    } else if upper == TAIL_SHARD_UPPER {
-                        idx_ops.push((shard_key, Some(encode_height_list(&heights))));
-                    } else {
-                        let new_upper = *heights.last().unwrap();
-                        if new_upper != upper {
-                            idx_ops.push((shard_key, None));
-                            idx_ops.push((
-                                history_index_key(storage_key, new_upper),
-                                Some(encode_height_list(&heights)),
-                            ));
-                        } else {
-                            idx_ops.push((shard_key, Some(encode_height_list(&heights))));
+                // First check any shard already loaded for this storage_key.
+                let mut found_in_cache = false;
+                if let Some(shard_keys) = loaded_shards_by_key.get(&storage_key) {
+                    for sk in shard_keys {
+                        if let Some((_, _, heights)) = shard_edits.get_mut(sk) {
+                            if let Ok(pos) = heights.binary_search(&height) {
+                                heights.remove(pos);
+                                found_in_cache = true;
+                                break;
+                            }
                         }
+                    }
+                }
+                if found_in_cache {
+                    continue;
+                }
+
+                let prefix = history_index_prefix(&storage_key);
+                let start = history_index_key(&storage_key, height);
+                let expected_len = Some(prefix.len() + 8);
+                if let Some((shard_key, shard_bytes)) = self
+                    .db
+                    .seek_first_with_prefix_cf(
+                        CF_HISTORY_INDEX,
+                        &start,
+                        &prefix,
+                        expected_len,
+                    )?
+                {
+                    let heights = match shard_edits.entry(shard_key.clone()) {
+                        std::collections::hash_map::Entry::Occupied(e) => {
+                            &mut e.into_mut().2
+                        }
+                        std::collections::hash_map::Entry::Vacant(e) => {
+                            let h_list = decode_height_list(&shard_bytes)?;
+                            loaded_shards_by_key
+                                .entry(storage_key.clone())
+                                .or_default()
+                                .push(shard_key.clone());
+                            &mut e.insert((storage_key, prefix.len(), h_list)).2
+                        }
+                    };
+                    if let Ok(pos) = heights.binary_search(&height) {
+                        heights.remove(pos);
                     }
                 }
             }
         }
 
-        meta_ops.push((epoch_height_meta_key(&epoch_id), None));
+        let mut idx_ops = Vec::new();
+        for (shard_key, (storage_key, prefix_len, heights)) in shard_edits {
+            let upper = u64::from_be_bytes(
+                shard_key[prefix_len..prefix_len + 8].try_into().unwrap(),
+            );
+            if heights.is_empty() {
+                idx_ops.push((shard_key, None));
+            } else if upper == TAIL_SHARD_UPPER {
+                idx_ops.push((shard_key, Some(encode_height_list(&heights))));
+            } else {
+                let new_upper = *heights.last().unwrap();
+                if new_upper != upper {
+                    idx_ops.push((shard_key, None));
+                    idx_ops.push((
+                        history_index_key(&storage_key, new_upper),
+                        Some(encode_height_list(&heights)),
+                    ));
+                } else {
+                    idx_ops.push((shard_key, Some(encode_height_list(&heights))));
+                }
+            }
+        }
+
         self.db.write_archive_batch(&cs_ops, &idx_ops, &meta_ops)?;
+
+        // Commit the rewind in memory only after the single DB batch succeeded.
+        for &(epoch_id, height) in rewound_epochs {
+            self.pending_epoch_heights.remove(&epoch_id);
+            self.rewound_epoch_ids.insert(epoch_id);
+
+            let lower = (height, Vec::new());
+            let upper = (height.saturating_add(1), Vec::new());
+            let pending_keys: Vec<(u64, Vec<u8>)> = if height == u64::MAX {
+                self.pending_changesets
+                    .range(lower..)
+                    .filter(|((h, _), _)| *h == height)
+                    .map(|(k, _)| k.clone())
+                    .collect()
+            } else {
+                self.pending_changesets
+                    .range(lower..upper)
+                    .map(|(k, _)| k.clone())
+                    .collect()
+            };
+            for ck in pending_keys {
+                let storage_key = ck.1.clone();
+                self.pending_changesets.remove(&ck);
+                if let Some(list) = self.pending_index.get_mut(&storage_key) {
+                    if let Ok(pos) = list.binary_search(&height) {
+                        list.remove(pos);
+                    }
+                    if list.is_empty() {
+                        self.pending_index.remove(&storage_key);
+                    }
+                }
+            }
+        }
         Ok(())
     }
 

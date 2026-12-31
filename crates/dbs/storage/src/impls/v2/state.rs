@@ -333,6 +333,7 @@ impl Drop for V2State {
 
 impl StateTrait for V2State {
     fn get(&self, access_key: StorageKeyWithSpace) -> Result<Option<Box<[u8]>>> {
+        self.manager.ensure_available()?;
         let raw_key = access_key.to_key_bytes();
         if let Some(pending) = self.pending_flat_writes.get(&raw_key) {
             return Ok(pending.clone());
@@ -566,6 +567,7 @@ impl StateTraitExt for V2State {
     fn get_with_proof(
         &self, access_key: StorageKeyWithSpace,
     ) -> Result<(Option<Box<[u8]>>, StateProof)> {
+        self.manager.ensure_available()?;
         let mut proof = StateProof::default();
         let delta_key = access_key.to_delta_mpt_key_bytes(&self.delta_trie_key_padding);
         let delta_val = V2DeltaMpt::get(&self.delta_trie_root, &delta_key);
@@ -623,6 +625,7 @@ impl StateTraitExt for V2State {
     fn get_node_merkle_all_versions<WithProof: StaticBool>(
         &self, access_key: StorageKeyWithSpace,
     ) -> Result<(NodeMerkleTriplet, NodeMerkleProof)> {
+        self.manager.ensure_available()?;
         let mut proof = NodeMerkleProof::default();
 
         let delta = if self.delta_trie_root.is_some() {

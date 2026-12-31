@@ -341,6 +341,28 @@ impl FlatStateManager {
         }
     }
 
+    pub fn encode_tip_overlay(
+        &self, magic: &[u8; 8], base_snapshot_epoch: &EpochId,
+    ) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(magic);
+        buf.extend_from_slice(base_snapshot_epoch.as_bytes());
+        buf.extend_from_slice(&(self.dirty_keys.len() as u32).to_be_bytes());
+        for (k, v) in &self.dirty_keys {
+            buf.extend_from_slice(&(k.len() as u32).to_be_bytes());
+            buf.extend_from_slice(k);
+            match v {
+                None => buf.push(0),
+                Some(bytes) => {
+                    buf.push(1);
+                    buf.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+                    buf.extend_from_slice(bytes);
+                }
+            }
+        }
+        buf
+    }
+
     pub fn export_tip_overlay(&self) -> Vec<(Vec<u8>, Option<Box<[u8]>>)> {
         self.dirty_keys
             .iter()
@@ -355,6 +377,47 @@ impl FlatStateManager {
             self.dirty_keys.insert(k.clone(), v.clone());
             self.hot_cache.insert(k, v);
         }
+    }
+
+    pub fn encode_epoch_diffs(
+        &self, magic: &[u8; 8], base_snapshot_epoch: &EpochId,
+    ) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(magic);
+        buf.extend_from_slice(base_snapshot_epoch.as_bytes());
+        buf.extend_from_slice(&(self.epoch_diffs.len() as u32).to_be_bytes());
+        for (ep, d) in &self.epoch_diffs {
+            buf.extend_from_slice(ep.as_bytes());
+            buf.extend_from_slice(d.parent.as_bytes());
+            buf.extend_from_slice(&d.height.to_be_bytes());
+            buf.extend_from_slice(&(d.forward.len() as u32).to_be_bytes());
+            for (k, v) in &d.forward {
+                buf.extend_from_slice(&(k.len() as u32).to_be_bytes());
+                buf.extend_from_slice(k);
+                match v {
+                    None => buf.push(0),
+                    Some(bytes) => {
+                        buf.push(1);
+                        buf.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+                        buf.extend_from_slice(bytes);
+                    }
+                }
+            }
+            buf.extend_from_slice(&(d.reverse.len() as u32).to_be_bytes());
+            for (k, v) in &d.reverse {
+                buf.extend_from_slice(&(k.len() as u32).to_be_bytes());
+                buf.extend_from_slice(k);
+                match v {
+                    None => buf.push(0),
+                    Some(bytes) => {
+                        buf.push(1);
+                        buf.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+                        buf.extend_from_slice(bytes);
+                    }
+                }
+            }
+        }
+        buf
     }
 
     pub fn export_epoch_diffs(&self) -> Vec<EncodedEpochDiff> {

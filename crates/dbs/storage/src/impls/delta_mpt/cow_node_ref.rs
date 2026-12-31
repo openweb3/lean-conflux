@@ -872,31 +872,68 @@ impl CowNodeRef {
         // flush batches to SQLite and block on shard mutexes.
         drop(guarded_trie_node);
 
+        self.iterate_unpacked(
+            owned_node_set,
+            trie,
+            key_prefix,
+            value,
+            children_table,
+            values,
+            db,
+        )
+    }
+
+    /// Recursively iterate a node whose value and children table have already
+    /// been copied out so no trie-node or allocator guard is held across
+    /// `values.push` or recursive calls.
+    pub(crate) fn iterate_unpacked<KVInserterType: KVInserter<MptKeyValue>>(
+        &self, owned_node_set: &OwnedNodeSet, trie: &DeltaMpt,
+        key_prefix: CompressedPathRaw, value: Option<Box<[u8]>>,
+        children_table: CompactedChildrenTable<NodeRefDeltaMptCompact>,
+        values: &mut KVInserterType, db: &mut DeltaDbOwnedReadTraitObj,
+    ) -> Result<()> {
         if let Some(v) = value {
             values.push((key_prefix.path_slice().to_vec(), v))?;
         }
 
         let node_memory_manager = trie.get_node_memory_manager();
-        let allocator = node_memory_manager.get_allocator();
         for (i, node_ref) in children_table.iter() {
-            let mut cow_child_node =
+            let cow_child_node =
                 Self::new((*node_ref).into(), owned_node_set, self.mpt_id);
-            let child_node = cow_child_node.get_trie_node(
-                node_memory_manager,
-                &allocator,
-                db,
-            )?;
-            let key_prefix = CompressedPathRaw::join_connected_paths(
-                &key_prefix,
-                i,
-                &child_node.compressed_path_ref(),
-            );
-            let child_node = GuardedValue::take(child_node);
-            cow_child_node.iterate_internal(
+            let (child_key_prefix, child_value, child_children_table) = {
+                let allocator = node_memory_manager.get_allocator();
+                let mut cow_child = cow_child_node;
+                let child_node = cow_child.get_trie_node(
+                    node_memory_manager,
+                    &allocator,
+                    db,
+                )?;
+                let child_key_prefix = CompressedPathRaw::join_connected_paths(
+                    &key_prefix,
+                    i,
+                    &child_node.compressed_path_ref(),
+                );
+                let child_value = if child_node.has_value() {
+                    assert!(CompressedPathRaw::has_second_nibble(
+                        child_key_prefix.path_mask()
+                    ));
+                    Some(child_node.value_clone().unwrap())
+                } else {
+                    None
+                };
+                let child_children_table = child_node.children_table.clone();
+                drop(child_node);
+                drop(allocator);
+                (child_key_prefix, child_value, child_children_table)
+            };
+            let cow_child_node =
+                Self::new((*node_ref).into(), owned_node_set, self.mpt_id);
+            cow_child_node.iterate_unpacked(
                 owned_node_set,
                 trie,
-                child_node,
-                key_prefix,
+                child_key_prefix,
+                child_value,
+                child_children_table,
                 values,
                 db,
             )?;

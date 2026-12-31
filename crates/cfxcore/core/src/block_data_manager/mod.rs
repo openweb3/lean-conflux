@@ -1952,7 +1952,7 @@ impl BlockDataManager {
 
     pub fn earliest_epoch_with_block_body(&self) -> u64 {
         match self.config.additional_maintained_block_body_epoch_count {
-            Some(defer) => self.gc_progress.lock().gc_end - defer as u64,
+            Some(defer) => self.gc_progress.lock().gc_end.saturating_sub(defer as u64),
             None => 0,
         }
     }
@@ -1962,14 +1962,14 @@ impl BlockDataManager {
             .config
             .additional_maintained_execution_result_epoch_count
         {
-            Some(defer) => self.gc_progress.lock().gc_end - defer as u64,
+            Some(defer) => self.gc_progress.lock().gc_end.saturating_sub(defer as u64),
             None => 0,
         }
     }
 
     pub fn earliest_epoch_with_trace(&self) -> u64 {
         match self.config.additional_maintained_trace_epoch_count {
-            Some(defer) => self.gc_progress.lock().gc_end - defer as u64,
+            Some(defer) => self.gc_progress.lock().gc_end.saturating_sub(defer as u64),
             None => 0,
         }
     }
@@ -2034,24 +2034,73 @@ impl BlockDataManager {
                         }
                     }
                 }
-                if let Some(dm) = weak.upgrade() {
-                    let mut guard = FreezeGuard { dm: &dm, active: true };
-                    loop {
-                        let next_target = {
-                            let (lock, cv) = &dm.freeze_state;
-                            let mut state = lock.lock();
-                            match state.pending_target_era.take() {
-                                Some(target) => target,
-                                None => {
+                let mut froze_any = false;
+                loop {
+                    let Some(dm) = weak.upgrade() else {
+                        break;
+                    };
+                    if Arc::strong_count(&dm) == 1 {
+                        let (lock, cv) = &dm.freeze_state;
+                        let mut state = lock.lock();
+                        state.running = false;
+                        cv.notify_all();
+                        break;
+                    }
+                    let next_target = {
+                        let (lock, cv) = &dm.freeze_state;
+                        let mut state = lock.lock();
+                        match state.pending_target_era.take() {
+                            Some(target) => target,
+                            None => {
+                                if froze_any {
+                                    drop(state);
+                                    dm.db_manager.compact_pruned_tables();
+                                    let mut state = lock.lock();
+                                    if let Some(target) =
+                                        state.pending_target_era.take()
+                                    {
+                                        froze_any = false;
+                                        target
+                                    } else {
+                                        state.running = false;
+                                        cv.notify_all();
+                                        break;
+                                    }
+                                } else {
                                     state.running = false;
-                                    guard.active = false;
                                     cv.notify_all();
                                     break;
                                 }
                             }
-                        };
-                        dm.run_freeze_completed_eras_up_to(next_target);
+                        }
+                    };
+                    let mut guard = FreezeGuard {
+                        dm: &dm,
+                        active: true,
+                    };
+                    match dm.run_freeze_next_era_up_to(next_target) {
+                        Ok(Some(next_era)) => {
+                            froze_any = true;
+                            if next_era <= next_target {
+                                let mut state = dm.freeze_state.0.lock();
+                                state.pending_target_era = Some(
+                                    state
+                                        .pending_target_era
+                                        .map_or(next_target, |prev| {
+                                            prev.max(next_target)
+                                        }),
+                                );
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(_) => {
+                            // Error already logged in run_freeze_next_era_up_to;
+                            // stop processing this backlog to avoid spinning.
+                        }
                     }
+                    guard.active = false;
+                    // Drop `dm` before the next iteration so shutdown is not
+                    // blocked by holding an Arc across the entire backlog.
                 }
             });
         if let Err(e) = spawned {
@@ -2139,9 +2188,8 @@ impl BlockDataManager {
         )?;
 
         // 5. TxIndices (including phantom txs recovered from receipts), verifying
-        //    tx_index.block_hash == block_hash before archiving/deleting.
-        let mut tx_keys = Vec::new();
-        let mut tx_hashes = Vec::new();
+        //    tx_index.block_hash == block_hash once inside the lazy writer.
+        let mut candidate_owners: HashMap<[u8; 32], Vec<H256>> = HashMap::new();
         let chain_id_params = self.chain_id_params.get();
         for &(ep, block_hash) in &epoch_blocks {
             let Some(body_raw) = self.db_manager.raw_block_body_from_db(&block_hash) else {
@@ -2161,17 +2209,10 @@ impl BlockDataManager {
 
             for (tx_idx, tx) in txs.iter().enumerate() {
                 let tx_hash = tx.hash();
-                if let Some(tx_raw) =
-                    self.db_manager.raw_transaction_index_from_db(&tx_hash)
-                {
-                    let owned = TransactionIndex::db_decode(&tx_raw)
-                        .map(|idx| idx.block_hash == block_hash)
-                        .unwrap_or(false);
-                    if owned {
-                        tx_keys.push(tx_hash.0);
-                        tx_hashes.push(tx_hash);
-                    }
-                }
+                candidate_owners
+                    .entry(tx_hash.0)
+                    .or_default()
+                    .push(block_hash);
                 if let (Some(br), Some(chain_id)) = (&receipts_opt, evm_chain_id) {
                     if let Some(receipt) = br.receipts.get(tx_idx) {
                         let phantom_txs =
@@ -2181,30 +2222,36 @@ impl BlockDataManager {
                             );
                         for ptx in phantom_txs {
                             let phash = ptx.into_eip155(chain_id).hash();
-                            if let Some(p_raw) =
-                                self.db_manager.raw_transaction_index_from_db(&phash)
-                            {
-                                let owned = TransactionIndex::db_decode(&p_raw)
-                                    .map(|idx| idx.block_hash == block_hash)
-                                    .unwrap_or(false);
-                                if owned {
-                                    tx_keys.push(phash.0);
-                                    tx_hashes.push(phash);
-                                }
-                            }
+                            candidate_owners
+                                .entry(phash.0)
+                                .or_default()
+                                .push(block_hash);
                         }
                     }
                 }
             }
         }
+        let tx_keys: Vec<[u8; 32]> = candidate_owners.keys().copied().collect();
+        let mut emitted_tx_hashes = Vec::new();
         let tx_indices_written = store.write_era_segment_lazy(
             StaticFileKind::TxIndices,
             era_id,
             tx_keys,
             |k| {
-                self.db_manager
-                    .raw_transaction_index_from_db(&H256(*k))
-                    .map(|raw| raw.into_vec())
+                let tx_hash = H256(*k);
+                let tx_raw =
+                    self.db_manager.raw_transaction_index_from_db(&tx_hash)?;
+                let idx = TransactionIndex::db_decode(&tx_raw).ok()?;
+                let owned = candidate_owners
+                    .get(k)
+                    .map(|owners| owners.contains(&idx.block_hash))
+                    .unwrap_or(false);
+                if owned {
+                    emitted_tx_hashes.push(tx_hash);
+                    Some(tx_raw.into_vec())
+                } else {
+                    None
+                }
             },
         )?;
 
@@ -2212,7 +2259,7 @@ impl BlockDataManager {
 
         if prune_hot_db {
             // Remove tx indices before block bodies, matching `gc_base_epoch`.
-            for tx_hash in tx_hashes {
+            for tx_hash in emitted_tx_hashes {
                 self.db_manager.remove_transaction_index_from_db(&tx_hash);
             }
             for &(_, hash) in &epoch_blocks {
@@ -2233,32 +2280,26 @@ impl BlockDataManager {
         })
     }
 
-    fn run_freeze_completed_eras_up_to(&self, target_era: u64) {
+    fn run_freeze_next_era_up_to(&self, target_era: u64) -> std::io::Result<Option<u64>> {
         let Some(store) = self.db_manager.static_files() else {
-            return;
+            return Ok(None);
         };
-        let next_era = store.next_era_to_freeze();
-        if next_era > target_era {
-            return;
+        let era_id = store.next_era_to_freeze();
+        if era_id > target_era {
+            return Ok(None);
         }
         let era_len = self.config.static_files_era_epoch_count;
-        let mut froze_any = false;
-        for era_id in next_era..=target_era {
-            let start_epoch = era_id * era_len;
-            let end_epoch = start_epoch + era_len;
-            match self.freeze_epoch_range(era_id, start_epoch, end_epoch, true) {
-                Ok(stats) => {
-                    froze_any = true;
-                    info!("Frozen era {} into static files: {:?}", era_id, stats);
-                }
-                Err(e) => {
-                    error!("Failed to freeze era {} into static files: {:?}", era_id, e);
-                    break;
-                }
+        let start_epoch = era_id * era_len;
+        let end_epoch = start_epoch + era_len;
+        match self.freeze_epoch_range(era_id, start_epoch, end_epoch, true) {
+            Ok(stats) => {
+                info!("Frozen era {} into static files: {:?}", era_id, stats);
+                Ok(Some(era_id + 1))
             }
-        }
-        if froze_any {
-            self.db_manager.compact_pruned_tables();
+            Err(e) => {
+                error!("Failed to freeze era {} into static files: {:?}", era_id, e);
+                Err(e)
+            }
         }
     }
 
@@ -2278,8 +2319,6 @@ impl BlockDataManager {
                 end
             };
             if effective_end <= start {
-                let mut gc_progress = self.gc_progress.lock();
-                gc_progress.last_consensus_best_epoch = best_epoch;
                 debug!(
                     "Delay database GC waiting for static-file freeze: start={} end={} effective_end={}",
                     start, end, effective_end
@@ -2762,5 +2801,89 @@ mod tests {
             .db_manager
             .block_header_from_db(&genesis.hash())
             .is_some());
+    }
+
+    #[test]
+    fn test_earliest_epoch_with_saturates_at_zero() {
+        let dir = TempDir::new("cfx_bdm_earliest_sat_test");
+        let db_dir = dir.0.join("block_db");
+        let storage_dir = dir.0.join("storage");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        std::fs::create_dir_all(&storage_dir).unwrap();
+
+        let ledger_db = db::open_database(
+            db_dir.to_str().unwrap(),
+            &db::db_config(
+                &db_dir,
+                Some(32),
+                db::DatabaseCompactionProfile::default(),
+                crate::db::NUM_COLUMNS,
+                false,
+            ),
+        )
+        .unwrap();
+        let storage_manager = Arc::new(
+            StorageManager::new(StorageConfiguration::new_default(
+                storage_dir.to_str().unwrap(),
+                10,
+                4,
+            ))
+            .unwrap(),
+        );
+        let worker_pool = Arc::new(Mutex::new(ThreadPool::with_name(
+            "test-bdm-sat".into(),
+            1,
+        )));
+        let machine = Arc::new(cfx_executor::machine::Machine::new_with_builtin(
+            Default::default(),
+            cfx_executor::machine::VmFactory::default(),
+        ));
+        let genesis = Arc::new(crate::genesis_block::genesis_block(
+            &storage_manager,
+            Default::default(),
+            cfx_types::Address::zero(),
+            cfx_types::U256::from(10),
+            machine,
+            false,
+            None,
+            &Some(crate::genesis_block::GenesisPosState {
+                initial_nodes: vec![],
+                initial_committee: vec![],
+                initial_seed: Default::default(),
+            }),
+        ));
+        let mut config = DataManagerConfiguration::new(
+            false,
+            false,
+            Duration::from_secs(60),
+            DbType::Rocksdb,
+        );
+        config.additional_maintained_block_body_epoch_count = Some(10);
+        config.additional_maintained_execution_result_epoch_count = Some(10);
+        config.additional_maintained_trace_epoch_count = Some(10);
+
+        let dm = BlockDataManager::new(
+            CacheConfig::default(),
+            genesis,
+            ledger_db,
+            storage_manager,
+            worker_pool,
+            config,
+            Arc::new(PowComputer::new(true)),
+        );
+        dm.gc_progress.lock().gc_end = 0;
+        assert_eq!(dm.earliest_epoch_with_block_body(), 0);
+        assert_eq!(dm.earliest_epoch_with_execution_result(), 0);
+        assert_eq!(dm.earliest_epoch_with_trace(), 0);
+
+        dm.gc_progress.lock().gc_end = 5;
+        assert_eq!(dm.earliest_epoch_with_block_body(), 0);
+        assert_eq!(dm.earliest_epoch_with_execution_result(), 0);
+        assert_eq!(dm.earliest_epoch_with_trace(), 0);
+
+        dm.gc_progress.lock().gc_end = 15;
+        assert_eq!(dm.earliest_epoch_with_block_body(), 5);
+        assert_eq!(dm.earliest_epoch_with_execution_result(), 5);
+        assert_eq!(dm.earliest_epoch_with_trace(), 5);
     }
 }
