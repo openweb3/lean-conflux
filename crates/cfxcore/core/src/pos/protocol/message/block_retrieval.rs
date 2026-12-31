@@ -63,6 +63,12 @@ impl Request for BlockRetrievalRpcRequest {
     ) {
         self.response_tx = Some(res_tx);
     }
+
+    fn is_cancelled(&self) -> bool {
+        self.response_tx
+            .as_ref()
+            .is_some_and(oneshot::Sender::is_canceled)
+    }
 }
 
 impl Handleable for BlockRetrievalRpcRequest {

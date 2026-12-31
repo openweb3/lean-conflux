@@ -108,7 +108,7 @@ impl ConsensusNetworkSender {
     /// given peer: the function returns a future that is fulfilled with
     /// BlockRetrievalResponse.
     pub async fn request_block(
-        &mut self, retrieval_request: BlockRetrievalRequest, from: Author,
+        &self, retrieval_request: BlockRetrievalRequest, from: Author,
         timeout: Duration,
     ) -> anyhow::Result<BlockRetrievalResponse> {
         ensure!(from != self.author, "Retrieve block from self");

@@ -6,7 +6,7 @@
 // See http://www.gnu.org/licenses/
 
 use super::{
-    block_storage::BlockStore,
+    block_storage::{BlockRetriever, BlockStore, PeerInFlightTracker},
     error::{error_kind, DbError},
     liveness::{
         proposal_generator::ProposalGenerator,
@@ -34,8 +34,9 @@ use crate::pos::{
     protocol::network_sender::NetworkSender,
 };
 use anyhow::{anyhow, bail, ensure, Context};
-use cfx_types::U256;
+use cfx_types::{H256, U256};
 use consensus_types::{
+    block::Block,
     common::{Author, Round},
     epoch_retrieval::EpochRetrievalRequest,
 };
@@ -51,8 +52,10 @@ use diem_types::{
     chain_id::ChainId,
     epoch_change::EpochChangeProof,
     epoch_state::EpochState,
+    ledger_info::LedgerInfoWithSignatures,
     transaction::{SignedTransaction, TransactionPayload},
     validator_config::{ConsensusPrivateKey, ConsensusVRFPrivateKey},
+    validator_verifier::ValidatorVerifier,
 };
 use futures::{
     channel::{mpsc, oneshot},
@@ -63,12 +66,161 @@ use pow_types::PowInterface;
 use safety_rules::SafetyRules;
 use std::{
     cmp::Ordering,
+    collections::VecDeque,
     sync::{
         atomic::{AtomicBool, Ordering as AtomicOrdering},
         Arc,
     },
     time::Duration,
 };
+
+/// Number of upcoming epochs to prefetch concurrently during PoS catch-up.
+const EPOCH_PREFETCH_WINDOW: usize = 3;
+
+/// Maximum number of blocks retained per prefetched epoch during catch-up.
+const MAX_PREFETCH_BLOCKS_PER_EPOCH: usize = 128;
+
+/// Maximum number of committed PoS epochs allowed to lead PoW header
+/// processing before waiting for PoW to catch up.
+const POS_CATCHUP_POW_LEAD_EPOCHS: usize = 4;
+
+struct AbortOnDropHandle<T>(tokio::task::JoinHandle<T>);
+
+impl<T> AbortOnDropHandle<T> {
+    async fn join(mut self) -> Result<T, tokio::task::JoinError> {
+        (&mut self.0).await
+    }
+}
+
+impl<T> Drop for AbortOnDropHandle<T> {
+    fn drop(&mut self) { self.0.abort(); }
+}
+
+#[derive(Default)]
+struct PrefetchQueue {
+    tasks: VecDeque<(u64, AbortOnDropHandle<anyhow::Result<Vec<Block>>>)>,
+}
+
+impl PrefetchQueue {
+    fn push(
+        &mut self, epoch: u64,
+        handle: tokio::task::JoinHandle<anyhow::Result<Vec<Block>>>,
+    ) {
+        self.tasks.push_back((epoch, AbortOnDropHandle(handle)));
+    }
+
+    fn len(&self) -> usize { self.tasks.len() }
+
+    fn pop_for_epoch(
+        &mut self, epoch: u64,
+    ) -> Option<AbortOnDropHandle<anyhow::Result<Vec<Block>>>> {
+        while let Some((front_epoch, _)) = self.tasks.front() {
+            if *front_epoch < epoch {
+                self.tasks.pop_front();
+            } else {
+                break;
+            }
+        }
+        if self.tasks.front().map(|(e, _)| *e) == Some(epoch) {
+            self.tasks.pop_front().map(|(_, h)| h)
+        } else {
+            None
+        }
+    }
+}
+
+struct LazyEpochVerifiers {
+    expected_epoch: u64,
+    next_verifier: Option<ValidatorVerifier>,
+}
+
+impl LazyEpochVerifiers {
+    fn new(initial_epoch: u64, initial_verifier: ValidatorVerifier) -> Self {
+        Self {
+            expected_epoch: initial_epoch,
+            next_verifier: Some(initial_verifier),
+        }
+    }
+
+    fn take_for(
+        &mut self, li: &LedgerInfoWithSignatures,
+    ) -> Option<ValidatorVerifier> {
+        if li.ledger_info().epoch() == self.expected_epoch {
+            if let Some(v) = self.next_verifier.take() {
+                self.next_verifier = li
+                    .ledger_info()
+                    .next_epoch_state()
+                    .map(|es| es.verifier().clone());
+                self.expected_epoch += 1;
+                return Some(v);
+            }
+        }
+        None
+    }
+}
+
+async fn reserve_pow_lead_slot(
+    pow_handler: &dyn PowInterface, pending: &mut VecDeque<H256>,
+    max_lead: usize,
+) {
+    let max_before_commit = max_lead.saturating_sub(1);
+    while pending.len() > max_before_commit {
+        let Some(oldest) = pending.front().copied() else {
+            break;
+        };
+        pow_handler.wait_for_initialization(oldest).await;
+        pending.pop_front();
+    }
+}
+
+fn record_failing_epoch_committed_pivot(
+    pending: &mut VecDeque<H256>, root_round_before: Round,
+    root_round_after: Round, root_pivot: Option<H256>,
+) {
+    if root_round_after > root_round_before {
+        if let Some(pivot) = root_pivot {
+            pending.push_back(pivot);
+        }
+    }
+}
+
+async fn drain_latest_pow_decision(
+    pow_handler: &dyn PowInterface, pending: &mut VecDeque<H256>,
+) {
+    if let Some(latest) = pending.back().copied() {
+        pow_handler.wait_for_initialization(latest).await;
+        pending.clear();
+    }
+}
+
+fn is_prefetch_complete(
+    target_id: HashValue, root_round: Round, prefetched: Option<&[Block]>,
+    mut block_exists: impl FnMut(HashValue) -> bool,
+) -> bool {
+    if block_exists(target_id) {
+        return true;
+    }
+    let Some((tip, ancestors)) = prefetched.and_then(|b| b.split_first())
+    else {
+        return false;
+    };
+    if tip.id() != target_id {
+        return false;
+    }
+    let mut expected_qc = tip.quorum_cert();
+    for block in ancestors {
+        let expected_id = expected_qc.certified_block().id();
+        if block_exists(expected_id)
+            || block.id() != expected_id
+            || block.round() <= root_round
+        {
+            break;
+        }
+        expected_qc = block.quorum_cert();
+    }
+    let tail_certified = expected_qc.certified_block();
+    block_exists(tail_certified.id()) || tail_certified.round() <= root_round
+}
 
 // Manager the components that shared across epoch and spawn per-epoch
 // RoundManager with epoch-specific input.
@@ -326,10 +478,147 @@ impl EpochManager {
             ledger_info.ledger_info().next_block_epoch(),
         );
 
-        for ledger_info in proof.get_all_ledger_infos() {
-            let p = self.processor_mut();
-            if ledger_info.ledger_info().epoch() == p.epoch_state().epoch {
-                p.sync_to_ledger_info(&ledger_info, peer_id).await?;
+        let ledger_infos = proof.ledger_info_with_sigs();
+        let mut epoch_verifiers = LazyEpochVerifiers::new(
+            self.epoch(),
+            self.epoch_state().verifier().clone(),
+        );
+
+        let in_flight_peers =
+            PeerInFlightTracker::with_preferred_peer(self.epoch(), peer_id);
+        let mut prefetch_queue = PrefetchQueue::default();
+        let mut next_prefetch_idx = 0usize;
+        let mut pending_pow_decisions: VecDeque<H256> = VecDeque::new();
+
+        for (idx, ledger_info) in ledger_infos.iter().enumerate() {
+            in_flight_peers.set_current_epoch(self.epoch(), false);
+            while next_prefetch_idx < ledger_infos.len()
+                && next_prefetch_idx <= idx + EPOCH_PREFETCH_WINDOW
+                && prefetch_queue.len() <= EPOCH_PREFETCH_WINDOW
+            {
+                let prefetch_idx = next_prefetch_idx;
+                next_prefetch_idx += 1;
+                let li = &ledger_infos[prefetch_idx];
+                let Some(verifier) = epoch_verifiers.take_for(li) else {
+                    continue;
+                };
+                if prefetch_idx < idx {
+                    continue;
+                }
+                if prefetch_idx == idx
+                    && self
+                        .processor_mut()
+                        .block_exists(li.ledger_info().consensus_block_id())
+                {
+                    continue;
+                }
+                let stop_round = if prefetch_idx == idx {
+                    self.processor_mut().block_store_root_round()
+                } else {
+                    0
+                };
+                let epoch = li.ledger_info().epoch();
+                let li_owned = li.clone();
+                let network_sender = ConsensusNetworkSender::new(
+                    self.author,
+                    self.network_sender.clone(),
+                    verifier,
+                );
+                let tracker = in_flight_peers.clone();
+                let handle = tokio::spawn(async move {
+                    let mut retriever =
+                        BlockRetriever::with_in_flight_tracker_for_epoch(
+                            network_sender,
+                            peer_id,
+                            tracker,
+                            epoch,
+                        );
+                    retriever
+                        .retrieve_blocks_for_ledger_info(
+                            &li_owned,
+                            stop_round,
+                            MAX_PREFETCH_BLOCKS_PER_EPOCH,
+                        )
+                        .await
+                });
+                prefetch_queue.push(epoch, handle);
+            }
+
+            let target_epoch = ledger_info.ledger_info().epoch();
+            let prefetched = match prefetch_queue.pop_for_epoch(target_epoch) {
+                Some(handle) => match handle.join().await {
+                    Ok(Ok(blocks)) => Some(blocks),
+                    Ok(Err(e)) => {
+                        diem_debug!(
+                            epoch = target_epoch,
+                            error = ?e,
+                            "PoS catch-up prefetch failed; falling back to foreground fetch"
+                        );
+                        None
+                    }
+                    Err(e) => {
+                        diem_debug!(
+                            epoch = target_epoch,
+                            error = ?e,
+                            "PoS catch-up prefetch task aborted; falling back to foreground fetch"
+                        );
+                        None
+                    }
+                },
+                None => None,
+            };
+
+            let current_epoch = self.processor_mut().epoch_state().epoch;
+            if target_epoch == current_epoch {
+                let target_id = ledger_info.ledger_info().consensus_block_id();
+                let root_round_before =
+                    self.processor_mut().block_store_root_round();
+                let has_complete_prefetch = is_prefetch_complete(
+                    target_id,
+                    root_round_before,
+                    prefetched.as_deref(),
+                    |id| self.processor_mut().block_exists(id),
+                );
+                if has_complete_prefetch {
+                    in_flight_peers.set_current_epoch_fetched(true);
+                }
+                reserve_pow_lead_slot(
+                    self.pow_handler.as_ref(),
+                    &mut pending_pow_decisions,
+                    POS_CATCHUP_POW_LEAD_EPOCHS,
+                )
+                .await;
+                let sync_result = self
+                    .processor_mut()
+                    .sync_to_ledger_info_with_prefetched(
+                        ledger_info,
+                        peer_id,
+                        prefetched,
+                        Some(in_flight_peers.clone()),
+                        false,
+                    )
+                    .await;
+                if let Err(e) = sync_result {
+                    drop(prefetch_queue);
+                    let root_round_after =
+                        self.processor_mut().block_store_root_round();
+                    let root_pivot = self
+                        .processor_mut()
+                        .block_store_root_pivot_decision()
+                        .map(|d| d.block_hash);
+                    record_failing_epoch_committed_pivot(
+                        &mut pending_pow_decisions,
+                        root_round_before,
+                        root_round_after,
+                        root_pivot,
+                    );
+                    drain_latest_pow_decision(
+                        self.pow_handler.as_ref(),
+                        &mut pending_pow_decisions,
+                    )
+                    .await;
+                    return Err(e);
+                }
                 let epoch_state = self.latest_epoch_state();
                 self.start_processor_with_epoch_state(epoch_state).await;
                 log::info!(
@@ -337,14 +626,24 @@ impl EpochManager {
                     self.epoch(),
                     ledger_info.ledger_info().round(),
                 );
+                if let Some(pivot) = ledger_info.ledger_info().pivot_decision()
+                {
+                    pending_pow_decisions.push_back(pivot.block_hash);
+                }
             } else {
                 diem_error!(
                     "Unexpected epoch change: me={} get={}",
-                    p.epoch_state().epoch,
-                    ledger_info.ledger_info().epoch()
+                    current_epoch,
+                    target_epoch
                 );
             }
         }
+
+        drain_latest_pow_decision(
+            self.pow_handler.as_ref(),
+            &mut pending_pow_decisions,
+        )
+        .await;
 
         Ok(())
     }
@@ -777,4 +1076,484 @@ impl EpochManager {
     }
 
     async fn voting_status(&self) -> bool { self.is_voting }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use parking_lot::Mutex;
+
+    struct RecordingPowHandler {
+        waited: Mutex<Vec<H256>>,
+    }
+
+    impl RecordingPowHandler {
+        fn new() -> Self {
+            Self {
+                waited: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn waited(&self) -> Vec<H256> { self.waited.lock().clone() }
+    }
+
+    #[async_trait::async_trait]
+    impl PowInterface for RecordingPowHandler {
+        async fn next_pivot_decision(
+            &self, _parent_decision: H256,
+        ) -> Option<(u64, H256)> {
+            None
+        }
+
+        fn validate_proposal_pivot_decision(
+            &self, _parent_decision: H256, _me_decision: H256,
+        ) -> bool {
+            true
+        }
+
+        fn get_staking_events(
+            &self, _parent_height: u64, _me_height: u64,
+            _parent_decision: H256, _me_decision: H256,
+        ) -> anyhow::Result<Vec<pow_types::StakingEvent>> {
+            Ok(vec![])
+        }
+
+        async fn wait_for_initialization(&self, last_decision: H256) {
+            self.waited.lock().push(last_decision);
+        }
+
+        fn is_normal_phase(&self) -> bool { false }
+    }
+
+    #[tokio::test]
+    async fn bounded_pow_lead_window_drains_correctly() {
+        let pow = RecordingPowHandler::new();
+        let mut pending = VecDeque::new();
+        let hashes: Vec<H256> =
+            (1u64..=7).map(H256::from_low_u64_be).collect();
+
+        // Single-epoch batch does not wait mid-loop; tail drain waits on latest.
+        reserve_pow_lead_slot(&pow, &mut pending, POS_CATCHUP_POW_LEAD_EPOCHS)
+            .await;
+        pending.push_back(hashes[0]);
+        assert!(pow.waited().is_empty());
+        assert_eq!(pending.len(), 1);
+        drain_latest_pow_decision(&pow, &mut pending).await;
+        assert_eq!(pow.waited(), vec![hashes[0]]);
+        assert!(pending.is_empty());
+
+        // Multi-epoch batch reserves a slot before each commit so pending lead
+        // never exceeds POS_CATCHUP_POW_LEAD_EPOCHS.
+        let pow = RecordingPowHandler::new();
+        let mut pending = VecDeque::new();
+        for (i, h) in hashes.iter().enumerate() {
+            reserve_pow_lead_slot(
+                &pow,
+                &mut pending,
+                POS_CATCHUP_POW_LEAD_EPOCHS,
+            )
+            .await;
+            if i < POS_CATCHUP_POW_LEAD_EPOCHS {
+                assert!(pow.waited().is_empty());
+            } else {
+                assert_eq!(
+                    pow.waited().len(),
+                    i + 1 - POS_CATCHUP_POW_LEAD_EPOCHS
+                );
+            }
+            pending.push_back(*h);
+            assert!(pending.len() <= POS_CATCHUP_POW_LEAD_EPOCHS);
+        }
+        assert_eq!(pow.waited(), vec![hashes[0], hashes[1], hashes[2]]);
+        drain_latest_pow_decision(&pow, &mut pending).await;
+        assert_eq!(
+            pow.waited(),
+            vec![hashes[0], hashes[1], hashes[2], hashes[6]]
+        );
+        assert!(pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn pow_lead_window_blocks_before_fifth_commit() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct GatingPowHandler {
+            waited: Mutex<Vec<H256>>,
+            wait_started: tokio::sync::Notify,
+            release: tokio::sync::Notify,
+        }
+
+        #[async_trait::async_trait]
+        impl PowInterface for GatingPowHandler {
+            async fn next_pivot_decision(
+                &self, _parent_decision: H256,
+            ) -> Option<(u64, H256)> {
+                None
+            }
+
+            fn validate_proposal_pivot_decision(
+                &self, _parent_decision: H256, _me_decision: H256,
+            ) -> bool {
+                true
+            }
+
+            fn get_staking_events(
+                &self, _parent_height: u64, _me_height: u64,
+                _parent_decision: H256, _me_decision: H256,
+            ) -> anyhow::Result<Vec<pow_types::StakingEvent>> {
+                Ok(vec![])
+            }
+
+            async fn wait_for_initialization(&self, last_decision: H256) {
+                self.waited.lock().push(last_decision);
+                self.wait_started.notify_one();
+                self.release.notified().await;
+            }
+
+            fn is_normal_phase(&self) -> bool { false }
+        }
+
+        let pow = Arc::new(GatingPowHandler {
+            waited: Mutex::new(Vec::new()),
+            wait_started: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        let committed = Arc::new(AtomicUsize::new(0));
+        let hashes: Vec<H256> =
+            (1u64..=5).map(H256::from_low_u64_be).collect();
+
+        let pow_task = Arc::clone(&pow);
+        let committed_task = Arc::clone(&committed);
+        let hashes_task = hashes.clone();
+        let task = tokio::spawn(async move {
+            let mut pending = VecDeque::new();
+            for h in hashes_task {
+                reserve_pow_lead_slot(
+                    pow_task.as_ref(),
+                    &mut pending,
+                    POS_CATCHUP_POW_LEAD_EPOCHS,
+                )
+                .await;
+                committed_task.fetch_add(1, AtomicOrdering::SeqCst);
+                pending.push_back(h);
+            }
+            drain_latest_pow_decision(pow_task.as_ref(), &mut pending).await;
+            pending
+        });
+
+        pow.wait_started.notified().await;
+        assert_eq!(
+            committed.load(AtomicOrdering::SeqCst),
+            POS_CATCHUP_POW_LEAD_EPOCHS
+        );
+        assert_eq!(*pow.waited.lock(), vec![hashes[0]]);
+
+        // Release wait for hashes[0] so epoch 5 commits, then wait for tail drain.
+        pow.release.notify_one();
+        pow.wait_started.notified().await;
+        assert_eq!(committed.load(AtomicOrdering::SeqCst), 5);
+        assert_eq!(*pow.waited.lock(), vec![hashes[0], hashes[4]]);
+
+        pow.release.notify_one();
+        let remaining = task.await.expect("task should complete");
+        assert!(remaining.is_empty());
+    }
+
+    #[tokio::test]
+    async fn mid_batch_error_drains_latest_pending_pow_decision() {
+        let pow = RecordingPowHandler::new();
+        let mut pending = VecDeque::new();
+        let hashes: Vec<H256> =
+            (1u64..=4).map(H256::from_low_u64_be).collect();
+
+        // Simulate 3 committed epochs (< POS_CATCHUP_POW_LEAD_EPOCHS), then a
+        // mid-batch sync failure on epoch 4.
+        for h in &hashes[..3] {
+            reserve_pow_lead_slot(
+                &pow,
+                &mut pending,
+                POS_CATCHUP_POW_LEAD_EPOCHS,
+            )
+            .await;
+            pending.push_back(*h);
+        }
+        assert!(pow.waited().is_empty());
+
+        reserve_pow_lead_slot(&pow, &mut pending, POS_CATCHUP_POW_LEAD_EPOCHS)
+            .await;
+        drain_latest_pow_decision(&pow, &mut pending).await;
+        assert_eq!(pow.waited(), vec![hashes[2]]);
+        assert!(pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn failing_epoch_committed_pivot_is_drained_on_error() {
+        let hashes: Vec<H256> =
+            (1u64..=4).map(H256::from_low_u64_be).collect();
+
+        // Case 1: First epoch (pending empty) fails after committing a QC.
+        let pow = RecordingPowHandler::new();
+        let mut pending = VecDeque::new();
+        record_failing_epoch_committed_pivot(&mut pending, 0, 5, Some(hashes[0]));
+        drain_latest_pow_decision(&pow, &mut pending).await;
+        assert_eq!(pow.waited(), vec![hashes[0]]);
+        assert!(pending.is_empty());
+
+        // Case 2: Later epoch fails after committing a QC with earlier epochs pending.
+        let pow = RecordingPowHandler::new();
+        let mut pending = VecDeque::from(vec![hashes[0], hashes[1]]);
+        record_failing_epoch_committed_pivot(
+            &mut pending,
+            5,
+            10,
+            Some(hashes[2]),
+        );
+        drain_latest_pow_decision(&pow, &mut pending).await;
+        assert_eq!(pow.waited(), vec![hashes[2]]);
+        assert!(pending.is_empty());
+
+        // Case 3a: First epoch fails before any commit.
+        let pow = RecordingPowHandler::new();
+        let mut pending = VecDeque::new();
+        record_failing_epoch_committed_pivot(&mut pending, 10, 10, Some(hashes[3]));
+        drain_latest_pow_decision(&pow, &mut pending).await;
+        assert!(pow.waited().is_empty());
+        assert!(pending.is_empty());
+
+        // Case 3b: Later epoch fails before any commit; drain latest earlier epoch.
+        let pow = RecordingPowHandler::new();
+        let mut pending = VecDeque::from(vec![hashes[0], hashes[1]]);
+        record_failing_epoch_committed_pivot(&mut pending, 10, 10, Some(hashes[3]));
+        drain_latest_pow_decision(&pow, &mut pending).await;
+        assert_eq!(pow.waited(), vec![hashes[1]]);
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn lazy_epoch_verifiers_advance_on_demand() {
+        use diem_crypto::{PrivateKey, Uniform};
+        use diem_types::{block_info::BlockInfo, ledger_info::LedgerInfo};
+        use std::collections::BTreeMap;
+
+        let make_verifier = |id: u8| {
+            let key = ConsensusPrivateKey::generate_for_testing();
+            let addr = AccountAddress::new([id; AccountAddress::LENGTH]);
+            (
+                addr,
+                ValidatorVerifier::new_single(addr, key.public_key(), None),
+            )
+        };
+        let make_li = |epoch: u64, next_epoch_state: Option<EpochState>| {
+            let block_info = BlockInfo::new(
+                epoch,
+                1,
+                HashValue::zero(),
+                HashValue::zero(),
+                0,
+                0,
+                next_epoch_state,
+                None,
+            );
+            LedgerInfoWithSignatures::new(
+                LedgerInfo::new(block_info, HashValue::zero()),
+                BTreeMap::new(),
+            )
+        };
+
+        let (addr10, v10) = make_verifier(10);
+        let (addr11, v11) = make_verifier(11);
+        let (addr12, v12) = make_verifier(12);
+        let (_, v13) = make_verifier(13);
+
+        let mut lazy = LazyEpochVerifiers::new(10, v10);
+
+        // Stale prefix does not advance expected epoch.
+        let stale = make_li(9, Some(EpochState::new(10, v11.clone(), vec![])));
+        assert!(lazy.take_for(&stale).is_none());
+
+        // Epoch 10 yields v10 and advances to 11.
+        let li10 = make_li(10, Some(EpochState::new(11, v11, vec![])));
+        let got10 = lazy.take_for(&li10).expect("epoch 10 verifier");
+        assert_eq!(
+            got10.get_ordered_account_addresses_iter().collect::<Vec<_>>(),
+            vec![addr10]
+        );
+
+        // Dropping epoch 11's verifier still advances to epoch 12.
+        let li11 = make_li(11, Some(EpochState::new(12, v12, vec![])));
+        let got11 = lazy.take_for(&li11).expect("epoch 11 verifier");
+        assert_eq!(
+            got11.get_ordered_account_addresses_iter().collect::<Vec<_>>(),
+            vec![addr11]
+        );
+        drop(got11);
+
+        // Gap epoch 13 returns None without advancing past 12.
+        let li13 = make_li(13, Some(EpochState::new(14, v13.clone(), vec![])));
+        assert!(lazy.take_for(&li13).is_none());
+
+        // Epoch 12 still yields v12.
+        let li12 = make_li(12, Some(EpochState::new(13, v13, vec![])));
+        let got12 = lazy.take_for(&li12).expect("epoch 12 verifier");
+        assert_eq!(
+            got12.get_ordered_account_addresses_iter().collect::<Vec<_>>(),
+            vec![addr12]
+        );
+    }
+
+    #[tokio::test]
+    async fn prefetch_queue_aborts_remaining_tasks_on_drop() {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
+        struct DropSignal(Option<tokio::sync::oneshot::Sender<()>>);
+        impl Drop for DropSignal {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+
+        let mut queue = PrefetchQueue::default();
+        let handle = tokio::spawn(async move {
+            let _sig = DropSignal(Some(tx));
+            let _ = started_tx.send(());
+            std::future::pending::<anyhow::Result<Vec<Block>>>().await
+        });
+        queue.push(10, handle);
+        started_rx.await.expect("task should start before drop");
+        drop(queue);
+
+        tokio::time::timeout(Duration::from_secs(1), &mut rx)
+            .await
+            .expect("aborted task should drop signal promptly")
+            .expect("drop signal sent");
+    }
+
+    #[tokio::test]
+    async fn popped_prefetch_handle_aborts_task_when_cancelled() {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
+        struct DropSignal(Option<tokio::sync::oneshot::Sender<()>>);
+        impl Drop for DropSignal {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+
+        let mut queue = PrefetchQueue::default();
+        let handle = tokio::spawn(async move {
+            let _sig = DropSignal(Some(tx));
+            let _ = started_tx.send(());
+            std::future::pending::<anyhow::Result<Vec<Block>>>().await
+        });
+        queue.push(10, handle);
+        started_rx.await.expect("task should start before pop");
+
+        let popped = queue.pop_for_epoch(10).expect("handle for epoch 10");
+        {
+            let join_fut = popped.join();
+            tokio::pin!(join_fut);
+            let poll = futures::poll!(&mut join_fut);
+            assert!(poll.is_pending());
+        }
+
+        tokio::time::timeout(Duration::from_secs(1), &mut rx)
+            .await
+            .expect("cancelled await should abort task promptly")
+            .expect("drop signal sent");
+    }
+
+    #[test]
+    fn is_prefetch_complete_requires_tail_at_root_or_local() {
+        use consensus_types::{
+            quorum_cert::QuorumCert, vote_data::VoteData,
+        };
+        use diem_crypto::{hash::CryptoHash, Uniform};
+        use diem_types::{
+            block_info::BlockInfo, ledger_info::LedgerInfo,
+            validator_signer::ValidatorSigner,
+        };
+        use std::collections::{BTreeMap, HashSet};
+
+        let key = ConsensusPrivateKey::generate_for_testing();
+        let signer = ValidatorSigner::new(AccountAddress::new([1u8; 32]), key, None);
+        let make_qc = |round: Round, id: HashValue, parent_id: HashValue| {
+            let info = BlockInfo::new(1, round, id, HashValue::zero(), 0, round, None, None);
+            let parent = BlockInfo::new(
+                1,
+                round.saturating_sub(1),
+                parent_id,
+                HashValue::zero(),
+                0,
+                round.saturating_sub(1),
+                None,
+                None,
+            );
+            let data = VoteData::new(info, parent);
+            let li = LedgerInfo::new(data.proposed().clone(), data.hash());
+            QuorumCert::new(data, LedgerInfoWithSignatures::new(li, BTreeMap::new()))
+        };
+
+        let id0 = HashValue::zero();
+        let qc0 = make_qc(0, id0, id0);
+        let b1 = Block::new_proposal(vec![], 1, 1, qc0, &signer);
+        let qc1 = make_qc(1, b1.id(), id0);
+        let b2 = Block::new_proposal(vec![], 2, 2, qc1, &signer);
+        let qc2 = make_qc(2, b2.id(), b1.id());
+        let b3 = Block::new_proposal(vec![], 3, 3, qc2, &signer);
+        let qc3 = make_qc(3, b3.id(), b2.id());
+        let b4 = Block::new_proposal(vec![], 4, 4, qc3, &signer);
+
+        let empty: HashSet<HashValue> = HashSet::new();
+
+        // 1. Local target is complete even with None prefetch.
+        let mut local = HashSet::new();
+        local.insert(b4.id());
+        assert!(is_prefetch_complete(b4.id(), 0, None, |id| local.contains(&id)));
+
+        // 2. Tip-only prefetch whose QC is above root and not local -> false.
+        assert!(!is_prefetch_complete(
+            b4.id(),
+            0,
+            Some(&[b4.clone()]),
+            |id| empty.contains(&id),
+        ));
+
+        // 3. Partial chain ending above root -> false.
+        assert!(!is_prefetch_complete(
+            b4.id(),
+            0,
+            Some(&[b4.clone(), b3.clone()]),
+            |id| empty.contains(&id),
+        ));
+
+        // 4. Non-contiguous chain (gap missing b3) -> false.
+        assert!(!is_prefetch_complete(
+            b4.id(),
+            0,
+            Some(&[b4.clone(), b2.clone(), b1.clone()]),
+            |id| empty.contains(&id),
+        ));
+
+        // 5. Full chain reaching root round -> true.
+        assert!(is_prefetch_complete(
+            b4.id(),
+            0,
+            Some(&[b4.clone(), b3.clone(), b2.clone(), b1.clone()]),
+            |id| empty.contains(&id),
+        ));
+
+        // 6. Partial chain whose tail's QC is already local -> true.
+        let mut local_b2 = HashSet::new();
+        local_b2.insert(b2.id());
+        assert!(is_prefetch_complete(
+            b4.id(),
+            0,
+            Some(&[b4.clone(), b3.clone()]),
+            |id| local_b2.contains(&id),
+        ));
+    }
 }
