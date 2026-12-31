@@ -384,6 +384,16 @@ impl LedgerStore {
         )
     }
 
+    pub fn put_ledger_info_by_block(
+        &self, consensus_block_id: &HashValue,
+        ledger_info_with_sigs: &LedgerInfoWithSignatures, cs: &mut ChangeSet,
+    ) -> Result<()> {
+        cs.batch.put::<LedgerInfoByBlockSchema>(
+            consensus_block_id,
+            ledger_info_with_sigs,
+        )
+    }
+
     /// Persists `pos_state` under `block_hash` and updates the
     /// `latest_pos_state` cache iff `pos_state.current_view()` strictly
     /// exceeds the cached view.

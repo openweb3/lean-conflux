@@ -238,6 +238,7 @@ pub trait DbWriter: Send + Sync {
             HashValue,
             LedgerInfoWithSignatures,
         )>,
+        extra_block_ledger_infos: Vec<LedgerInfoWithSignatures>,
     ) -> Result<()>;
 
     fn save_reward_event(
