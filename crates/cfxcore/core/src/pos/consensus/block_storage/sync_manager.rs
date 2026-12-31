@@ -112,12 +112,14 @@ impl PeerInFlightTracker {
         &self, preferred: Option<AccountAddress>,
         candidates: &mut Vec<AccountAddress>,
     ) -> Option<(AccountAddress, PeerLeaseGuard)> {
-        self.acquire_for_epoch(preferred, candidates, None).await
+        let total_peers = candidates.len();
+        self.acquire_for_epoch(preferred, candidates, total_peers, None).await
     }
 
     async fn acquire_for_epoch(
         &self, preferred: Option<AccountAddress>,
-        candidates: &mut Vec<AccountAddress>, request_epoch: Option<u64>,
+        candidates: &mut Vec<AccountAddress>, total_peers: usize,
+        request_epoch: Option<u64>,
     ) -> Option<(AccountAddress, PeerLeaseGuard)> {
         if candidates.is_empty() {
             return None;
@@ -177,7 +179,7 @@ impl PeerInFlightTracker {
                     let allowed = if state.priority_waiters > 0 {
                         false
                     } else {
-                        let spare_slots = candidates.len().saturating_sub(1);
+                        let spare_slots = total_peers.saturating_sub(1);
                         let active_speculative = state
                             .in_flight
                             .values()
@@ -738,14 +740,19 @@ impl BlockRetriever {
     /// fetching the tip block separately before its ancestors.
     pub async fn retrieve_blocks_for_ledger_info(
         &mut self, ledger_info: &LedgerInfoWithSignatures, stop_round: Round,
+        max_blocks: usize,
     ) -> anyhow::Result<Vec<Block>> {
+        let max_blocks = max_blocks.max(1);
         let mut blocks = Vec::new();
         let mut next_block_id = ledger_info.ledger_info().consensus_block_id();
         let mut next_round = ledger_info.ledger_info().round();
 
-        while next_round > stop_round {
-            let num_blocks =
-                (next_round - stop_round).min(BLOCK_FETCH_BATCH_MAX_SIZE).max(1);
+        while next_round > stop_round && blocks.len() < max_blocks {
+            let remaining = (max_blocks - blocks.len()) as u64;
+            let num_blocks = (next_round - stop_round)
+                .min(BLOCK_FETCH_BATCH_MAX_SIZE)
+                .min(remaining)
+                .max(1);
             let mut batch = self.request_block(num_blocks, next_block_id).await?;
             let last = match batch.last() {
                 Some(block) => block,
@@ -797,6 +804,7 @@ impl BlockRetriever {
             self.request_epoch,
             num_blocks,
             block_id,
+            RETRIEVAL_MAX_TOTAL_WAIT,
             |peer, batch_size, timeout| {
                 let mut network = network.clone();
                 async move {
@@ -821,12 +829,14 @@ fn next_smaller_batch_size(current: u64) -> Option<u64> {
 async fn request_block_with_fallback<F, Fut>(
     all_peers: &[AccountAddress], preferred_peer: Author,
     in_flight_peers: Option<&PeerInFlightTracker>, request_epoch: Option<u64>,
-    num_blocks: u64, block_id: HashValue, mut fetch_from_peer: F,
+    num_blocks: u64, block_id: HashValue, max_total_wait: Duration,
+    mut fetch_from_peer: F,
 ) -> anyhow::Result<Vec<Block>>
 where
     F: FnMut(AccountAddress, u64, Duration) -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<BlockRetrievalResponse>>,
 {
+    let started = std::time::Instant::now();
     let mut current_batch_size = num_blocks.max(1);
     let mut id_not_found_peers: HashSet<AccountAddress> = HashSet::new();
     let mut total_attempts = 0_u32;
@@ -847,20 +857,57 @@ where
 
         let mut round_attempt = 0_u32;
         while !peers.is_empty() {
+            if total_attempts > 0
+                && max_total_wait.saturating_sub(started.elapsed()).is_zero()
+            {
+                bail!(
+                    "Failed to fetch block {} in {} attempts: retry budget {:?} exceeded",
+                    block_id,
+                    total_attempts,
+                    max_total_wait
+                );
+            }
             let (peer, _lease) = match in_flight_peers {
                 Some(tracker) => {
-                    let preferred = (round_attempt == 0).then_some(preferred_peer);
+                    let preferred =
+                        (round_attempt == 0).then_some(preferred_peer);
                     match tracker
-                        .acquire_for_epoch(preferred, &mut peers, request_epoch)
+                        .acquire_for_epoch(
+                            preferred,
+                            &mut peers,
+                            all_peers.len(),
+                            request_epoch,
+                        )
                         .await
                     {
                         Some((p, g)) => (p, Some(g)),
                         None => continue,
                     }
                 }
-                None => {
-                    (pick_peer_from_list(preferred_peer, round_attempt, &mut peers), None)
+                None => (
+                    pick_peer_from_list(
+                        preferred_peer,
+                        round_attempt,
+                        &mut peers,
+                    ),
+                    None,
+                ),
+            };
+            let timeout = if total_attempts == 0 {
+                retrieval_timeout(1)
+                    .min(max_total_wait.max(Duration::from_millis(1)))
+            } else {
+                let remaining =
+                    max_total_wait.saturating_sub(started.elapsed());
+                if remaining.is_zero() {
+                    bail!(
+                        "Failed to fetch block {} in {} attempts: retry budget {:?} exceeded",
+                        block_id,
+                        total_attempts,
+                        max_total_wait
+                    );
                 }
+                retrieval_timeout(round_attempt + 1).min(remaining)
             };
             round_attempt += 1;
             total_attempts += 1;
@@ -872,14 +919,12 @@ where
                 "Fetching block, attempt {}",
                 total_attempts
             );
-            let response = fetch_from_peer(
-                peer,
-                current_batch_size,
-                retrieval_timeout(round_attempt),
-            )
-            .await;
+            let response =
+                fetch_from_peer(peer, current_batch_size, timeout).await;
             match response {
-                Ok(result) if result.status() == BlockRetrievalStatus::Succeeded => {
+                Ok(result)
+                    if result.status() == BlockRetrievalStatus::Succeeded =>
+                {
                     return Ok(result.blocks().clone());
                 }
                 Ok(result)
@@ -910,7 +955,9 @@ where
             }
         }
 
-        if all_peers.iter().any(|p| !id_not_found_peers.contains(p)) {
+        if started.elapsed() < max_total_wait
+            && all_peers.iter().any(|p| !id_not_found_peers.contains(p))
+        {
             if let Some(smaller) = next_smaller_batch_size(current_batch_size) {
                 diem_warn!(
                     block_id = block_id,
@@ -948,6 +995,7 @@ fn pick_peer_from_list(
 // Max timeout is 16s=RETRIEVAL_INITIAL_TIMEOUT*(2^RETRIEVAL_MAX_EXP)
 const RETRIEVAL_INITIAL_TIMEOUT: Duration = Duration::from_millis(1000);
 const RETRIEVAL_MAX_EXP: u32 = 4;
+const RETRIEVAL_MAX_TOTAL_WAIT: Duration = Duration::from_secs(32);
 
 /// Returns exponentially increasing timeout with
 /// limit of RETRIEVAL_INITIAL_TIMEOUT*(2^RETRIEVAL_MAX_EXP)
@@ -2045,14 +2093,14 @@ mod tests {
         let t_spec11 = tracker.clone();
         let spec11 = tokio::spawn(async move {
             let mut c = vec![p1];
-            t_spec11.acquire_for_epoch(Some(p1), &mut c, Some(11)).await
+            t_spec11.acquire_for_epoch(Some(p1), &mut c, 1, Some(11)).await
         });
         tokio::time::sleep(Duration::from_millis(15)).await;
         assert!(!spec11.is_finished());
 
         let mut c10 = vec![p1];
         let (peer10, guard10) = tracker
-            .acquire_for_epoch(Some(p1), &mut c10, Some(10))
+            .acquire_for_epoch(Some(p1), &mut c10, 1, Some(10))
             .await
             .expect("current epoch gets single peer");
         assert_eq!(peer10, p1);
@@ -2067,7 +2115,7 @@ mod tests {
         let t_spec12 = tracker.clone();
         let spec12 = tokio::spawn(async move {
             let mut c = vec![p1];
-            t_spec12.acquire_for_epoch(Some(p1), &mut c, Some(12)).await
+            t_spec12.acquire_for_epoch(Some(p1), &mut c, 1, Some(12)).await
         });
         tokio::time::sleep(Duration::from_millis(15)).await;
         assert!(!spec12.is_finished());
@@ -2076,7 +2124,7 @@ mod tests {
         let t_prio = tracker.clone();
         let prio_waiter = tokio::spawn(async move {
             let mut c = vec![p1];
-            t_prio.acquire_for_epoch(Some(p1), &mut c, None).await
+            t_prio.acquire_for_epoch(Some(p1), &mut c, 1, None).await
         });
         tokio::time::sleep(Duration::from_millis(15)).await;
         assert!(!prio_waiter.is_finished());
@@ -2086,7 +2134,7 @@ mod tests {
         let spec11_retry = tokio::spawn(async move {
             let mut c = vec![p1];
             t_spec11_retry
-                .acquire_for_epoch(Some(p1), &mut c, Some(11))
+                .acquire_for_epoch(Some(p1), &mut c, 1, Some(11))
                 .await
         });
         let (prio_peer, prio_guard) =
@@ -2113,7 +2161,7 @@ mod tests {
         let tracker = PeerInFlightTracker::with_preferred_peer(10, p1);
         let mut c11 = vec![p1, p2];
         let (spec_peer, spec_guard) = tracker
-            .acquire_for_epoch(Some(p1), &mut c11, Some(11))
+            .acquire_for_epoch(Some(p1), &mut c11, 2, Some(11))
             .await
             .expect("speculative acquires spare peer");
         assert_eq!(spec_peer, p2);
@@ -2121,14 +2169,14 @@ mod tests {
         let t_spec12 = tracker.clone();
         let spec12 = tokio::spawn(async move {
             let mut c = vec![p1, p2];
-            t_spec12.acquire_for_epoch(Some(p1), &mut c, Some(12)).await
+            t_spec12.acquire_for_epoch(Some(p1), &mut c, 2, Some(12)).await
         });
         tokio::time::sleep(Duration::from_millis(15)).await;
         assert!(!spec12.is_finished());
 
         let mut c10 = vec![p1, p2];
         let (cur_peer, cur_guard) = tracker
-            .acquire_for_epoch(Some(p1), &mut c10, Some(10))
+            .acquire_for_epoch(Some(p1), &mut c10, 2, Some(10))
             .await
             .expect("current epoch gets preferred peer");
         assert_eq!(cur_peer, p1);
@@ -2136,6 +2184,18 @@ mod tests {
         spec12.abort();
         drop(cur_guard);
         drop(spec_guard);
+
+        // Shrunk candidate list still uses original total_peers for spare cap.
+        tracker.set_current_epoch_fetched(true);
+        let mut shrunk = vec![p2];
+        let (shrunk_peer, shrunk_guard) = tokio::time::timeout(
+            Duration::from_secs(1),
+            tracker.acquire_for_epoch(Some(p1), &mut shrunk, 2, Some(12)),
+        )
+        .await?
+        .expect("epoch+2 with shrunk candidates keeps spare slot from total_peers");
+        assert_eq!(shrunk_peer, p2);
+        drop(shrunk_guard);
         Ok(())
     }
 
@@ -2156,6 +2216,7 @@ mod tests {
             None,
             128,
             block_id,
+            RETRIEVAL_MAX_TOTAL_WAIT,
             move |peer, batch_size, _timeout| {
                 let calls = Arc::clone(&calls_ref);
                 async move {
@@ -2194,6 +2255,7 @@ mod tests {
             None,
             128,
             block_id,
+            RETRIEVAL_MAX_TOTAL_WAIT,
             move |peer, batch_size, _timeout| {
                 let calls = Arc::clone(&calls_ref);
                 async move {
@@ -2219,6 +2281,7 @@ mod tests {
             None,
             128,
             block_id,
+            RETRIEVAL_MAX_TOTAL_WAIT,
             move |peer, batch_size, _timeout| {
                 let calls = Arc::clone(&calls_ref);
                 async move {
@@ -2242,6 +2305,30 @@ mod tests {
         .await;
         assert!(res.is_ok());
         assert_eq!(*calls.lock(), vec![(p1, 128), (p2, 128), (p2, 64)]);
+
+        // Tight total retry budget stops retrying across batch sizes.
+        let calls = Arc::new(Mutex::new(Vec::<(AccountAddress, u64)>::new()));
+        let calls_ref = Arc::clone(&calls);
+        let res = request_block_with_fallback(
+            &[p1, p2],
+            p1,
+            None,
+            None,
+            128,
+            block_id,
+            Duration::from_millis(30),
+            move |peer, batch_size, _timeout| {
+                let calls = Arc::clone(&calls_ref);
+                async move {
+                    calls.lock().push((peer, batch_size));
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    Err(format_err!("timeout"))
+                }
+            },
+        )
+        .await;
+        assert!(res.is_err());
+        assert!(calls.lock().len() <= 3);
         Ok(())
     }
 

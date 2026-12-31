@@ -77,13 +77,28 @@ use std::{
 /// Number of upcoming epochs to prefetch concurrently during PoS catch-up.
 const EPOCH_PREFETCH_WINDOW: usize = 3;
 
+/// Maximum number of blocks retained per prefetched epoch during catch-up.
+const MAX_PREFETCH_BLOCKS_PER_EPOCH: usize = 128;
+
 /// Maximum number of committed PoS epochs allowed to lead PoW header
 /// processing before waiting for PoW to catch up.
 const POS_CATCHUP_POW_LEAD_EPOCHS: usize = 4;
 
+struct AbortOnDropHandle<T>(tokio::task::JoinHandle<T>);
+
+impl<T> AbortOnDropHandle<T> {
+    async fn join(mut self) -> Result<T, tokio::task::JoinError> {
+        (&mut self.0).await
+    }
+}
+
+impl<T> Drop for AbortOnDropHandle<T> {
+    fn drop(&mut self) { self.0.abort(); }
+}
+
 #[derive(Default)]
 struct PrefetchQueue {
-    tasks: VecDeque<(u64, tokio::task::JoinHandle<anyhow::Result<Vec<Block>>>)>,
+    tasks: VecDeque<(u64, AbortOnDropHandle<anyhow::Result<Vec<Block>>>)>,
 }
 
 impl PrefetchQueue {
@@ -91,19 +106,17 @@ impl PrefetchQueue {
         &mut self, epoch: u64,
         handle: tokio::task::JoinHandle<anyhow::Result<Vec<Block>>>,
     ) {
-        self.tasks.push_back((epoch, handle));
+        self.tasks.push_back((epoch, AbortOnDropHandle(handle)));
     }
 
     fn len(&self) -> usize { self.tasks.len() }
 
     fn pop_for_epoch(
         &mut self, epoch: u64,
-    ) -> Option<tokio::task::JoinHandle<anyhow::Result<Vec<Block>>>> {
+    ) -> Option<AbortOnDropHandle<anyhow::Result<Vec<Block>>>> {
         while let Some((front_epoch, _)) = self.tasks.front() {
             if *front_epoch < epoch {
-                if let Some((_, stale)) = self.tasks.pop_front() {
-                    stale.abort();
-                }
+                self.tasks.pop_front();
             } else {
                 break;
             }
@@ -112,14 +125,6 @@ impl PrefetchQueue {
             self.tasks.pop_front().map(|(_, h)| h)
         } else {
             None
-        }
-    }
-}
-
-impl Drop for PrefetchQueue {
-    fn drop(&mut self) {
-        for (_, handle) in self.tasks.drain(..) {
-            handle.abort();
         }
     }
 }
@@ -500,7 +505,11 @@ impl EpochManager {
                             epoch,
                         );
                     retriever
-                        .retrieve_blocks_for_ledger_info(&li_owned, stop_round)
+                        .retrieve_blocks_for_ledger_info(
+                            &li_owned,
+                            stop_round,
+                            MAX_PREFETCH_BLOCKS_PER_EPOCH,
+                        )
                         .await
                 });
                 prefetch_queue.push(epoch, handle);
@@ -508,7 +517,7 @@ impl EpochManager {
 
             let target_epoch = ledger_info.ledger_info().epoch();
             let prefetched = match prefetch_queue.pop_for_epoch(target_epoch) {
-                Some(handle) => match handle.await {
+                Some(handle) => match handle.join().await {
                     Ok(Ok(blocks)) => Some(blocks),
                     Ok(Err(e)) => {
                         diem_debug!(
@@ -1389,6 +1398,42 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), &mut rx)
             .await
             .expect("aborted task should drop signal promptly")
+            .expect("drop signal sent");
+    }
+
+    #[tokio::test]
+    async fn popped_prefetch_handle_aborts_task_when_cancelled() {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
+        struct DropSignal(Option<tokio::sync::oneshot::Sender<()>>);
+        impl Drop for DropSignal {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+
+        let mut queue = PrefetchQueue::default();
+        let handle = tokio::spawn(async move {
+            let _sig = DropSignal(Some(tx));
+            let _ = started_tx.send(());
+            std::future::pending::<anyhow::Result<Vec<Block>>>().await
+        });
+        queue.push(10, handle);
+        started_rx.await.expect("task should start before pop");
+
+        let popped = queue.pop_for_epoch(10).expect("handle for epoch 10");
+        {
+            let join_fut = popped.join();
+            tokio::pin!(join_fut);
+            let poll = futures::poll!(&mut join_fut);
+            assert!(poll.is_pending());
+        }
+
+        tokio::time::timeout(Duration::from_secs(1), &mut rx)
+            .await
+            .expect("cancelled await should abort task promptly")
             .expect("drop signal sent");
     }
 }
