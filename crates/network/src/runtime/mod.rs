@@ -361,17 +361,42 @@ impl TokioNetworkService {
         &self, handler: Arc<dyn NetworkProtocolHandler + Sync>,
         protocol: ProtocolId, version: ProtocolVersion,
     ) -> Result<(), Error> {
+        // Publish handler before running `initialize` so any callbacks queued
+        // during initialization (e.g. `dispatch_work` or timers) immediately
+        // resolve the handler on sibling workers.
+        {
+            let mut handlers = self.shared.handlers.write();
+            assert!(
+                !handlers.contains_key(&protocol),
+                "Do not register same protocol twice"
+            );
+            handlers.insert(protocol, handler.clone());
+        }
         let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(0);
         if !self.dispatch.send_general(GeneralCallback::Initialize {
             protocol,
             handler: handler.clone(),
             ack: ack_tx,
         }) {
+            self.shared.handlers.write().remove(&protocol);
             return Err(Error::Expired);
         }
-        ack_rx.recv().expect("protocol register error");
+        let init_res = ack_rx
+            .recv()
+            .map_err(|_| Error::Expired)
+            .and_then(|res| {
+                res.map_err(|msg| {
+                    Error::Msg(format!(
+                        "protocol {:?} initialize panicked: {}",
+                        protocol, msg
+                    ))
+                })
+            });
+        if let Err(e) = init_res {
+            self.shared.handlers.write().remove(&protocol);
+            return Err(e);
+        }
 
-        self.shared.handlers.write().insert(protocol, handler.clone());
         {
             let mut protocols = self.shared.protocols.write();
             for existing in protocols.iter() {
@@ -822,9 +847,15 @@ impl<'a> NetworkContextTrait for TokioNetworkContext<'a> {
     fn register_timer(
         &self, token: TimerToken, delay: Duration,
     ) -> Result<(), Error> {
-        if delay.is_zero() {
-            return Err(Error::Msg("timer delay must be non-zero".into()));
-        }
+        let delay = if delay.is_zero() {
+            warn!(
+                "Timer {:?} for protocol {:?} registered with zero delay; clamping to 100ms",
+                token, self.protocol
+            );
+            Duration::from_millis(100)
+        } else {
+            delay
+        };
         let protocol = self.protocol;
         let dispatch = self.shared.dispatch.get().cloned();
         let mut shutdown_rx = self.shared.shutdown_rx.clone();

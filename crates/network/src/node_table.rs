@@ -904,8 +904,15 @@ impl NodeTableSaveSnapshot {
 
         let write_result = (|| -> std::io::Result<()> {
             let file = fs::File::create(&tmp_path)?;
-            serde_json::to_writer_pretty(&file, &self.table)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+            {
+                use std::io::{BufWriter, Write};
+                let mut writer = BufWriter::new(&file);
+                serde_json::to_writer_pretty(&mut writer, &self.table)
+                    .map_err(|e| {
+                        std::io::Error::new(std::io::ErrorKind::Other, e)
+                    })?;
+                writer.flush()?;
+            }
             file.sync_all()?;
             drop(file);
             fs::rename(&tmp_path, &self.path)?;

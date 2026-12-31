@@ -65,17 +65,32 @@ lazy_static! {
         );
 }
 
+static TOTAL_NETWORK_SEND_QUEUE_SIZE: AtomicUsize = AtomicUsize::new(0);
+
 pub(crate) struct QueueLenGuard {
-    handle: Arc<ActiveSessionHandle>,
+    stats: Arc<SessionStats>,
     priority: SendQueuePriority,
+}
+
+impl QueueLenGuard {
+    fn new(stats: Arc<SessionStats>, priority: SendQueuePriority) -> Self {
+        stats.queue_counter(priority).fetch_add(1, Ordering::Relaxed);
+        let total =
+            TOTAL_NETWORK_SEND_QUEUE_SIZE.fetch_add(1, Ordering::Relaxed) + 1;
+        NETWORK_SEND_QUEUE_SIZE.update(total);
+        Self { stats, priority }
+    }
 }
 
 impl Drop for QueueLenGuard {
     fn drop(&mut self) {
-        self.handle
+        self.stats
             .queue_counter(self.priority)
             .fetch_sub(1, Ordering::Relaxed);
-        NETWORK_SEND_QUEUE_SIZE.update(self.handle.total_queue_len());
+        let total = TOTAL_NETWORK_SEND_QUEUE_SIZE
+            .fetch_sub(1, Ordering::Relaxed)
+            .saturating_sub(1);
+        NETWORK_SEND_QUEUE_SIZE.update(total);
     }
 }
 
@@ -111,6 +126,16 @@ impl Default for SessionStats {
     }
 }
 
+impl SessionStats {
+    fn queue_counter(&self, priority: SendQueuePriority) -> &AtomicUsize {
+        match priority {
+            SendQueuePriority::High => &self.high_queue_len,
+            SendQueuePriority::Normal => &self.normal_queue_len,
+            SendQueuePriority::Low => &self.low_queue_len,
+        }
+    }
+}
+
 pub struct ReservedOutboundSlot {
     handle: Arc<ActiveSessionHandle>,
     permit: mpsc::OwnedPermit<OutboundFrame>,
@@ -120,6 +145,9 @@ pub struct ReservedOutboundSlot {
 impl ReservedOutboundSlot {
     #[inline]
     pub fn is_expired(&self) -> bool { self.handle.is_expired() }
+
+    #[inline]
+    pub fn peer_id(&self) -> usize { self.handle.peer_id }
 
     pub fn send(self, mut frame: OutboundFrame) -> Result<(), Error> {
         if self.handle.is_expired()
@@ -131,12 +159,8 @@ impl ReservedOutboundSlot {
             return Err(Error::OversizedPacket);
         }
         let len = frame.bytes.len();
-        let counter = self.handle.queue_counter(self.priority);
-        counter.fetch_add(1, Ordering::Relaxed);
-        frame._queue_guard = Some(QueueLenGuard {
-            handle: self.handle.clone(),
-            priority: self.priority,
-        });
+        frame._queue_guard =
+            Some(QueueLenGuard::new(self.handle.stats.clone(), self.priority));
         self.permit.send(frame);
         self.handle.record_enqueued(len, self.priority);
         Ok(())
@@ -157,7 +181,7 @@ pub struct ActiveSessionHandle {
     low_tx: mpsc::Sender<OutboundFrame>,
     disconnect_tx: watch::Sender<Option<DisconnectReason>>,
     expired: AtomicBool,
-    pub stats: SessionStats,
+    pub stats: Arc<SessionStats>,
 }
 
 impl ActiveSessionHandle {
@@ -192,7 +216,7 @@ impl ActiveSessionHandle {
             low_tx,
             disconnect_tx,
             expired: AtomicBool::new(false),
-            stats: SessionStats::default(),
+            stats: Arc::new(SessionStats::default()),
         });
 
         (handle, high_rx, normal_rx, low_rx, disconnect_rx)
@@ -267,14 +291,7 @@ impl ActiveSessionHandle {
         }
     }
 
-    fn queue_counter(&self, priority: SendQueuePriority) -> &AtomicUsize {
-        match priority {
-            SendQueuePriority::High => &self.stats.high_queue_len,
-            SendQueuePriority::Normal => &self.stats.normal_queue_len,
-            SendQueuePriority::Low => &self.stats.low_queue_len,
-        }
-    }
-
+    #[cfg(test)]
     pub fn total_queue_len(&self) -> usize {
         self.stats.high_queue_len.load(Ordering::Relaxed)
             + self.stats.normal_queue_len.load(Ordering::Relaxed)
@@ -294,7 +311,6 @@ impl ActiveSessionHandle {
                 SEND_LOW_PRIORITY_METER.mark(len);
             }
         }
-        NETWORK_SEND_QUEUE_SIZE.update(self.total_queue_len());
     }
 
     pub fn try_reserve_slot(
@@ -331,14 +347,9 @@ impl ActiveSessionHandle {
         }
 
         let tx = self.queue_sender(priority);
-        let counter = self.queue_counter(priority);
-
         let len = frame.bytes.len();
-        counter.fetch_add(1, Ordering::Relaxed);
-        frame._queue_guard = Some(QueueLenGuard {
-            handle: self.clone(),
-            priority,
-        });
+        frame._queue_guard =
+            Some(QueueLenGuard::new(self.stats.clone(), priority));
         match tx.try_send(frame) {
             Ok(()) => {
                 self.record_enqueued(len, priority);
@@ -469,10 +480,13 @@ impl SessionRouter {
             .ok_or(Error::Expired)
     }
 
-    pub fn insert_if_live(&self, handle: Arc<ActiveSessionHandle>) {
+    pub fn insert_if_live(&self, handle: Arc<ActiveSessionHandle>) -> bool {
         let mut sessions = self.sessions.write();
         if !handle.is_expired() {
             sessions.insert(handle.node_id, handle);
+            true
+        } else {
+            false
         }
     }
 
@@ -639,5 +653,52 @@ mod tests {
             Err(Error::Expired)
         ));
         assert_eq!(handle.total_queue_len(), 0);
+    }
+
+    #[test]
+    fn queue_len_guard_breaks_handle_cycle_and_aggregates_total() {
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 32323);
+        let (h1, _h1, mut n1, _l1, _d1) = ActiveSessionHandle::new(
+            10,
+            SessionId::default(),
+            NodeId::from_low_u64_be(10),
+            addr,
+            true,
+            vec![],
+            0,
+        );
+        let (h2, _h2, mut n2, _l2, _d2) = ActiveSessionHandle::new(
+            11,
+            SessionId::default(),
+            NodeId::from_low_u64_be(11),
+            addr,
+            true,
+            vec![],
+            0,
+        );
+        let base = TOTAL_NETWORK_SEND_QUEUE_SIZE.load(Ordering::Relaxed);
+        h1.try_send(vec![1u8; 4], SendQueuePriority::Normal).unwrap();
+        h2.try_send(vec![2u8; 4], SendQueuePriority::Normal).unwrap();
+        assert_eq!(
+            TOTAL_NETWORK_SEND_QUEUE_SIZE.load(Ordering::Relaxed),
+            base + 2
+        );
+        // Dropping only h1's queued frame must leave h2 counted.
+        let _ = n1.try_recv().unwrap();
+        assert_eq!(
+            TOTAL_NETWORK_SEND_QUEUE_SIZE.load(Ordering::Relaxed),
+            base + 1
+        );
+        let _ = n2.try_recv().unwrap();
+        assert_eq!(TOTAL_NETWORK_SEND_QUEUE_SIZE.load(Ordering::Relaxed), base);
+
+        // Even while a QueueLenGuard is alive, dropping the Arc<ActiveSessionHandle>
+        // must free the handle (no reference cycle via sender).
+        let guard = QueueLenGuard::new(h1.stats.clone(), SendQueuePriority::Normal);
+        let weak = Arc::downgrade(&h1);
+        drop(h1);
+        assert!(weak.upgrade().is_none());
+        drop(guard);
+        assert_eq!(TOTAL_NETWORK_SEND_QUEUE_SIZE.load(Ordering::Relaxed), base);
     }
 }

@@ -47,6 +47,7 @@ pub struct PendingRecord {
     pub remote_addr: SocketAddr,
     pub originated: bool,
     pub is_archive_dial: bool,
+    pub ip_slot_reserved: bool,
     pub cancel_tx: watch::Sender<bool>,
 }
 
@@ -55,7 +56,8 @@ pub struct ActiveRecord {
     pub remote_addr: SocketAddr,
     pub originated: bool,
     pub handle: Arc<ActiveSessionHandle>,
-    pub reputation_applied: bool,
+    pub suppress_close_op: bool,
+    pub explicit_op_applied: bool,
     pub accounting_released: bool,
 }
 
@@ -260,10 +262,36 @@ impl RuntimeSessionManager {
                 remote_addr,
                 originated: true,
                 is_archive_dial,
+                ip_slot_reserved: true,
                 cancel_tx,
             },
         );
         Ok((conn_id, cancel_rx))
+    }
+
+    fn has_outbound_to_ip(&self, ip: &IpAddr) -> bool {
+        self.pending_by_conn
+            .values()
+            .any(|r| r.originated && r.remote_addr.ip() == *ip)
+            || self.active_by_peer.values().any(|r| {
+                r.originated
+                    && !r.handle.is_expired()
+                    && r.remote_addr.ip() == *ip
+            })
+    }
+
+    fn has_provisional_inbound_for_ip(&self, ip: &IpAddr) -> bool {
+        self.pending_by_conn.values().any(|r| {
+            !r.originated && !r.ip_slot_reserved && r.remote_addr.ip() == *ip
+        })
+    }
+
+    pub fn try_claim_ip_slot(&mut self, ip: &IpAddr) -> bool {
+        self.ip_limit.add(*ip)
+    }
+
+    pub fn pending_addr(&self, conn_id: usize) -> Option<SocketAddr> {
+        self.pending_by_conn.get(&conn_id).map(|r| r.remote_addr)
     }
 
     pub fn try_begin_inbound(
@@ -276,13 +304,21 @@ impl RuntimeSessionManager {
             return Err("maximum pending handshakes reached".to_string());
         }
         let ip = remote_addr.ip();
-        if !self.ip_limit.is_allowed(&ip) {
+        let ip_slot_reserved = if self.ip_limit.is_allowed(&ip) {
+            assert!(self.ip_limit.add(ip));
+            true
+        } else if self.has_outbound_to_ip(&ip)
+            && !self.has_provisional_inbound_for_ip(&ip)
+        {
+            // Allow one provisional inbound handshake to resolve simultaneous
+            // dial under tight per-IP quotas (e.g. default `1,8,4,2`).
+            false
+        } else {
             return Err(format!("IP policy limited: {:?}", remote_addr));
-        }
+        };
         let conn_id = self.next_conn_id;
         self.next_conn_id = self.next_conn_id.wrapping_add(1);
         let (cancel_tx, cancel_rx) = watch::channel(false);
-        assert!(self.ip_limit.add(ip));
         self.cur_ingress += 1;
         self.pending_by_conn.insert(
             conn_id,
@@ -291,6 +327,7 @@ impl RuntimeSessionManager {
                 remote_addr,
                 originated: false,
                 is_archive_dial: false,
+                ip_slot_reserved,
                 cancel_tx,
             },
         );
@@ -308,7 +345,9 @@ impl RuntimeSessionManager {
         } else {
             self.cur_ingress = self.cur_ingress.saturating_sub(1);
         }
-        let _ = self.ip_limit.remove(&rec.remote_addr.ip());
+        if rec.ip_slot_reserved {
+            let _ = self.ip_limit.remove(&rec.remote_addr.ip());
+        }
         Some(rec)
     }
 
@@ -331,7 +370,9 @@ impl RuntimeSessionManager {
         if !rec.originated {
             self.cur_ingress = self.cur_ingress.saturating_sub(1);
         }
-        let _ = self.ip_limit.remove(&rec.remote_addr.ip());
+        if rec.ip_slot_reserved {
+            let _ = self.ip_limit.remove(&rec.remote_addr.ip());
+        }
     }
 
     pub fn decide_ingress_admission(&self, remote_id: &NodeId) -> IngressAdmission {
@@ -404,7 +445,8 @@ impl RuntimeSessionManager {
                 remote_addr,
                 originated,
                 handle,
-                reputation_applied: false,
+                suppress_close_op: false,
+                explicit_op_applied: false,
                 accounting_released: false,
             },
         );
@@ -414,11 +456,13 @@ impl RuntimeSessionManager {
         &mut self, peer_id: usize, op: Option<UpdateNodeOperation>,
     ) -> Option<UpdateNodeOperation> {
         let rec = self.active_by_peer.get_mut(&peer_id)?;
-        if rec.reputation_applied {
+        rec.suppress_close_op = true;
+        let op = op?;
+        if rec.explicit_op_applied {
             return None;
         }
-        rec.reputation_applied = true;
-        op
+        rec.explicit_op_applied = true;
+        Some(op)
     }
 
     pub fn get_active_by_node(
@@ -454,8 +498,8 @@ impl RuntimeSessionManager {
 
     pub fn detach_replaced_active(&mut self, old_peer_id: usize) {
         if let Some(rec) = self.active_by_peer.get_mut(&old_peer_id) {
-            // Sim-dial replacement must never penalize the peer.
-            rec.reputation_applied = true;
+            // Sim-dial replacement must never apply automatic close failure.
+            rec.suppress_close_op = true;
             if self.active_node_to_peer.get(&rec.node_id) == Some(&old_peer_id) {
                 self.active_node_to_peer.remove(&rec.node_id);
             }
@@ -742,5 +786,72 @@ mod tests {
         assert!(closed.accounting_released);
         assert!(!mgr.is_ip_allowed(&addr.ip()));
         assert_eq!(mgr.cur_ingress, 1);
+    }
+
+    #[test]
+    fn disconnect_with_none_does_not_block_later_explicit_penalty() {
+        let own = NodeId::from_low_u64_be(1);
+        let remote = NodeId::from_low_u64_be(2);
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 32323);
+        let mut mgr = RuntimeSessionManager::new(
+            own,
+            4,
+            4,
+            &SessionIpLimitConfig::default(),
+        );
+        let (h, ..) = ActiveSessionHandle::new(
+            1,
+            SessionId::default(),
+            remote,
+            addr,
+            false,
+            vec![],
+            0,
+        );
+        mgr.insert_active(h);
+        assert!(mgr.mark_reputation_applied(1, None).is_none());
+        assert!(matches!(
+            mgr.mark_reputation_applied(1, Some(UpdateNodeOperation::Remove)),
+            Some(UpdateNodeOperation::Remove)
+        ));
+        assert!(mgr
+            .mark_reputation_applied(1, Some(UpdateNodeOperation::Demotion))
+            .is_none());
+        let closed = mgr.on_session_closed(1).unwrap();
+        assert!(closed.suppress_close_op);
+        assert!(closed.explicit_op_applied);
+    }
+
+    #[test]
+    fn provisional_inbound_allows_simultaneous_dial_under_1_ip_limit() {
+        let own = NodeId::from_low_u64_be(1);
+        let remote = NodeId::from_low_u64_be(2);
+        let ip_cfg = SessionIpLimitConfig::try_from("1,8,4,2".to_string()).unwrap();
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20)), 32323);
+        let mut mgr = RuntimeSessionManager::new(own, 4, 4, &ip_cfg);
+
+        // Outbound dial takes the single IP quota slot.
+        let (out_conn, _out_rx) = mgr.try_begin_outbound(remote, addr, false).unwrap();
+        assert!(!mgr.is_ip_allowed(&addr.ip()));
+
+        // One provisional inbound is allowed; a second is rejected.
+        let (in_conn, _in_rx) = mgr.try_begin_inbound(addr).unwrap();
+        assert!(mgr.try_begin_inbound(addr).is_err());
+
+        // If provisional inbound fails, the outbound IP slot stays intact.
+        let failed = mgr.finish_pending_failed(in_conn).unwrap();
+        assert!(!failed.ip_slot_reserved);
+        assert!(!mgr.is_ip_allowed(&addr.ip()));
+
+        // Re-try provisional inbound, then simulate inbound winning tie-break.
+        let (in_conn2, _in_rx2) = mgr.try_begin_inbound(addr).unwrap();
+        let _in_rec = mgr.take_pending(in_conn2).unwrap();
+        assert!(matches!(
+            mgr.decide_ingress_admission(&remote),
+            IngressAdmission::ReplacePendingOutbound { old_conn_id } if old_conn_id == out_conn
+        ));
+        assert!(mgr.cancel_pending_outbound(&remote));
+        assert!(mgr.try_claim_ip_slot(&addr.ip()));
+        assert!(!mgr.is_ip_allowed(&addr.ip()));
     }
 }

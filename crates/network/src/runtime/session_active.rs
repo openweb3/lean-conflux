@@ -500,6 +500,7 @@ pub async fn run_active_session(
         .is_err()
     {
         writer_task.abort();
+        let _ = writer_task.await;
     }
 
     // 5. Emit Disconnected strictly after the last Message on this NodeId's

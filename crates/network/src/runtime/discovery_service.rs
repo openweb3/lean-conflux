@@ -57,11 +57,19 @@ impl PendingPingQueue {
     }
 }
 
-fn advance_discovery_round(round: u16, tried_count: usize) -> Option<u16> {
-    if tried_count == 0 || round + 1 >= DISCOVERY_MAX_STEPS {
-        None
+fn advance_discovery_round(
+    round: u16, tried_count: usize, blocked_by_in_flight: bool,
+) -> Option<u16> {
+    if tried_count > 0 {
+        if round + 1 >= DISCOVERY_MAX_STEPS {
+            None
+        } else {
+            Some(round + 1)
+        }
+    } else if blocked_by_in_flight {
+        Some(round)
     } else {
-        Some(round + 1)
+        None
     }
 }
 
@@ -96,15 +104,17 @@ struct PingRequest {
 struct FindNodeRequest {
     sent_at: Instant,
     endpoint: SocketAddr,
+    is_tagged: bool,
     num_chunks: usize,
     received_chunks: HashSet<usize>,
 }
 
 impl FindNodeRequest {
-    fn new(endpoint: SocketAddr) -> Self {
+    fn new(endpoint: SocketAddr, is_tagged: bool) -> Self {
         Self {
             sent_at: Instant::now(),
             endpoint,
+            is_tagged,
             num_chunks: 0,
             received_chunks: HashSet::new(),
         }
@@ -507,7 +517,11 @@ impl DiscoveryService {
         let find_timeout = self.config.find_node_timeout;
         self.in_flight_find_nodes.retain(|node_id, req| {
             if now.duration_since(req.sent_at) > find_timeout {
-                if !req.is_completed() {
+                // Legacy Conflux peers send zero Neighbours chunks for an
+                // empty tagged lookup and reject empty chunks on the wire, so
+                // do not penalize a peer whose tagged lookup returned nothing.
+                if !req.is_completed() && !(req.is_tagged && req.num_chunks == 0)
+                {
                     expired_ids.push(*node_id);
                 }
                 false
@@ -546,6 +560,7 @@ impl DiscoveryService {
         }
 
         let mut tried_count = 0usize;
+        let mut blocked_by_in_flight = false;
         if self.disc_general {
             let sampled: Vec<NodeEntry> = self
                 .node_db
@@ -556,8 +571,14 @@ impl DiscoveryService {
                 )
                 .into_iter()
                 .filter(|n| {
-                    !self.discovery_general_nodes.contains(&n.id)
-                        && !self.in_flight_find_nodes.contains_key(&n.id)
+                    if self.discovery_general_nodes.contains(&n.id) {
+                        return false;
+                    }
+                    if self.in_flight_find_nodes.contains_key(&n.id) {
+                        blocked_by_in_flight = true;
+                        return false;
+                    }
+                    true
                 })
                 .collect();
             tried_count += self.send_find_nodes(sampled, None, None).await;
@@ -581,8 +602,14 @@ impl DiscoveryService {
                     .into_iter()
                     .chain(random)
                     .filter(|id| {
-                        !self.discovery_archive_nodes.contains(id)
-                            && !self.in_flight_find_nodes.contains_key(id)
+                        if self.discovery_archive_nodes.contains(id) {
+                            return false;
+                        }
+                        if self.in_flight_find_nodes.contains_key(id) {
+                            blocked_by_in_flight = true;
+                            return false;
+                        }
+                        true
                     })
                     .collect();
                 db.get_nodes(ids, true)
@@ -592,7 +619,8 @@ impl DiscoveryService {
                 .await;
         }
 
-        match advance_discovery_round(round, tried_count) {
+        match advance_discovery_round(round, tried_count, blocked_by_in_flight)
+        {
             Some(next) => self.discovery_round = Some(next),
             None => self.stop_round(),
         }
@@ -616,7 +644,10 @@ impl DiscoveryService {
                 Ok(_) => {
                     self.in_flight_find_nodes.insert(
                         node.id,
-                        FindNodeRequest::new(node.endpoint.udp_address()),
+                        FindNodeRequest::new(
+                            node.endpoint.udp_address(),
+                            tag_key.is_some(),
+                        ),
                     );
                     if tag_key.is_some() {
                         self.discovery_archive_nodes.insert(node.id);
@@ -664,7 +695,7 @@ mod tests {
     fn find_node_request_validates_endpoint_and_chunk_bounds() {
         let expected: SocketAddr = "127.0.0.1:32323".parse().unwrap();
         let other: SocketAddr = "127.0.0.1:40000".parse().unwrap();
-        let mut req = FindNodeRequest::new(expected);
+        let mut req = FindNodeRequest::new(expected, false);
 
         // Sender endpoint must match the queried endpoint.
         assert!(matches!(
@@ -737,10 +768,17 @@ mod tests {
 
     #[test]
     fn discovery_round_ends_immediately_on_last_step() {
-        assert_eq!(advance_discovery_round(0, 1), Some(1));
-        assert_eq!(advance_discovery_round(DISCOVERY_MAX_STEPS - 2, 1), Some(DISCOVERY_MAX_STEPS - 1));
-        assert_eq!(advance_discovery_round(DISCOVERY_MAX_STEPS - 1, 1), None);
-        assert_eq!(advance_discovery_round(0, 0), None);
+        assert_eq!(advance_discovery_round(0, 1, false), Some(1));
+        assert_eq!(
+            advance_discovery_round(DISCOVERY_MAX_STEPS - 2, 1, false),
+            Some(DISCOVERY_MAX_STEPS - 1)
+        );
+        assert_eq!(
+            advance_discovery_round(DISCOVERY_MAX_STEPS - 1, 1, false),
+            None
+        );
+        assert_eq!(advance_discovery_round(0, 0, true), Some(0));
+        assert_eq!(advance_discovery_round(0, 0, false), None);
     }
 
     #[tokio::test]
@@ -809,6 +847,13 @@ mod tests {
 
         svc.discover().await;
         assert!(svc.discovery_general_nodes.contains(&seed_id));
+        assert!(!svc.discovery_archive_nodes.contains(&seed_id));
+
+        // While the general FindNode is still in flight, the round must stay
+        // pending so the archive query is not discarded on the next tick.
+        svc.discover().await;
+        assert!(svc.discovery_round.is_some());
+        assert!(svc.disc_archive);
         assert!(!svc.discovery_archive_nodes.contains(&seed_id));
 
         // Once the general FindNode completes, the same seed must still be

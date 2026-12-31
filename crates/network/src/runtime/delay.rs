@@ -65,6 +65,7 @@ impl Ord for DelayedEntry {
 
 pub struct DelayScheduler {
     latencies: RwLock<HashMap<NodeId, Duration>>,
+    last_due_by_peer: parking_lot::Mutex<HashMap<usize, Instant>>,
     tx: mpsc::UnboundedSender<DelayedEntry>,
     pending_permits: Arc<Semaphore>,
     next_seq: std::sync::atomic::AtomicU64,
@@ -135,6 +136,7 @@ impl DelayScheduler {
 
         Self {
             latencies: RwLock::new(HashMap::new()),
+            last_due_by_peer: parking_lot::Mutex::new(HashMap::new()),
             tx,
             pending_permits: Arc::new(Semaphore::new(
                 MAX_PENDING_DELAYED_ENTRIES,
@@ -167,8 +169,23 @@ impl DelayScheduler {
         let seq = self
             .next_seq
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let now = Instant::now();
+        let raw_due = now + delay;
+        let peer_id = slot.peer_id();
+        let due = {
+            let mut map = self.last_due_by_peer.lock();
+            if map.len() > 256 {
+                map.retain(|_, &mut t| t > now);
+            }
+            let due = map
+                .get(&peer_id)
+                .copied()
+                .map_or(raw_due, |prev| raw_due.max(prev));
+            map.insert(peer_id, due);
+            due
+        };
         let entry = DelayedEntry {
-            due: Instant::now() + delay,
+            due,
             seq,
             slot,
             frame,
@@ -222,7 +239,7 @@ mod tests {
             DelayScheduler::spawn(&tokio::runtime::Handle::current(), shutdown_rx);
         sched.pending_permits = Arc::new(Semaphore::new(1));
 
-        let (h, _high_rx, _normal_rx, _low_rx, _disc_rx) =
+        let (h, _high_rx, mut normal_rx, _low_rx, _disc_rx) =
             ActiveSessionHandle::new(
             1,
             SessionId::default(),
@@ -252,10 +269,74 @@ mod tests {
             Error::Throttling(crate::ThrottlingReason::QueueFull)
         ));
 
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        let delivered =
+            tokio::time::timeout(Duration::from_secs(2), normal_rx.recv())
+                .await
+                .expect("first delayed frame delivered")
+                .expect("normal_rx open");
+        assert_eq!(delivered.bytes, vec![1]);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while sched.pending_permits.available_permits() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("permit released after delivery");
         let slot3 = h.try_reserve_slot(SendQueuePriority::Normal).unwrap();
         sched
             .schedule(Duration::from_millis(10), slot3, make_frame())
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn latency_decrease_preserves_per_session_fifo() {
+        use crate::{
+            runtime::session_router::ActiveSessionHandle,
+            throttling::ThrottleGuard, SendQueuePriority, SessionId,
+        };
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let sched =
+            DelayScheduler::spawn(&tokio::runtime::Handle::current(), shutdown_rx);
+        let (h, _high_rx, mut normal_rx, _low_rx, _disc_rx) =
+            ActiveSessionHandle::new(
+                7,
+                SessionId::default(),
+                NodeId::from_low_u64_be(7),
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 32323),
+                true,
+                vec![],
+                0,
+            );
+        let make_frame = |b: u8| OutboundFrame {
+            bytes: vec![b],
+            created_at: std::time::Instant::now(),
+            is_high_priority: false,
+            _guard: ThrottleGuard::try_acquire(1, false).unwrap(),
+            _queue_guard: None,
+        };
+
+        let slot1 = h.try_reserve_slot(SendQueuePriority::Normal).unwrap();
+        let slot2 = h.try_reserve_slot(SendQueuePriority::Normal).unwrap();
+        sched
+            .schedule(Duration::from_millis(150), slot1, make_frame(1))
+            .unwrap();
+        sched
+            .schedule(Duration::from_millis(0), slot2, make_frame(2))
+            .unwrap();
+
+        let first =
+            tokio::time::timeout(Duration::from_secs(2), normal_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        let second =
+            tokio::time::timeout(Duration::from_secs(2), normal_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(first.bytes, vec![1]);
+        assert_eq!(second.bytes, vec![2]);
     }
 }

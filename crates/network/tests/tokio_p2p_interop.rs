@@ -704,6 +704,96 @@ fn tokio_simultaneous_dial_converges() {
 }
 
 #[test]
+fn tokio_simultaneous_dial_converges_with_production_ip_limits() {
+    let ka = Random.generate().unwrap();
+    let kb = Random.generate().unwrap();
+    let id_a = *ka.public();
+    let id_b = *kb.public();
+
+    let ip_limits =
+        network::SessionIpLimitConfig::try_from("1,8,4,2".to_string()).unwrap();
+
+    let port_a = free_tcp_udp_port();
+    let mut cfg_a = make_config(&ka, port_a, false, false);
+    cfg_a.session_ip_limit_config = ip_limits.clone();
+    let mut svc_a = NetworkService::new(cfg_a);
+    svc_a.initialize(pos_keys(32)).unwrap();
+    let cfx_a = RecordingHandler::new(ProtocolVersion(1));
+    svc_a
+        .register_protocol(cfx_a.clone(), PROTO_CFX, ProtocolVersion(2))
+        .unwrap();
+    let addr_a = svc_a.local_addr().unwrap();
+
+    let port_b = free_tcp_udp_port();
+    let mut cfg_b = make_config(&kb, port_b, false, false);
+    cfg_b.session_ip_limit_config = ip_limits;
+    let mut svc_b = NetworkService::new(cfg_b);
+    svc_b.initialize(pos_keys(33)).unwrap();
+    let cfx_b = RecordingHandler::new(ProtocolVersion(1));
+    svc_b
+        .register_protocol(cfx_b.clone(), PROTO_CFX, ProtocolVersion(2))
+        .unwrap();
+    let addr_b = svc_b.local_addr().unwrap();
+
+    svc_a.add_peer(entry(id_b, addr_b)).unwrap();
+    svc_b.add_peer(entry(id_a, addr_a)).unwrap();
+
+    svc_a.start();
+    svc_b.start();
+
+    wait_until(
+        Duration::from_secs(5),
+        "both converge on 1 session under 1,8,4,2 IP limit",
+        || {
+            svc_a.get_peer_info().unwrap().len() == 1
+                && svc_b.get_peer_info().unwrap().len() == 1
+        },
+    );
+
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(svc_a.get_peer_info().unwrap().len(), 1);
+    assert_eq!(svc_b.get_peer_info().unwrap().len(), 1);
+
+    let m_ab = tagged_msg(7, b"simdial-ip1-a2b");
+    let m_ba = tagged_msg(8, b"simdial-ip1-b2a");
+    svc_a
+        .with_context(cfx_a.clone(), PROTO_CFX, |ctx| {
+            ctx.send(
+                &id_b,
+                None,
+                m_ab.clone(),
+                ProtocolVersion(1),
+                ProtocolVersion(2),
+                SendQueuePriority::Normal,
+            )
+            .unwrap();
+        })
+        .unwrap();
+    svc_b
+        .with_context(cfx_b.clone(), PROTO_CFX, |ctx| {
+            ctx.send(
+                &id_a,
+                None,
+                m_ba.clone(),
+                ProtocolVersion(1),
+                ProtocolVersion(2),
+                SendQueuePriority::Normal,
+            )
+            .unwrap();
+        })
+        .unwrap();
+
+    wait_until(
+        Duration::from_secs(5),
+        "simdial messages delivered under 1,8,4,2 IP limit",
+        || {
+            cfx_b.messages().iter().any(|m| m.data == m_ab)
+                && cfx_a.messages().iter().any(|m| m.data == m_ba)
+        },
+    );
+}
+
+#[test]
 fn tokio_udp_discovery_archive_interop() {
     // Note: Conflux's NodeDatabase enforces a single-IP quota of 1 per IP
     // address, so on loopback (127.0.0.1) TCP connections from a second peer

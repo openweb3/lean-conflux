@@ -116,6 +116,20 @@ impl ConfluxFrameCodec {
         }
 
         let mut packet = src.split_to(total_len);
+        const LARGE_BUF_DETACH_THRESHOLD: usize = 64 * 1024;
+        if src.is_empty() {
+            if total_len >= LARGE_BUF_DETACH_THRESHOLD
+                || src.capacity() >= LARGE_BUF_DETACH_THRESHOLD
+            {
+                *src = BytesMut::new();
+            }
+        } else if total_len >= LARGE_BUF_DETACH_THRESHOLD
+            && src.len() < LARGE_BUF_DETACH_THRESHOLD
+        {
+            let mut fresh = BytesMut::with_capacity(src.len());
+            fresh.extend_from_slice(src);
+            *src = fresh;
+        }
         if data_size >= n {
             let swapped = packet.split_off(data_size);
             packet[..n].copy_from_slice(&swapped);
@@ -340,5 +354,30 @@ mod tests {
         let mut buf = BytesMut::new();
         let err = read_frame(&mut b, &mut buf, &codec).await.unwrap_err();
         assert!(matches!(err, Error::Io(e) if e.kind() == io::ErrorKind::UnexpectedEof));
+    }
+
+    #[test]
+    fn large_frame_detaches_read_buffer_backing_allocation() {
+        let codec = ConfluxFrameCodec::default();
+        let large_payload = vec![0xabu8; 128 * 1024];
+
+        // Case 1: buffer becomes empty after decoding a large frame.
+        let mut src = BytesMut::from(codec.encode_vec(large_payload.clone()).unwrap().as_slice());
+        assert!(src.capacity() >= 64 * 1024);
+        let decoded = codec.decode(&mut src).unwrap().unwrap();
+        assert_eq!(decoded.len(), large_payload.len());
+        assert!(src.is_empty());
+        assert!(src.capacity() < 64 * 1024, "capacity={}", src.capacity());
+
+        // Case 2: small trailing frame remains after decoding a large frame.
+        let mut buf = codec.encode_vec(large_payload.clone()).unwrap();
+        let small = vec![0x42u8; 16];
+        buf.extend_from_slice(&codec.encode_vec(small.clone()).unwrap());
+        let mut src = BytesMut::from(buf.as_slice());
+        let decoded_large = codec.decode(&mut src).unwrap().unwrap();
+        assert_eq!(decoded_large.len(), large_payload.len());
+        assert!(src.capacity() < 64 * 1024, "capacity={}", src.capacity());
+        let decoded_small = codec.decode(&mut src).unwrap().unwrap();
+        assert_eq!(decoded_small.as_ref(), small.as_slice());
     }
 }

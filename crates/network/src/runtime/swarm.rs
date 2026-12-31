@@ -7,7 +7,7 @@ use crate::{
     runtime::{
         discovery_service::{DiscoveryCommand, DiscoveryService},
         session_active::run_active_session,
-        session_manager::{IngressAdmission, RuntimeSessionManager},
+        session_manager::{IngressAdmission, PendingRecord, RuntimeSessionManager},
         session_pending::{
             run_pending_inbound, run_pending_outbound,
             send_disconnect_best_effort, PendingReadyInfo,
@@ -476,14 +476,17 @@ impl Swarm {
                     handle.trigger_disconnect(DisconnectReason::Custom(reason));
                     newly_expired
                 } else {
-                    if let Some(
-                        op @ (UpdateNodeOperation::Remove
-                        | UpdateNodeOperation::Demotion),
-                    ) = op
-                    {
-                        // Even if SessionClosed raced ahead with op=None, preserve
-                        // explicit blacklist/demote decisions.
-                        self.apply_reputation(&node_id, op);
+                    if peer_id.is_some() {
+                        if let Some(
+                            op @ (UpdateNodeOperation::Remove
+                            | UpdateNodeOperation::Demotion),
+                        ) = op
+                        {
+                            // Even if SessionClosed raced ahead with op=None,
+                            // preserve explicit blacklist/demote decisions for
+                            // an identified session (never offline lookups).
+                            self.apply_reputation(&node_id, op);
+                        }
                     }
                     false
                 };
@@ -724,10 +727,10 @@ impl Swarm {
                 self.shared.router.remove_if_peer_id(&node_id, peer_id);
                 if let Some(rec) = self.sessions.on_session_closed(peer_id) {
                     debug!(
-                        "Session closed: peer={}, node={:?}, reason={}, rep_applied={}",
-                        peer_id, node_id, reason, rec.reputation_applied
+                        "Session closed: peer={}, node={:?}, reason={}, suppress_close_op={}",
+                        peer_id, node_id, reason, rec.suppress_close_op
                     );
-                    if !rec.reputation_applied {
+                    if !rec.suppress_close_op {
                         if let Some(op) = op {
                             self.apply_reputation(&node_id, op);
                         }
@@ -738,7 +741,7 @@ impl Swarm {
     }
 
     fn on_pending_ready(&mut self, info: PendingReadyInfo) {
-        let Some(rec) = self.sessions.take_pending(info.conn_id) else {
+        let Some(mut rec) = self.sessions.take_pending(info.conn_id) else {
             // Cancelled or already cleaned up while PendingReady was in flight.
             let mut stream = info.stream;
             tokio::spawn(async move {
@@ -769,12 +772,42 @@ impl Swarm {
             return;
         }
         if !info.originated {
+            let reject_ip = |sessions: &mut RuntimeSessionManager,
+                             rec: &PendingRecord,
+                             stream: tokio::net::TcpStream| {
+                sessions.release_rejected_pending(rec);
+                tokio::spawn(async move {
+                    let codec = ConfluxFrameCodec::default();
+                    send_disconnect_best_effort(
+                        &mut { stream },
+                        &codec,
+                        &DisconnectReason::Custom("IP policy limited".into()),
+                    )
+                    .await;
+                });
+            };
             match self.sessions.decide_ingress_admission(&remote_id) {
-                IngressAdmission::Insert => {}
+                IngressAdmission::Insert => {
+                    if !rec.ip_slot_reserved {
+                        if self.sessions.try_claim_ip_slot(&info.remote_addr.ip()) {
+                            rec.ip_slot_reserved = true;
+                        } else {
+                            reject_ip(&mut self.sessions, &rec, info.stream);
+                            return;
+                        }
+                    }
+                }
                 IngressAdmission::ReplaceActive {
                     old_peer_id,
                     old_handle,
                 } => {
+                    if !rec.ip_slot_reserved
+                        && old_handle.remote_addr.ip() != info.remote_addr.ip()
+                        && !self.sessions.is_ip_allowed(&info.remote_addr.ip())
+                    {
+                        reject_ip(&mut self.sessions, &rec, info.stream);
+                        return;
+                    }
                     debug!(
                         "kill connection by token, deregister = true, reason = \"Remove old session from the same node\" (id={})",
                         old_peer_id
@@ -785,13 +818,40 @@ impl Swarm {
                     old_handle.trigger_disconnect(DisconnectReason::Custom(
                         "Remove old session from the same node".into(),
                     ));
+                    if !rec.ip_slot_reserved {
+                        if self.sessions.try_claim_ip_slot(&info.remote_addr.ip()) {
+                            rec.ip_slot_reserved = true;
+                        } else {
+                            reject_ip(&mut self.sessions, &rec, info.stream);
+                            return;
+                        }
+                    }
                 }
                 IngressAdmission::ReplacePendingOutbound { old_conn_id } => {
+                    let same_ip = self
+                        .sessions
+                        .pending_addr(old_conn_id)
+                        .is_some_and(|a| a.ip() == info.remote_addr.ip());
+                    if !rec.ip_slot_reserved
+                        && !same_ip
+                        && !self.sessions.is_ip_allowed(&info.remote_addr.ip())
+                    {
+                        reject_ip(&mut self.sessions, &rec, info.stream);
+                        return;
+                    }
                     debug!(
                         "kill connection by token, deregister = true, reason = \"Remove old session from the same node\" (id={})",
                         old_conn_id
                     );
                     self.sessions.cancel_pending_outbound(&remote_id);
+                    if !rec.ip_slot_reserved {
+                        if self.sessions.try_claim_ip_slot(&info.remote_addr.ip()) {
+                            rec.ip_slot_reserved = true;
+                        } else {
+                            reject_ip(&mut self.sessions, &rec, info.stream);
+                            return;
+                        }
+                    }
                 }
                 IngressAdmission::DropNew => {
                     self.sessions.release_rejected_pending(&rec);

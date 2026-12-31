@@ -13,9 +13,11 @@ use crate::{
 };
 use bytes::Bytes;
 use diem_types::validator_config::{ConsensusPublicKey, ConsensusVRFPublicKey};
-use log::{debug, warn};
+use log::{error, warn};
 use parking_lot::{Condvar, Mutex};
 use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    panic::{catch_unwind, AssertUnwindSafe},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -27,7 +29,6 @@ use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 
 pub const DISPATCH_SHARD_CAPACITY: usize = 4096;
 pub const DISPATCH_SHARD_BYTE_BUDGET: usize = 32 * 1024 * 1024;
-const DISPATCH_GENERAL_CAPACITY: usize = 4096;
 const GENERAL_WORKERS: usize = 4;
 const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -79,7 +80,7 @@ pub enum GeneralCallback {
     Initialize {
         protocol: ProtocolId,
         handler: Arc<dyn NetworkProtocolHandler + Sync>,
-        ack: std::sync::mpsc::SyncSender<()>,
+        ack: std::sync::mpsc::SyncSender<Result<(), String>>,
     },
     Timeout {
         protocol: ProtocolId,
@@ -91,18 +92,130 @@ pub enum GeneralCallback {
     },
 }
 
+type InitEntry = (
+    ProtocolId,
+    Arc<dyn NetworkProtocolHandler + Sync>,
+    std::sync::mpsc::SyncSender<Result<(), String>>,
+);
+
+#[derive(Default)]
+struct GeneralQueueState {
+    inits: VecDeque<InitEntry>,
+    work_counts: HashMap<(ProtocolId, HandlerWorkType), usize>,
+    work_order: VecDeque<(ProtocolId, HandlerWorkType)>,
+    pending_timeouts: HashSet<(ProtocolId, TimerToken)>,
+    timeout_order: VecDeque<(ProtocolId, TimerToken)>,
+    closed: bool,
+}
+
+#[derive(Clone, Default)]
+struct GeneralQueue {
+    inner: Arc<(Mutex<GeneralQueueState>, Condvar)>,
+}
+
+impl GeneralQueue {
+    fn push(&self, cb: GeneralCallback) -> bool {
+        let (lock, cvar) = &*self.inner;
+        let mut state = lock.lock();
+        if state.closed {
+            return false;
+        }
+        match cb {
+            GeneralCallback::Initialize {
+                protocol,
+                handler,
+                ack,
+            } => {
+                state.inits.push_back((protocol, handler, ack));
+            }
+            GeneralCallback::Work {
+                protocol,
+                work_type,
+            } => {
+                let key = (protocol, work_type);
+                let count = state.work_counts.entry(key).or_insert(0);
+                *count += 1;
+                if *count == 1 {
+                    state.work_order.push_back(key);
+                }
+            }
+            GeneralCallback::Timeout { protocol, token } => {
+                let key = (protocol, token);
+                if state.pending_timeouts.insert(key) {
+                    state.timeout_order.push_back(key);
+                }
+            }
+        }
+        cvar.notify_one();
+        true
+    }
+
+    fn pop_blocking(&self) -> Option<GeneralCallback> {
+        let (lock, cvar) = &*self.inner;
+        let mut state = lock.lock();
+        loop {
+            if state.closed {
+                return None;
+            }
+            if let Some((protocol, handler, ack)) = state.inits.pop_front() {
+                return Some(GeneralCallback::Initialize {
+                    protocol,
+                    handler,
+                    ack,
+                });
+            }
+            if let Some(key @ (protocol, work_type)) =
+                state.work_order.pop_front()
+            {
+                let remaining = match state.work_counts.get_mut(&key) {
+                    Some(count) => {
+                        *count = count.saturating_sub(1);
+                        *count
+                    }
+                    None => 0,
+                };
+                if remaining > 0 {
+                    state.work_order.push_back(key);
+                    cvar.notify_one();
+                } else {
+                    state.work_counts.remove(&key);
+                }
+                return Some(GeneralCallback::Work {
+                    protocol,
+                    work_type,
+                });
+            }
+            if let Some(key @ (protocol, token)) =
+                state.timeout_order.pop_front()
+            {
+                state.pending_timeouts.remove(&key);
+                return Some(GeneralCallback::Timeout { protocol, token });
+            }
+            cvar.wait(&mut state);
+        }
+    }
+
+    fn close(&self) {
+        let (lock, cvar) = &*self.inner;
+        let mut state = lock.lock();
+        state.closed = true;
+        state.inits.clear();
+        cvar.notify_all();
+    }
+}
+
 /// Isolated thread pools executing synchronous `NetworkProtocolHandler`
 /// callbacks off the Tokio network IO worker threads.
 ///
 /// - `shard_senders`: sharded per-`NodeId` bounded FIFO queues guaranteeing
 ///   strict `on_peer_connected` -> `on_message*` -> `on_peer_disconnected`
 ///   ordering across sessions for the same peer.
-/// - `general_tx`: shared pool for `initialize`, `on_timeout`, and
-///   `on_work_dispatch`.
+/// - `general_queue`: shared non-blocking queue with lossless `Work` counting
+///   and coalesced `Timeout` delivery.
 pub struct DispatchPool {
     shard_senders: Mutex<Option<Vec<ShardHandle>>>,
     shard_byte_budgets: Vec<Arc<Semaphore>>,
-    general_tx: Mutex<Option<crossbeam_channel::Sender<GeneralCallback>>>,
+    general_queue: GeneralQueue,
     threads: Mutex<Vec<(JoinHandle<()>, Arc<AtomicBool>)>>,
     active_workers: Arc<(Mutex<usize>, Condvar)>,
 }
@@ -136,20 +249,18 @@ impl DispatchPool {
                         finished: guard_finished,
                         active_workers: guard_active,
                     };
+                    let mut notified_peers = HashSet::new();
                     while let Some(cb) = rx.blocking_recv() {
-                        handle_session_callback(&state, cb);
+                        handle_session_callback(&state, cb, &mut notified_peers);
                     }
                 })
                 .expect("failed to spawn p2p-dispatch thread");
             threads.push((handle, finished));
         }
 
-        let (general_tx, general_rx) =
-            crossbeam_channel::bounded::<GeneralCallback>(
-                DISPATCH_GENERAL_CAPACITY,
-            );
+        let general_queue = GeneralQueue::default();
         for idx in 0..GENERAL_WORKERS {
-            let rx = general_rx.clone();
+            let queue = general_queue.clone();
             let state = shared.clone();
             let finished = Arc::new(AtomicBool::new(false));
             let guard_finished = finished.clone();
@@ -161,7 +272,7 @@ impl DispatchPool {
                         finished: guard_finished,
                         active_workers: guard_active,
                     };
-                    while let Ok(cb) = rx.recv() {
+                    while let Some(cb) = queue.pop_blocking() {
                         handle_general_callback(&state, cb);
                     }
                 })
@@ -172,7 +283,7 @@ impl DispatchPool {
         Self {
             shard_senders: Mutex::new(Some(shard_senders)),
             shard_byte_budgets,
-            general_tx: Mutex::new(Some(general_tx)),
+            general_queue,
             threads: Mutex::new(threads),
             active_workers,
         }
@@ -190,25 +301,7 @@ impl DispatchPool {
     }
 
     pub fn send_general(&self, cb: GeneralCallback) -> bool {
-        let guard = self.general_tx.lock();
-        match guard.as_ref() {
-            Some(tx) => match cb {
-                init @ GeneralCallback::Initialize { .. } => {
-                    tx.send(init).is_ok()
-                }
-                other => match tx.try_send(other) {
-                    Ok(()) => true,
-                    Err(crossbeam_channel::TrySendError::Full(_)) => {
-                        debug!("General dispatch queue full; dropping callback");
-                        true
-                    }
-                    Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
-                        false
-                    }
-                },
-            },
-            None => false,
-        }
+        self.general_queue.push(cb)
     }
 
     #[cfg(test)]
@@ -222,7 +315,7 @@ impl DispatchPool {
         for sem in &self.shard_byte_budgets {
             sem.close();
         }
-        self.general_tx.lock().take();
+        self.general_queue.close();
         let cur = thread::current().id();
         let threads: Vec<_> = self.threads.lock().drain(..).collect();
         let expected_remaining =
@@ -254,7 +347,22 @@ impl DispatchPool {
     }
 }
 
-fn handle_session_callback(state: &Arc<TokioSharedState>, cb: SessionCallback) {
+fn panic_payload_to_string(
+    payload: Box<dyn std::any::Any + Send>,
+) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "non-string panic payload".to_string()
+    }
+}
+
+fn handle_session_callback(
+    state: &Arc<TokioSharedState>, cb: SessionCallback,
+    notified_peers: &mut HashSet<usize>,
+) {
     match cb {
         SessionCallback::Connected {
             handle,
@@ -267,7 +375,10 @@ fn handle_session_callback(state: &Arc<TokioSharedState>, cb: SessionCallback) {
             // FIFO dispatch shard after all callbacks from any previous
             // session for this NodeId have completed.
             let peer_id = handle.peer_id;
-            state.router.insert_if_live(handle);
+            if !state.router.insert_if_live(handle) {
+                return;
+            }
+            notified_peers.insert(peer_id);
             for proto in peer_protocols {
                 let handler = state.handlers.read().get(&proto.protocol).cloned();
                 if let Some(handler) = handler {
@@ -279,12 +390,20 @@ fn handle_session_callback(state: &Arc<TokioSharedState>, cb: SessionCallback) {
                         Some(node_id),
                         Some(peer_id),
                     );
-                    handler.on_peer_connected(
-                        &ctx,
-                        &node_id,
-                        proto.version,
-                        pos_public_key.clone(),
-                    );
+                    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
+                        handler.on_peer_connected(
+                            &ctx,
+                            &node_id,
+                            proto.version,
+                            pos_public_key.clone(),
+                        );
+                    })) {
+                        error!(
+                            "Protocol {:?} on_peer_connected panicked: {}",
+                            proto.protocol,
+                            panic_payload_to_string(payload)
+                        );
+                    }
                 }
             }
         }
@@ -296,6 +415,9 @@ fn handle_session_callback(state: &Arc<TokioSharedState>, cb: SessionCallback) {
             data,
             _byte_permit: _,
         } => {
+            if !notified_peers.contains(&peer_id) {
+                return;
+            }
             let handler = state.handlers.read().get(&protocol).cloned();
             if let Some(handler) = handler {
                 let ctx = TokioNetworkContext::new(
@@ -306,7 +428,15 @@ fn handle_session_callback(state: &Arc<TokioSharedState>, cb: SessionCallback) {
                     Some(node_id),
                     Some(peer_id),
                 );
-                handler.on_message(&ctx, &node_id, &data);
+                if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
+                    handler.on_message(&ctx, &node_id, &data);
+                })) {
+                    error!(
+                        "Protocol {:?} on_message panicked: {}",
+                        protocol,
+                        panic_payload_to_string(payload)
+                    );
+                }
             } else {
                 warn!("Work is handled by unknown handler {:?}", protocol);
             }
@@ -317,6 +447,9 @@ fn handle_session_callback(state: &Arc<TokioSharedState>, cb: SessionCallback) {
             node_id,
             peer_protocols,
         } => {
+            if !notified_peers.remove(&peer_id) {
+                return;
+            }
             for proto in peer_protocols {
                 let handler = state.handlers.read().get(&proto.protocol).cloned();
                 if let Some(handler) = handler {
@@ -328,7 +461,15 @@ fn handle_session_callback(state: &Arc<TokioSharedState>, cb: SessionCallback) {
                         Some(node_id),
                         Some(peer_id),
                     );
-                    handler.on_peer_disconnected(&ctx, &node_id);
+                    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
+                        handler.on_peer_disconnected(&ctx, &node_id);
+                    })) {
+                        error!(
+                            "Protocol {:?} on_peer_disconnected panicked: {}",
+                            proto.protocol,
+                            panic_payload_to_string(payload)
+                        );
+                    }
                 }
             }
         }
@@ -350,8 +491,14 @@ fn handle_general_callback(state: &Arc<TokioSharedState>, cb: GeneralCallback) {
                 None,
                 None,
             );
-            handler.initialize(&ctx);
-            let _ = ack.send(());
+            let res = catch_unwind(AssertUnwindSafe(|| {
+                handler.initialize(&ctx);
+            }))
+            .map_err(panic_payload_to_string);
+            if let Err(ref msg) = res {
+                error!("Protocol {:?} initialize panicked: {}", protocol, msg);
+            }
+            let _ = ack.send(res);
         }
         GeneralCallback::Timeout { protocol, token } => {
             let handler = state.handlers.read().get(&protocol).cloned();
@@ -364,7 +511,15 @@ fn handle_general_callback(state: &Arc<TokioSharedState>, cb: GeneralCallback) {
                     None,
                     None,
                 );
-                handler.on_timeout(&ctx, token);
+                if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
+                    handler.on_timeout(&ctx, token);
+                })) {
+                    error!(
+                        "Protocol {:?} on_timeout panicked: {}",
+                        protocol,
+                        panic_payload_to_string(payload)
+                    );
+                }
             }
         }
         GeneralCallback::Work {
@@ -381,7 +536,15 @@ fn handle_general_callback(state: &Arc<TokioSharedState>, cb: GeneralCallback) {
                     None,
                     None,
                 );
-                handler.on_work_dispatch(&ctx, work_type);
+                if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
+                    handler.on_work_dispatch(&ctx, work_type);
+                })) {
+                    error!(
+                        "Protocol {:?} on_work_dispatch panicked: {}",
+                        protocol,
+                        panic_payload_to_string(payload)
+                    );
+                }
             } else {
                 warn!("Work is dispatched to unknown handler {:?}", protocol);
             }
@@ -409,7 +572,7 @@ mod tests {
         let pool = DispatchPool {
             shard_senders: Mutex::new(Some(senders)),
             shard_byte_budgets: budgets,
-            general_tx: Mutex::new(None),
+            general_queue: GeneralQueue::default(),
             threads: Mutex::new(Vec::new()),
             active_workers: Arc::new((Mutex::new(0), Condvar::new())),
         };
@@ -421,25 +584,261 @@ mod tests {
     }
 
     #[test]
-    fn send_general_drops_work_when_bounded_queue_full() {
-        let (tx, rx) = crossbeam_channel::bounded(1);
+    fn general_queue_preserves_all_work_counts_and_coalesces_timeouts() {
         let pool = DispatchPool {
             shard_senders: Mutex::new(Some(Vec::new())),
             shard_byte_budgets: Vec::new(),
-            general_tx: Mutex::new(Some(tx)),
+            general_queue: GeneralQueue::default(),
             threads: Mutex::new(Vec::new()),
             active_workers: Arc::new((Mutex::new(0), Condvar::new())),
         };
-        assert!(pool.send_general(GeneralCallback::Work {
+        for _ in 0..10_000 {
+            assert!(pool.send_general(GeneralCallback::Work {
+                protocol: *b"cfx",
+                work_type: 1,
+            }));
+        }
+        for _ in 0..100 {
+            assert!(pool.send_general(GeneralCallback::Timeout {
+                protocol: *b"cfx",
+                token: 7,
+            }));
+        }
+        let mut work_seen = 0usize;
+        let mut timeout_seen = 0usize;
+        for _ in 0..10_001 {
+            match pool.general_queue.pop_blocking().unwrap() {
+                GeneralCallback::Work {
+                    protocol,
+                    work_type,
+                } => {
+                    assert_eq!(protocol, *b"cfx");
+                    assert_eq!(work_type, 1);
+                    work_seen += 1;
+                }
+                GeneralCallback::Timeout { protocol, token } => {
+                    assert_eq!(protocol, *b"cfx");
+                    assert_eq!(token, 7);
+                    timeout_seen += 1;
+                }
+                GeneralCallback::Initialize { .. } => panic!("unexpected init"),
+            }
+        }
+        assert_eq!(work_seen, 10_000);
+        assert_eq!(timeout_seen, 1);
+        let state = pool.general_queue.inner.0.lock();
+        assert!(state.work_counts.is_empty());
+        assert!(state.pending_timeouts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn shard_worker_survives_handler_panic_and_suppresses_stale_peer() {
+        use crate::{
+            keylib::{Generator, Random},
+            node_database::NodeDatabase,
+            node_table::NodeEndpoint,
+            runtime::{nat::resolve_initial_public_endpoint, session_router::SessionRouter},
+            NetworkConfiguration, ProtocolVersion,
+        };
+        use std::sync::atomic::AtomicUsize;
+
+        struct TestHandler {
+            connected: AtomicUsize,
+            messages: AtomicUsize,
+            disconnected: AtomicUsize,
+        }
+        impl NetworkProtocolHandler for TestHandler {
+            fn minimum_supported_version(&self) -> ProtocolVersion {
+                ProtocolVersion(1)
+            }
+            fn initialize(&self, _io: &dyn crate::NetworkContext) {}
+            fn on_message(
+                &self, _io: &dyn crate::NetworkContext, _peer: &NodeId,
+                data: &[u8],
+            ) {
+                self.messages.fetch_add(1, Ordering::Relaxed);
+                if data == b"panic" {
+                    panic!("boom");
+                }
+            }
+            fn on_peer_connected(
+                &self, _io: &dyn crate::NetworkContext, _peer: &NodeId,
+                _ver: ProtocolVersion,
+                _pos: Option<(ConsensusPublicKey, ConsensusVRFPublicKey)>,
+            ) {
+                self.connected.fetch_add(1, Ordering::Relaxed);
+            }
+            fn on_peer_disconnected(
+                &self, _io: &dyn crate::NetworkContext, _peer: &NodeId,
+            ) {
+                self.disconnected.fetch_add(1, Ordering::Relaxed);
+            }
+            fn on_timeout(&self, _io: &dyn crate::NetworkContext, _t: TimerToken) {}
+            fn send_local_message(
+                &self, _io: &dyn crate::NetworkContext, _m: Vec<u8>,
+            ) {
+            }
+            fn on_work_dispatch(
+                &self, _io: &dyn crate::NetworkContext, _w: HandlerWorkType,
+            ) {
+            }
+        }
+
+        let cfg = NetworkConfiguration::new_with_port(
+            1,
+            0,
+            crate::DiscoveryConfiguration::default(),
+        );
+        let keys = Random.generate().unwrap();
+        let addr = "127.0.0.1:32323".parse().unwrap();
+        let pub_ep = resolve_initial_public_endpoint(
+            &cfg,
+            &NodeEndpoint {
+                address: addr,
+                udp_port: 32323,
+            },
+        );
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let (swarm_tx, _swarm_rx) = mpsc::unbounded_channel();
+        let (_nat_tx, nat_ready) = tokio::sync::watch::channel(true);
+        let shared = Arc::new(TokioSharedState {
+            network_id: 1,
+            keys,
+            config: cfg,
+            local_address: addr,
+            public_endpoint: Arc::new(parking_lot::RwLock::new(pub_ep)),
+            protocols: parking_lot::RwLock::new(vec![]),
+            minimum_peer_protocol_version: parking_lot::RwLock::new(vec![]),
+            handlers: parking_lot::RwLock::new(HashMap::new()),
+            router: SessionRouter::new(),
+            node_db: Arc::new(parking_lot::RwLock::new(NodeDatabase::new(None, 0))),
+            reserved_nodes: parking_lot::RwLock::new(HashSet::new()),
+            pos_public_key: None,
+            delay: None,
+            swarm_tx,
+            dispatch: std::sync::OnceLock::new(),
+            rt_handle: tokio::runtime::Handle::current(),
+            shutdown_rx,
+            nat_ready,
+        });
+        let handler = Arc::new(TestHandler {
+            connected: AtomicUsize::new(0),
+            messages: AtomicUsize::new(0),
+            disconnected: AtomicUsize::new(0),
+        });
+        shared.handlers.write().insert(*b"cfx", handler.clone());
+        let protos = vec![ProtocolInfo {
             protocol: *b"cfx",
-            work_type: 1,
-        }));
-        // Must not block when full, and must report queue still open.
-        assert!(pool.send_general(GeneralCallback::Work {
-            protocol: *b"cfx",
-            work_type: 2,
-        }));
-        assert_eq!(rx.len(), 1);
+            version: ProtocolVersion(1),
+        }];
+        let mut notified = HashSet::new();
+
+        // Expired handle must suppress Connected, Message, and Disconnected.
+        let (expired_h, ..) = ActiveSessionHandle::new(
+            1,
+            SessionId::default(),
+            NodeId::from_low_u64_be(1),
+            addr,
+            true,
+            protos.clone(),
+            0,
+        );
+        expired_h.mark_expired();
+        handle_session_callback(
+            &shared,
+            SessionCallback::Connected {
+                handle: expired_h.clone(),
+                session_id: expired_h.session_id.clone(),
+                node_id: expired_h.node_id,
+                peer_protocols: protos.clone(),
+                pos_public_key: None,
+            },
+            &mut notified,
+        );
+        handle_session_callback(
+            &shared,
+            SessionCallback::Message {
+                protocol: *b"cfx",
+                peer_id: 1,
+                session_id: expired_h.session_id.clone(),
+                node_id: expired_h.node_id,
+                data: Bytes::from_static(b"ignored"),
+                _byte_permit: None,
+            },
+            &mut notified,
+        );
+        handle_session_callback(
+            &shared,
+            SessionCallback::Disconnected {
+                peer_id: 1,
+                session_id: expired_h.session_id.clone(),
+                node_id: expired_h.node_id,
+                peer_protocols: protos.clone(),
+            },
+            &mut notified,
+        );
+        assert_eq!(handler.connected.load(Ordering::Relaxed), 0);
+        assert_eq!(handler.messages.load(Ordering::Relaxed), 0);
+        assert_eq!(handler.disconnected.load(Ordering::Relaxed), 0);
+
+        // Live handle survives a panicking message callback and processes the next.
+        let (live_h, ..) = ActiveSessionHandle::new(
+            2,
+            SessionId::default(),
+            NodeId::from_low_u64_be(2),
+            addr,
+            true,
+            protos.clone(),
+            0,
+        );
+        handle_session_callback(
+            &shared,
+            SessionCallback::Connected {
+                handle: live_h.clone(),
+                session_id: live_h.session_id.clone(),
+                node_id: live_h.node_id,
+                peer_protocols: protos.clone(),
+                pos_public_key: None,
+            },
+            &mut notified,
+        );
+        handle_session_callback(
+            &shared,
+            SessionCallback::Message {
+                protocol: *b"cfx",
+                peer_id: 2,
+                session_id: live_h.session_id.clone(),
+                node_id: live_h.node_id,
+                data: Bytes::from_static(b"panic"),
+                _byte_permit: None,
+            },
+            &mut notified,
+        );
+        handle_session_callback(
+            &shared,
+            SessionCallback::Message {
+                protocol: *b"cfx",
+                peer_id: 2,
+                session_id: live_h.session_id.clone(),
+                node_id: live_h.node_id,
+                data: Bytes::from_static(b"ok"),
+                _byte_permit: None,
+            },
+            &mut notified,
+        );
+        handle_session_callback(
+            &shared,
+            SessionCallback::Disconnected {
+                peer_id: 2,
+                session_id: live_h.session_id.clone(),
+                node_id: live_h.node_id,
+                peer_protocols: protos,
+            },
+            &mut notified,
+        );
+        assert_eq!(handler.connected.load(Ordering::Relaxed), 1);
+        assert_eq!(handler.messages.load(Ordering::Relaxed), 2);
+        assert_eq!(handler.disconnected.load(Ordering::Relaxed), 1);
     }
 
     #[test]
@@ -466,7 +865,7 @@ mod tests {
         let pool = Arc::new(DispatchPool {
             shard_senders: Mutex::new(Some(Vec::new())),
             shard_byte_budgets: Vec::new(),
-            general_tx: Mutex::new(None),
+            general_queue: GeneralQueue::default(),
             threads: Mutex::new(vec![(handle, finished)]),
             active_workers,
         });
