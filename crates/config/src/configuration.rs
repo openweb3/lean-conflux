@@ -379,6 +379,9 @@ build_config! {
         (weak_subjectivity_era_hash, (Option<String>), None)
         (weak_subjectivity_stable_hash, (Option<String>), None)
         (weak_subjectivity_trusted_blame_block, (Option<String>), None)
+        (checkpoint_sync_url, (Option<String>), None)
+        (checkpoint_sync_trusted_hash, (Option<String>), None)
+        (checkpoint_sync_listen_addr, (Option<String>), None)
         (target_difficulties_cache_size_in_count, (usize), DEFAULT_TARGET_DIFFICULTIES_CACHE_SIZE_IN_COUNT)
 
         // General/Unclassified section.
@@ -979,6 +982,34 @@ impl Configuration {
             stable_hash,
             trusted_blame_block,
         })
+    }
+
+    pub fn checkpoint_sync_trusted_hash(&self) -> Result<Option<H256>, String> {
+        let Some(raw) = self.raw_conf.checkpoint_sync_trusted_hash.as_deref()
+        else {
+            return Ok(None);
+        };
+        let trimmed = raw.trim();
+        let hex_str = trimmed
+            .strip_prefix("0x")
+            .or_else(|| trimmed.strip_prefix("0X"))
+            .unwrap_or(trimmed);
+        if hex_str.len() != 64 {
+            return Err(format!(
+                "checkpoint_sync_trusted_hash must be a 64-digit hex string (got len {}): {:?}",
+                hex_str.len(),
+                raw
+            ));
+        }
+        let hash: H256 = parse_hex_string(hex_str).map_err(|e| {
+            format!("invalid checkpoint_sync_trusted_hash {:?}: {}", raw, e)
+        })?;
+        if hash.is_zero() {
+            return Err(
+                "checkpoint_sync_trusted_hash must be non-zero".into(),
+            );
+        }
+        Ok(Some(hash))
     }
 
     pub fn protocol_config(&self) -> ProtocolConfiguration {
@@ -1931,5 +1962,51 @@ mod tests {
         let mut conf = super::Configuration::default();
         conf.raw_conf.storage_profile = Some("ultra_invalid".to_string());
         let _ = conf.storage_config(&cfxcore::NodeType::Full);
+    }
+
+    #[test]
+    fn test_checkpoint_sync_trusted_hash_parsing() {
+        use cfx_types::H256;
+
+        let mut conf = super::Configuration::default();
+        assert_eq!(conf.checkpoint_sync_trusted_hash().unwrap(), None);
+
+        let expected = H256::from_low_u64_be(0x123456789abcdef0);
+        let hex_bare = format!("{:x}", expected);
+
+        conf.raw_conf.checkpoint_sync_trusted_hash = Some(hex_bare.clone());
+        assert_eq!(
+            conf.checkpoint_sync_trusted_hash().unwrap(),
+            Some(expected)
+        );
+
+        conf.raw_conf.checkpoint_sync_trusted_hash =
+            Some(format!("0x{}", hex_bare));
+        assert_eq!(
+            conf.checkpoint_sync_trusted_hash().unwrap(),
+            Some(expected)
+        );
+
+        conf.raw_conf.checkpoint_sync_trusted_hash =
+            Some(format!("0X{}", hex_bare));
+        assert_eq!(
+            conf.checkpoint_sync_trusted_hash().unwrap(),
+            Some(expected)
+        );
+
+        conf.raw_conf.checkpoint_sync_trusted_hash = Some("0x1234".into());
+        assert!(conf.checkpoint_sync_trusted_hash().is_err());
+
+        conf.raw_conf.checkpoint_sync_trusted_hash = Some(
+            "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+                .into(),
+        );
+        assert!(conf.checkpoint_sync_trusted_hash().is_err());
+
+        conf.raw_conf.checkpoint_sync_trusted_hash = Some(
+            "0x0000000000000000000000000000000000000000000000000000000000000000"
+                .into(),
+        );
+        assert!(conf.checkpoint_sync_trusted_hash().is_err());
     }
 }

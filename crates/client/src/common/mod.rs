@@ -360,6 +360,16 @@ pub fn initialize_common_modules(
         pow.clone(),
     ));
 
+    let tokio_runtime =
+        Arc::new(TokioRuntime::new().map_err(|e| e.to_string())?);
+
+    crate::checkpoint_sync::bootstrap_from_checkpoint_sync_url(
+        &tokio_runtime,
+        &data_man,
+        conf,
+        node_type,
+    )?;
+
     let network = {
         let mut rng = StdRng::from_rng(OsRng).unwrap();
         let private_key = ConsensusPrivateKey::generate(&mut rng);
@@ -459,9 +469,6 @@ pub fn initialize_common_modules(
         )
         .expect("failed to initialize account provider"),
     );
-
-    let tokio_runtime =
-        Arc::new(TokioRuntime::new().map_err(|e| e.to_string())?);
 
     Ok((
         machine,
@@ -701,6 +708,17 @@ pub fn initialize_not_light_node_modules(
                 eprintln!("Error starting pprof server: {}", e);
             }
         });
+    }
+
+    if let Some(addr) = conf.raw_conf.checkpoint_sync_listen_addr.as_ref() {
+        tokio_runtime.block_on(
+            crate::checkpoint_sync::start_checkpoint_sync_server(
+                addr,
+                data_man.clone(),
+                conf.raw_conf.era_epoch_count,
+                task_executor.clone(),
+            ),
+        )?;
     }
 
     metrics::initialize(conf.metrics_config(), task_executor.clone());

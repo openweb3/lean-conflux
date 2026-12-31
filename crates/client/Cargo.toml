@@ -6,6 +6,8 @@ license-file.workspace = true
 
 [dependencies]
 serde_json = { workspace = true }
+axum = { workspace = true }
+reqwest = { workspace = true }
 parking_lot = { workspace = true }
 cfxkey = { workspace = true }
 cfxcore-accounts = { workspace = true }
