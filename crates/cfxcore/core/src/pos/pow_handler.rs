@@ -22,8 +22,10 @@ pub const POS_TERM_EPOCHS: u64 = 60;
 /// Interval of progress logs while PoS waits for PoW to catch up.
 const WAIT_POW_PROGRESS_LOG_INTERVAL: Duration = Duration::from_secs(30);
 
-/// Polling interval while PoS waits for PoW to initialize or process a pivot.
-const WAIT_POW_POLL_INTERVAL: Duration = Duration::from_millis(20);
+/// Initial polling interval while PoS waits for PoW to initialize or process a pivot.
+const WAIT_POW_INITIAL_POLL_INTERVAL: Duration = Duration::from_millis(20);
+/// Maximum polling interval after exponential backoff while waiting for PoW.
+const WAIT_POW_MAX_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
 pub struct PowHandler {
     executor: Handle,
@@ -239,12 +241,17 @@ impl PowInterface for PowHandler {
 
     async fn wait_for_initialization(&self, last_decision: H256) {
         debug!("wait_for_initialization: {:?}", last_decision);
+        let mut init_poll_interval = WAIT_POW_INITIAL_POLL_INTERVAL;
         while self.pow_consensus.read().is_none() {
-            tokio::time::sleep(WAIT_POW_POLL_INTERVAL).await
+            tokio::time::sleep(init_poll_interval).await;
+            init_poll_interval = init_poll_interval
+                .saturating_mul(2)
+                .min(WAIT_POW_MAX_POLL_INTERVAL);
         }
         // TODO(lpl): Wait for last_decision is stable?
         let wait_start = Instant::now();
         let mut last_progress_log = wait_start;
+        let mut poll_interval = WAIT_POW_INITIAL_POLL_INTERVAL;
         loop {
             // Check epoch hash set to see if last_decision is processed and is
             // on the pivot chain. Note that for full nodes, there
@@ -290,7 +297,10 @@ impl PowInterface for PowHandler {
                     );
                 }
             }
-            tokio::time::sleep(WAIT_POW_POLL_INTERVAL).await
+            tokio::time::sleep(poll_interval).await;
+            poll_interval = poll_interval
+                .saturating_mul(2)
+                .min(WAIT_POW_MAX_POLL_INTERVAL);
         }
     }
 
