@@ -215,15 +215,48 @@ impl ElectedMap {
 const PARALLEL_ELECTION_THRESHOLD: u64 = 4096;
 const MIN_ELECTION_CHUNK_SIZE: u64 = 4096;
 
+struct ChunkCandidates {
+    entries: Vec<(HashValue, u64)>,
+    nonce_sorted: bool,
+}
+
 fn scan_election_nonce_range(
     vrf_output: &HashValue, start: u64, end: u64, max_size: usize,
     initial_cutoff: Option<HashValue>,
-) -> Vec<(HashValue, u64)> {
+) -> ChunkCandidates {
     let mut buf = [0u8; HashValue::LENGTH + std::mem::size_of::<u64>()];
     buf[..HashValue::LENGTH].copy_from_slice(vrf_output.as_ref());
-    let capacity = max_size.min((end - start) as usize);
-    let mut local_heap: BinaryHeap<(HashValue, u64)> =
-        BinaryHeap::with_capacity(capacity);
+    let len = (end - start) as usize;
+
+    // Fast path: chunk cannot exceed max_size, so avoid heapifying at all.
+    // Survivors remain strictly ordered by ascending nonce.
+    if len <= max_size {
+        let mut entries =
+            Vec::with_capacity(if initial_cutoff.is_none() { len } else { 0 });
+        for nonce in start..end {
+            buf[HashValue::LENGTH..].copy_from_slice(&nonce.to_be_bytes());
+            let priority = HashValue::sha3_256_of(&buf);
+            if let Some(cutoff) = initial_cutoff {
+                if priority >= cutoff {
+                    continue;
+                }
+            }
+            entries.push((priority, nonce));
+        }
+        return ChunkCandidates {
+            entries,
+            nonce_sorted: true,
+        };
+    }
+
+    // Pruning path: lazily collect survivors in a Vec and only promote to a
+    // BinaryHeap if more than max_size candidates survive the initial cutoff.
+    let mut survivors = Vec::with_capacity(if initial_cutoff.is_none() {
+        max_size
+    } else {
+        0
+    });
+    let mut local_heap: Option<BinaryHeap<(HashValue, u64)>> = None;
 
     for nonce in start..end {
         buf[HashValue::LENGTH..].copy_from_slice(&nonce.to_be_bytes());
@@ -233,16 +266,80 @@ fn scan_election_nonce_range(
                 continue;
             }
         }
-        if local_heap.len() < max_size {
-            local_heap.push((priority, nonce));
-        } else if let Some(&(max_val, _)) = local_heap.peek() {
-            if priority < max_val {
-                local_heap.pop();
-                local_heap.push((priority, nonce));
+        if let Some(heap) = local_heap.as_mut() {
+            if let Some(&(max_val, _)) = heap.peek() {
+                if priority < max_val {
+                    heap.pop();
+                    heap.push((priority, nonce));
+                }
             }
+        } else if survivors.len() < max_size {
+            survivors.push((priority, nonce));
+        } else {
+            let mut heap = BinaryHeap::from(std::mem::take(&mut survivors));
+            if let Some(&(max_val, _)) = heap.peek() {
+                if priority < max_val {
+                    heap.pop();
+                    heap.push((priority, nonce));
+                }
+            }
+            local_heap = Some(heap);
         }
     }
-    local_heap.into_vec()
+
+    match local_heap {
+        Some(heap) => ChunkCandidates {
+            entries: heap.into_vec(),
+            nonce_sorted: false,
+        },
+        None => ChunkCandidates {
+            entries: survivors,
+            nonce_sorted: true,
+        },
+    }
+}
+
+fn merge_election_candidates(
+    mut left: ChunkCandidates, mut right: ChunkCandidates, max_size: usize,
+) -> ChunkCandidates {
+    if left.entries.is_empty() {
+        return right;
+    }
+    if right.entries.is_empty() {
+        return left;
+    }
+
+    if left.entries.len() + right.entries.len() <= max_size {
+        let stays_sorted = left.nonce_sorted
+            && right.nonce_sorted
+            && left.entries.last().unwrap().1 < right.entries.first().unwrap().1;
+        if stays_sorted {
+            left.entries.extend(right.entries);
+            return ChunkCandidates {
+                entries: left.entries,
+                nonce_sorted: true,
+            };
+        }
+        if left.entries.len() < right.entries.len() {
+            std::mem::swap(&mut left, &mut right);
+        }
+        left.entries.extend(right.entries);
+        return ChunkCandidates {
+            entries: left.entries,
+            nonce_sorted: false,
+        };
+    }
+
+    if left.entries.len() < right.entries.len() {
+        std::mem::swap(&mut left, &mut right);
+    }
+    left.entries.extend(right.entries);
+    left.entries.select_nth_unstable(max_size);
+    left.entries.truncate(max_size);
+    ChunkCandidates {
+        entries: left.entries,
+        nonce_sorted: false,
+    }
 }
 
 impl ElectingHeap {
@@ -322,7 +419,7 @@ impl ElectingHeap {
             let num_chunks = (voting_power - 1) / chunk_size + 1;
             (0..num_chunks)
                 .into_par_iter()
-                .flat_map(|chunk_idx| {
+                .map(|chunk_idx| {
                     let start = chunk_idx * chunk_size;
                     let end = start.saturating_add(chunk_size).min(voting_power);
                     scan_election_nonce_range(
@@ -333,13 +430,22 @@ impl ElectingHeap {
                         initial_cutoff,
                     )
                 })
-                .collect()
+                .reduce(
+                    || ChunkCandidates {
+                        entries: Vec::new(),
+                        nonce_sorted: true,
+                    },
+                    |a, b| merge_election_candidates(a, b, max_size),
+                )
         };
 
-        // Replay surviving candidates in ascending nonce order so tie-breaks
-        // match the original sequential `0..voting_power` loop identically.
-        candidates.sort_unstable_by_key(|&(_, nonce)| nonce);
-        for (hash, nonce) in candidates {
+        // Replay the worker-independent global top-max_size candidates in
+        // ascending nonce order so the resulting heap layout is deterministic
+        // across thread counts and tie-breaks match the sequential loop.
+        if !candidates.nonce_sorted {
+            candidates.entries.sort_unstable_by_key(|&(_, nonce)| nonce);
+        }
+        for (hash, nonce) in candidates.entries {
             let is_not_full_set = self.0.len() < max_size;
             if self.0.peek().map_or(true, |(max_value, _)| {
                 is_not_full_set || hash < *max_value
@@ -375,22 +481,17 @@ impl TermData {
 
 impl PartialEq for ElectingHeap {
     fn eq(&self, other: &Self) -> bool {
-        if self.1 != other.1 {
+        if self.1 != other.1 || self.0.len() != other.0.len() {
             return false;
         }
-        let mut iter_self = self.0.iter();
-        let mut iter_other = other.0.iter();
-        while let Some(node) = iter_self.next() {
-            match iter_other.next() {
-                None => return false,
-                Some(other_node) => {
-                    if node != other_node {
-                        return false;
-                    }
-                }
-            }
+        if self.0.iter().eq(other.0.iter()) {
+            return true;
         }
-        iter_other.next().is_none()
+        let mut self_items: Vec<_> = self.0.iter().collect();
+        let mut other_items: Vec<_> = other.0.iter().collect();
+        self_items.sort_unstable();
+        other_items.sort_unstable();
+        self_items == other_items
     }
 }
 
@@ -2324,6 +2425,7 @@ mod tests {
             }
         };
         let assert_heap_eq = |actual: &ElectingHeap, expected: &ElectingHeap| {
+            assert_eq!(actual, expected);
             assert_eq!(actual.1, expected.1);
             assert_eq!(
                 actual.0.clone().into_sorted_vec(),
@@ -2350,18 +2452,85 @@ mod tests {
         assert!(par_heap.1.is_empty());
         assert_heap_eq(&par_heap, &seq_heap);
 
+        // Unfilled heap with voting_power > TERM_MAX_SIZE exercises pruning and
+        // parallel reduction before the heap has any initial cutoff.
+        let mut seq_large = ElectingHeap::default();
+        let mut par_large = ElectingHeap::default();
+        add_sequential(&mut seq_large, &vrf_c, &carol, 25_000);
+        par_large.add_node_with_nonces(&vrf_c, &carol, 25_000);
+        assert_heap_eq(&par_large, &seq_large);
+
         // Mix sequential (< threshold) and parallel (>= threshold) runs across
         // empty and pre-populated heaps with multiple competing nodes.
         for (vrf, node, power) in [
             (&vrf_a, &alice, 1u64),
             (&vrf_b, &bob, 500u64),
             (&vrf_c, &carol, 10_000u64),
-            (&vrf_a, &alice, 10_000u64),
+            (&vrf_a, &alice, 25_000u64),
             (&vrf_b, &bob, 4_096u64),
         ] {
             add_sequential(&mut seq_heap, vrf, node, power);
             par_heap.add_node_with_nonces(vrf, node, power);
             assert_heap_eq(&par_heap, &seq_heap);
         }
+    }
+
+    #[test]
+    fn electing_heap_add_node_with_nonces_is_worker_independent() {
+        let _ = POS_STATE_CONFIG.set(PosStateConfig::default());
+
+        let node_id_for = |k: &Keys| NodeID {
+            public_key: k.bls_pk.clone(),
+            vrf_public_key: k.vrf_pk.clone(),
+            addr: k.addr,
+        };
+        let alice = node_id_for(&keys_from_seed(11));
+        let bob = node_id_for(&keys_from_seed(22));
+        let carol = node_id_for(&keys_from_seed(33));
+
+        let vrf_a = HashValue::sha3_256_of(b"alice-vrf");
+        let vrf_b = HashValue::sha3_256_of(b"bob-vrf");
+        let vrf_c = HashValue::sha3_256_of(b"carol-vrf");
+
+        let sequence = [
+            (&vrf_a, &alice, 25_000u64),
+            (&vrf_b, &bob, 25_000u64),
+            (&vrf_c, &carol, 500u64),
+        ];
+
+        let run_with_threads = |threads: usize| {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            pool.install(|| {
+                let mut heap = ElectingHeap::default();
+                for &(vrf, node, power) in &sequence {
+                    heap.add_node_with_nonces(vrf, node, power);
+                }
+                heap
+            })
+        };
+
+        let mut seq_heap = ElectingHeap::default();
+        for &(vrf, node, power) in &sequence {
+            for nonce in 0..power {
+                let priority = vrf_number_with_nonce(vrf, nonce);
+                seq_heap.add_node(
+                    priority,
+                    ElectionNodeID::new(node.clone(), nonce),
+                );
+            }
+        }
+
+        let heap_1 = run_with_threads(1);
+        let heap_4 = run_with_threads(4);
+        let heap_8 = run_with_threads(8);
+
+        assert_eq!(heap_1, seq_heap);
+        assert_eq!(heap_1, heap_4);
+        assert_eq!(heap_1, heap_8);
+        assert!(heap_1.0.iter().eq(heap_4.0.iter()));
+        assert!(heap_1.0.iter().eq(heap_8.0.iter()));
     }
 }
