@@ -69,6 +69,12 @@ impl PendingPingQueue {
         self.ids.remove(&node.id);
         Some(node)
     }
+
+    fn remove(&mut self, id: &NodeId) {
+        if self.ids.remove(id) {
+            self.queue.retain(|n| n.id != *id);
+        }
+    }
 }
 
 fn advance_discovery_round(
@@ -110,11 +116,16 @@ fn merge_refresh_flags(
 pub enum DiscoveryCommand {
     PingSeedNodes,
     UpdateRefreshFlags { general: bool, archive: bool },
+    InvalidateNode {
+        node_id: NodeId,
+        ack: Option<std::sync::mpsc::SyncSender<()>>,
+    },
 }
 
 struct PingRequest {
     sent_at: Instant,
     sent_system_time: SystemTime,
+    drop_gen: u64,
     node: NodeEntry,
     echo_hash: H256,
     confirm_liveness: bool,
@@ -287,6 +298,12 @@ impl DiscoveryService {
                                 self.start_round();
                             }
                         }
+                        Some(DiscoveryCommand::InvalidateNode { node_id, ack }) => {
+                            self.invalidate_node(&node_id);
+                            if let Some(tx) = ack {
+                                let _ = tx.try_send(());
+                            }
+                        }
                         None => break,
                     }
                 }
@@ -333,6 +350,15 @@ impl DiscoveryService {
             return Err(Error::Expired);
         }
         Ok(())
+    }
+
+    fn invalidate_node(&mut self, node_id: &NodeId) {
+        self.in_flight_pings.remove(node_id);
+        self.in_flight_find_nodes.remove(node_id);
+        self.confirm_liveness_pings.remove(node_id);
+        self.adding_nodes.remove(node_id);
+        self.general_discovery_nodes.remove(node_id);
+        self.archive_discovery_nodes.remove(node_id);
     }
 
     async fn send_packet(
@@ -411,6 +437,7 @@ impl DiscoveryService {
                                 entry.get().node.clone(),
                                 entry.get().confirm_liveness,
                                 entry.get().sent_system_time,
+                                entry.get().drop_gen,
                             ))
                         } else {
                             None
@@ -423,11 +450,14 @@ impl DiscoveryService {
                     Entry::Vacant(_) => None,
                 };
 
-                if let Some((node, confirm_liveness, sent_system_time)) =
+                if let Some((node, confirm_liveness, sent_system_time, drop_gen)) =
                     expected_node
                 {
+                    let mut db = self.node_db.write();
+                    if db.drop_generation(&sender_id) != drop_gen {
+                        return Ok(());
+                    }
                     if confirm_liveness {
-                        let mut db = self.node_db.write();
                         if db.get(&sender_id, true).is_some_and(|n| {
                             canonical_socket_addr(n.endpoint.udp_address())
                                 == canonical_socket_addr(
@@ -439,7 +469,6 @@ impl DiscoveryService {
                             );
                         }
                     } else {
-                        let mut db = self.node_db.write();
                         let existing_trusted = db.get(&sender_id, true).cloned();
                         if let Some(existing) = existing_trusted {
                             let same_udp = canonical_socket_addr(
@@ -607,6 +636,7 @@ impl DiscoveryService {
     }
 
     async fn send_ping(&mut self, node: NodeEntry, confirm_liveness: bool) {
+        let drop_gen = self.node_db.read().drop_generation(&node.id);
         let from_ep = self.public_endpoint.read().clone();
         let ping = DiscoveryPacket::Ping {
             version: DISCOVER_PROTOCOL_VERSION,
@@ -621,6 +651,7 @@ impl DiscoveryService {
                     PingRequest {
                         sent_at: Instant::now(),
                         sent_system_time: SystemTime::now(),
+                        drop_gen,
                         node,
                         echo_hash: hash,
                         confirm_liveness,
@@ -1096,6 +1127,7 @@ mod tests {
             PingRequest {
                 sent_at: Instant::now(),
                 sent_system_time: SystemTime::now(),
+                drop_gen: 0,
                 node: peer_entry,
                 echo_hash: H256::zero(),
                 confirm_liveness: false,
@@ -1158,6 +1190,7 @@ mod tests {
             PingRequest {
                 sent_at: Instant::now(),
                 sent_system_time,
+                drop_gen: 0,
                 node: NodeEntry {
                     id: peer_id,
                     endpoint: old_ep.clone(),
@@ -1198,6 +1231,7 @@ mod tests {
             PingRequest {
                 sent_at: Instant::now(),
                 sent_system_time,
+                drop_gen: 0,
                 node: NodeEntry {
                     id: peer_id,
                     endpoint: old_ep.clone(),
@@ -1230,19 +1264,24 @@ mod tests {
             address: "127.0.0.1:35333".parse().unwrap(),
             udp_port: 34323,
         };
-        db.write().insert_with_token(
-            NodeEntry {
-                id: peer2_id,
-                endpoint: p2_new.clone(),
-            },
-            8,
-        );
+        {
+            let mut w = db.write();
+            w.insert_with_token(
+                NodeEntry {
+                    id: peer2_id,
+                    endpoint: p2_new.clone(),
+                },
+                8,
+            );
+            w.set_tag(peer2_id, NODE_TAG_NODE_TYPE, NODE_TAG_ARCHIVE);
+        }
         let echo_hash_3 = H256::from_low_u64_be(44);
         svc.in_flight_pings.insert(
             peer2_id,
             PingRequest {
                 sent_at: Instant::now(),
                 sent_system_time,
+                drop_gen: 0,
                 node: NodeEntry {
                     id: peer2_id,
                     endpoint: p2_old.clone(),
@@ -1262,6 +1301,18 @@ mod tests {
         let stored_p2 = db.read().get(&peer2_id, true).unwrap().clone();
         assert_eq!(stored_p2.endpoint.address, p2_new.address);
         assert_eq!(stored_p2.endpoint.udp_port, p2_new.udp_port);
+        assert_eq!(
+            stored_p2.tags.get(NODE_TAG_NODE_TYPE).map(String::as_str),
+            Some(NODE_TAG_ARCHIVE)
+        );
+        assert!(db
+            .read()
+            .sample_trusted_node_ids_with_tag(
+                4,
+                &NODE_TAG_NODE_TYPE.to_string(),
+                &NODE_TAG_ARCHIVE.to_string(),
+            )
+            .contains(&peer2_id));
     }
 
     #[tokio::test]
@@ -1412,6 +1463,7 @@ mod tests {
             PingRequest {
                 sent_at: Instant::now(),
                 sent_system_time,
+                drop_gen: 0,
                 node: NodeEntry {
                     id: peer1_id,
                     endpoint: p1_new.clone(),
@@ -1457,6 +1509,7 @@ mod tests {
             PingRequest {
                 sent_at: Instant::now(),
                 sent_system_time,
+                drop_gen: 0,
                 node: NodeEntry {
                     id: peer2_id,
                     endpoint: p2_old.clone(),
@@ -1477,5 +1530,86 @@ mod tests {
             db.read().get(&peer2_id, false).unwrap().endpoint,
             p2_new
         );
+    }
+
+    #[tokio::test]
+    async fn drop_peer_invalidates_discovery_probes_and_discards_stale_pong() {
+        use crate::keylib::{Generator, Random};
+        use crate::NetworkConfiguration;
+
+        let local_keys = Random.generate().unwrap();
+        let peer_keys = Random.generate().unwrap();
+        let peer_id = *peer_keys.public();
+        let peer_ep = NodeEndpoint {
+            address: "198.51.100.30:32323".parse().unwrap(),
+            udp_port: 32323,
+        };
+        let peer_entry = NodeEntry {
+            id: peer_id,
+            endpoint: peer_ep.clone(),
+        };
+        let net_cfg =
+            NetworkConfiguration::new(1, DiscoveryConfiguration::default());
+        let db = Arc::new(RwLock::new(NodeDatabase::new(None, 2)));
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let local_ep = Arc::new(RwLock::new(NodeEndpoint {
+            address: udp.local_addr().unwrap(),
+            udp_port: udp.local_addr().unwrap().port(),
+        }));
+        let mut svc =
+            DiscoveryService::new(&local_keys, local_ep.clone(), &net_cfg, db.clone(), udp);
+
+        let initial_gen = db.read().drop_generation(&peer_id);
+        let echo_hash = H256::from_low_u64_be(99);
+        svc.in_flight_pings.insert(
+            peer_id,
+            PingRequest {
+                sent_at: Instant::now(),
+                sent_system_time: SystemTime::now(),
+                drop_gen: initial_gen,
+                node: peer_entry.clone(),
+                echo_hash,
+                confirm_liveness: false,
+            },
+        );
+        svc.confirm_liveness_pings.push(peer_entry.clone());
+        svc.adding_nodes.push(peer_entry.clone());
+        svc.general_discovery_nodes.insert(peer_id);
+        svc.archive_discovery_nodes.insert(peer_id);
+        svc.in_flight_find_nodes
+            .insert(peer_id, FindNodeRequest::new(peer_ep.udp_address()));
+
+        // Invalidation clears all queued and in-flight discovery state.
+        svc.invalidate_node(&peer_id);
+        assert!(svc.in_flight_pings.is_empty());
+        assert!(svc.in_flight_find_nodes.is_empty());
+        assert!(!svc.confirm_liveness_pings.contains(&peer_id));
+        assert!(!svc.adding_nodes.contains(&peer_id));
+        assert!(!svc.general_discovery_nodes.contains(&peer_id));
+        assert!(!svc.archive_discovery_nodes.contains(&peer_id));
+
+        // Even if a pre-drop Ping remained in flight, advancing drop_gen must
+        // prevent its Pong from re-inserting the dropped peer.
+        svc.in_flight_pings.insert(
+            peer_id,
+            PingRequest {
+                sent_at: Instant::now(),
+                sent_system_time: SystemTime::now(),
+                drop_gen: initial_gen,
+                node: peer_entry,
+                echo_hash,
+                confirm_liveness: false,
+            },
+        );
+        db.write().remove_dropped(&peer_id);
+        let pong = DiscoveryPacket::Pong {
+            to: local_ep.read().clone(),
+            echo_hash,
+            expire_timestamp: svc.config.expire_timestamp(),
+        };
+        let (raw, _) = encode_discovery_packet(&pong, peer_keys.secret()).unwrap();
+        svc.on_datagram(&raw, peer_ep.udp_address()).await.unwrap();
+        assert!(db.read().get(&peer_id, true).is_none());
+        assert!(db.read().get(&peer_id, false).is_none());
     }
 }

@@ -468,22 +468,24 @@ async fn run_active_session_with_first_frame_timeout(
                 |buf_len| handle.record_read(buf_len),
             ) => match hdr_res {
                 Ok(result) => Ok(result),
-                Err(HeaderReadError::Timeout) => {
-                    let reason = if requires_first_frame
-                        && !dispatched_required_first_frame
-                        && read_buf.is_empty()
-                    {
-                        "first frame timeout"
-                    } else {
-                        "read frame header timeout"
-                    };
+                Err(HeaderReadError::FirstFrameTimeout) => {
                     debug!(
-                        "Timed out reading session frame header ({}): peer={}, node={:?}",
-                        reason, peer_id, node_id
+                        "Timed out reading session frame header (first frame timeout): peer={}, node={:?}",
+                        peer_id, node_id
                     );
                     break (
                         Some(UpdateNodeOperation::Failure),
-                        reason.to_string(),
+                        "first frame timeout".to_string(),
+                    );
+                }
+                Err(HeaderReadError::HeaderTimeout) => {
+                    debug!(
+                        "Timed out reading session frame header (read frame header timeout): peer={}, node={:?}",
+                        peer_id, node_id
+                    );
+                    break (
+                        Some(UpdateNodeOperation::Failure),
+                        "read frame header timeout".to_string(),
                     );
                 }
                 Err(HeaderReadError::Io(e)) => Err(e),
@@ -545,31 +547,72 @@ async fn run_active_session_with_first_frame_timeout(
             }
         };
 
-        let maybe_frame = tokio::select! {
-            biased;
-            res = wait_disconnect(&mut reader_stop_rx) => {
-                let reason = res
-                    .map(|r| r.to_string())
-                    .unwrap_or_else(|| "disconnect requested".to_string());
-                let op = if writer_failed.load(Ordering::Acquire) {
-                    Some(UpdateNodeOperation::Failure)
-                } else {
-                    None
-                };
-                break (op, reason);
+        let body_deadline = tokio::time::Instant::now() + READ_FRAME_BODY_TIMEOUT;
+        let maybe_frame = loop {
+            if requires_first_frame
+                && !dispatched_required_first_frame
+                && !connected_completed
+            {
+                match connected_done_rx.try_recv() {
+                    Ok(())
+                    | Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                        connected_completed = true;
+                        first_frame_deadline = Some(
+                            tokio::time::Instant::now() + first_frame_timeout,
+                        );
+                    }
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+                }
             }
-            frame_res = tokio::time::timeout(
-                READ_FRAME_BODY_TIMEOUT,
-                read_frame_with_progress(
-                    &mut reader,
-                    &mut read_buf,
-                    &codec,
-                    |buf_len| handle.record_read(buf_len),
-                ),
-            ) => frame_res,
+            let (effective_body_deadline, body_is_first_frame) =
+                match first_frame_deadline {
+                    Some(ffd)
+                        if requires_first_frame
+                            && !dispatched_required_first_frame
+                            && ffd <= body_deadline =>
+                    {
+                        (ffd, true)
+                    }
+                    _ => (body_deadline, false),
+                };
+            tokio::select! {
+                biased;
+                res = wait_disconnect(&mut reader_stop_rx) => {
+                    let reason = res
+                        .map(|r| r.to_string())
+                        .unwrap_or_else(|| "disconnect requested".to_string());
+                    let op = if writer_failed.load(Ordering::Acquire) {
+                        Some(UpdateNodeOperation::Failure)
+                    } else {
+                        None
+                    };
+                    break Ok((op, reason));
+                }
+                _ = &mut connected_done_rx, if requires_first_frame && !dispatched_required_first_frame && !connected_completed => {
+                    connected_completed = true;
+                    first_frame_deadline = Some(
+                        tokio::time::Instant::now() + first_frame_timeout,
+                    );
+                    continue;
+                }
+                frame_res = tokio::time::timeout_at(
+                    effective_body_deadline,
+                    read_frame_with_progress(
+                        &mut reader,
+                        &mut read_buf,
+                        &codec,
+                        |buf_len| handle.record_read(buf_len),
+                    ),
+                ) => break Err((frame_res, body_is_first_frame)),
+            }
         };
 
-        let frame = match maybe_frame {
+        let (frame_res, body_is_first_frame) = match maybe_frame {
+            Ok(close_pair) => break close_pair,
+            Err(res) => res,
+        };
+
+        let frame = match frame_res {
             Ok(Ok(Some(f))) => {
                 read_buf_slab_cap =
                     read_buf_slab_cap.max(read_buf.capacity()).max(f.len());
@@ -594,16 +637,51 @@ async fn run_active_session_with_first_frame_timeout(
                 );
             }
             Err(_) => {
+                let reason = if body_is_first_frame {
+                    "first frame timeout"
+                } else {
+                    "read frame timeout"
+                };
                 debug!(
-                    "Timed out reading session frame body: peer={}, node={:?}, body_len={}",
-                    peer_id, node_id, body_len
+                    "Timed out reading session frame body ({}): peer={}, node={:?}, body_len={}",
+                    reason, peer_id, node_id, body_len
                 );
                 break (
                     Some(UpdateNodeOperation::Failure),
-                    "read frame timeout".to_string(),
+                    reason.to_string(),
                 );
             }
         };
+
+        if requires_first_frame
+            && !dispatched_required_first_frame
+            && !connected_completed
+        {
+            match connected_done_rx.try_recv() {
+                Ok(())
+                | Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                    connected_completed = true;
+                    first_frame_deadline = Some(
+                        tokio::time::Instant::now() + first_frame_timeout,
+                    );
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(deadline) = first_frame_deadline {
+            if !dispatched_required_first_frame
+                && tokio::time::Instant::now() >= deadline
+            {
+                debug!(
+                    "First required session frame completed past deadline: peer={}, node={:?}",
+                    peer_id, node_id
+                );
+                break (
+                    Some(UpdateNodeOperation::Failure),
+                    "first frame timeout".to_string(),
+                );
+            }
+        }
 
         let packet = match SessionPacket::parse(frame.freeze()) {
             Ok(p) => p,
@@ -884,7 +962,7 @@ where
                 limited.read_buf(read_buf),
             )
             .await
-            .map_err(|_| HeaderReadError::Timeout)?
+            .map_err(|_| HeaderReadError::FirstFrameTimeout)?
             .map_err(|e| HeaderReadError::Io(crate::Error::Io(e)))?,
             None => limited
                 .read_buf(read_buf)
@@ -899,17 +977,29 @@ where
     if read_buf.len() >= codec.data_len_bytes() {
         return codec.peek_frame_len(read_buf).map_err(HeaderReadError::Io);
     }
-    tokio::time::timeout(
-        header_timeout,
+    let header_deadline = tokio::time::Instant::now() + header_timeout;
+    let (effective_deadline, is_first_frame) = match idle_deadline {
+        Some(ffd) if ffd <= header_deadline => (ffd, true),
+        _ => (header_deadline, false),
+    };
+    tokio::time::timeout_at(
+        effective_deadline,
         read_frame_header_with_progress(reader, read_buf, codec, on_read),
     )
     .await
-    .map_err(|_| HeaderReadError::Timeout)?
+    .map_err(|_| {
+        if is_first_frame {
+            HeaderReadError::FirstFrameTimeout
+        } else {
+            HeaderReadError::HeaderTimeout
+        }
+    })?
     .map_err(HeaderReadError::Io)
 }
 
 enum HeaderReadError {
-    Timeout,
+    FirstFrameTimeout,
+    HeaderTimeout,
     Io(crate::Error),
 }
 
@@ -1271,7 +1361,7 @@ mod tests {
             |_| {},
         )
         .await;
-        assert!(matches!(err, Err(HeaderReadError::Timeout)));
+        assert!(matches!(err, Err(HeaderReadError::HeaderTimeout)));
     }
 
     #[tokio::test]
@@ -1288,7 +1378,7 @@ mod tests {
             |_| {},
         )
         .await;
-        assert!(matches!(err, Err(HeaderReadError::Timeout)));
+        assert!(matches!(err, Err(HeaderReadError::FirstFrameTimeout)));
     }
 
     #[test]
@@ -1455,5 +1545,208 @@ mod tests {
             _ => panic!("expected SessionClosed"),
         }
         task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn first_frame_timeout_bounds_fragmented_header_and_body_and_polls_connected_during_body()
+    {
+        let cfg = NetworkConfiguration::new_with_port(
+            1,
+            0,
+            crate::DiscoveryConfiguration::default(),
+        );
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 32323);
+        let local_ep = NodeEndpoint {
+            address: addr,
+            udp_port: 32323,
+        };
+        let pub_ep = resolve_initial_public_endpoint(&cfg, &local_ep);
+        let make_shared = || {
+            let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+            let (swarm_tx, _swarm_rx) = mpsc::unbounded_channel();
+            let (_nat_tx, nat_ready) = watch::channel(true);
+            Arc::new(TokioSharedState {
+                network_id: 1,
+                keys: Random.generate().unwrap(),
+                config: cfg.clone(),
+                local_address: addr,
+                public_endpoint: Arc::new(parking_lot::RwLock::new(pub_ep.clone())),
+                protocols: parking_lot::RwLock::new(vec![]),
+                minimum_peer_protocol_version: parking_lot::RwLock::new(vec![]),
+                handlers: parking_lot::RwLock::new(std::collections::HashMap::new()),
+                handler_regs: parking_lot::RwLock::new(std::collections::HashMap::new()),
+                next_handler_reg_id: std::sync::atomic::AtomicU64::new(1),
+                router: crate::runtime::session_router::SessionRouter::new(),
+                node_db: Arc::new(parking_lot::RwLock::new(
+                    crate::node_database::NodeDatabase::new(None, 1),
+                )),
+                reserved_nodes: parking_lot::RwLock::new(
+                    std::collections::HashSet::new(),
+                ),
+                pos_public_key: None,
+                delay: None,
+                swarm_tx,
+                dispatch: std::sync::OnceLock::new(),
+                rt_handle: tokio::runtime::Handle::current(),
+                shutdown_rx,
+                nat_ready,
+            })
+        };
+        let make_shard = || {
+            let (shard_tx, shard_rx) = mpsc::channel(4);
+            (
+                ShardHandle {
+                    tx: shard_tx,
+                    byte_budget: Arc::new(tokio::sync::Semaphore::new(
+                        DISPATCH_SHARD_BYTE_BUDGET,
+                    )),
+                    read_budget: Arc::new(tokio::sync::Semaphore::new(
+                        DISPATCH_SHARD_LARGE_READ_BUDGET,
+                    )),
+                    small_read_budget: Arc::new(tokio::sync::Semaphore::new(
+                        crate::runtime::dispatch::DISPATCH_SHARD_SMALL_READ_BUDGET,
+                    )),
+                },
+                shard_rx,
+            )
+        };
+
+        let timeout = Duration::from_millis(120);
+
+        // Case 1: fragmented body where on_peer_connected completes mid-body.
+        {
+            let shared = make_shared();
+            let (shard, mut shard_rx) = make_shard();
+            let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+            let (b_done_tx, _b_done_rx) = watch::channel(false);
+            let (handle, high_rx, normal_rx, low_rx, disc_rx) =
+                ActiveSessionHandle::new(
+                    31,
+                    SessionId::default(),
+                    NodeId::from_low_u64_be(61),
+                    addr,
+                    true,
+                    vec![ProtocolInfo {
+                        protocol: *b"cfx",
+                        version: ProtocolVersion(1),
+                    }],
+                    0,
+                );
+            let listener =
+                tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let listen_addr = listener.local_addr().unwrap();
+            let (c, s) =
+                tokio::join!(TcpStream::connect(listen_addr), listener.accept());
+            let mut client = c.unwrap();
+            let (server, _) = s.unwrap();
+            let task = tokio::spawn(run_active_session_with_first_frame_timeout(
+                server,
+                BytesMut::new(),
+                handle,
+                high_rx,
+                normal_rx,
+                low_rx,
+                disc_rx,
+                shard,
+                event_tx,
+                shared,
+                None,
+                None,
+                b_done_tx,
+                timeout,
+            ));
+
+            let connected_done_tx = match shard_rx.recv().await.unwrap() {
+                SessionCallback::Connected {
+                    on_connected_done, ..
+                } => on_connected_done.unwrap(),
+                _ => panic!("expected Connected"),
+            };
+
+            // Send full 3-byte header + only 1 byte of a 10-byte body.
+            client.write_all(&[10, 0, 0, 0xaa]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            // Now complete on_peer_connected mid-body.
+            let _ = connected_done_tx.send(());
+
+            let closed =
+                tokio::time::timeout(Duration::from_secs(1), event_rx.recv())
+                    .await
+                    .expect("fragmented body must time out on first frame deadline")
+                    .unwrap();
+            match closed {
+                SwarmEvent::SessionClosed { reason, .. } => {
+                    assert_eq!(reason, "first frame timeout");
+                }
+                _ => panic!("expected SessionClosed"),
+            }
+            task.await.unwrap();
+        }
+
+        // Case 2: fragmented partial header (1 byte held past first_frame_timeout).
+        {
+            let shared = make_shared();
+            let (shard, mut shard_rx) = make_shard();
+            let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+            let (b_done_tx, _b_done_rx) = watch::channel(false);
+            let (handle, high_rx, normal_rx, low_rx, disc_rx) =
+                ActiveSessionHandle::new(
+                    32,
+                    SessionId::default(),
+                    NodeId::from_low_u64_be(62),
+                    addr,
+                    true,
+                    vec![ProtocolInfo {
+                        protocol: *b"cfx",
+                        version: ProtocolVersion(1),
+                    }],
+                    0,
+                );
+            let listener =
+                tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let listen_addr = listener.local_addr().unwrap();
+            let (c, s) =
+                tokio::join!(TcpStream::connect(listen_addr), listener.accept());
+            let mut client = c.unwrap();
+            let (server, _) = s.unwrap();
+            let task = tokio::spawn(run_active_session_with_first_frame_timeout(
+                server,
+                BytesMut::new(),
+                handle,
+                high_rx,
+                normal_rx,
+                low_rx,
+                disc_rx,
+                shard,
+                event_tx,
+                shared,
+                None,
+                None,
+                b_done_tx,
+                timeout,
+            ));
+
+            let connected_done_tx = match shard_rx.recv().await.unwrap() {
+                SessionCallback::Connected {
+                    on_connected_done, ..
+                } => on_connected_done.unwrap(),
+                _ => panic!("expected Connected"),
+            };
+            let _ = connected_done_tx.send(());
+            client.write_all(&[10]).await.unwrap();
+
+            let closed =
+                tokio::time::timeout(Duration::from_secs(1), event_rx.recv())
+                    .await
+                    .expect("partial header must time out on first frame deadline")
+                    .unwrap();
+            match closed {
+                SwarmEvent::SessionClosed { reason, .. } => {
+                    assert_eq!(reason, "first frame timeout");
+                }
+                _ => panic!("expected SessionClosed"),
+            }
+            task.await.unwrap();
+        }
     }
 }

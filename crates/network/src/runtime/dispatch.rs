@@ -120,11 +120,15 @@ struct GeneralQueue {
 struct ProtocolLease {
     queue: GeneralQueue,
     protocol: ProtocolId,
+    timeout_key: Option<(ProtocolId, TimerToken, u64)>,
 }
 
 impl Drop for ProtocolLease {
     fn drop(&mut self) {
         let mut state = self.queue.inner.0.lock();
+        if let Some(key) = self.timeout_key.take() {
+            state.pending_timeouts.remove(&key);
+        }
         state.in_flight.remove(&self.protocol);
         if state.aborted {
             if state.in_flight.is_empty() {
@@ -219,21 +223,24 @@ impl GeneralQueue {
                     state.per_protocol.remove(&protocol);
                     continue;
                 };
-                if let GeneralCallback::Timeout {
+                let timeout_key = if let GeneralCallback::Timeout {
                     protocol,
                     token,
                     reg,
                 } = &cb
                 {
                     let reg_id = reg.as_ref().map_or(0, |r| r.id);
-                    state.pending_timeouts.remove(&(*protocol, *token, reg_id));
-                }
+                    Some((*protocol, *token, reg_id))
+                } else {
+                    None
+                };
                 state.in_flight.insert(protocol);
                 return Some((
                     cb,
                     ProtocolLease {
                         queue: self.clone(),
                         protocol,
+                        timeout_key,
                     },
                 ));
             }
@@ -2112,5 +2119,44 @@ mod tests {
             .position(|k| *k == "timeout")
             .expect("timeout must be served during work backlog");
         assert_eq!(timeout_pos, 1 + WORK_BURST_BEFORE_TIMEOUT);
+    }
+
+    #[test]
+    fn general_queue_coalesces_timeout_while_in_flight_until_lease_drops() {
+        let q = GeneralQueue::new();
+        let proto = *b"cfx";
+        let reg = Arc::new(HandlerRegistration::new(7));
+
+        assert!(q.push(GeneralCallback::Timeout {
+            protocol: proto,
+            token: 42,
+            reg: Some(reg.clone()),
+        }));
+        let (cb, lease) = q.pop().expect("first timeout popped");
+        assert!(matches!(cb, GeneralCallback::Timeout { token: 42, .. }));
+
+        // Subsequent ticks while the callback lease is held must be coalesced.
+        assert!(q.push(GeneralCallback::Timeout {
+            protocol: proto,
+            token: 42,
+            reg: Some(reg.clone()),
+        }));
+        assert!(q.push(GeneralCallback::Timeout {
+            protocol: proto,
+            token: 42,
+            reg: Some(reg.clone()),
+        }));
+        assert!(q.inner.0.lock().ready_order.is_empty());
+
+        // After the lease drops, a new tick is accepted and popped.
+        drop(lease);
+        assert!(q.push(GeneralCallback::Timeout {
+            protocol: proto,
+            token: 42,
+            reg: Some(reg),
+        }));
+        let (cb2, lease2) = q.pop().expect("timeout after lease drop");
+        assert!(matches!(cb2, GeneralCallback::Timeout { token: 42, .. }));
+        drop(lease2);
     }
 }

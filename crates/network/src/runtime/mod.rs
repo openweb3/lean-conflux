@@ -468,6 +468,26 @@ impl TokioNetworkService {
             }
         }
 
+        let min_version = match std::panic::catch_unwind(
+            std::panic::AssertUnwindSafe(|| handler.minimum_supported_version()),
+        ) {
+            Ok(v) => v,
+            Err(payload) => {
+                let msg = payload
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| {
+                        payload.downcast_ref::<String>().map(|s| s.as_str())
+                    })
+                    .unwrap_or("non-string panic payload");
+                rollback();
+                return Err(Error::Msg(format!(
+                    "protocol register error: minimum_supported_version panicked: {}",
+                    msg
+                )));
+            }
+        };
+
         {
             let mut protocols = self.shared.protocols.write();
             if protocols.iter().any(|existing| existing.protocol == protocol) {
@@ -484,7 +504,7 @@ impl TokioNetworkService {
                 .write()
                 .push(ProtocolInfo {
                     protocol,
-                    version: handler.minimum_supported_version(),
+                    version: min_version,
                 });
         }
         info!("Protocol {:?} version {:?} registered (Tokio).", protocol, version);
@@ -1392,5 +1412,100 @@ mod tests {
             .unwrap();
         let guard = RuntimeInitGuard::new(rt);
         drop(guard);
+    }
+
+    #[test]
+    fn register_protocol_rolls_back_when_minimum_supported_version_panics() {
+        use crate::DiscoveryConfiguration;
+        use diem_crypto::{PrivateKey, Uniform};
+        use diem_types::validator_config::{
+            ConsensusPrivateKey, ConsensusVRFPrivateKey,
+        };
+
+        struct PanicMinVerHandler {
+            calls: std::sync::atomic::AtomicUsize,
+        }
+        impl NetworkProtocolHandler for PanicMinVerHandler {
+            fn minimum_supported_version(&self) -> ProtocolVersion {
+                if self.calls.fetch_add(1, Ordering::Relaxed) >= 1 {
+                    panic!("bad min version");
+                }
+                ProtocolVersion(1)
+            }
+            fn initialize(&self, _io: &dyn NetworkContext) {}
+            fn on_peer_connected(
+                &self, _io: &dyn NetworkContext, _node_id: &NodeId,
+                _peer_protocol_version: ProtocolVersion,
+                _pos_public_key: Option<(ConsensusPublicKey, ConsensusVRFPublicKey)>,
+            ) {
+            }
+            fn on_peer_disconnected(
+                &self, _io: &dyn NetworkContext, _node_id: &NodeId,
+            ) {
+            }
+            fn on_message(
+                &self, _io: &dyn NetworkContext, _node_id: &NodeId, _data: &[u8],
+            ) {
+            }
+            fn on_timeout(
+                &self, _io: &dyn NetworkContext, _token: TimerToken,
+            ) {
+            }
+            fn on_work_dispatch(
+                &self, _io: &dyn NetworkContext, _work_type: HandlerWorkType,
+            ) {
+            }
+            fn send_local_message(
+                &self, _io: &dyn NetworkContext, _message: Vec<u8>,
+            ) {
+            }
+        }
+
+        let keys = Random.generate().unwrap();
+        let mut cfg =
+            NetworkConfiguration::new(1, DiscoveryConfiguration::default());
+        cfg.discovery_enabled = false;
+        cfg.config_path = None;
+        cfg.nat_enabled = false;
+        cfg.udp_port = Some(0);
+        cfg.listen_address = Some("127.0.0.1:0".parse().unwrap());
+        cfg.public_address = None;
+        cfg.use_secret = Some(keys.secret().clone());
+        let mut rng =
+            <rand_08::rngs::StdRng as rand_08::SeedableRng>::seed_from_u64(81);
+        let bls = ConsensusPrivateKey::generate(&mut rng);
+        let vrf = ConsensusVRFPrivateKey::generate(&mut rng);
+        let svc =
+            TokioNetworkService::new(&cfg, (bls.public_key(), vrf.public_key()))
+                .unwrap();
+
+        let proto = *b"pmv";
+        let err = svc
+            .register_protocol(
+                Arc::new(PanicMinVerHandler {
+                    calls: std::sync::atomic::AtomicUsize::new(0),
+                }),
+                proto,
+                ProtocolVersion(1),
+            )
+            .expect_err("panicking minimum_supported_version must fail");
+        assert!(err.to_string().contains("minimum_supported_version panicked"));
+        assert!(!svc.shared.handlers.read().contains_key(&proto));
+        assert!(!svc.shared.handler_regs.read().contains_key(&proto));
+        assert!(svc
+            .shared
+            .protocols
+            .read()
+            .iter()
+            .all(|p| p.protocol != proto));
+        assert!(svc
+            .shared
+            .minimum_peer_protocol_version
+            .read()
+            .iter()
+            .all(|p| p.protocol != proto));
+
+        svc.register_protocol(Arc::new(NoopHandler), proto, ProtocolVersion(1))
+            .expect("protocol must remain registerable after rollback");
     }
 }

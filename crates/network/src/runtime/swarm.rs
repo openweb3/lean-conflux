@@ -657,8 +657,17 @@ impl Swarm {
                         "peer dropped in manual".into(),
                     ));
                 }
-                self.shared.node_db.write().remove(&node_id);
-                if let Some(tx) = ack {
+                self.shared.node_db.write().remove_dropped(&node_id);
+                if let Some(ref disc_tx) = self.discovery_tx {
+                    if let Err(mpsc::error::SendError(
+                        DiscoveryCommand::InvalidateNode { ack: Some(tx), .. },
+                    )) = disc_tx.send(DiscoveryCommand::InvalidateNode {
+                        node_id,
+                        ack,
+                    }) {
+                        let _ = tx.try_send(());
+                    }
+                } else if let Some(tx) = ack {
                     let _ = tx.try_send(());
                 }
             }
@@ -915,9 +924,10 @@ impl Swarm {
                 && !self.sessions.contains_node(id)
                 && !self.reserved_backoff.contains_key(id)
                 && !self.archive_retry_backoff.contains_key(id)
-                && db
-                    .get(id, true)
-                    .is_some_and(|n| self.sessions.is_ip_allowed(&n.endpoint.address.ip()))
+                && db.get(id, true).is_some_and(|n| {
+                    n.endpoint.is_allowed(&self.shared.config.ip_filter)
+                        && self.sessions.is_ip_allowed(&n.endpoint.address.ip())
+                })
         });
         sampled
     }
@@ -926,10 +936,15 @@ impl Swarm {
         if self.sessions.contains_node(id) {
             return false;
         }
-        let address = match self.shared.node_db.read().get(id, true) {
-            Some(node) => node.endpoint.address,
+        let endpoint = match self.shared.node_db.read().get(id, true) {
+            Some(node) => node.endpoint.clone(),
             None => return false,
         };
+        if !endpoint.is_allowed(&self.shared.config.ip_filter) {
+            trace!("Cannot dial node {:?} at {:?}: IP filtered", id, endpoint);
+            return false;
+        }
+        let address = endpoint.address;
         if !self.sessions.is_ip_allowed(&address.ip()) {
             trace!("Cannot dial node {:?} at {:?}: IP limited", id, address);
             return false;
@@ -1006,6 +1021,10 @@ impl Swarm {
                     self.last_session_done.remove(&node_id);
                 }
                 self.shared.router.remove_if_peer_id(&node_id, peer_id);
+                self.shared
+                    .node_db
+                    .write()
+                    .clear_stream_token(&node_id, peer_id);
                 if let Some(rec) = self.sessions.on_session_closed(peer_id) {
                     debug!(
                         "Session closed: peer={}, node={:?}, reason={}, rep_state={:?}",
@@ -2760,5 +2779,211 @@ mod tests {
             reason: "connection closed".into(),
         });
         assert!(swarm.archive_retry_backoff.contains_key(&node_id));
+    }
+
+    #[tokio::test]
+    async fn session_close_clears_stream_token_so_pong_updates_changed_endpoint()
+    {
+        use crate::node_table::{NodeEndpoint, NodeEntry};
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let (mut swarm, _, _, shared) = make_test_swarm(2, 0).await;
+        let node_id = NodeId::from_low_u64_be(98);
+        let old_ep = NodeEndpoint {
+            address: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 7, 0, 1)), 32323),
+            udp_port: 32323,
+        };
+        let new_ep = NodeEndpoint {
+            address: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 7, 0, 1)), 32324),
+            udp_port: 32324,
+        };
+        let entry = NodeEntry {
+            id: node_id,
+            endpoint: old_ep.clone(),
+        };
+        shared.node_db.write().insert_trusted(entry.clone());
+        shared.node_db.write().insert_with_token(entry.clone(), 10);
+
+        let (h1, ..) = ActiveSessionHandle::new(
+            10,
+            SessionId::default(),
+            node_id,
+            old_ep.address,
+            true,
+            vec![],
+            0,
+        );
+        swarm.sessions.insert_active(h1);
+
+        // Clean close (op: None) must clear stream_token when token matches.
+        swarm.handle_event(SwarmEvent::SessionClosed {
+            peer_id: 10,
+            node_id,
+            op: None,
+            reason: "clean close".into(),
+        });
+        assert_eq!(
+            shared.node_db.read().get(&node_id, true).unwrap().stream_token,
+            None
+        );
+
+        // Late close for an old peer_id must NOT clear a replacement's token.
+        shared.node_db.write().insert_with_token(entry, 11);
+        swarm.handle_event(SwarmEvent::SessionClosed {
+            peer_id: 10,
+            node_id,
+            op: None,
+            reason: "stale close".into(),
+        });
+        assert_eq!(
+            shared.node_db.read().get(&node_id, true).unwrap().stream_token,
+            Some(11)
+        );
+
+        // Closing the active replacement clears it, allowing endpoint refresh.
+        swarm.handle_event(SwarmEvent::SessionClosed {
+            peer_id: 11,
+            node_id,
+            op: None,
+            reason: "close replacement".into(),
+        });
+        assert_eq!(
+            shared.node_db.read().get(&node_id, true).unwrap().stream_token,
+            None
+        );
+        shared.node_db.write().insert_with_conditional_promotion(NodeEntry {
+            id: node_id,
+            endpoint: new_ep.clone(),
+        });
+        assert_eq!(
+            shared.node_db.read().get(&node_id, true).unwrap().endpoint,
+            new_ep
+        );
+    }
+
+    #[tokio::test]
+    async fn housekeeping_skips_peers_disallowed_by_ip_filter() {
+        use crate::keylib::Generator;
+        use crate::node_table::{NodeEndpoint, NodeEntry};
+        use crate::IpFilter;
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let (mut swarm, _, _, shared) = make_test_swarm(2, 1).await;
+        shared
+            .minimum_peer_protocol_version
+            .write()
+            .push(crate::ProtocolInfo {
+                protocol: *b"cfx",
+                version: crate::ProtocolVersion(1),
+            });
+        // Update shared config via a fresh Swarm sharing an IpFilter blocking 10.8.0.0/24.
+        let mut cfg = shared.config.clone();
+        cfg.ip_filter = IpFilter::parse("all -10.8.0.0/24").unwrap();
+        let filtered_shared = Arc::new(TokioSharedState {
+            network_id: shared.network_id,
+            keys: crate::keylib::Random.generate().unwrap(),
+            config: cfg,
+            local_address: shared.local_address,
+            public_endpoint: shared.public_endpoint.clone(),
+            protocols: parking_lot::RwLock::new(
+                shared.protocols.read().clone(),
+            ),
+            minimum_peer_protocol_version: parking_lot::RwLock::new(
+                shared.minimum_peer_protocol_version.read().clone(),
+            ),
+            handlers: parking_lot::RwLock::new(HashMap::new()),
+            handler_regs: parking_lot::RwLock::new(HashMap::new()),
+            next_handler_reg_id: std::sync::atomic::AtomicU64::new(1),
+            router: crate::runtime::session_router::SessionRouter::new(),
+            node_db: shared.node_db.clone(),
+            reserved_nodes: parking_lot::RwLock::new(HashSet::new()),
+            pos_public_key: None,
+            delay: None,
+            swarm_tx: shared.swarm_tx.clone(),
+            dispatch: std::sync::OnceLock::new(),
+            rt_handle: tokio::runtime::Handle::current(),
+            shutdown_rx: shared.shutdown_rx.clone(),
+            nat_ready: shared.nat_ready.clone(),
+        });
+        swarm.shared = filtered_shared;
+
+        let ord_id = NodeId::from_low_u64_be(99);
+        let arch_id = NodeId::from_low_u64_be(100);
+        {
+            let mut db = swarm.shared.node_db.write();
+            db.insert_trusted(NodeEntry {
+                id: ord_id,
+                endpoint: NodeEndpoint {
+                    address: SocketAddr::new(
+                        IpAddr::V4(Ipv4Addr::new(10, 8, 0, 1)),
+                        32323,
+                    ),
+                    udp_port: 32323,
+                },
+            });
+            db.insert_trusted(NodeEntry {
+                id: arch_id,
+                endpoint: NodeEndpoint {
+                    address: SocketAddr::new(
+                        IpAddr::V4(Ipv4Addr::new(10, 8, 0, 2)),
+                        32323,
+                    ),
+                    udp_port: 32323,
+                },
+            });
+            db.set_tag(arch_id, NODE_TAG_NODE_TYPE, NODE_TAG_ARCHIVE);
+        }
+
+        swarm.on_housekeeping();
+        assert_eq!(swarm.sessions.pending_outbound_count(), 0);
+        assert!(!swarm.sessions.contains_node(&ord_id));
+        assert!(!swarm.sessions.contains_node(&arch_id));
+    }
+
+    #[tokio::test]
+    async fn drop_peer_forwards_invalidate_to_discovery_before_ack() {
+        use crate::node_table::{NodeEndpoint, NodeEntry};
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let (mut swarm, _, _, shared) = make_test_swarm(1, 0).await;
+        let (disc_tx, mut disc_rx) = mpsc::unbounded_channel();
+        swarm.discovery_tx = Some(disc_tx);
+
+        let node_id = NodeId::from_low_u64_be(101);
+        let addr =
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 9, 0, 1)), 32323);
+        shared.node_db.write().insert_trusted(NodeEntry {
+            id: node_id,
+            endpoint: NodeEndpoint {
+                address: addr,
+                udp_port: addr.port(),
+            },
+        });
+        let before_gen = shared.node_db.read().drop_generation(&node_id);
+
+        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        swarm.handle_command(SwarmCommand::DropPeer {
+            node_id,
+            cancelled,
+            ack: Some(ack_tx),
+        });
+
+        assert!(shared.node_db.read().get(&node_id, true).is_none());
+        assert!(shared.node_db.read().drop_generation(&node_id) > before_gen);
+        // Ack must NOT be sent until DiscoveryService handles InvalidateNode.
+        assert!(ack_rx.try_recv().is_err());
+
+        match disc_rx.try_recv().expect("InvalidateNode must be sent") {
+            DiscoveryCommand::InvalidateNode {
+                node_id: got_id,
+                ack: Some(tx),
+            } => {
+                assert_eq!(got_id, node_id);
+                tx.try_send(()).unwrap();
+            }
+            _ => panic!("expected DiscoveryCommand::InvalidateNode with ack"),
+        }
+        assert!(ack_rx.try_recv().is_ok());
     }
 }

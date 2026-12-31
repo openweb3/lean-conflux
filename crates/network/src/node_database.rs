@@ -8,7 +8,13 @@ use crate::{
     IpFilter,
 };
 use crate::StreamToken;
-use std::{collections::HashSet, net::IpAddr, time::Duration};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    net::IpAddr,
+    time::Duration,
+};
+
+const MAX_DROPPED_PEER_GENERATIONS: usize = 4096;
 
 const TRUSTED_NODES_FILE: &str = "trusted_nodes.json";
 const UNTRUSTED_NODES_FILE: &str = "untrusted_nodes.json";
@@ -102,6 +108,13 @@ pub struct NodeDatabase {
     // 3. remove tag indices when demote a node
     // 4. remove tag indices when delete a trusted node
     trusted_node_tag_index: NodeTagIndex,
+
+    // Monotonic drop generations prevent in-flight discovery Pongs sent before
+    // `DropPeer` from re-inserting the removed peer.
+    drop_seq: u64,
+    dropped_peers: HashMap<NodeId, u64>,
+    dropped_peers_order: VecDeque<(NodeId, u64)>,
+    dropped_evicted_epoch: u64,
 }
 
 impl NodeDatabase {
@@ -120,6 +133,10 @@ impl NodeDatabase {
             blacklisted_lifetime: Duration::from_secs(7 * 24 * 3600),
             ip_limit,
             trusted_node_tag_index,
+            drop_seq: 0,
+            dropped_peers: HashMap::new(),
+            dropped_peers_order: VecDeque::new(),
+            dropped_evicted_epoch: 0,
         };
 
         db.init(false /* trusted */);
@@ -216,12 +233,23 @@ impl NodeDatabase {
             if let Some(old_node) = self.promote_with_untrusted(&node.id, ip) {
                 node.last_connected = old_node.last_connected;
                 node.stream_token = old_node.stream_token;
+                node.tags = old_node.tags;
                 self.trusted_node_tag_index.add_node(&node);
                 self.trusted_nodes
                     .add_node(node, false /* preserve_last_contact */);
             }
-        } else if self.insert_ip_limit(node.id, ip, true /* trusted */) {
-            self.trusted_nodes.update_last_contact(node);
+        } else {
+            let old_trusted = self.trusted_nodes.get(&node.id).cloned();
+            if self.insert_ip_limit(node.id, ip, true /* trusted */) {
+                if let Some(old) = old_trusted {
+                    self.trusted_node_tag_index.remove_node(&old);
+                }
+                let id = node.id;
+                self.trusted_nodes.update_last_contact(node);
+                if let Some(updated) = self.trusted_nodes.get(&id) {
+                    self.trusted_node_tag_index.add_node(updated);
+                }
+            }
         }
     }
 
@@ -253,6 +281,7 @@ impl NodeDatabase {
                 node.last_contact = old_node.last_contact;
                 node.last_connected = old_node.last_connected;
                 node.stream_token = old_node.stream_token;
+                node.tags = old_node.tags;
                 self.trusted_node_tag_index.add_node(&node);
                 self.trusted_nodes
                     .add_node(node, false /* preserve_last_contact */);
@@ -260,6 +289,47 @@ impl NodeDatabase {
         } else if self.insert_ip_limit(node.id, ip, true /* trusted */) {
             self.trusted_nodes
                 .add_node(node, false /* preserve_last_contact */);
+        }
+    }
+
+    pub fn clear_stream_token(
+        &mut self, id: &NodeId, expected_token: StreamToken,
+    ) {
+        if let Some(node) = self.trusted_nodes.get_mut(id) {
+            if node.stream_token == Some(expected_token) {
+                node.stream_token = None;
+            }
+        }
+        if let Some(node) = self.untrusted_nodes.get_mut(id) {
+            if node.stream_token == Some(expected_token) {
+                node.stream_token = None;
+            }
+        }
+    }
+
+    pub fn drop_generation(&self, id: &NodeId) -> u64 {
+        self.dropped_peers
+            .get(id)
+            .copied()
+            .unwrap_or(self.dropped_evicted_epoch)
+    }
+
+    pub fn remove_dropped(&mut self, id: &NodeId) {
+        self.remove(id);
+        self.drop_seq = self.drop_seq.wrapping_add(1);
+        let gen = self.drop_seq;
+        self.dropped_peers.insert(*id, gen);
+        self.dropped_peers_order.push_back((*id, gen));
+        while self.dropped_peers_order.len() > MAX_DROPPED_PEER_GENERATIONS {
+            if let Some((old_id, old_gen)) = self.dropped_peers_order.pop_front()
+            {
+                if old_gen > self.dropped_evicted_epoch {
+                    self.dropped_evicted_epoch = old_gen;
+                }
+                if self.dropped_peers.get(&old_id) == Some(&old_gen) {
+                    self.dropped_peers.remove(&old_id);
+                }
+            }
         }
     }
 
@@ -1003,6 +1073,29 @@ mod tests {
             .is_empty());
         assert_eq!(
             db.sample_trusted_node_ids_with_tag(4, &key, &full),
+            [id].into_iter().collect()
+        );
+    }
+
+    #[test]
+    fn insert_trusted_promotion_preserves_tags_and_indexes() {
+        let mut db = NodeDatabase::new(None, 2);
+        let entry = new_entry("10.0.4.1:32323");
+        let id = entry.id;
+        let key = crate::NODE_TAG_NODE_TYPE.to_string();
+        let archive = crate::NODE_TAG_ARCHIVE.to_string();
+
+        db.insert_with_token(entry.clone(), 12);
+        db.set_tag(id, &key, &archive);
+        assert!(db
+            .sample_trusted_node_ids_with_tag(4, &key, &archive)
+            .is_empty());
+
+        db.insert_trusted(entry);
+        let promoted = db.get(&id, true).expect("must be promoted to trusted");
+        assert_eq!(promoted.tags.get(&key), Some(&archive));
+        assert_eq!(
+            db.sample_trusted_node_ids_with_tag(4, &key, &archive),
             [id].into_iter().collect()
         );
     }
