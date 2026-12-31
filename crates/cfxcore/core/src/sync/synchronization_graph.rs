@@ -202,6 +202,10 @@ pub struct SynchronizationGraphInner {
     /// Blocks waiting for their PoS reference, its pivot decision or
     /// committed PoS data for a parent or referee.
     pub pos_not_ready_blocks_frontier: HashSet<usize>,
+    /// All arena indices with `graph_status` in
+    /// `{BLOCK_HEADER_ONLY, BLOCK_HEADER_GRAPH_READY}` so GC can scan only
+    /// unready nodes instead of the entire arena.
+    pub unready_nodes: HashSet<usize>,
     pub old_era_blocks_frontier: VecDeque<usize>,
     pub old_era_blocks_frontier_set: HashSet<usize>,
 
@@ -230,6 +234,7 @@ impl MallocSizeOf for SynchronizationGraphInner {
             + self.referrers_by_hash.size_of(ops)
             + self.pow_config.size_of(ops)
             + self.not_ready_blocks_frontier.size_of(ops)
+            + self.unready_nodes.size_of(ops)
             + self.old_era_blocks_frontier.size_of(ops)
             + self.old_era_blocks_frontier_set.size_of(ops)
         // Does not count size_of machine.
@@ -254,6 +259,7 @@ impl SynchronizationGraphInner {
             config,
             not_ready_blocks_frontier: UnreadyBlockFrontier::new(),
             pos_not_ready_blocks_frontier: Default::default(),
+            unready_nodes: Default::default(),
             old_era_blocks_frontier: Default::default(),
             old_era_blocks_frontier_set: Default::default(),
             block_to_fill_set: Default::default(),
@@ -301,6 +307,16 @@ impl SynchronizationGraphInner {
             .expect("stable block must exist in data manager")
             .height();
         (stable_hash, height)
+    }
+
+    #[inline]
+    pub(super) fn set_graph_status(&mut self, index: usize, status: u8) {
+        self.arena[index].graph_status = status;
+        if status == BLOCK_HEADER_ONLY || status == BLOCK_HEADER_GRAPH_READY {
+            self.unready_nodes.insert(index);
+        } else {
+            self.unready_nodes.remove(&index);
+        }
     }
 
     pub(super) fn try_clear_old_era_blocks(
@@ -389,7 +405,7 @@ impl SynchronizationGraphInner {
                 for child in children {
                     self.arena[child].parent = NULL;
                     if child != era_genesis {
-                        self.arena[child].graph_status = BLOCK_INVALID;
+                        self.set_graph_status(child, BLOCK_INVALID);
                         if self.old_era_blocks_frontier_set.insert(child) {
                             self.old_era_blocks_frontier.push_back(child);
                         }
@@ -409,7 +425,7 @@ impl SynchronizationGraphInner {
                             self.arena[referrer].parent = NULL;
                         }
                         self.arena[referrer].parent_reclaimed = false;
-                        self.arena[referrer].graph_status = BLOCK_INVALID;
+                        self.set_graph_status(referrer, BLOCK_INVALID);
                         if self.old_era_blocks_frontier_set.insert(referrer) {
                             self.old_era_blocks_frontier.push_back(referrer);
                         }
@@ -418,6 +434,7 @@ impl SynchronizationGraphInner {
 
                 self.not_ready_blocks_frontier.remove(&index);
                 self.pos_not_ready_blocks_frontier.remove(&index);
+                self.unready_nodes.remove(&index);
                 self.old_era_blocks_frontier_set.remove(&index);
                 self.block_to_fill_set.remove(&hash);
                 self.arena.remove(index);
@@ -511,6 +528,7 @@ impl SynchronizationGraphInner {
 
             self.not_ready_blocks_frontier.remove(&index);
             self.pos_not_ready_blocks_frontier.remove(&index);
+            self.unready_nodes.remove(&index);
             self.old_era_blocks_frontier_set.remove(&index);
             self.block_to_fill_set.remove(&hash);
             self.arena.remove(index);
@@ -607,6 +625,9 @@ impl SynchronizationGraphInner {
                 .as_secs(),
         });
         self.hash_to_arena_indices.insert(hash, me);
+        if !is_genesis {
+            self.unready_nodes.insert(me);
+        }
 
         if !is_genesis {
             let parent_hash = header.parent_hash().clone();
@@ -1118,6 +1139,7 @@ impl SynchronizationGraphInner {
                 self.arena[referrer].referees.retain(|&x| x != *index);
             }
 
+            self.unready_nodes.remove(index);
             self.arena.remove(*index);
             self.hash_to_arena_indices.remove(&hash);
             // remove header/block in memory cache and header/block in db
@@ -1134,7 +1156,7 @@ impl SynchronizationGraphInner {
             mem::replace(&mut self.arena[index].children, Vec::new());
         for child in &children {
             if !invalid_set.contains(&child) {
-                self.arena[*child].graph_status = BLOCK_INVALID;
+                self.set_graph_status(*child, BLOCK_INVALID);
                 queue.push_back(*child);
                 invalid_set.insert(*child);
             }
@@ -1144,7 +1166,7 @@ impl SynchronizationGraphInner {
             mem::replace(&mut self.arena[index].referrers, Vec::new());
         for referrer in &referrers {
             if !invalid_set.contains(&referrer) {
-                self.arena[*referrer].graph_status = BLOCK_INVALID;
+                self.set_graph_status(*referrer, BLOCK_INVALID);
                 queue.push_back(*referrer);
                 invalid_set.insert(*referrer);
             }
@@ -1644,7 +1666,7 @@ impl SynchronizationGraph {
                         inner.arena[index].block_header, e
                     );
                     invalid_set.insert(index);
-                    inner.arena[index].graph_status = BLOCK_INVALID;
+                    inner.set_graph_status(index, BLOCK_INVALID);
                     inner.set_and_propagate_invalid(
                         &mut queue,
                         &mut invalid_set,
@@ -1654,7 +1676,7 @@ impl SynchronizationGraph {
                 }
             };
             if ready {
-                inner.arena[index].graph_status = BLOCK_HEADER_GRAPH_READY;
+                inner.set_graph_status(index, BLOCK_HEADER_GRAPH_READY);
                 inner.arena[index].last_update_timestamp = now;
                 debug!("BlockIndex {} parent_index {} hash {:?} is header graph ready", index,
                            inner.arena[index].parent, inner.arena[index].block_header.hash());
@@ -1943,18 +1965,29 @@ impl SynchronizationGraph {
     pub fn protected_hashes_for_gc(&self) -> HashSet<H256> {
         let inner = self.inner.read();
         let mut pos_pivot_cache = HashMap::new();
-        Self::protected_hashes_for_gc_locked(&inner, &mut pos_pivot_cache)
-    }
-
-    pub(crate) fn protected_hashes_for_gc_locked(
-        inner: &SynchronizationGraphInner,
-        pos_pivot_cache: &mut HashMap<PosBlockId, H256>,
-    ) -> HashSet<H256> {
         let mut protected: HashSet<H256> =
             inner.hash_to_arena_indices.keys().copied().collect();
+        if let Ok(external) = Self::external_protected_hashes_for_gc_locked(
+            &inner,
+            &self.future_blocks,
+            &mut pos_pivot_cache,
+        ) {
+            protected.extend(external);
+        }
+        protected
+    }
+
+    pub(crate) fn external_protected_hashes_for_gc_locked(
+        inner: &SynchronizationGraphInner,
+        future_blocks: &FutureBlockContainer,
+        pos_pivot_cache: &mut HashMap<PosBlockId, H256>,
+    ) -> Result<HashSet<H256>, ()> {
+        let mut protected: HashSet<H256> = HashSet::new();
         let mut batch_uncommitted_pos: HashSet<PosBlockId> = HashSet::new();
         let mut protect_pos_pivot =
-            |pos_reference: &Option<PosBlockId>, protected: &mut HashSet<H256>| {
+            |pos_reference: &Option<PosBlockId>,
+             protected: &mut HashSet<H256>|
+             -> Result<(), ()> {
                 if let Some(pos_ref) = pos_reference {
                     let resolved = if let Some(&pivot) =
                         pos_pivot_cache.get(pos_ref)
@@ -1963,15 +1996,17 @@ impl SynchronizationGraph {
                     } else if batch_uncommitted_pos.contains(pos_ref) {
                         None
                     } else {
-                        match inner.pos_verifier.get_pivot_decision(pos_ref) {
-                            Some(pivot) => {
+                        match inner.pos_verifier.try_get_pivot_decision(pos_ref)
+                        {
+                            Ok(Some(pivot)) => {
                                 pos_pivot_cache.insert(*pos_ref, pivot);
                                 Some(pivot)
                             }
-                            None => {
+                            Ok(None) => {
                                 batch_uncommitted_pos.insert(*pos_ref);
                                 None
                             }
+                            Err(()) => return Err(()),
                         }
                     };
                     if let Some(pivot_decision) = resolved {
@@ -1983,9 +2018,13 @@ impl SynchronizationGraph {
                         }
                     }
                 }
+                Ok(())
             };
-        for (_, node) in inner.arena.iter() {
-            if node.graph_status < BLOCK_GRAPH_READY {
+        for &index in &inner.unready_nodes {
+            let node = &inner.arena[index];
+            if node.graph_status > BLOCK_INVALID
+                && node.graph_status < BLOCK_GRAPH_READY
+            {
                 if node.parent == NULL {
                     protected.insert(*node.block_header.parent_hash());
                 }
@@ -1997,7 +2036,7 @@ impl SynchronizationGraph {
                 protect_pos_pivot(
                     node.block_header.pos_reference(),
                     &mut protected,
-                );
+                )?;
             }
         }
         for header in inner.catchup_buffered_headers.iter() {
@@ -2008,9 +2047,30 @@ impl SynchronizationGraph {
                     protected.insert(*referee_hash);
                 }
             }
-            protect_pos_pivot(header.pos_reference(), &mut protected);
+            protect_pos_pivot(header.pos_reference(), &mut protected)?;
         }
-        protected
+        let mut future_pos_err = false;
+        future_blocks.for_each_header(|header| {
+            if future_pos_err {
+                return;
+            }
+            protected.insert(header.hash());
+            protected.insert(*header.parent_hash());
+            for referee_hash in header.referee_hashes() {
+                if !inner.hash_to_arena_indices.contains_key(referee_hash) {
+                    protected.insert(*referee_hash);
+                }
+            }
+            if protect_pos_pivot(header.pos_reference(), &mut protected)
+                .is_err()
+            {
+                future_pos_err = true;
+            }
+        });
+        if future_pos_err {
+            return Err(());
+        }
+        Ok(protected)
     }
 
     pub fn contains_block(&self, hash: &H256) -> bool {
@@ -2025,7 +2085,7 @@ impl SynchronizationGraph {
     pub(super) fn set_graph_ready(
         &self, inner: &mut SynchronizationGraphInner, index: usize,
     ) {
-        inner.arena[index].graph_status = BLOCK_GRAPH_READY;
+        inner.set_graph_status(index, BLOCK_GRAPH_READY);
         inner.arena[index].submitted_to_consensus = true;
         if inner.arena[index].parent == NULL
             && inner.arena[index].parent_reclaimed
@@ -2116,7 +2176,7 @@ impl SynchronizationGraph {
                         verify_result
                     );
                     invalid_set.insert(index);
-                    inner.arena[index].graph_status = BLOCK_INVALID;
+                    inner.set_graph_status(index, BLOCK_INVALID);
                     inner.set_and_propagate_invalid(
                         &mut queue,
                         &mut invalid_set,
@@ -2241,7 +2301,7 @@ impl SynchronizationGraph {
                         "Invalid block! inserted_block={:?} err={:?}",
                         block.block_header, e
                     );
-                    inner.arena[me].graph_status = BLOCK_INVALID;
+                    inner.set_graph_status(me, BLOCK_INVALID);
                 }
                 _ => {}
             };
@@ -2423,7 +2483,7 @@ impl SynchronizationGraph {
                         "Invalid block! inserted_header={:?} err={:?}",
                         inner.arena[index].block_header, e
                     );
-                    inner.arena[index].graph_status = BLOCK_INVALID;
+                    inner.set_graph_status(index, BLOCK_INVALID);
                     invalid_frontier.push(index);
                 }
             }
@@ -2440,6 +2500,7 @@ impl SynchronizationGraph {
             // than iterating over `arena`.
             let to_remove = {
                 let arena = &mut inner.arena;
+                let unready_nodes = &mut inner.unready_nodes;
                 inner
                     .hash_to_arena_indices
                     .iter()
@@ -2449,6 +2510,7 @@ impl SynchronizationGraph {
                             graph_node.block_ready = true;
                             graph_node.graph_status = BLOCK_GRAPH_READY;
                             graph_node.submitted_to_consensus = true;
+                            unready_nodes.remove(index);
                         }
                         if graph_node.graph_status != BLOCK_GRAPH_READY {
                             Some(*index)

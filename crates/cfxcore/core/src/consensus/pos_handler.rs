@@ -72,6 +72,12 @@ pub trait PosInterface: Send + Sync {
     /// Return `None` if the block does not exist or is not committed.
     fn get_committed_block(&self, h: &PosBlockId) -> Option<PosBlock>;
 
+    /// Get a PoS block by its ID, distinguishing confirmed absence
+    /// (`Ok(None)`) from underlying DB errors (`Err`).
+    fn try_get_committed_block(
+        &self, h: &PosBlockId,
+    ) -> Result<Option<PosBlock>, String>;
+
     /// Return the latest committed PoS block ID.
     /// This will become the PoS reference of the mined PoW block.
     fn latest_block(&self) -> PosBlockId;
@@ -299,6 +305,23 @@ impl PosHandler {
             .map(|b| b.pivot_decision)
     }
 
+    /// Like `get_pivot_decision`, but returns `Err(())` when PoS is not yet
+    /// initialized or the underlying DB lookup fails, and `Ok(None)` only when
+    /// the PoS block is confirmed absent.
+    pub fn try_get_pivot_decision(
+        &self, h: &PosBlockId,
+    ) -> Result<Option<H256>, ()> {
+        let pos = self.pos.get().ok_or(())?;
+        match pos.try_get_committed_block(h) {
+            Ok(Some(b)) => Ok(Some(b.pivot_decision)),
+            Ok(None) => Ok(None),
+            Err(err) => {
+                warn!("try_get_pivot_decision({:?}) failed: {}", h, err);
+                Err(())
+            }
+        }
+    }
+
     pub fn get_latest_pos_reference(&self) -> PosBlockId {
         self.pos().latest_block()
     }
@@ -524,12 +547,29 @@ impl PosInterface for PosConnection {
     fn initialize(&self) -> Result<(), String> { Ok(()) }
 
     fn get_committed_block(&self, h: &PosBlockId) -> Option<PosBlock> {
+        self.try_get_committed_block(h).ok().flatten()
+    }
+
+    fn try_get_committed_block(
+        &self, h: &PosBlockId,
+    ) -> Result<Option<PosBlock>, String> {
         debug!("get_committed_block: {:?}", h);
         let block_hash = h256_to_diem_hash(h);
-        let committed_block = self
+        let committed_block = match self
             .pos_storage
             .get_committed_block_by_hash(&block_hash)
-            .ok()?;
+        {
+            Ok(block) => block,
+            Err(err) => {
+                if matches!(
+                    err.downcast_ref::<pos_ledger_db::errors::DiemDbError>(),
+                    Some(pos_ledger_db::errors::DiemDbError::NotFound(_))
+                ) {
+                    return Ok(None);
+                }
+                return Err(err.to_string());
+            }
+        };
 
         /*
         let parent;
@@ -554,7 +594,7 @@ impl PosInterface for PosConnection {
         }
          */
         debug!("pos_handler gets committed_block={:?}", committed_block);
-        Some(PosBlock {
+        Ok(Some(PosBlock {
             hash: *h,
             epoch: committed_block.epoch,
             round: committed_block.round,
@@ -568,7 +608,7 @@ impl PosInterface for PosConnection {
              *     .map(|author| H256::from_slice(author.as_ref()))
              *     .collect(), */
             version: committed_block.version,
-        })
+        }))
     }
 
     fn latest_block(&self) -> PosBlockId {

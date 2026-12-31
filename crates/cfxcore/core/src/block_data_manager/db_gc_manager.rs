@@ -24,6 +24,11 @@ pub struct GCProgress {
     // The epoch number that we want to finish garbage collection of
     // `self.gc_end`.
     pub expected_end_consensus_best_epoch: u64,
+
+    // When a tick's scheduled range is capped, preserve `(target_end,
+    // target_best_epoch)` so subsequent ticks drain the remainder without
+    // reapplying the proportional fraction.
+    pub pending_gc_target: Option<(u64, u64)>,
 }
 
 impl GCProgress {
@@ -43,6 +48,12 @@ impl GCProgress {
     /// end_epoch)` will be GCed. Return `None` if there is no work to be
     /// done.
     pub fn get_gc_base_range(&self, best_epoch: u64) -> Option<(u64, u64)> {
+        if let Some((target_end, _)) = self.pending_gc_target {
+            let bounded_end = min(target_end, self.gc_end);
+            if self.next_to_process < bounded_end {
+                return Some((self.next_to_process, bounded_end));
+            }
+        }
         if self.gc_end <= self.next_to_process
             || best_epoch <= self.last_consensus_best_epoch
         {

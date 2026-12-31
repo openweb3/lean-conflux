@@ -1964,6 +1964,7 @@ impl BlockDataManager {
         gc_progress.last_consensus_best_epoch = best_epoch_number;
         gc_progress.expected_end_consensus_best_epoch = best_epoch_number
             + self.config.checkpoint_gc_time_in_epoch_count as u64;
+        gc_progress.pending_gc_target = None;
         drop(gc_progress);
 
         let era_len = self.config.static_files_era_epoch_count;
@@ -2185,7 +2186,24 @@ impl BlockDataManager {
             }
         }
 
-        let maybe_range = self.gc_progress.lock().get_gc_base_range(best_epoch);
+        let (maybe_range, target_best_epoch) = {
+            let gc_progress = self.gc_progress.lock();
+            if let Some((target_end, target_best)) =
+                gc_progress.pending_gc_target
+            {
+                let bounded_end = target_end.min(gc_progress.gc_end);
+                if gc_progress.next_to_process < bounded_end {
+                    (
+                        Some((gc_progress.next_to_process, bounded_end)),
+                        target_best,
+                    )
+                } else {
+                    (gc_progress.get_gc_base_range(best_epoch), best_epoch)
+                }
+            } else {
+                (gc_progress.get_gc_base_range(best_epoch), best_epoch)
+            }
+        };
         debug!("Start database GC, range={:?}", maybe_range);
         let mut newly_deferred = Vec::new();
         if let Some((start, raw_end)) = maybe_range {
@@ -2222,12 +2240,19 @@ impl BlockDataManager {
                     .insert_deferred_prune_epochs_to_db(&to_persist);
             }
             let mut gc_progress = self.gc_progress.lock();
-            if !capped {
+            gc_progress.next_to_process = gc_progress.next_to_process.max(end);
+            self.db_manager
+                .insert_gc_progress_to_db(gc_progress.next_to_process);
+            if capped {
+                if gc_progress.last_consensus_best_epoch < target_best_epoch {
+                    gc_progress.pending_gc_target =
+                        Some((raw_end, target_best_epoch));
+                }
+            } else {
+                gc_progress.pending_gc_target = None;
                 gc_progress.last_consensus_best_epoch =
-                    best_epoch.max(gc_progress.last_consensus_best_epoch);
+                    target_best_epoch.max(gc_progress.last_consensus_best_epoch);
             }
-            gc_progress.next_to_process = end;
-            self.db_manager.insert_gc_progress_to_db(end);
             debug!("Database GC progress: {:?}", gc_progress);
             drop(gc_progress);
 
@@ -2815,27 +2840,38 @@ mod tests {
         }
         assert!(!called_while_locked);
 
-        // Fresh GC range is capped at 256 epochs per tick; last_consensus_best_epoch
-        // only advances once the full range completes.
+        // Fresh GC range is capped at 256 epochs per tick and preserves the
+        // original proportional target across repeated ticks at an
+        // intermediate consensus height (500 total, not 256 + 256 + 244 = 756).
         dm.deferred_prune_epochs.lock().clear();
         {
             let mut gc = dm.gc_progress.lock();
-            gc.next_to_process = 200;
-            gc.gc_end = 500;
-            gc.last_consensus_best_epoch = 500;
-            gc.expected_end_consensus_best_epoch = 510;
+            gc.next_to_process = 0;
+            gc.gc_end = 1000;
+            gc.last_consensus_best_epoch = 0;
+            gc.expected_end_consensus_best_epoch = 1000;
+            gc.pending_gc_target = None;
         }
-        dm.database_gc_with_batch_pruner(510, |_| Vec::new());
+        dm.database_gc_with_batch_pruner(500, |_| Vec::new());
         {
             let gc = dm.gc_progress.lock();
-            assert_eq!(gc.next_to_process, 456);
-            assert_eq!(gc.last_consensus_best_epoch, 500);
+            assert_eq!(gc.next_to_process, 256);
+            assert_eq!(gc.last_consensus_best_epoch, 0);
+            assert_eq!(gc.pending_gc_target, Some((500, 500)));
         }
-        dm.database_gc_with_batch_pruner(510, |_| Vec::new());
+        dm.database_gc_with_batch_pruner(500, |_| Vec::new());
         {
             let gc = dm.gc_progress.lock();
             assert_eq!(gc.next_to_process, 500);
-            assert_eq!(gc.last_consensus_best_epoch, 510);
+            assert_eq!(gc.last_consensus_best_epoch, 500);
+            assert_eq!(gc.pending_gc_target, None);
+        }
+        dm.database_gc_with_batch_pruner(500, |_| Vec::new());
+        {
+            let gc = dm.gc_progress.lock();
+            assert_eq!(gc.next_to_process, 500);
+            assert_eq!(gc.last_consensus_best_epoch, 500);
+            assert_eq!(gc.pending_gc_target, None);
         }
     }
 }

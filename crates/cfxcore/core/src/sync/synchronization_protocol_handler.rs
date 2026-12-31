@@ -264,6 +264,10 @@ struct FutureBlockContainerInner {
     // after receiving its body, we should be able to receive the block body
     // from the peer successfully.
     hash_to_header_and_peer: HashMap<H256, (BlockHeader, NodeId)>,
+
+    // Headers popped by `begin_replay_before` that have not finished
+    // `insert_block_header` yet; kept protected from GC across the handoff.
+    replaying_headers: HashMap<H256, (BlockHeader, usize)>,
 }
 
 impl FutureBlockContainerInner {
@@ -272,6 +276,7 @@ impl FutureBlockContainerInner {
             capacity,
             container: BTreeMap::new(),
             hash_to_header_and_peer: Default::default(),
+            replaying_headers: Default::default(),
         }
     }
 }
@@ -328,6 +333,18 @@ impl FutureBlockContainer {
     }
 
     pub fn get_before(&self, timestamp: u64) -> Vec<(BlockHeader, NodeId)> {
+        self.take_before(timestamp, false)
+    }
+
+    pub fn begin_replay_before(
+        &self, timestamp: u64,
+    ) -> Vec<(BlockHeader, NodeId)> {
+        self.take_before(timestamp, true)
+    }
+
+    fn take_before(
+        &self, timestamp: u64, track_replay: bool,
+    ) -> Vec<(BlockHeader, NodeId)> {
         let mut inner = self.inner.write();
         let mut result = Vec::new();
 
@@ -345,20 +362,53 @@ impl FutureBlockContainer {
             let entry = inner.container.remove(&slot.unwrap()).unwrap();
 
             for header_hash in entry {
-                result.push(inner.hash_to_header_and_peer.remove(&header_hash).expect(
-                    "hash and header are inserted/removed together atomically",
-                ));
+                let (header, peer) =
+                    inner.hash_to_header_and_peer.remove(&header_hash).expect(
+                        "hash and header are inserted/removed together atomically",
+                    );
+                if track_replay {
+                    inner
+                        .replaying_headers
+                        .entry(header_hash)
+                        .and_modify(|(_, count)| *count += 1)
+                        .or_insert_with(|| (header.clone(), 1));
+                }
+                result.push((header, peer));
             }
         }
 
         result
     }
 
+    pub fn finish_replay(&self, header_hash: &H256) {
+        let mut inner = self.inner.write();
+        let mut remove = false;
+        if let Some((_, count)) = inner.replaying_headers.get_mut(header_hash) {
+            if *count <= 1 {
+                remove = true;
+            } else {
+                *count -= 1;
+            }
+        }
+        if remove {
+            inner.replaying_headers.remove(header_hash);
+        }
+    }
+
+    pub fn for_each_header<F: FnMut(&BlockHeader)>(&self, mut f: F) {
+        let inner = self.inner.read();
+        for (header, _) in inner.hash_to_header_and_peer.values() {
+            f(header);
+        }
+        for (header, _) in inner.replaying_headers.values() {
+            f(header);
+        }
+    }
+
     pub fn contains(&self, header_hash: &H256) -> bool {
-        self.inner
-            .read()
-            .hash_to_header_and_peer
-            .contains_key(header_hash)
+        let inner = self.inner.read();
+        inner.hash_to_header_and_peer.contains_key(header_hash)
+            || inner.replaying_headers.contains_key(header_hash)
     }
 }
 
@@ -1598,11 +1648,37 @@ impl SynchronizationProtocolHandler {
         let headers = self
             .graph
             .future_blocks
-            .get_before(latest_acceptable_timestamp(now_timestamp));
+            .begin_replay_before(latest_acceptable_timestamp(now_timestamp));
 
         if headers.is_empty() {
             return;
         }
+
+        struct FutureReplayGuard<'a> {
+            container: &'a FutureBlockContainer,
+            remaining: Vec<H256>,
+        }
+        impl<'a> FutureReplayGuard<'a> {
+            fn finish_one(&mut self, hash: &H256) {
+                if let Some(pos) =
+                    self.remaining.iter().position(|h| h == hash)
+                {
+                    self.remaining.swap_remove(pos);
+                }
+                self.container.finish_replay(hash);
+            }
+        }
+        impl<'a> Drop for FutureReplayGuard<'a> {
+            fn drop(&mut self) {
+                for hash in self.remaining.drain(..) {
+                    self.container.finish_replay(&hash);
+                }
+            }
+        }
+        let mut replay_guard = FutureReplayGuard {
+            container: &self.graph.future_blocks,
+            remaining: headers.iter().map(|(h, _)| h.hash()).collect(),
+        };
 
         for (mut header, peer) in headers {
             let hash = header.hash();
@@ -1613,6 +1689,7 @@ impl SynchronizationProtocolHandler {
                 syncing_headers,
                 true,
             );
+            replay_guard.finish_one(&hash);
             if !insert_result.is_new_valid() {
                 continue;
             }
@@ -1725,20 +1802,30 @@ impl SynchronizationProtocolHandler {
             best_epoch,
             |epochs_to_prune| {
                 let inner = graph.inner.read();
-                let mut protected: Option<HashSet<H256>> = None;
+                let mut external_protected: Option<
+                    Result<HashSet<H256>, ()>,
+                > = None;
                 let mut deferred = Vec::new();
                 for &epoch_to_prune in epochs_to_prune {
                     if graph.data_man.prune_old_era_metadata_for_epoch(
                         epoch_to_prune,
                         |hash| {
-                            let set = protected.get_or_insert_with(|| {
-                                SynchronizationGraph::protected_hashes_for_gc_locked(
+                            if inner.hash_to_arena_indices.contains_key(hash) {
+                                return true;
+                            }
+                            let ext = external_protected.get_or_insert_with(|| {
+                                SynchronizationGraph::external_protected_hashes_for_gc_locked(
                                     &inner,
+                                    &graph.future_blocks,
                                     &mut pos_pivot_cache,
                                 )
                             });
-                            set.contains(hash)
-                                || graph.future_blocks.contains(hash)
+                            match ext {
+                                Ok(set) => set.contains(hash),
+                                // Conservatively defer pruning when PoS pivot
+                                // lookup cannot be resolved reliably.
+                                Err(()) => true,
+                            }
                         },
                     ) {
                         deferred.push(epoch_to_prune);
