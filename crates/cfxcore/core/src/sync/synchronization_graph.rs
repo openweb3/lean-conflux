@@ -1286,13 +1286,19 @@ impl SynchronizationGraph {
             genesis_seq_num
         );
 
-        // Get terminals stored in db.
+        // Get terminals stored in db (both active mining tips and deferred
+        // inactive branch tips).
         let terminals_opt = self.data_man.terminals_from_db();
-        if terminals_opt.is_none() {
+        let deferred_terminals_opt = self.data_man.deferred_terminals_from_db();
+        if terminals_opt.is_none() && deferred_terminals_opt.is_none() {
             return;
         }
-        let terminals = terminals_opt.unwrap();
-        debug!("Get terminals {:?}", terminals);
+        let terminals = terminals_opt.unwrap_or_default();
+        let deferred_terminals = deferred_terminals_opt.unwrap_or_default();
+        debug!(
+            "Get terminals {:?}, deferred terminals {:?}",
+            terminals, deferred_terminals
+        );
 
         // Reconstruct the consensus graph by traversing backward from
         // terminals. This traversal will visit all the blocks under the
@@ -1303,7 +1309,7 @@ impl SynchronizationGraph {
         // those blocks be graph-ready again.
         let mut queue = VecDeque::new();
         let mut visited_blocks: HashSet<H256> = HashSet::new();
-        for terminal in terminals {
+        for terminal in terminals.into_iter().chain(deferred_terminals) {
             // header terminals and block terminals may contain the same hash
             if !visited_blocks.contains(&terminal) {
                 queue.push_back(terminal);

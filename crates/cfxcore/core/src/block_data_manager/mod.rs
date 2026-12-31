@@ -68,6 +68,7 @@ lazy_static! {
 }
 
 pub const NULLU64: u64 = !0;
+const MAX_METADATA_PRUNE_EPOCHS_PER_TICK: u64 = 1_000;
 
 #[derive(Serialize, Deserialize)]
 struct CheckpointBootstrapJournal {
@@ -334,10 +335,9 @@ impl BlockDataManager {
             data_man.db_manager.try_gc_progress_from_db()?.unwrap_or(0);
         let bootstrap_range =
             data_man.db_manager.checkpoint_bootstrap_range_from_db()?;
-        let next_metadata_prune_epoch = match data_man
-            .db_manager
-            .try_metadata_gc_progress_from_db()?
-        {
+        let meta_from_db =
+            data_man.db_manager.try_metadata_gc_progress_from_db()?;
+        let next_metadata_prune_epoch = match meta_from_db {
             Some(ep) => ep,
             None => {
                 let era_len = data_man.config.static_files_era_epoch_count;
@@ -355,6 +355,7 @@ impl BlockDataManager {
             let mut gc_progress = data_man.gc_progress.lock();
             gc_progress.next_to_process = next_to_process;
             gc_progress.next_metadata_prune_epoch = next_metadata_prune_epoch;
+            gc_progress.metadata_gc_progress_persisted = meta_from_db.is_some();
         }
         *data_man.checkpoint_bootstrap_range.write() = bootstrap_range;
 
@@ -1342,6 +1343,18 @@ impl BlockDataManager {
         self.db_manager.terminals_from_db()
     }
 
+    pub fn insert_deferred_terminals_to_db(&self, terminals: Vec<H256>) {
+        self.db_manager.insert_deferred_terminals_to_db(&terminals)
+    }
+
+    pub fn deferred_terminals_from_db(&self) -> Option<Vec<H256>> {
+        self.db_manager.deferred_terminals_from_db()
+    }
+
+    pub fn remove_deferred_terminals_from_db(&self) {
+        self.db_manager.remove_deferred_terminals_from_db()
+    }
+
     pub fn insert_executed_epoch_set_hashes_to_db(
         &self, epoch_number: u64, epoch_set: &Vec<H256>,
     ) {
@@ -2061,13 +2074,12 @@ impl BlockDataManager {
         {
             let next_to_process =
                 self.db_manager.try_gc_progress_from_db()?.unwrap_or(0);
-            let next_metadata_prune_epoch = self
-                .db_manager
-                .try_metadata_gc_progress_from_db()?
-                .unwrap_or(1);
+            let meta_from_db =
+                self.db_manager.try_metadata_gc_progress_from_db()?;
             let mut gc_progress = self.gc_progress.lock();
             gc_progress.next_to_process = next_to_process;
-            gc_progress.next_metadata_prune_epoch = next_metadata_prune_epoch;
+            gc_progress.next_metadata_prune_epoch = meta_from_db.unwrap_or(1);
+            gc_progress.metadata_gc_progress_persisted = meta_from_db.is_some();
         }
         Ok(true)
     }
@@ -2352,6 +2364,7 @@ impl BlockDataManager {
             let mut gc_progress = self.gc_progress.lock();
             gc_progress.next_to_process = first_imported_epoch;
             gc_progress.next_metadata_prune_epoch = first_imported_epoch;
+            gc_progress.metadata_gc_progress_persisted = true;
         }
         *self.checkpoint_bootstrap_range.write() =
             Some((first_imported_epoch, era_epoch));
@@ -2753,6 +2766,15 @@ impl BlockDataManager {
             let mut gc_progress = self.gc_progress.lock();
             gc_progress.last_consensus_best_epoch = best_epoch;
             gc_progress.next_to_process = end;
+            // Persist the initial metadata GC cursor before advancing base GC
+            // so a restart during the first eligible metadata pass never skips
+            // unfinished epochs via the migration fallback.
+            if !gc_progress.metadata_gc_progress_persisted {
+                let initial_meta = gc_progress.next_metadata_prune_epoch;
+                self.db_manager
+                    .insert_metadata_gc_progress_to_db(initial_meta);
+                gc_progress.metadata_gc_progress_persisted = true;
+            }
             self.db_manager.insert_gc_progress_to_db(end);
             debug!("Database GC progress: {:?}", gc_progress);
             drop(gc_progress);
@@ -2910,8 +2932,23 @@ impl BlockDataManager {
         if prune_start >= eligible_end {
             return;
         }
-        let mut next_cursor = eligible_end;
-        for epoch_to_prune in prune_start..eligible_end {
+        let effective_start = self
+            .checkpoint_bootstrap_range()
+            .map(|(first, _)| prune_start.max(first))
+            .unwrap_or(prune_start);
+        if effective_start >= eligible_end {
+            let mut gc_progress = self.gc_progress.lock();
+            gc_progress.next_metadata_prune_epoch = eligible_end;
+            gc_progress.metadata_gc_progress_persisted = true;
+            self.db_manager
+                .insert_metadata_gc_progress_to_db(eligible_end);
+            return;
+        }
+        let batch_end = eligible_end.min(
+            effective_start.saturating_add(MAX_METADATA_PRUNE_EPOCHS_PER_TICK),
+        );
+        let mut next_cursor = batch_end;
+        for epoch_to_prune in effective_start..batch_end {
             if self.is_before_checkpoint_bootstrap(epoch_to_prune) {
                 continue;
             }
@@ -2950,7 +2987,9 @@ impl BlockDataManager {
             }
         }
         if next_cursor > prune_start {
-            self.gc_progress.lock().next_metadata_prune_epoch = next_cursor;
+            let mut gc_progress = self.gc_progress.lock();
+            gc_progress.next_metadata_prune_epoch = next_cursor;
+            gc_progress.metadata_gc_progress_persisted = true;
             self.db_manager
                 .insert_metadata_gc_progress_to_db(next_cursor);
         }
@@ -6084,5 +6123,294 @@ mod tests {
             Some(5)
         );
         assert_eq!(dm.gc_progress.lock().next_metadata_prune_epoch, 5);
+    }
+
+    #[test]
+    fn test_try_new_returns_err_on_empty_sqlite_epoch_numbers_file() {
+        let dir = TempDir::new("bdm_empty_sqlite_epoch_numbers");
+        let db_dir = dir.0.join("block_db");
+        let storage_dir = dir.0.join("storage");
+        let sqlite_dir = dir.0.join("sqlite_db");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        std::fs::create_dir_all(&storage_dir).unwrap();
+        std::fs::create_dir_all(&sqlite_dir).unwrap();
+        std::fs::write(sqlite_dir.join("epoch_numbers"), b"").unwrap();
+
+        let ledger_db = db::open_database(
+            db_dir.to_str().unwrap(),
+            &db::db_config(
+                &db_dir,
+                Some(32),
+                db::DatabaseCompactionProfile::default(),
+                crate::db::NUM_COLUMNS,
+                false,
+            ),
+        )
+        .unwrap();
+        let worker_pool = Arc::new(Mutex::new(ThreadPool::with_name(
+            "bdm_empty_epoch_numbers_test".into(),
+            1,
+        )));
+        let storage_manager = Arc::new(
+            StorageManager::new(StorageConfiguration::new_default(
+                storage_dir.to_str().unwrap(),
+                5000,
+                5000,
+            ))
+            .unwrap(),
+        );
+        let machine = Arc::new(cfx_executor::machine::Machine::new_with_builtin(
+            Default::default(),
+            cfx_executor::machine::VmFactory::default(),
+        ));
+        let genesis = Arc::new(crate::genesis_block::genesis_block(
+            &storage_manager,
+            Default::default(),
+            cfx_types::Address::zero(),
+            cfx_types::U256::from(10),
+            machine,
+            false,
+            None,
+            &Some(crate::genesis_block::GenesisPosState {
+                initial_nodes: vec![],
+                initial_committee: vec![],
+                initial_seed: Default::default(),
+            }),
+        ));
+        let mut config = DataManagerConfiguration::new(
+            false,
+            false,
+            Duration::from_secs(60),
+            DbType::Sqlite,
+        );
+        config.sqlite_db_path = Some(sqlite_dir);
+
+        let err = match BlockDataManager::try_new(
+            CacheConfig::default(),
+            genesis,
+            ledger_db,
+            storage_manager,
+            worker_pool,
+            config,
+            Arc::new(PowComputer::new(true)),
+        ) {
+            Ok(_) => panic!("expected try_new to fail on empty epoch_numbers file"),
+            Err(e) => e,
+        };
+        assert!(
+            err.contains("epoch_numbers"),
+            "unexpected error: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_recover_incomplete_bootstrap_handles_malformed_body_rlp_without_panicking(
+    ) {
+        let dir = TempDir::new("bdm_malformed_body_rlp");
+        let db_dir = dir.0.join("block_db");
+        let storage_dir = dir.0.join("storage");
+        let sqlite_dir = dir.0.join("sqlite_db");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        std::fs::create_dir_all(&storage_dir).unwrap();
+        std::fs::create_dir_all(&sqlite_dir).unwrap();
+
+        let ledger_db = db::open_database(
+            db_dir.to_str().unwrap(),
+            &db::db_config(
+                &db_dir,
+                Some(32),
+                db::DatabaseCompactionProfile::default(),
+                crate::db::NUM_COLUMNS,
+                false,
+            ),
+        )
+        .unwrap();
+        let worker_pool = Arc::new(Mutex::new(ThreadPool::with_name(
+            "bdm_malformed_body_rlp_test".into(),
+            1,
+        )));
+        let storage_manager = Arc::new(
+            StorageManager::new(StorageConfiguration::new_default(
+                storage_dir.to_str().unwrap(),
+                5000,
+                5000,
+            ))
+            .unwrap(),
+        );
+        let machine = Arc::new(cfx_executor::machine::Machine::new_with_builtin(
+            Default::default(),
+            cfx_executor::machine::VmFactory::default(),
+        ));
+        let genesis = Arc::new(crate::genesis_block::genesis_block(
+            &storage_manager,
+            Default::default(),
+            cfx_types::Address::zero(),
+            cfx_types::U256::from(10),
+            machine,
+            false,
+            None,
+            &Some(crate::genesis_block::GenesisPosState {
+                initial_nodes: vec![],
+                initial_committee: vec![],
+                initial_seed: Default::default(),
+            }),
+        ));
+        let mut config = DataManagerConfiguration::new(
+            false,
+            false,
+            Duration::from_secs(60),
+            DbType::Sqlite,
+        );
+        config.sqlite_db_path = Some(sqlite_dir);
+        let dm = BlockDataManager::try_new(
+            CacheConfig::default(),
+            genesis,
+            ledger_db,
+            storage_manager,
+            worker_pool,
+            config,
+            Arc::new(PowComputer::new(true)),
+        )
+        .unwrap();
+
+        let victim_header = BlockHeaderBuilder::new().with_height(7).build();
+        let victim_hash = victim_header.hash();
+        dm.db_manager.insert_block_header_to_db(&victim_header);
+        dm.db_manager
+            .insert_block_body_bytes_to_db(&victim_hash, vec![0xff, 0x01, 0x02]);
+
+        let journal = CheckpointBootstrapJournal {
+            era_pivot_hash: H256::from_low_u64_be(0xabcd),
+            boundary_hashes: vec![victim_hash],
+            epochs: vec![7],
+            prev_gc_progress: None,
+            prev_metadata_gc_progress: None,
+        };
+        dm.db_manager
+            .insert_checkpoint_sync_in_progress_to_db(
+                serde_json::to_vec(&journal).unwrap(),
+            )
+            .unwrap();
+
+        let err = dm.recover_incomplete_checkpoint_bootstrap().unwrap_err();
+        assert!(
+            err.contains("already has a persisted block body"),
+            "unexpected error: {}",
+            err
+        );
+        assert!(dm.db_manager.block_header_from_db(&victim_hash).is_some());
+    }
+
+    #[test]
+    fn test_gc_old_era_metadata_caps_batch_per_tick_and_persists_initial_cursor_before_base_gc(
+    ) {
+        let dir = TempDir::new("bdm_meta_gc_batch_cap");
+        let db_dir = dir.0.join("block_db");
+        let storage_dir = dir.0.join("storage");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        std::fs::create_dir_all(&storage_dir).unwrap();
+
+        let ledger_db = db::open_database(
+            db_dir.to_str().unwrap(),
+            &db::db_config(
+                &db_dir,
+                Some(32),
+                db::DatabaseCompactionProfile::default(),
+                crate::db::NUM_COLUMNS,
+                false,
+            ),
+        )
+        .unwrap();
+        let worker_pool = Arc::new(Mutex::new(ThreadPool::with_name(
+            "bdm_meta_gc_batch_cap_test".into(),
+            1,
+        )));
+        let storage_manager = Arc::new(
+            StorageManager::new(StorageConfiguration::new_default(
+                storage_dir.to_str().unwrap(),
+                5000,
+                5000,
+            ))
+            .unwrap(),
+        );
+        let machine = Arc::new(cfx_executor::machine::Machine::new_with_builtin(
+            Default::default(),
+            cfx_executor::machine::VmFactory::default(),
+        ));
+        let genesis = Arc::new(crate::genesis_block::genesis_block(
+            &storage_manager,
+            Default::default(),
+            cfx_types::Address::zero(),
+            cfx_types::U256::from(10),
+            machine,
+            false,
+            None,
+            &Some(crate::genesis_block::GenesisPosState {
+                initial_nodes: vec![],
+                initial_committee: vec![],
+                initial_seed: Default::default(),
+            }),
+        ));
+        let mut config = DataManagerConfiguration::new(
+            false,
+            false,
+            Duration::from_secs(60),
+            DbType::Rocksdb,
+        );
+        config.prune_old_era_metadata = true;
+        config.static_files_era_epoch_count = 4;
+        config.min_difficulty_history_epoch_count = 0;
+
+        let dm = BlockDataManager::try_new(
+            CacheConfig::default(),
+            genesis,
+            ledger_db,
+            storage_manager,
+            worker_pool,
+            config,
+            Arc::new(PowComputer::new(true)),
+        )
+        .unwrap();
+
+        // Initially no metadata GC cursor is persisted on a fresh non-bootstrap DB.
+        assert_eq!(
+            dm.db_manager.try_metadata_gc_progress_from_db().unwrap(),
+            None
+        );
+        // Advancing base GC must persist the initial metadata cursor before
+        // advancing gc_progress (here initial is 1, while best_epoch=5000).
+        {
+            let mut gp = dm.gc_progress.lock();
+            gp.gc_end = 100;
+            gp.expected_end_consensus_best_epoch = 100;
+        }
+        dm.database_gc(100);
+        assert_eq!(
+            dm.db_manager.try_metadata_gc_progress_from_db().unwrap(),
+            Some(92)
+        );
+        assert!(dm.gc_progress.lock().metadata_gc_progress_persisted);
+
+        // When eligible_end - prune_start exceeds MAX_METADATA_PRUNE_EPOCHS_PER_TICK,
+        // each tick advances by at most MAX_METADATA_PRUNE_EPOCHS_PER_TICK.
+        dm.gc_progress.lock().next_metadata_prune_epoch = 1;
+        dm.db_manager.insert_metadata_gc_progress_to_db(1);
+        let eligible_gc_end = 1 + MAX_METADATA_PRUNE_EPOCHS_PER_TICK + 500 + 8;
+        dm.gc_old_era_metadata_up_to(eligible_gc_end);
+        assert_eq!(
+            dm.gc_progress.lock().next_metadata_prune_epoch,
+            1 + MAX_METADATA_PRUNE_EPOCHS_PER_TICK
+        );
+        assert_eq!(
+            dm.db_manager.try_metadata_gc_progress_from_db().unwrap(),
+            Some(1 + MAX_METADATA_PRUNE_EPOCHS_PER_TICK)
+        );
+
+        dm.gc_old_era_metadata_up_to(eligible_gc_end);
+        assert_eq!(
+            dm.gc_progress.lock().next_metadata_prune_epoch,
+            eligible_gc_end - 8
+        );
     }
 }

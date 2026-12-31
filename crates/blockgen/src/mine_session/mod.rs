@@ -667,4 +667,73 @@ mod tests {
             )
             .is_some());
     }
+
+    #[test]
+    fn test_displaced_active_job_retained_for_inflight_submission_with_capacity_one(
+    ) {
+        let mut state = MineState::with_capacity(1);
+        let make_block = |id: u64| {
+            let block = primitives::Block::new(
+                primitives::BlockHeaderBuilder::new()
+                    .with_parent_hash(H256::from_low_u64_be(id))
+                    .with_height(id)
+                    .with_difficulty(1.into())
+                    .build(),
+                vec![],
+            );
+            let prob = ProofOfWorkProblem::from_block_header(&block.block_header);
+            (block, prob)
+        };
+        let (b1, p1) = make_block(100);
+        let (b2, p2) = make_block(101);
+
+        let before_replace = Instant::now();
+        state.update_job(b1, p1);
+        state.update_job(b2, p2);
+
+        // Displaced job A must still be claimable for an in-flight share while
+        // active job B stays intact.
+        assert!(state
+            .validate_and_claim_solution(
+                &SubmittedSolution {
+                    job_hash: Some(p1.block_hash),
+                    solution: cfxcore::pow::ProofOfWorkSolution { nonce: 1.into() },
+                    submitted_at: before_replace,
+                },
+                |p, _| p.block_hash == p1.block_hash,
+            )
+            .is_some());
+        assert_eq!(
+            state.mining_block().map(|b| b.block_header.height()),
+            Some(101)
+        );
+        // Second share for already-claimed job A must be rejected.
+        assert!(state
+            .validate_and_claim_solution(
+                &SubmittedSolution {
+                    job_hash: Some(p1.block_hash),
+                    solution: cfxcore::pow::ProofOfWorkSolution { nonce: 2.into() },
+                    submitted_at: before_replace,
+                },
+                |p, _| p.block_hash == p1.block_hash,
+            )
+            .is_none());
+
+        // Another displaced job is pruned once DISPLACED_JOB_GRACE_PERIOD +
+        // GRACE_RETENTION_SLACK elapses.
+        let (b3, p3) = make_block(102);
+        state.update_job(b3, p3);
+        let past_retention = Instant::now() + Duration::from_secs(10);
+        state.prune_expired_grace_jobs(past_retention);
+        assert!(state
+            .validate_and_claim_solution(
+                &SubmittedSolution {
+                    job_hash: Some(p2.block_hash),
+                    solution: cfxcore::pow::ProofOfWorkSolution { nonce: 3.into() },
+                    submitted_at: before_replace,
+                },
+                |p, _| p.block_hash == p2.block_hash,
+            )
+            .is_none());
+    }
 }

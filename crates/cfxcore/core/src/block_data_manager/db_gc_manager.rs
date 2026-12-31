@@ -18,6 +18,11 @@ pub struct GCProgress {
     // revisited once the era genesis advances).
     pub next_metadata_prune_epoch: u64,
 
+    // Whether `next_metadata_prune_epoch` has been durably persisted in `Misc`
+    // at least once (so a restart before the first metadata GC pass finishes
+    // never skips unfinished epochs via the migration fallback).
+    pub metadata_gc_progress_persisted: bool,
+
     // The last epoch that we are allowed to garbage collect.
     pub gc_end: u64,
 

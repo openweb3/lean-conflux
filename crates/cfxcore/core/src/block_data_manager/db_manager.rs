@@ -52,6 +52,7 @@ const EPOCH_EXECUTED_BLOCK_SET_SUFFIX_BYTE: u8 = 6;
 const EPOCH_SKIPPED_BLOCK_SET_SUFFIX_BYTE: u8 = 7;
 const BLOCK_REWARD_RESULT_SUFFIX_BYTE: u8 = 8;
 const BLOCK_TERMINAL_KEY: &[u8] = b"block_terminals";
+const DEFERRED_TERMINAL_KEY: &[u8] = b"deferred_block_terminals";
 const GC_PROGRESS_KEY: &[u8] = b"gc_progress";
 const METADATA_GC_PROGRESS_KEY: &[u8] = b"metadata_gc_progress";
 const CHECKPOINT_SYNC_IN_PROGRESS_KEY: &[u8] = b"checkpoint_sync_in_progress";
@@ -350,7 +351,7 @@ impl DBManager {
                     table_str, table_path, e
                 )
             })?;
-            let (_, sqlite_db) = KvdbSqlite::open_or_create(
+            let (_, mut sqlite_db) = KvdbSqlite::open_or_create(
                 &table_path, /* Use separate database for different table */
                 Arc::new(statements),
                 false, /* unsafe_mode */
@@ -361,6 +362,18 @@ impl DBManager {
                     table_path, e
                 )
             })?;
+            let exists = sqlite_db.table_exists().map_err(|e| {
+                format!(
+                    "Failed to verify sqlite schema for table {:?} at {:?}: {:?}",
+                    table_str, table_path, e
+                )
+            })?;
+            if !exists {
+                return Err(format!(
+                    "SQLite database {:?} is missing required table {:?}",
+                    table_path, table_str
+                ));
+            }
             table_db.insert(table, TableDb::Sqlite(sqlite_db));
         }
         Ok(Self {
@@ -590,14 +603,29 @@ impl DBManager {
         )
     }
 
+    pub fn try_has_block_body_in_db(&self, hash: &H256) -> Result<bool, String> {
+        let in_hot = self
+            .table_db
+            .get(&DBTable::Blocks)
+            .unwrap()
+            .get(&block_body_key(hash))
+            .map_err(|e| {
+                format!("failed to read block body {:?} from db: {}", hash, e)
+            })?
+            .is_some();
+        if in_hot {
+            return Ok(true);
+        }
+        Ok(self
+            .static_files
+            .as_ref()
+            .and_then(|sf| sf.get(StaticFileKind::Bodies, hash))
+            .is_some())
+    }
+
     pub fn has_block_body_in_db(&self, hash: &H256) -> bool {
-        self.load_from_db(DBTable::Blocks, &block_body_key(hash))
-            .is_some()
-            || self
-                .static_files
-                .as_ref()
-                .and_then(|sf| sf.get(StaticFileKind::Bodies, hash))
-                .is_some()
+        self.try_has_block_body_in_db(hash)
+            .expect("DB read failure")
     }
 
     pub fn block_body_from_db(
@@ -761,6 +789,22 @@ impl DBManager {
 
     pub fn terminals_from_db(&self) -> Option<Vec<H256>> {
         self.load_decodable_list(DBTable::Misc, BLOCK_TERMINAL_KEY)
+    }
+
+    pub fn insert_deferred_terminals_to_db(&self, terminals: &Vec<H256>) {
+        self.insert_encodable_list(
+            DBTable::Misc,
+            DEFERRED_TERMINAL_KEY,
+            terminals,
+        );
+    }
+
+    pub fn deferred_terminals_from_db(&self) -> Option<Vec<H256>> {
+        self.load_decodable_list(DBTable::Misc, DEFERRED_TERMINAL_KEY)
+    }
+
+    pub fn remove_deferred_terminals_from_db(&self) {
+        self.remove_from_db(DBTable::Misc, DEFERRED_TERMINAL_KEY);
     }
 
     pub fn try_has_terminals_in_db(&self) -> Result<bool, String> {
@@ -1590,7 +1634,7 @@ impl DBManager {
         let era_opt = (era_pivot_hash != true_genesis_hash)
             .then_some(era_pivot_hash);
         for hash in era_opt.iter().chain(filtered_boundary.iter()) {
-            if self.block_body_from_db(hash).is_some() {
+            if self.try_has_block_body_in_db(hash)? {
                 return Err(format!(
                     "refusing checkpoint bootstrap recovery: block {:?} already has a persisted block body",
                     hash

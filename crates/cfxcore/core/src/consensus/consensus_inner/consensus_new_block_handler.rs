@@ -187,6 +187,7 @@ impl ConsensusNewBlockHandler {
         }
         // reassign the parent for outside era blocks
         let instance_id = inner.data_man.get_instance_id();
+        let mut deferred_terminals_changed = false;
         for v in new_era_legacy_block_arena_index_set {
             let me = *v;
             let mut parent = inner.arena[me].parent;
@@ -200,12 +201,20 @@ impl ConsensusNewBlockHandler {
             inner.arena[me].era_block = NULL;
             if !inner.arena[me].data.activated {
                 let hash = inner.arena[me].hash;
-                if inner.data_man.local_block_info_by_hash(&hash).is_none() {
-                    let status = if inner.arena[me].data.partial_invalid {
-                        BlockStatus::PartialInvalid
-                    } else {
-                        BlockStatus::Pending
-                    };
+                let existing = inner.data_man.local_block_info_by_hash(&hash);
+                if existing
+                    .as_ref()
+                    .is_none_or(|info| info.get_instance_id() != instance_id)
+                {
+                    let status = existing
+                        .map(|info| info.get_status())
+                        .unwrap_or_else(|| {
+                            if inner.arena[me].data.partial_invalid {
+                                BlockStatus::PartialInvalid
+                            } else {
+                                BlockStatus::Pending
+                            }
+                        });
                     inner.data_man.insert_local_block_info(
                         &hash,
                         LocalBlockInfo::new(
@@ -216,7 +225,10 @@ impl ConsensusNewBlockHandler {
                     );
                 }
             }
-            inner.terminal_hashes.remove(&inner.arena[me].hash);
+            let legacy_hash = inner.arena[me].hash;
+            inner.terminal_hashes.remove(&legacy_hash);
+            deferred_terminals_changed |=
+                inner.clear_inactive_terminal(&legacy_hash);
         }
         // Now we are ready to cleanup outside blocks in inner data structures
         inner
@@ -224,29 +236,41 @@ impl ConsensusNewBlockHandler {
             .intersect_update(&outside_block_arena_indices);
         for index in outside_block_arena_indices {
             let hash = inner.arena[index].hash;
-            if !inner.arena[index].data.activated
-                && inner.data_man.local_block_info_by_hash(&hash).is_none()
-            {
-                let status = if inner.arena[index].data.partial_invalid {
-                    BlockStatus::PartialInvalid
-                } else {
-                    BlockStatus::Pending
-                };
-                inner.data_man.insert_local_block_info(
-                    &hash,
-                    LocalBlockInfo::new(
-                        status,
-                        inner.arena[index].data.sequence_number,
-                        instance_id,
-                    ),
-                );
+            if !inner.arena[index].data.activated {
+                let existing = inner.data_man.local_block_info_by_hash(&hash);
+                if existing
+                    .as_ref()
+                    .is_none_or(|info| info.get_instance_id() != instance_id)
+                {
+                    let status = existing
+                        .map(|info| info.get_status())
+                        .unwrap_or_else(|| {
+                            if inner.arena[index].data.partial_invalid {
+                                BlockStatus::PartialInvalid
+                            } else {
+                                BlockStatus::Pending
+                            }
+                        });
+                    inner.data_man.insert_local_block_info(
+                        &hash,
+                        LocalBlockInfo::new(
+                            status,
+                            inner.arena[index].data.sequence_number,
+                            instance_id,
+                        ),
+                    );
+                }
             }
             inner.hash_to_arena_indices.remove(&hash);
             inner.terminal_hashes.remove(&hash);
+            deferred_terminals_changed |= inner.clear_inactive_terminal(&hash);
             inner.arena.remove(index);
             // remove useless data in BlockDataManager
             inner.data_man.remove_epoch_execution_commitment(&hash);
             inner.data_man.remove_epoch_execution_context(&hash);
+        }
+        if deferred_terminals_changed {
+            inner.persist_deferred_terminals();
         }
 
         // Now we truncate the timer chain that are outside the genesis.
@@ -1003,6 +1027,10 @@ impl ConsensusNewBlockHandler {
         self.data_man.insert_terminals_to_db(terminals);
     }
 
+    fn persist_deferred_terminals(&self, inner: &ConsensusGraphInner) {
+        inner.persist_deferred_terminals();
+    }
+
     fn try_clear_blockset_in_own_view_of_epoch(
         inner: &mut ConsensusGraphInner, me: usize,
     ) {
@@ -1229,6 +1257,10 @@ impl ConsensusNewBlockHandler {
         meter: &ConfirmationMeter, queue: &mut VecDeque<usize>,
     ) {
         inner.arena[me].data.activated = true;
+        let me_hash = inner.arena[me].hash;
+        if inner.clear_inactive_terminal(&me_hash) {
+            self.persist_deferred_terminals(inner);
+        }
         self.statistics.inc_consensus_graph_activated_block_count();
         let mut succ_list = inner.arena[me].children.clone();
         succ_list.extend(inner.arena[me].referrers.iter());
@@ -1953,6 +1985,11 @@ impl ConsensusNewBlockHandler {
                 true,
             );
         } else {
+            if inner.arena[me].era_block != NULL
+                && inner.record_inactive_terminal(me)
+            {
+                self.persist_deferred_terminals(inner);
+            }
             debug!(
                 "Block {} (hash = {}) is non-active with active counter {}",
                 me,
@@ -2085,6 +2122,9 @@ impl ConsensusNewBlockHandler {
                 Some(BlockStatus::Pending)
             }) else {
                 inner.enqueue_deferred_preactivation(me);
+                if inner.record_inactive_terminal(me) {
+                    self.persist_deferred_terminals(inner);
+                }
                 continue;
             };
 
@@ -2997,6 +3037,15 @@ fn make_checkpoint_drops_pruned_parent_deferred_entries() {
     assert!(data_man.local_block_info_by_hash(&child_hash).is_none());
     assert!(data_man.local_block_info_by_hash(&grandchild_hash).is_none());
 
+    // Pre-seed a stale LocalBlockInfo (old instance_id, Valid status) on
+    // child_hash to verify checkpoint conversion refreshes instance_id while
+    // preserving the recorded BlockStatus.
+    let stale_instance_id = data_man.get_instance_id().wrapping_sub(1);
+    data_man.insert_local_block_info(
+        &child_hash,
+        LocalBlockInfo::new(BlockStatus::Valid, 42, stale_instance_id),
+    );
+
     let mut inner = consensus.inner.write();
     let b2_idx = *inner.hash_to_arena_indices.get(&b2_hash).unwrap();
     assert!(inner
@@ -3017,7 +3066,7 @@ fn make_checkpoint_drops_pruned_parent_deferred_entries() {
     let child_info = data_man
         .local_block_info_by_hash(&child_hash)
         .expect("ready deferred legacy block must persist LocalBlockInfo on checkpoint conversion");
-    assert!(matches!(child_info.get_status(), BlockStatus::Pending));
+    assert!(matches!(child_info.get_status(), BlockStatus::Valid));
     assert_eq!(child_info.get_instance_id(), data_man.get_instance_id());
     let grandchild_info = data_man
         .local_block_info_by_hash(&grandchild_hash)
@@ -3073,4 +3122,237 @@ fn make_checkpoint_drops_pruned_parent_deferred_entries() {
         inner.test_is_activated(ref_idx),
         "new-era block referencing surviving legacy child must activate"
     );
+}
+
+#[test]
+fn test_deferred_branch_tips_persisted_and_recovered_across_restart() {
+    use crate::{
+        block_data_manager::DbType,
+        sync::utils::{
+            create_simple_block_impl, initialize_synchronization_graph,
+        },
+    };
+    use primitives::BlockHeaderBuilder;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (_sync, consensus, _, genesis) = initialize_synchronization_graph(
+        dir.path().to_str().unwrap(),
+        1,
+        1,
+        1,
+        1,
+        2,
+        DbType::Rocksdb,
+    );
+    let data_man = consensus.data_manager();
+    let genesis_hash = genesis.hash();
+
+    let (_, b1) = create_simple_block_impl(
+        genesis_hash,
+        vec![],
+        1,
+        1.into(),
+        1.into(),
+        1,
+        false,
+    );
+    let b1_hash = b1.hash();
+    data_man.insert_block(Arc::new(b1), true);
+    consensus.on_new_block(&b1_hash);
+
+    // Insert a deferred child (simulating missing difficulty history on
+    // preactivation) and a grandchild blocked behind it via
+    // `inactive_dependency_cnt`.
+    let child = BlockHeaderBuilder::new()
+        .with_parent_hash(b1_hash)
+        .with_height(2)
+        .with_nonce(101.into())
+        .with_difficulty(1.into())
+        .build();
+    let child_hash = child.hash();
+    data_man.insert_block_header(child_hash, Arc::new(child.clone()), true);
+
+    let grandchild = BlockHeaderBuilder::new()
+        .with_parent_hash(child_hash)
+        .with_height(3)
+        .with_nonce(102.into())
+        .with_difficulty(1.into())
+        .build();
+    let grandchild_hash = grandchild.hash();
+    data_man.insert_block_header(
+        grandchild_hash,
+        Arc::new(grandchild.clone()),
+        true,
+    );
+
+    let (child_idx, grandchild_idx) = {
+        let mut inner = consensus.inner.write();
+        let child_idx =
+            inner.test_enqueue_deferred_preactivation(&child, |i, idx| {
+                consensus.new_block_handler.update_lcts_initial(i, idx);
+            });
+        if inner.record_inactive_terminal(child_idx) {
+            inner.persist_deferred_terminals();
+        }
+        assert_eq!(
+            data_man.deferred_terminals_from_db(),
+            Some(vec![child_hash])
+        );
+
+        let (grandchild_idx, _) = inner.insert(&grandchild);
+        consensus
+            .new_block_handler
+            .update_lcts_initial(&mut inner, grandchild_idx);
+        assert!(inner.arena[grandchild_idx].data.inactive_dependency_cnt > 0);
+        if inner.record_inactive_terminal(grandchild_idx) {
+            inner.persist_deferred_terminals();
+        }
+        (child_idx, grandchild_idx)
+    };
+
+    // Grandchild replaces child as the persisted inactive branch tip, while
+    // mining terminals never expose it.
+    assert_eq!(
+        data_man.deferred_terminals_from_db(),
+        Some(vec![grandchild_hash])
+    );
+    assert!(
+        !data_man
+            .terminals_from_db()
+            .unwrap_or_default()
+            .contains(&grandchild_hash),
+        "mining terminals must not include deferred branch tips"
+    );
+
+    // Verify restart recovery on a fresh SynchronizationGraph instance loads
+    // deferred branch tips and their ancestor chain from DEFERRED_TERMINAL_KEY.
+    let dir2 = tempfile::tempdir().unwrap();
+    let (sync2, consensus2, _, genesis2) = initialize_synchronization_graph(
+        dir2.path().to_str().unwrap(),
+        50,
+        20000,
+        500,
+        50,
+        50,
+        DbType::Rocksdb,
+    );
+    let data_man2 = consensus2.data_manager();
+    use cfx_types::{AddressUtil, U256};
+    let mine_header = |parent_hash: H256, height: u64, start_nonce: u64| {
+        let custom = sync2
+            .verification_config
+            .common_params()
+            .custom_prefix(height)
+            .unwrap_or_default();
+        if !custom.is_empty() {
+            primitives::block_header::CIP112_TRANSITION_HEIGHT.get_or_init(
+                || {
+                    sync2
+                        .verification_config
+                        .common_params()
+                        .transition_heights
+                        .cip112
+                },
+            );
+        }
+        let mut author = cfx_types::Address::zero();
+        author.set_user_account_type_bits();
+        let mut nonce = start_nonce;
+        loop {
+            let mut header = BlockHeaderBuilder::new()
+                .with_parent_hash(parent_hash)
+                .with_height(height)
+                .with_gas_limit(
+                    cfx_parameters::consensus::GENESIS_GAS_LIMIT.into(),
+                )
+                .with_nonce(U256::from(nonce))
+                .with_difficulty(U256::from(10))
+                .with_adaptive(false)
+                .with_author(author)
+                .with_custom(custom.clone())
+                .build();
+            header.compute_hash();
+            header.pow_hash = None;
+            if sync2
+                .verification_config
+                .verify_header_params(&sync2.pow, &mut header)
+                .is_ok()
+            {
+                return (header.hash(), header);
+            }
+            nonce += 1;
+        }
+    };
+    let (b1_hash2, b1_hdr2) = mine_header(genesis2.hash(), 1, 1);
+    data_man2.insert_block_header(b1_hash2, Arc::new(b1_hdr2), true);
+    let (child_hash2, child_hdr2) = mine_header(b1_hash2, 2, 101);
+    data_man2.insert_block_header(child_hash2, Arc::new(child_hdr2), true);
+    let (grandchild_hash2, grandchild_hdr2) = mine_header(child_hash2, 3, 201);
+    data_man2.insert_block_header(
+        grandchild_hash2,
+        Arc::new(grandchild_hdr2),
+        true,
+    );
+    data_man2.insert_terminals_to_db(vec![b1_hash2]);
+    data_man2.insert_deferred_terminals_to_db(vec![grandchild_hash2]);
+    sync2.recover_graph_from_db();
+    assert!(
+        sync2.contains_block_header(&grandchild_hash2),
+        "recover_graph_from_db must load deferred branch tips"
+    );
+    assert!(
+        sync2.contains_block_header(&child_hash2),
+        "recover_graph_from_db must load ancestors of deferred branch tips"
+    );
+
+    // Activating the deferred tip clears it from DEFERRED_TERMINAL_KEY.
+    {
+        let mut inner = consensus.inner.write();
+        let mut queue = VecDeque::new();
+        consensus.new_block_handler.activate_block(
+            &mut inner,
+            child_idx,
+            &consensus.confirmation_meter,
+            &mut queue,
+        );
+        assert_eq!(
+            data_man.deferred_terminals_from_db(),
+            Some(vec![grandchild_hash])
+        );
+        consensus.new_block_handler.activate_block(
+            &mut inner,
+            grandchild_idx,
+            &consensus.confirmation_meter,
+            &mut queue,
+        );
+    }
+    assert_eq!(data_man.deferred_terminals_from_db(), None);
+
+    // Re-record a deferred tip and verify pruning in `make_checkpoint_at`
+    // clears and persists removal.
+    let stale_branch = BlockHeaderBuilder::new()
+        .with_parent_hash(genesis_hash)
+        .with_height(1)
+        .with_nonce(103.into())
+        .with_difficulty(1.into())
+        .build();
+    let stale_hash = stale_branch.hash();
+    {
+        let mut inner = consensus.inner.write();
+        let stale_idx =
+            inner.test_enqueue_deferred_preactivation(&stale_branch, |i, idx| {
+                consensus.new_block_handler.update_lcts_initial(i, idx);
+            });
+        if inner.record_inactive_terminal(stale_idx) {
+            inner.persist_deferred_terminals();
+        }
+        assert_eq!(
+            data_man.deferred_terminals_from_db(),
+            Some(vec![stale_hash])
+        );
+        let b1_idx = *inner.hash_to_arena_indices.get(&b1_hash).unwrap();
+        inner.test_advance_stable_height_for_deferred_retry(1);
+        ConsensusNewBlockHandler::make_checkpoint_at(&mut inner, b1_idx);
+    }
+    assert_eq!(data_man.deferred_terminals_from_db(), None);
 }

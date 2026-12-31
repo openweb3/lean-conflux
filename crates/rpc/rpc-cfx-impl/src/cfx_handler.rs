@@ -271,10 +271,17 @@ fn prune_stale_unpacked_txs<P>(
     }
 }
 
+fn is_tx_unpacked_in_pool(
+    tx_pool: &SharedTransactionPool, tx_hash: &H256,
+) -> bool {
+    tx_pool.get_transaction(tx_hash).is_some()
+        && !tx_pool.check_tx_packed_in_deferred_pool(tx_hash)
+}
+
 fn run_dev_immediate_pack_loop<G, W, R, B, P, S>(
-    accepted_tx_hash: Option<H256>, deferred_epochs: u64,
-    max_unpacked_extensions: usize, mut is_running: R,
-    mut generate_one_block: G, mut wait_for_block: W,
+    generation_lock: &Mutex<()>, accepted_tx_hash: Option<H256>,
+    deferred_epochs: u64, max_unpacked_extensions: usize,
+    mut is_running: R, mut generate_one_block: G, mut wait_for_block: W,
     mut packed_txs_in_block: B, mut is_tx_pending_in_pool: P,
     mut schedule_retry: S,
 ) where
@@ -289,7 +296,20 @@ fn run_dev_immediate_pack_loop<G, W, R, B, P, S>(
     let mut tx_packed = accepted_tx_hash.is_none();
     let mut extra_attempts = 0usize;
     while remaining > 0 && is_running() {
-        let generated = match generate_one_block() {
+        let (generated, waited) = {
+            let _gen_guard = generation_lock.lock();
+            if !is_running() {
+                break;
+            }
+            match generate_one_block() {
+                Ok(hash) => {
+                    let on_pivot = wait_for_block(hash);
+                    (Ok(hash), on_pivot)
+                }
+                Err(err) => (Err(err), false),
+            }
+        };
+        let generated = match generated {
             Ok(hash) => hash,
             Err(err) => {
                 warn!(
@@ -302,7 +322,7 @@ fn run_dev_immediate_pack_loop<G, W, R, B, P, S>(
                 break;
             }
         };
-        if wait_for_block(generated) {
+        if waited {
             if !tx_packed {
                 let target = accepted_tx_hash.expect("checked above");
                 let packed = packed_txs_in_block(generated);
@@ -332,10 +352,10 @@ fn run_dev_immediate_pack_loop<G, W, R, B, P, S>(
 }
 
 fn run_dev_pack_retry_loop<G, W, R, B, P>(
-    state: &Mutex<DevPackRetryState>, initial_backoff: Duration,
-    max_backoff: Duration, deferred_epochs: u64, mut generate_block: G,
-    mut wait_for_block: W, mut is_running: R, mut packed_txs_in_block: B,
-    mut is_tx_pending_in_pool: P,
+    state: &Mutex<DevPackRetryState>, generation_lock: &Mutex<()>,
+    initial_backoff: Duration, max_backoff: Duration, deferred_epochs: u64,
+    mut generate_block: G, mut wait_for_block: W, mut is_running: R,
+    mut packed_txs_in_block: B, mut is_tx_pending_in_pool: P,
 ) where
     G: FnMut() -> Result<H256, String>,
     W: FnMut(H256) -> bool,
@@ -371,9 +391,24 @@ fn run_dev_pack_retry_loop<G, W, R, B, P>(
             let snapshot: Vec<H256> = st.unpacked_txs.iter().copied().collect();
             (prev, snapshot)
         };
-        match generate_block() {
+        let (gen_result, waited) = {
+            let _gen_guard = generation_lock.lock();
+            if !is_running() {
+                drop(_gen_guard);
+                guard.finish(true);
+                return;
+            }
+            match generate_block() {
+                Ok(hash) => {
+                    let on_pivot = wait_for_block(hash);
+                    (Ok(hash), on_pivot)
+                }
+                Err(err) => (Err(err), false),
+            }
+        };
+        match gen_result {
             Ok(hash) => {
-                if wait_for_block(hash) {
+                if waited {
                     backoff = initial_backoff;
                     let mut packed_set = std::collections::HashSet::new();
                     let mut still_pending_in_pool =
@@ -487,6 +522,7 @@ pub struct CfxHandler {
     pub pos_handler: Arc<PosVerifier>,
     block_gen: BlockGeneratorTestApi,
     dev_pack_retry: Arc<Mutex<DevPackRetryState>>,
+    dev_pack_generation_lock: Arc<Mutex<()>>,
 }
 
 impl CfxHandler {
@@ -509,6 +545,7 @@ impl CfxHandler {
             pos_handler,
             block_gen,
             dev_pack_retry: Arc::new(Mutex::new(DevPackRetryState::default())),
+            dev_pack_generation_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -960,6 +997,7 @@ impl CfxHandler {
 
 fn schedule_dev_pack_retry_with(
     dev_pack_retry: Arc<Mutex<DevPackRetryState>>,
+    dev_pack_generation_lock: Arc<Mutex<()>>,
     block_gen: BlockGeneratorTestApi, consensus: SharedConsensusGraph,
     tx_pool: SharedTransactionPool, max_block_size: usize, remaining: u64,
     unpacked_tx: Option<H256>,
@@ -979,17 +1017,20 @@ fn schedule_dev_pack_retry_with(
         state.worker_active = true;
     }
     let state = dev_pack_retry.clone();
+    let generation_lock = dev_pack_generation_lock;
     let block_gen_task = block_gen.clone();
     let consensus_task = consensus.clone();
     let tx_pool_task = tx_pool.clone();
     let make_task = move || -> Box<dyn FnOnce() + Send + 'static> {
         let state = state.clone();
+        let generation_lock = generation_lock.clone();
         let block_gen = block_gen_task.clone();
         let consensus = consensus_task.clone();
         let tx_pool = tx_pool_task.clone();
         Box::new(move || {
             run_dev_pack_retry_loop(
                 &state,
+                &generation_lock,
                 DEV_PACK_RETRY_INITIAL_BACKOFF,
                 DEV_PACK_RETRY_MAX_BACKOFF,
                 DEFERRED_STATE_EPOCH_COUNT,
@@ -1021,7 +1062,7 @@ fn schedule_dev_pack_retry_with(
                         })
                         .unwrap_or_default()
                 },
-                |tx_hash| tx_pool.get_transaction(tx_hash).is_some(),
+                |tx_hash| is_tx_unpacked_in_pool(&tx_pool, tx_hash),
             );
         })
     };
@@ -1517,10 +1558,13 @@ impl CfxRpcServer for CfxHandler {
             let consensus = self.consensus.clone();
             let tx_pool = self.tx_pool.clone();
             let dev_pack_retry = self.dev_pack_retry.clone();
+            let dev_pack_generation_lock =
+                self.dev_pack_generation_lock.clone();
             // Run blocking PoW generation and pivot waits off the async RPC
             // worker thread while preserving immediate execution semantics.
             if let Err(err) = tokio::task::spawn_blocking(move || {
                 run_dev_immediate_pack_loop(
+                    &dev_pack_generation_lock,
                     accepted_tx_hash,
                     DEFERRED_STATE_EPOCH_COUNT,
                     MAX_DEV_PACK_UNPACKED_EXTENSIONS,
@@ -1550,10 +1594,11 @@ impl CfxRpcServer for CfxHandler {
                             })
                             .unwrap_or_default()
                     },
-                    |tx_hash| tx_pool.get_transaction(tx_hash).is_some(),
+                    |tx_hash| is_tx_unpacked_in_pool(&tx_pool, tx_hash),
                     |remaining, unpacked_tx| {
                         schedule_dev_pack_retry_with(
                             dev_pack_retry.clone(),
+                            dev_pack_generation_lock.clone(),
                             block_gen.clone(),
                             consensus.clone(),
                             tx_pool.clone(),
@@ -2672,6 +2717,7 @@ mod tests {
         let generated = Mutex::new(Vec::new());
         run_dev_pack_retry_loop(
             &state,
+            &Mutex::new(()),
             Duration::from_millis(5),
             Duration::from_millis(20),
             5,
@@ -2709,6 +2755,7 @@ mod tests {
         let attempts = AtomicUsize::new(0);
         run_dev_pack_retry_loop(
             &state,
+            &Mutex::new(()),
             Duration::from_millis(10),
             Duration::from_millis(20),
             5,
@@ -2739,6 +2786,7 @@ mod tests {
         let generated = AtomicUsize::new(0);
         run_dev_pack_retry_loop(
             &state,
+            &Mutex::new(()),
             Duration::from_millis(1),
             Duration::from_millis(5),
             5,
@@ -2779,6 +2827,7 @@ mod tests {
         let pivot_blocks = Mutex::new(Vec::new());
         run_dev_pack_retry_loop(
             &state,
+            &Mutex::new(()),
             Duration::from_millis(1),
             Duration::from_millis(5),
             5,
@@ -2821,6 +2870,7 @@ mod tests {
         let pivot_blocks = AtomicUsize::new(0);
         run_dev_pack_retry_loop(
             &state,
+            &Mutex::new(()),
             Duration::from_millis(1),
             Duration::from_millis(2),
             5,
@@ -2861,6 +2911,7 @@ mod tests {
         let timestamps = Mutex::new(Vec::new());
         run_dev_pack_retry_loop(
             &state,
+            &Mutex::new(()),
             Duration::from_millis(20),
             Duration::from_millis(80),
             5,
@@ -2900,6 +2951,7 @@ mod tests {
         let generated = AtomicUsize::new(0);
         run_dev_pack_retry_loop(
             &state,
+            &Mutex::new(()),
             Duration::from_millis(1),
             Duration::from_millis(5),
             5,
@@ -2935,6 +2987,7 @@ mod tests {
         let gen2 = AtomicUsize::new(0);
         run_dev_pack_retry_loop(
             &state2,
+            &Mutex::new(()),
             Duration::from_millis(1),
             Duration::from_millis(5),
             5,
@@ -3051,6 +3104,7 @@ mod tests {
         let gen = AtomicUsize::new(0);
         let mut scheduled = Vec::new();
         run_dev_immediate_pack_loop(
+            &Mutex::new(()),
             Some(target),
             3,
             2,
@@ -3081,6 +3135,7 @@ mod tests {
         let gen2 = AtomicUsize::new(0);
         let mut scheduled2 = Vec::new();
         run_dev_immediate_pack_loop(
+            &Mutex::new(()),
             Some(target),
             3,
             2,
@@ -3113,6 +3168,7 @@ mod tests {
         let gen = AtomicUsize::new(0);
         run_dev_pack_retry_loop(
             &state,
+            &Mutex::new(()),
             Duration::from_millis(1),
             Duration::from_millis(5),
             2,
@@ -3158,6 +3214,7 @@ mod tests {
         let gen = AtomicUsize::new(0);
         run_dev_pack_retry_loop(
             &state,
+            &Mutex::new(()),
             Duration::from_millis(1),
             Duration::from_millis(5),
             5,
@@ -3196,6 +3253,7 @@ mod tests {
         let mut saw_pruned_on_err_retry = false;
         run_dev_pack_retry_loop(
             &state,
+            &Mutex::new(()),
             Duration::from_millis(1),
             Duration::from_millis(2),
             1,
@@ -3228,6 +3286,7 @@ mod tests {
         let mut saw_pruned_on_pivot_loss_retry = false;
         run_dev_pack_retry_loop(
             &state2,
+            &Mutex::new(()),
             Duration::from_millis(1),
             Duration::from_millis(2),
             1,
@@ -3247,5 +3306,108 @@ mod tests {
             |tx| *tx == live_tx,
         );
         assert!(saw_pruned_on_pivot_loss_retry);
+    }
+
+    #[test]
+    fn dev_immediate_pack_loop_does_not_extend_when_already_packed_by_peer() {
+        let target = H256::from_low_u64_be(0x777);
+        let peer_tx = H256::from_low_u64_be(0x888);
+        let gen = AtomicUsize::new(0);
+        let mut scheduled = Vec::new();
+        // When `is_tx_pending_in_pool` mirrors `is_tx_unpacked_in_pool`
+        // (false because a peer already packed `target` in the deferred pool),
+        // an unrelated non-empty block must NOT trigger extra extension epochs.
+        run_dev_immediate_pack_loop(
+            &Mutex::new(()),
+            Some(target),
+            3,
+            2,
+            || true,
+            || {
+                let n = gen.fetch_add(1, Ordering::SeqCst);
+                Ok(H256::from_low_u64_be(n as u64 + 1))
+            },
+            |_| true,
+            |_| vec![peer_tx],
+            |tx| {
+                assert_eq!(*tx, target);
+                false
+            },
+            |rem, unpacked| scheduled.push((rem, unpacked)),
+        );
+        assert_eq!(gen.load(Ordering::SeqCst), 3);
+        assert!(scheduled.is_empty());
+    }
+
+    #[test]
+    fn dev_pack_generation_lock_serializes_immediate_and_retry_loops() {
+        let gen_lock = Arc::new(Mutex::new(()));
+        let retry_state = Arc::new(Mutex::new(DevPackRetryState {
+            pending_epochs: 1,
+            worker_active: true,
+            ..Default::default()
+        }));
+        let active_in_flight = Arc::new(AtomicUsize::new(0));
+        let max_concurrent = Arc::new(AtomicUsize::new(0));
+        let record_enter = |active: &AtomicUsize, max_c: &AtomicUsize| {
+            let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+            max_c.fetch_max(cur, Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(15));
+        };
+
+        let gen_lock_1 = gen_lock.clone();
+        let active_1 = active_in_flight.clone();
+        let max_1 = max_concurrent.clone();
+        let t1 = thread::spawn(move || {
+            run_dev_immediate_pack_loop(
+                &gen_lock_1,
+                None,
+                2,
+                0,
+                || true,
+                || {
+                    record_enter(&active_1, &max_1);
+                    Ok(H256::from_low_u64_be(1))
+                },
+                |_| {
+                    thread::sleep(Duration::from_millis(15));
+                    active_1.fetch_sub(1, Ordering::SeqCst);
+                    true
+                },
+                |_| vec![],
+                |_| false,
+                |_, _| {},
+            );
+        });
+
+        let gen_lock_2 = gen_lock.clone();
+        let state_2 = retry_state.clone();
+        let active_2 = active_in_flight.clone();
+        let max_2 = max_concurrent.clone();
+        let t2 = thread::spawn(move || {
+            run_dev_pack_retry_loop(
+                &state_2,
+                &gen_lock_2,
+                Duration::from_millis(1),
+                Duration::from_millis(5),
+                2,
+                || {
+                    record_enter(&active_2, &max_2);
+                    Ok(H256::from_low_u64_be(2))
+                },
+                |_| {
+                    thread::sleep(Duration::from_millis(15));
+                    active_2.fetch_sub(1, Ordering::SeqCst);
+                    true
+                },
+                || true,
+                |_| vec![],
+                |_| false,
+            );
+        });
+
+        t1.join().unwrap();
+        t2.join().unwrap();
+        assert_eq!(max_concurrent.load(Ordering::SeqCst), 1);
     }
 }

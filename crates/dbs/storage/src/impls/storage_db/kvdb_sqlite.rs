@@ -207,6 +207,13 @@ impl<ValueType> KvdbSqlite<ValueType> {
     }
 
     pub fn into_connection(self) -> Option<SqliteConnection> { self.connection }
+
+    pub fn table_exists(&mut self) -> Result<bool> {
+        let Some(connection) = self.connection.as_mut() else {
+            return Ok(false);
+        };
+        Self::check_if_table_exist(connection, &self.statements)
+    }
 }
 
 impl<ValueType> KvdbSqlite<ValueType> {

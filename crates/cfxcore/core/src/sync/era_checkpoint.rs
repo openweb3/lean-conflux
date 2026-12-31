@@ -853,8 +853,10 @@ impl EraCheckpointBundle {
                 required_epoch_set_start, MAX_PRE_CHECKPOINT_PIVOT_DEPTH, era_epoch
             ));
         }
+        let required_pre_window_pivot =
+            required_epoch_set_start.saturating_sub(1).max(1);
         let required_pivot_header_start =
-            required_epoch_set_start.min(diff_period_start.max(1));
+            required_pre_window_pivot.min(diff_period_start.max(1));
         let pivot_floor = required_pivot_header_start.min(boundary_start);
 
         // Walk the direct parent pivot chain backward from era_genesis down to
@@ -1439,6 +1441,15 @@ impl EraCheckpointBundle {
                     .values()
                     .flat_map(|hs| hs.iter().copied())
                     .collect();
+                let mut in_window_skipped_members: HashSet<H256> =
+                    HashSet::new();
+                for &epoch in epoch_sets_map.keys() {
+                    if let Some(skipped) =
+                        data_man.skipped_epoch_set_hashes_from_db(epoch)
+                    {
+                        in_window_skipped_members.extend(skipped);
+                    }
+                }
                 for _iter in 0..4 {
                     check_cancelled_str(cancel)?;
                     let mut reachable_from_pre: HashSet<H256> = HashSet::new();
@@ -1471,6 +1482,7 @@ impl EraCheckpointBundle {
                         .filter(|h| {
                             !reachable_from_pre.contains(h)
                                 && !in_window_epoch_members.contains(h)
+                                && !in_window_skipped_members.contains(h)
                         })
                         .collect();
                     if needed_targets.is_empty()
@@ -1483,8 +1495,10 @@ impl EraCheckpointBundle {
                         reachable_from_pre.clone();
                     let mut parent_edge: HashMap<H256, H256> = HashMap::new();
                     let mut found_targets: Vec<H256> = Vec::new();
-                    let mut q: VecDeque<H256> =
+                    let mut sorted_seeds: Vec<H256> =
                         reachable_from_pre.iter().copied().collect();
+                    sorted_seeds.sort_unstable();
+                    let mut q: VecDeque<H256> = VecDeque::from(sorted_seeds);
                     let max_visit = MAX_BOUNDARY_HEADERS.saturating_mul(4);
                     while let Some(cur_h) = q.pop_front() {
                         check_cancelled_str(cancel)?;
@@ -1530,6 +1544,7 @@ impl EraCheckpointBundle {
                         }
                     }
 
+                    found_targets.sort_unstable();
                     let mut added_any = false;
                     for target in found_targets {
                         let mut cur = target;
@@ -8808,5 +8823,505 @@ mod tests {
             "unexpected error: {}",
             err
         );
+    }
+
+    #[test]
+    fn test_witness_search_is_deterministic_across_equal_distance_connectors() {
+        let pow = make_pow();
+        let pow_cfg = make_pow_config();
+        let vc = make_verification_config();
+        let era_epoch = 80u64;
+        let dir = TempDir::new();
+        let dm = make_data_man(dir.path());
+        let genesis_hash = dm.true_genesis.hash();
+
+        let mut pivots: HashMap<u64, H256> = HashMap::new();
+        pivots.insert(0, genesis_hash);
+        let mut parent = genesis_hash;
+        let mut seq = 1u64;
+        let mut side_s_hash = H256::zero();
+        let mut conn_a_hash = H256::zero();
+        let mut conn_b_hash = H256::zero();
+        let mut child_hash = H256::zero();
+
+        for height in 1..=era_epoch * 2 {
+            let mut refs = vec![];
+            if height == 58 || height == 59 {
+                if height == 58 {
+                    let (s_hash, s_block) = mine_simple_block(
+                        &pow,
+                        &vc,
+                        pivots[&16],
+                        vec![],
+                        17,
+                        910_017,
+                        U256::from(10),
+                    );
+                    side_s_hash = s_hash;
+                    dm.insert_block_header(
+                        s_hash,
+                        Arc::new(s_block.block_header.clone()),
+                        true,
+                    );
+                    dm.insert_local_block_info(
+                        &s_hash,
+                        LocalBlockInfo::new(
+                            BlockStatus::Valid,
+                            seq,
+                            dm.get_instance_id(),
+                        ),
+                    );
+                    seq += 1;
+
+                    let (ca_hash, ca_block) = mine_simple_block(
+                        &pow,
+                        &vc,
+                        pivots[&14],
+                        vec![s_hash],
+                        15,
+                        910_015,
+                        U256::from(10),
+                    );
+                    conn_a_hash = ca_hash;
+                    dm.insert_block_header(
+                        ca_hash,
+                        Arc::new(ca_block.block_header.clone()),
+                        true,
+                    );
+                    dm.insert_local_block_info(
+                        &ca_hash,
+                        LocalBlockInfo::new(
+                            BlockStatus::Valid,
+                            seq,
+                            dm.get_instance_id(),
+                        ),
+                    );
+                    seq += 1;
+                    refs.push(ca_hash);
+                } else {
+                    let (cb_hash, cb_block) = mine_simple_block(
+                        &pow,
+                        &vc,
+                        pivots[&14],
+                        vec![side_s_hash],
+                        15,
+                        911_015,
+                        U256::from(10),
+                    );
+                    conn_b_hash = cb_hash;
+                    dm.insert_block_header(
+                        cb_hash,
+                        Arc::new(cb_block.block_header.clone()),
+                        true,
+                    );
+                    dm.insert_local_block_info(
+                        &cb_hash,
+                        LocalBlockInfo::new(
+                            BlockStatus::Valid,
+                            seq,
+                            dm.get_instance_id(),
+                        ),
+                    );
+                    seq += 1;
+                    refs.push(cb_hash);
+                }
+            } else if height == 75 {
+                let (ch_hash, ch_block) = mine_simple_block(
+                    &pow,
+                    &vc,
+                    side_s_hash,
+                    vec![],
+                    18,
+                    910_018,
+                    U256::from(10),
+                );
+                child_hash = ch_hash;
+                dm.insert_block_header(
+                    ch_hash,
+                    Arc::new(ch_block.block_header.clone()),
+                    true,
+                );
+                dm.insert_local_block_info(
+                    &ch_hash,
+                    LocalBlockInfo::new(
+                        BlockStatus::Valid,
+                        seq,
+                        dm.get_instance_id(),
+                    ),
+                );
+                seq += 1;
+                refs.push(ch_hash);
+            }
+
+            let (hash, block) = mine_simple_block(
+                &pow,
+                &vc,
+                parent,
+                refs,
+                height,
+                height * 1000,
+                U256::from(10),
+            );
+            dm.insert_block_header(
+                hash,
+                Arc::new(block.block_header.clone()),
+                true,
+            );
+            dm.insert_local_block_info(
+                &hash,
+                LocalBlockInfo::new(
+                    BlockStatus::Valid,
+                    seq,
+                    dm.get_instance_id(),
+                ),
+            );
+            seq += 1;
+            let epoch_set = if height == 58 {
+                vec![side_s_hash, conn_a_hash, hash]
+            } else if height == 59 {
+                vec![conn_b_hash, hash]
+            } else if height == 75 {
+                vec![child_hash, hash]
+            } else {
+                vec![hash]
+            };
+            dm.insert_executed_epoch_set_hashes_to_db(height, &epoch_set);
+            if height == era_epoch {
+                dm.insert_epoch_execution_context(
+                    hash,
+                    EpochExecutionContext {
+                        start_block_number: era_epoch + 4,
+                    },
+                    true,
+                );
+            }
+            pivots.insert(height, hash);
+            parent = hash;
+        }
+
+        let era_hash = pivots[&era_epoch];
+        let stable_hash = pivots[&(era_epoch * 2)];
+        dm.set_cur_consensus_era_genesis_hash(&era_hash, &stable_hash);
+
+        let first = EraCheckpointBundle::extract_from_data_manager(
+            &dm,
+            era_epoch,
+            &pow_cfg,
+            None,
+            None,
+        )
+        .expect("initial deterministic extraction");
+        first
+            .validate_and_verify(
+                genesis_hash,
+                era_epoch,
+                first.checkpoint_commitment,
+                &vc,
+                &pow_cfg,
+                &pow,
+                false,
+            )
+            .expect("initial bundle must verify");
+        let first_boundary: Vec<H256> =
+            first.boundary_headers.iter().map(|h| h.hash).collect();
+        for _ in 0..9 {
+            let next = EraCheckpointBundle::extract_from_data_manager(
+                &dm,
+                era_epoch,
+                &pow_cfg,
+                None,
+                None,
+            )
+            .expect("repeated deterministic extraction");
+            let next_boundary: Vec<H256> =
+                next.boundary_headers.iter().map(|h| h.hash).collect();
+            assert_eq!(next_boundary, first_boundary);
+            assert_eq!(next.checkpoint_commitment, first.checkpoint_commitment);
+        }
+    }
+
+    #[test]
+    fn test_indirect_pre_window_connector_with_extended_pos_window() {
+        let pow = make_pow();
+        let pow_cfg = make_pow_config();
+        let vc = make_verification_config();
+        let era_epoch = 80u64;
+        let dir = TempDir::new();
+        let dm = make_data_man(dir.path());
+        let genesis_hash = dm.true_genesis.hash();
+
+        let mut pivots: HashMap<u64, H256> = HashMap::new();
+        pivots.insert(0, genesis_hash);
+        let mut parent = genesis_hash;
+        let mut seq = 1u64;
+        let mut side_s_hash = H256::zero();
+        let mut conn_c5_hash = H256::zero();
+        let mut child_hash = H256::zero();
+
+        // With `min_pivot_epoch = Some(10)` (below boundary_start = 16 and
+        // difficulty window), P9 must be included in `parent_pivot_chain` so
+        // the witness search can preserve P9 -> C5 -> S and prove S executed
+        // before epoch 10 rather than at epoch 75.
+        for height in 1..=era_epoch * 2 {
+            let mut refs = vec![];
+            if height == 9 {
+                let (s_hash, s_block) = mine_simple_block(
+                    &pow,
+                    &vc,
+                    pivots[&6],
+                    vec![],
+                    7,
+                    920_007,
+                    U256::from(10),
+                );
+                side_s_hash = s_hash;
+                dm.insert_block_header(
+                    s_hash,
+                    Arc::new(s_block.block_header.clone()),
+                    true,
+                );
+                dm.insert_local_block_info(
+                    &s_hash,
+                    LocalBlockInfo::new(
+                        BlockStatus::Valid,
+                        seq,
+                        dm.get_instance_id(),
+                    ),
+                );
+                seq += 1;
+
+                let (c5_hash, c5_block) = mine_simple_block(
+                    &pow,
+                    &vc,
+                    pivots[&4],
+                    vec![s_hash],
+                    5,
+                    920_005,
+                    U256::from(10),
+                );
+                conn_c5_hash = c5_hash;
+                dm.insert_block_header(
+                    c5_hash,
+                    Arc::new(c5_block.block_header.clone()),
+                    true,
+                );
+                dm.insert_local_block_info(
+                    &c5_hash,
+                    LocalBlockInfo::new(
+                        BlockStatus::Valid,
+                        seq,
+                        dm.get_instance_id(),
+                    ),
+                );
+                seq += 1;
+                refs.push(c5_hash);
+            } else if height == 75 {
+                let (ch_hash, ch_block) = mine_simple_block(
+                    &pow,
+                    &vc,
+                    side_s_hash,
+                    vec![],
+                    8,
+                    920_008,
+                    U256::from(10),
+                );
+                child_hash = ch_hash;
+                dm.insert_block_header(
+                    ch_hash,
+                    Arc::new(ch_block.block_header.clone()),
+                    true,
+                );
+                dm.insert_local_block_info(
+                    &ch_hash,
+                    LocalBlockInfo::new(
+                        BlockStatus::Valid,
+                        seq,
+                        dm.get_instance_id(),
+                    ),
+                );
+                seq += 1;
+                refs.push(ch_hash);
+            }
+
+            let (hash, block) = mine_simple_block(
+                &pow,
+                &vc,
+                parent,
+                refs,
+                height,
+                height * 1000,
+                U256::from(10),
+            );
+            dm.insert_block_header(
+                hash,
+                Arc::new(block.block_header.clone()),
+                true,
+            );
+            dm.insert_local_block_info(
+                &hash,
+                LocalBlockInfo::new(
+                    BlockStatus::Valid,
+                    seq,
+                    dm.get_instance_id(),
+                ),
+            );
+            seq += 1;
+            let epoch_set = if height == 9 {
+                vec![side_s_hash, conn_c5_hash, hash]
+            } else if height == 75 {
+                vec![child_hash, hash]
+            } else {
+                vec![hash]
+            };
+            dm.insert_executed_epoch_set_hashes_to_db(height, &epoch_set);
+            if height == era_epoch {
+                dm.insert_epoch_execution_context(
+                    hash,
+                    EpochExecutionContext {
+                        start_block_number: era_epoch + 3,
+                    },
+                    true,
+                );
+            }
+            pivots.insert(height, hash);
+            parent = hash;
+        }
+
+        let era_hash = pivots[&era_epoch];
+        let stable_hash = pivots[&(era_epoch * 2)];
+        dm.set_cur_consensus_era_genesis_hash(&era_hash, &stable_hash);
+
+        let bundle = EraCheckpointBundle::extract_from_data_manager(
+            &dm,
+            era_epoch,
+            &pow_cfg,
+            None,
+            Some(10),
+        )
+        .expect("extract bundle with extended PoS window and indirect connector");
+
+        assert!(bundle.boundary_headers.iter().any(|h| h.hash == pivots[&9]));
+        assert!(bundle
+            .boundary_headers
+            .iter()
+            .any(|h| h.hash == conn_c5_hash));
+        bundle
+            .validate_and_verify(
+                genesis_hash,
+                era_epoch,
+                bundle.checkpoint_commitment,
+                &vc,
+                &pow_cfg,
+                &pow,
+                false,
+            )
+            .expect("extended PoS window bundle must verify");
+    }
+
+    #[test]
+    fn test_in_window_skipped_blocks_excluded_from_pre_window_witness_targets() {
+        let pow = make_pow();
+        let pow_cfg = make_pow_config();
+        let vc = make_verification_config();
+        let era_epoch = 80u64;
+        let dir = TempDir::new();
+        let dm = make_data_man(dir.path());
+        let genesis_hash = dm.true_genesis.hash();
+
+        let mut pivots: HashMap<u64, H256> = HashMap::new();
+        pivots.insert(0, genesis_hash);
+        let mut parent = genesis_hash;
+        let mut seq = 1u64;
+        let mut skipped_hash = H256::zero();
+
+        for height in 1..=era_epoch * 2 {
+            let mut refs = vec![];
+            if height == 75 {
+                let (sk_hash, sk_block) = mine_simple_block(
+                    &pow,
+                    &vc,
+                    pivots[&70],
+                    vec![],
+                    71,
+                    930_071,
+                    U256::from(10),
+                );
+                skipped_hash = sk_hash;
+                dm.insert_block_header(
+                    sk_hash,
+                    Arc::new(sk_block.block_header.clone()),
+                    true,
+                );
+                dm.insert_local_block_info(
+                    &sk_hash,
+                    LocalBlockInfo::new(
+                        BlockStatus::Valid,
+                        seq,
+                        dm.get_instance_id(),
+                    ),
+                );
+                seq += 1;
+                refs.push(sk_hash);
+            }
+
+            let (hash, block) = mine_simple_block(
+                &pow,
+                &vc,
+                parent,
+                refs,
+                height,
+                height * 1000,
+                U256::from(10),
+            );
+            dm.insert_block_header(
+                hash,
+                Arc::new(block.block_header.clone()),
+                true,
+            );
+            dm.insert_local_block_info(
+                &hash,
+                LocalBlockInfo::new(
+                    BlockStatus::Valid,
+                    seq,
+                    dm.get_instance_id(),
+                ),
+            );
+            seq += 1;
+            dm.insert_executed_epoch_set_hashes_to_db(height, &vec![hash]);
+            if height == 75 {
+                dm.insert_skipped_epoch_set_hashes_to_db(
+                    height,
+                    &vec![skipped_hash],
+                );
+            }
+            if height == era_epoch {
+                dm.insert_epoch_execution_context(
+                    hash,
+                    EpochExecutionContext {
+                        start_block_number: era_epoch + 1,
+                    },
+                    true,
+                );
+            }
+            pivots.insert(height, hash);
+            parent = hash;
+        }
+
+        let era_hash = pivots[&era_epoch];
+        let stable_hash = pivots[&(era_epoch * 2)];
+        dm.set_cur_consensus_era_genesis_hash(&era_hash, &stable_hash);
+
+        let bundle = EraCheckpointBundle::extract_from_data_manager(
+            &dm,
+            era_epoch,
+            &pow_cfg,
+            None,
+            None,
+        )
+        .expect("extract bundle with in-window skipped block");
+        assert!(bundle
+            .boundary_headers
+            .iter()
+            .any(|h| h.hash == skipped_hash));
     }
 }

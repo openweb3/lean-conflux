@@ -36,7 +36,6 @@ use cfxcore::pow::{PowComputer, ProofOfWorkProblem, ProofOfWorkSolution};
 use log::{info, trace, warn};
 use parking_lot::Mutex;
 use std::{
-    collections::HashSet,
     fmt,
     net::{AddrParseError, SocketAddr},
     sync::{mpsc, Arc},
@@ -113,8 +112,7 @@ impl fmt::Display for PayloadError {
 
 /// Job dispatcher for stratum service
 pub struct StratumJobDispatcher {
-    recent_problems:
-        Mutex<Vec<(ProofOfWorkProblem, HashSet<U256>, Option<Instant>)>>,
+    recent_problems: Mutex<Vec<(ProofOfWorkProblem, bool, Option<Instant>)>>,
     solution_sender: Mutex<mpsc::Sender<SubmittedSolution>>,
     pow: Arc<PowComputer>,
     window_size: usize,
@@ -148,21 +146,36 @@ impl JobDispatcher for StratumJobDispatcher {
             probs.retain(|(_, _, expires_at)| {
                 expires_at.is_none_or(|deadline| now < deadline)
             });
-            if let Some((pow_prob, solved_nonce, _)) = probs
+            if let Some((pow_prob, claimed, _)) = probs
                 .iter_mut()
                 .find(|(p, _, _)| p.block_hash == payload.pow_hash)
             {
-                if solved_nonce.contains(&sol.nonce) {
+                if *claimed {
                     return Err(StratumServiceError::InvalidSolution(format!(
-                        "Problem already solved with nonce = {}! worker_id = {}",
-                        sol.nonce, payload.worker_id
+                        "Problem already solved! worker_id = {}",
+                        payload.worker_id
                     )));
                 } else if self.pow.validate(pow_prob, &sol) {
-                    solved_nonce.insert(sol.nonce);
-                    info!(
-                        "Stratum worker {} mined a block!",
-                        payload.worker_id
-                    );
+                    match self.solution_sender.lock().send(SubmittedSolution {
+                        job_hash: Some(payload.pow_hash),
+                        solution: sol,
+                        submitted_at: now,
+                    }) {
+                        Ok(_) => {
+                            *claimed = true;
+                            info!(
+                                "Stratum worker {} mined a block!",
+                                payload.worker_id
+                            );
+                        }
+                        Err(e) => {
+                            warn!("{}", e);
+                            return Err(StratumServiceError::Dispatch(format!(
+                                "Failed to enqueue solution: {}",
+                                e
+                            )));
+                        }
+                    }
                 } else {
                     return Err(StratumServiceError::InvalidSolution(format!(
                         "Incorrect Nonce! worker_id = {}!",
@@ -174,17 +187,6 @@ impl JobDispatcher for StratumJobDispatcher {
                     "Solution for a stale job! worker_id = {}",
                     payload.worker_id
                 )));
-            }
-
-            match self.solution_sender.lock().send(SubmittedSolution {
-                job_hash: Some(payload.pow_hash),
-                solution: sol,
-                submitted_at: now,
-            }) {
-                Ok(_) => {}
-                Err(e) => {
-                    warn!("{}", e);
-                }
             }
         }
 
@@ -214,13 +216,13 @@ impl StratumJobDispatcher {
         });
 
         // Coalesce duplicate block hashes (e.g. heartbeat re-notification or
-        // resuming a cleared problem), preserving already-solved nonces so a
-        // first valid submission is never rejected against a duplicate entry.
-        let existing_solved = probs
+        // resuming a cleared problem), preserving `claimed` state so neither a
+        // first valid submission nor a one-claim rejection is lost.
+        let existing_claimed = probs
             .iter()
             .position(|(p, _, _)| p.block_hash == current_problem.block_hash)
             .map(|idx| probs.remove(idx).1)
-            .unwrap_or_default();
+            .unwrap_or(false);
 
         // Only count active (non-grace) entries against `window_size` so
         // unexpired grace entries from `clear_problem` survive a new job.
@@ -236,7 +238,7 @@ impl StratumJobDispatcher {
             }
         }
 
-        probs.push((*current_problem, existing_solved, None));
+        probs.push((*current_problem, existing_claimed, None));
     }
 
     fn clear_active_problem(&self) {
@@ -734,5 +736,59 @@ mod tests {
             .try_recv()
             .expect("submitted solution must be forwarded");
         assert_eq!(received.job_hash, Some(first.block_hash));
+    }
+
+    #[test]
+    fn submit_rejects_second_distinct_valid_nonce_across_heartbeat_and_grace() {
+        let (solution_sender, solution_receiver) = mpsc::channel();
+        let dispatcher = StratumJobDispatcher::new(
+            solution_sender,
+            Arc::new(PowComputer::new(false)),
+            2,
+        );
+        let prob = ProofOfWorkProblem {
+            block_height: 42,
+            block_hash: H256::from_low_u64_be(0x4242),
+            difficulty: U256::one(),
+            boundary: U256::MAX,
+        };
+        let payload = |nonce: u64| {
+            vec![
+                "worker".into(),
+                String::new(),
+                format!("0x{:x}", nonce),
+                format!("0x{:x}", prob.block_hash),
+            ]
+        };
+
+        dispatcher.notify_new_problem(&prob);
+        dispatcher
+            .submit(payload(1))
+            .expect("first valid nonce must succeed");
+        assert!(solution_receiver.try_recv().is_ok());
+
+        // Second distinct valid nonce while active must be rejected.
+        let err_active = dispatcher.submit(payload(2)).unwrap_err();
+        assert!(matches!(
+            err_active,
+            StratumServiceError::InvalidSolution(msg) if msg.contains("already solved")
+        ));
+
+        // Heartbeat re-notification must preserve the claimed flag.
+        dispatcher.notify_new_problem(&prob);
+        let err_heartbeat = dispatcher.submit(payload(3)).unwrap_err();
+        assert!(matches!(
+            err_heartbeat,
+            StratumServiceError::InvalidSolution(msg) if msg.contains("already solved")
+        ));
+
+        // Transitioning into grace must still preserve the claimed flag.
+        dispatcher.clear_active_problem_with_grace(Duration::from_secs(5));
+        let err_grace = dispatcher.submit(payload(4)).unwrap_err();
+        assert!(matches!(
+            err_grace,
+            StratumServiceError::InvalidSolution(msg) if msg.contains("already solved")
+        ));
+        assert!(solution_receiver.try_recv().is_err());
     }
 }

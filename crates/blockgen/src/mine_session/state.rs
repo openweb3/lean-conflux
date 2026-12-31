@@ -9,6 +9,7 @@ use std::{
 use time::Duration;
 
 const GRACE_RETENTION_SLACK: Duration = Duration::from_secs(5);
+const DISPLACED_JOB_GRACE_PERIOD: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Debug)]
 pub(crate) struct MineJob {
@@ -159,18 +160,20 @@ impl MineState {
         {
             self.job_history.remove(pos);
         }
-        // Only count active (non-grace) entries against `history_capacity` so
-        // unexpired grace templates remain available for late Stratum shares.
+        // Only count active (non-grace) entries against `history_capacity`;
+        // transition displaced active templates into a short-lived grace window
+        // instead of dropping them immediately so in-flight Stratum shares
+        // accepted before worker notification still match on the next drain.
         let mut active_count = self
             .job_history
             .iter()
             .filter(|(_, exp)| exp.is_none())
             .count();
         while active_count >= self.history_capacity {
-            if let Some(pos) =
-                self.job_history.iter().position(|(_, exp)| exp.is_none())
+            if let Some((_, exp)) =
+                self.job_history.iter_mut().find(|(_, exp)| exp.is_none())
             {
-                self.job_history.remove(pos);
+                *exp = Some(now + DISPLACED_JOB_GRACE_PERIOD);
                 active_count -= 1;
             } else {
                 break;
