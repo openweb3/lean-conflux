@@ -373,7 +373,24 @@ pub(crate) mod private {
 /// This is used in both choosing leaders in a round and electing committees in
 /// a term.
 pub fn vrf_number_with_nonce(vrf_output: &HashValue, nonce: u64) -> HashValue {
-    HashValue::sha3_256_of(
-        &[vrf_output.as_ref() as &[u8], &nonce.to_be_bytes()].concat(),
-    )
+    let mut buf = [0u8; HashValue::LENGTH + std::mem::size_of::<u64>()];
+    buf[..HashValue::LENGTH].copy_from_slice(vrf_output.as_ref());
+    buf[HashValue::LENGTH..].copy_from_slice(&nonce.to_be_bytes());
+    HashValue::sha3_256_of(&buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vrf_number_with_nonce_matches_concat_sha3() {
+        let vrf_output = HashValue::sha3_256_of(b"test-vrf-output");
+        for nonce in [0u64, 1, 42, u64::MAX] {
+            let expected = HashValue::sha3_256_of(
+                &[vrf_output.as_ref() as &[u8], &nonce.to_be_bytes()].concat(),
+            );
+            assert_eq!(vrf_number_with_nonce(&vrf_output, nonce), expected);
+        }
+    }
 }
