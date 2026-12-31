@@ -129,6 +129,8 @@ pub struct SynchronizationGraphNode {
     pub block_ready: bool,
     /// Whether parent is in old era and already reclaimed
     pub parent_reclaimed: bool,
+    /// Whether this block has been submitted to the consensus worker.
+    pub submitted_to_consensus: bool,
     /// The index of the parent of the block.
     pub parent: usize,
     /// The indices of the children of the block.
@@ -399,12 +401,16 @@ impl SynchronizationGraphInner {
                 for referrer in referrers {
                     self.arena[referrer].referees.retain(|&x| x != index);
                     if referrer != era_genesis {
+                        let ref_parent = self.arena[referrer].parent;
+                        if ref_parent != NULL {
+                            self.arena[ref_parent]
+                                .children
+                                .retain(|&x| x != referrer);
+                            self.arena[referrer].parent = NULL;
+                        }
+                        self.arena[referrer].parent_reclaimed = false;
                         self.arena[referrer].graph_status = BLOCK_INVALID;
-                        if self.arena[referrer].parent == NULL
-                            && self
-                                .old_era_blocks_frontier_set
-                                .insert(referrer)
-                        {
+                        if self.old_era_blocks_frontier_set.insert(referrer) {
                             self.old_era_blocks_frontier.push_back(referrer);
                         }
                     }
@@ -427,7 +433,7 @@ impl SynchronizationGraphInner {
             }
 
             if !ready_in_db {
-                if graph_status >= BLOCK_HEADER_GRAPH_READY {
+                if self.arena[index].submitted_to_consensus {
                     // Keep in frontier_set and retry later once consensus
                     // finishes persisting local_block_info.
                     // See https://github.com/Conflux-Chain/conflux-rust/issues/1426.
@@ -475,9 +481,13 @@ impl SynchronizationGraphInner {
                 }
                 // We will check readiness in DB before garbage
                 // collecting the blocks in `old_era_blocks_frontier`,
-                // so we do not need to check graph-ready-related status here
-                // before inserting them.
-                if self.old_era_blocks_frontier_set.insert(child) {
+                // so only enqueue children already submitted, invalid, or
+                // equal to `era_genesis`.
+                if (self.arena[child].submitted_to_consensus
+                    || self.arena[child].graph_status == BLOCK_INVALID
+                    || child == era_genesis)
+                    && self.old_era_blocks_frontier_set.insert(child)
+                {
                     self.old_era_blocks_frontier.push_back(child);
                 }
             }
@@ -521,6 +531,7 @@ impl SynchronizationGraphInner {
             graph_status: BLOCK_INVALID,
             block_ready: false,
             parent_reclaimed: false,
+            submitted_to_consensus: false,
             parent: NULL,
             children: Vec::new(),
             referees: Vec::new(),
@@ -570,6 +581,7 @@ impl SynchronizationGraphInner {
             },
             block_ready: is_genesis,
             parent_reclaimed: false,
+            submitted_to_consensus: is_genesis,
             parent: NULL,
             children: Vec::new(),
             referees: Vec::new(),
@@ -1636,9 +1648,11 @@ impl SynchronizationGraph {
 
                 // Maintain `old_era_blocks_frontier` for future garbage
                 // collection after making a checkpoint.
-                if inner.arena[index].parent_reclaimed {
+                if inner.arena[index].parent_reclaimed
+                    && insert_to_consensus
+                    && inner.old_era_blocks_frontier_set.insert(index)
+                {
                     inner.old_era_blocks_frontier.push_back(index);
-                    inner.old_era_blocks_frontier_set.insert(index);
                 }
 
                 // Note that when called by `insert_block_header` we have to
@@ -1655,6 +1669,7 @@ impl SynchronizationGraph {
                     );
                 }
                 if insert_to_consensus {
+                    inner.arena[index].submitted_to_consensus = true;
                     CONSENSUS_WORKER_QUEUE.enqueue(1);
 
                     self.consensus_unprocessed_count
@@ -1902,6 +1917,25 @@ impl SynchronizationGraph {
         self.inner.write().try_clear_old_era_blocks(4096);
     }
 
+    pub fn protected_hashes_for_gc(&self) -> HashSet<H256> {
+        let inner = self.inner.read();
+        let mut protected: HashSet<H256> =
+            inner.hash_to_arena_indices.keys().copied().collect();
+        for (_, node) in inner.arena.iter() {
+            if node.graph_status < BLOCK_GRAPH_READY {
+                if node.parent == NULL {
+                    protected.insert(*node.block_header.parent_hash());
+                }
+                for referee_hash in node.block_header.referee_hashes() {
+                    if !inner.hash_to_arena_indices.contains_key(referee_hash) {
+                        protected.insert(*referee_hash);
+                    }
+                }
+            }
+        }
+        protected
+    }
+
     pub fn contains_block(&self, hash: &H256) -> bool {
         let inner = self.inner.read();
         if let Some(index) = inner.hash_to_arena_indices.get(hash) {
@@ -1911,10 +1945,17 @@ impl SynchronizationGraph {
         }
     }
 
-    fn set_graph_ready(
+    pub(super) fn set_graph_ready(
         &self, inner: &mut SynchronizationGraphInner, index: usize,
     ) {
         inner.arena[index].graph_status = BLOCK_GRAPH_READY;
+        inner.arena[index].submitted_to_consensus = true;
+        if inner.arena[index].parent == NULL
+            && inner.arena[index].parent_reclaimed
+            && inner.old_era_blocks_frontier_set.insert(index)
+        {
+            inner.old_era_blocks_frontier.push_back(index);
+        }
 
         // maintain not_ready_blocks_frontier
         inner.not_ready_blocks_frontier.remove(&index);
@@ -2330,6 +2371,7 @@ impl SynchronizationGraph {
                         if graph_node.graph_status == BLOCK_HEADER_GRAPH_READY {
                             graph_node.block_ready = true;
                             graph_node.graph_status = BLOCK_GRAPH_READY;
+                            graph_node.submitted_to_consensus = true;
                         }
                         if graph_node.graph_status != BLOCK_GRAPH_READY {
                             Some(*index)

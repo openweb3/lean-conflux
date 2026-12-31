@@ -40,6 +40,7 @@ const EPOCH_SKIPPED_BLOCK_SET_SUFFIX_BYTE: u8 = 7;
 const BLOCK_REWARD_RESULT_SUFFIX_BYTE: u8 = 8;
 const BLOCK_TERMINAL_KEY: &[u8] = b"block_terminals";
 const GC_PROGRESS_KEY: &[u8] = b"gc_progress";
+const DEFERRED_PRUNE_EPOCHS_KEY: &[u8] = b"deferred_prune_epochs";
 
 #[derive(Clone, Copy, Hash, Ord, PartialOrd, Eq, PartialEq, EnumIter)]
 enum DBTable {
@@ -633,6 +634,18 @@ impl DBManager {
 
     pub fn gc_progress_from_db(&self) -> Option<u64> {
         self.load_decodable_val(DBTable::Misc, GC_PROGRESS_KEY)
+    }
+
+    pub fn insert_deferred_prune_epochs_to_db(&self, epochs: &Vec<u64>) {
+        self.insert_encodable_list(
+            DBTable::Misc,
+            DEFERRED_PRUNE_EPOCHS_KEY,
+            epochs,
+        );
+    }
+
+    pub fn deferred_prune_epochs_from_db(&self) -> Option<Vec<u64>> {
+        self.load_decodable_list(DBTable::Misc, DEFERRED_PRUNE_EPOCHS_KEY)
     }
 
     pub fn insert_pos_reward(

@@ -1714,10 +1714,23 @@ impl SynchronizationProtocolHandler {
     fn gc(&self) {
         self.graph.clear_old_era_blocks();
         self.graph.data_man.cache_gc();
+        let best_epoch = self.graph.consensus.best_epoch_number();
+        let protected = if self
+            .graph
+            .data_man
+            .has_old_era_metadata_prune_work(best_epoch)
+        {
+            Some(self.graph.protected_hashes_for_gc())
+        } else {
+            None
+        };
         let graph = &self.graph;
         self.graph.data_man.database_gc_with_protected(
-            self.graph.consensus.best_epoch_number(),
-            |hash| graph.contains_block_header(hash),
+            best_epoch,
+            |hash| {
+                protected.as_ref().is_some_and(|set| set.contains(hash))
+                    || graph.contains_block_header(hash)
+            },
         );
     }
 

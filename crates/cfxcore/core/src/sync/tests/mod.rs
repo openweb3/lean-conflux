@@ -120,6 +120,7 @@ fn test_remove_expire_blocks() {
                     graph_status: graph_status[i as usize],
                     block_ready: false,
                     parent_reclaimed: false,
+                    submitted_to_consensus: false,
                     parent: parent_index,
                     children: childrens[i as usize].clone(),
                     referees: referee[i as usize].clone(),
@@ -571,6 +572,10 @@ fn test_try_clear_old_era_blocks_retains_deferred_consensus_lag() {
 
     {
         let mut inner = sync.inner.write();
+        for h in [b1_hash, b2_hash, b3_hash] {
+            let idx = *inner.hash_to_arena_indices.get(&h).unwrap();
+            inner.arena[idx].submitted_to_consensus = true;
+        }
         inner.try_clear_old_era_blocks(16);
 
         assert!(!inner.hash_to_arena_indices.contains_key(&g0));
@@ -635,9 +640,10 @@ fn test_try_clear_old_era_blocks_defers_unprocessed_side_branch() {
         .0
         .is_new_valid());
 
-    // B1 and B2 form an unprocessed side-branch without local_block_info.
-    // Even though their height is low, GC must defer B1 and avoid marking B2
-    // as `parent_reclaimed`.
+    // B1 and B2 form an unprocessed side-branch without local_block_info and
+    // not yet submitted to consensus. After G0 is reclaimed, B1 must NOT be
+    // polled on every insertion, B2.parent_reclaimed stays false, and GC must
+    // still protect G0 while pending B1 needs its parent header.
     data_man.insert_local_block_info(
         &g0,
         LocalBlockInfo::new(BlockStatus::Valid, 1, data_man.get_instance_id()),
@@ -652,21 +658,46 @@ fn test_try_clear_old_era_blocks_defers_unprocessed_side_branch() {
     );
     data_man.set_cur_consensus_era_genesis_hash(&b3_hash, &b3_hash);
 
-    let mut inner = sync.inner.write();
-    inner.try_clear_old_era_blocks(16);
+    {
+        let mut inner = sync.inner.write();
+        inner.try_clear_old_era_blocks(16);
 
-    assert!(!inner.hash_to_arena_indices.contains_key(&g0));
-    let b1_idx = *inner.hash_to_arena_indices.get(&b1_hash).unwrap();
-    let b2_idx = *inner.hash_to_arena_indices.get(&b2_hash).unwrap();
-    assert!(inner.old_era_blocks_frontier_set.contains(&b1_idx));
-    assert!(inner.old_era_blocks_frontier.contains(&b1_idx));
-    assert!(!inner.arena[b2_idx].parent_reclaimed);
-    assert!(inner.hash_to_arena_indices.contains_key(&b3_hash));
+        assert!(!inner.hash_to_arena_indices.contains_key(&g0));
+        let b1_idx = *inner.hash_to_arena_indices.get(&b1_hash).unwrap();
+        let b2_idx = *inner.hash_to_arena_indices.get(&b2_hash).unwrap();
+        assert!(!inner.old_era_blocks_frontier_set.contains(&b1_idx));
+        assert!(!inner.old_era_blocks_frontier.contains(&b1_idx));
+        assert!(inner.arena[b1_idx].parent_reclaimed);
+        assert!(!inner.arena[b2_idx].parent_reclaimed);
+        assert!(inner.hash_to_arena_indices.contains_key(&b3_hash));
+    }
+
+    // Reclaimed parent G0 stays protected while pending B1 is < BLOCK_GRAPH_READY.
+    let protected = sync.protected_hashes_for_gc();
+    assert!(protected.contains(&g0));
+    assert!(protected.contains(&b1_hash));
+
+    // When B1 becomes graph-ready and is submitted to consensus, it is
+    // re-queued into old_era_blocks_frontier.
+    {
+        let mut inner = sync.inner.write();
+        let b1_idx = *inner.hash_to_arena_indices.get(&b1_hash).unwrap();
+        sync.set_graph_ready(&mut inner, b1_idx);
+        assert!(inner.arena[b1_idx].submitted_to_consensus);
+        assert!(inner.old_era_blocks_frontier_set.contains(&b1_idx));
+        assert!(inner.old_era_blocks_frontier.contains(&b1_idx));
+    }
 }
 
 #[test]
 fn test_try_clear_old_era_blocks_handles_invalid_block_without_reclaiming_parent() {
-    use crate::block_data_manager::{BlockStatus, LocalBlockInfo};
+    use crate::{
+        block_data_manager::{BlockStatus, LocalBlockInfo},
+        pow::{PowComputer, ProofOfWorkProblem, ProofOfWorkSolution},
+    };
+    use primitives::{
+        block_header::CIP112_TRANSITION_HEIGHT, BlockHeaderBuilder,
+    };
 
     let dir = tempfile::tempdir().unwrap();
     let (sync, g0) = test_sync_graph(&dir);
@@ -686,6 +717,35 @@ fn test_try_clear_old_era_blocks_handles_invalid_block_without_reclaiming_parent
     let b_bad_child_hash = b_bad_child.hash();
     let b_good_hash = b_good.hash();
 
+    let machine = sync.machine();
+    let params = machine.params();
+    CIP112_TRANSITION_HEIGHT.get_or_init(|| params.transition_heights.cip112);
+    let nonce = U256::from(4);
+    let mut b_ref = BlockHeaderBuilder::new()
+        .with_parent_hash(b_good_hash)
+        .with_referee_hashes(vec![b_bad_hash])
+        .with_height(2)
+        .with_nonce(nonce)
+        .with_gas_limit(GENESIS_GAS_LIMIT.into())
+        .with_difficulty(10.into())
+        .with_custom(params.custom_prefix(2).unwrap_or_default())
+        .build();
+    let pow = PowComputer::new(false);
+    let solution = ProofOfWorkSolution { nonce };
+    let mut found = false;
+    for timestamp in 2000..3000 {
+        b_ref.set_timestamp(timestamp);
+        if pow.validate(
+            &ProofOfWorkProblem::from_block_header(&b_ref),
+            &solution,
+        ) {
+            found = true;
+            break;
+        }
+    }
+    assert!(found);
+    let b_ref_hash = b_ref.hash();
+
     assert!(sync
         .insert_block_header(&mut b_bad, true, false, false, true)
         .0
@@ -696,6 +756,10 @@ fn test_try_clear_old_era_blocks_handles_invalid_block_without_reclaiming_parent
         .is_new_valid());
     assert!(sync
         .insert_block_header(&mut b_good, true, false, false, true)
+        .0
+        .is_new_valid());
+    assert!(sync
+        .insert_block_header(&mut b_ref, true, false, false, true)
         .0
         .is_new_valid());
 
@@ -723,19 +787,27 @@ fn test_try_clear_old_era_blocks_handles_invalid_block_without_reclaiming_parent
 
     {
         let mut inner = sync.inner.write();
+        let bad_idx = *inner.hash_to_arena_indices.get(&b_bad_hash).unwrap();
+        inner.arena[bad_idx].submitted_to_consensus = true;
+
         // With budget = 2, only G0 and B_bad are cleared in the first call;
-        // B_bad_child stays queued as BLOCK_INVALID without parent_reclaimed.
+        // B_bad_child and live-parent referrer B_ref are detached and queued
+        // as BLOCK_INVALID without parent_reclaimed.
         inner.try_clear_old_era_blocks(2);
 
         assert!(!inner.hash_to_arena_indices.contains_key(&g0));
         assert!(!inner.hash_to_arena_indices.contains_key(&b_bad_hash));
-        let child_idx =
-            *inner.hash_to_arena_indices.get(&b_bad_child_hash).unwrap();
-        assert!(!inner.arena[child_idx].parent_reclaimed);
-        assert_eq!(inner.arena[child_idx].graph_status, 0);
-        assert!(inner.old_era_blocks_frontier_set.contains(&child_idx));
-        assert!(inner.old_era_blocks_frontier.contains(&child_idx));
+        for pending_hash in [b_bad_child_hash, b_ref_hash] {
+            let idx = *inner.hash_to_arena_indices.get(&pending_hash).unwrap();
+            assert!(!inner.arena[idx].parent_reclaimed);
+            assert_eq!(inner.arena[idx].graph_status, 0);
+            assert!(inner.old_era_blocks_frontier_set.contains(&idx));
+            assert!(inner.old_era_blocks_frontier.contains(&idx));
+        }
         assert!(inner.hash_to_arena_indices.contains_key(&b_good_hash));
+        let good_idx = *inner.hash_to_arena_indices.get(&b_good_hash).unwrap();
+        let ref_idx = *inner.hash_to_arena_indices.get(&b_ref_hash).unwrap();
+        assert!(!inner.arena[good_idx].children.contains(&ref_idx));
         assert!(data_man.verified_invalid(&b_bad_hash).0);
         assert!(!data_man.verified_invalid(&b_good_hash).0);
     }
@@ -745,8 +817,10 @@ fn test_try_clear_old_era_blocks_handles_invalid_block_without_reclaiming_parent
         inner.try_clear_old_era_blocks(16);
 
         assert!(!inner.hash_to_arena_indices.contains_key(&b_bad_child_hash));
+        assert!(!inner.hash_to_arena_indices.contains_key(&b_ref_hash));
         assert!(inner.hash_to_arena_indices.contains_key(&b_good_hash));
         assert!(data_man.verified_invalid(&b_bad_child_hash).0);
+        assert!(data_man.verified_invalid(&b_ref_hash).0);
         assert!(!data_man.verified_invalid(&b_good_hash).0);
     }
 }

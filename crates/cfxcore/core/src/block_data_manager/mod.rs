@@ -27,7 +27,7 @@ use primitives::{
 };
 use rlp::DecoderError;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     sync::Arc,
 };
 use threadpool::ThreadPool;
@@ -154,6 +154,8 @@ pub struct BlockDataManager {
     gc_progress: Arc<Mutex<GCProgress>>,
     #[ignore_malloc_size_of = "atomic flag"]
     freeze_in_progress: AtomicBool,
+    #[ignore_malloc_size_of = "small deferred epoch set"]
+    deferred_prune_epochs: Mutex<BTreeSet<u64>>,
 
     /// This maintains the boundary height of available state and commitments
     /// (executed but not deleted or in `ExecutionTaskQueue`).
@@ -223,6 +225,11 @@ impl BlockDataManager {
         }
         let previous_db_progress =
             db_manager.gc_progress_from_db().unwrap_or(0);
+        let initial_deferred_prune_epochs: BTreeSet<u64> = db_manager
+            .deferred_prune_epochs_from_db()
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
 
         let data_man = Self {
             block_headers: RwLock::new(HashMap::new()),
@@ -265,6 +272,7 @@ impl BlockDataManager {
                 previous_db_progress,
             ))),
             freeze_in_progress: AtomicBool::new(false),
+            deferred_prune_epochs: Mutex::new(initial_deferred_prune_epochs),
         };
 
         data_man.initialize_instance_id();
@@ -1670,7 +1678,7 @@ impl BlockDataManager {
             self.local_block_info.read().size_of(malloc_ops);
         let blamed_header_verified_roots =
             self.blamed_header_verified_roots.read().size_of(malloc_ops);
-        let cache_manager = self.cache_man.lock().size_of(malloc_ops);
+        let cache_manager = self.cache_man.lock().tracking_size(malloc_ops);
 
         CacheSize {
             block_headers,
@@ -2080,6 +2088,22 @@ impl BlockDataManager {
         self.freeze_in_progress.store(false, Ordering::Release);
     }
 
+    pub fn has_old_era_metadata_prune_work(&self, best_epoch: u64) -> bool {
+        if !self.config.prune_old_era_metadata
+            || self.config.static_files_era_epoch_count == 0
+        {
+            return false;
+        }
+        if !self.deferred_prune_epochs.lock().is_empty() {
+            return true;
+        }
+        let threshold = 2 * self.config.static_files_era_epoch_count;
+        matches!(
+            self.gc_progress.lock().get_gc_base_range(best_epoch),
+            Some((start, end)) if end > start && end.saturating_sub(1) > threshold
+        )
+    }
+
     pub fn database_gc(&self, best_epoch: u64) {
         self.database_gc_with_protected(best_epoch, |_| false);
     }
@@ -2087,11 +2111,41 @@ impl BlockDataManager {
     pub fn database_gc_with_protected<F>(
         &self, best_epoch: u64, is_protected: F,
     ) where F: Fn(&H256) -> bool {
+        let pending_deferred: Vec<u64> =
+            self.deferred_prune_epochs.lock().iter().copied().collect();
+        let mut completed = Vec::new();
+        for epoch_to_prune in pending_deferred {
+            if !self
+                .prune_old_era_metadata_for_epoch(epoch_to_prune, &is_protected)
+            {
+                completed.push(epoch_to_prune);
+            }
+        }
+
         let maybe_range = self.gc_progress.lock().get_gc_base_range(best_epoch);
         debug!("Start database GC, range={:?}", maybe_range);
+        let mut newly_deferred = Vec::new();
         if let Some((start, end)) = maybe_range {
             for base_epoch in start..end {
-                self.gc_base_epoch_with_protected(base_epoch, &is_protected);
+                if let Some(ep) = self
+                    .gc_base_epoch_with_protected(base_epoch, &is_protected)
+                {
+                    newly_deferred.push(ep);
+                }
+            }
+            if !completed.is_empty() || !newly_deferred.is_empty() {
+                let to_persist = {
+                    let mut deferred = self.deferred_prune_epochs.lock();
+                    for ep in &completed {
+                        deferred.remove(ep);
+                    }
+                    for ep in &newly_deferred {
+                        deferred.insert(*ep);
+                    }
+                    deferred.iter().copied().collect::<Vec<u64>>()
+                };
+                self.db_manager
+                    .insert_deferred_prune_epochs_to_db(&to_persist);
             }
             let mut gc_progress = self.gc_progress.lock();
             gc_progress.last_consensus_best_epoch = best_epoch;
@@ -2104,6 +2158,16 @@ impl BlockDataManager {
             if era_len > 0 && end / era_len > start / era_len {
                 self.db_manager.compact_pruned_tables();
             }
+        } else if !completed.is_empty() {
+            let to_persist = {
+                let mut deferred = self.deferred_prune_epochs.lock();
+                for ep in &completed {
+                    deferred.remove(ep);
+                }
+                deferred.iter().copied().collect::<Vec<u64>>()
+            };
+            self.db_manager
+                .insert_deferred_prune_epochs_to_db(&to_persist);
         }
     }
 
@@ -2115,7 +2179,9 @@ impl BlockDataManager {
         self.gc_base_epoch_with_protected(base_epoch, |_| false);
     }
 
-    fn gc_base_epoch_with_protected<F>(&self, base_epoch: u64, is_protected: F)
+    fn gc_base_epoch_with_protected<F>(
+        &self, base_epoch: u64, is_protected: F,
+    ) -> Option<u64>
     where F: Fn(&H256) -> bool {
         // We must GC tx index before block body, otherwise we may be unable to
         // get the transactions in this epoch.
@@ -2206,53 +2272,72 @@ impl BlockDataManager {
             if era_len > 0 && base_epoch > 2 * era_len {
                 let threshold = 2 * era_len;
                 let epoch_to_prune = base_epoch - threshold;
-                let safe_to_remove_epoch_set = [
-                    self.config.additional_maintained_block_body_epoch_count,
-                    self.config
-                        .additional_maintained_execution_result_epoch_count,
-                    self.config.additional_maintained_reward_epoch_count,
-                    self.config.additional_maintained_trace_epoch_count,
-                    self.config
-                        .additional_maintained_transaction_index_epoch_count,
-                ]
-                .into_iter()
-                .flatten()
-                .all(|defer| (defer as u64) <= threshold);
-
-                if let Some(epoch_blocks) =
-                    self.all_epoch_set_hashes_from_db(epoch_to_prune)
-                {
-                    let true_genesis = self.true_genesis.hash();
-                    let cur_era_genesis =
-                        self.get_cur_consensus_era_genesis_hash();
-                    let cur_era_stable =
-                        self.get_cur_consensus_era_stable_hash();
-                    let mut has_protected = false;
-                    for h in epoch_blocks {
-                        if h == true_genesis
-                            || h == cur_era_genesis
-                            || h == cur_era_stable
-                            || is_protected(&h)
-                        {
-                            has_protected = true;
-                            continue;
-                        }
-                        self.remove_epoch_execution_context(&h);
-                        self.remove_epoch_execution_context_from_db(&h);
-                        self.remove_epoch_execution_commitment(&h);
-                        self.remove_epoch_execution_commitment_from_db(&h);
-                        self.remove_local_block_info(&h, true /* remove_db */);
-                        if self.config.prune_old_era_headers {
-                            self.remove_block_header(&h, true /* remove_db */);
-                        }
-                    }
-                    if !has_protected && safe_to_remove_epoch_set {
-                        self.db_manager
-                            .remove_all_epoch_set_hashes_from_db(epoch_to_prune);
-                    }
+                if self.prune_old_era_metadata_for_epoch(
+                    epoch_to_prune,
+                    &is_protected,
+                ) {
+                    return Some(epoch_to_prune);
                 }
             }
         }
+        None
+    }
+
+    fn prune_old_era_metadata_for_epoch<F>(
+        &self, epoch_to_prune: u64, is_protected: &F,
+    ) -> bool
+    where F: Fn(&H256) -> bool {
+        if !self.config.prune_old_era_metadata {
+            return false;
+        }
+        let threshold = 2 * self.config.static_files_era_epoch_count;
+        let safe_to_remove_epoch_set = [
+            self.config.additional_maintained_block_body_epoch_count,
+            self.config.additional_maintained_execution_result_epoch_count,
+            self.config.additional_maintained_reward_epoch_count,
+            self.config.additional_maintained_trace_epoch_count,
+            self.config.additional_maintained_transaction_index_epoch_count,
+        ]
+        .into_iter()
+        .flatten()
+        .all(|defer| (defer as u64) <= threshold);
+
+        let mut deferred_by_filter = false;
+        if let Some(epoch_blocks) =
+            self.all_epoch_set_hashes_from_db(epoch_to_prune)
+        {
+            let true_genesis = self.true_genesis.hash();
+            let cur_era_genesis = self.get_cur_consensus_era_genesis_hash();
+            let cur_era_stable = self.get_cur_consensus_era_stable_hash();
+            let mut has_protected = false;
+            for h in epoch_blocks {
+                if h == true_genesis
+                    || h == cur_era_genesis
+                    || h == cur_era_stable
+                {
+                    has_protected = true;
+                    continue;
+                }
+                if is_protected(&h) {
+                    has_protected = true;
+                    deferred_by_filter = true;
+                    continue;
+                }
+                self.remove_epoch_execution_context(&h);
+                self.remove_epoch_execution_context_from_db(&h);
+                self.remove_epoch_execution_commitment(&h);
+                self.remove_epoch_execution_commitment_from_db(&h);
+                self.remove_local_block_info(&h, true /* remove_db */);
+                if self.config.prune_old_era_headers {
+                    self.remove_block_header(&h, true /* remove_db */);
+                }
+            }
+            if !has_protected && safe_to_remove_epoch_set {
+                self.db_manager
+                    .remove_all_epoch_set_hashes_from_db(epoch_to_prune);
+            }
+        }
+        deferred_by_filter
     }
 
     fn gc_epoch_with_defer<F>(
@@ -2506,6 +2591,27 @@ mod tests {
         assert!(dm.db_manager.block_header_from_db(&h1_protected).is_some());
         assert!(dm.db_manager.local_block_info_from_db(&h1_protected).is_some());
         assert!(dm.all_epoch_set_hashes_from_db(1).is_some());
+
+        // database_gc_with_protected persists skipped epoch and retries it
+        // once protection expires even without a new GC progress range.
+        {
+            let mut gc = dm.gc_progress.lock();
+            gc.next_to_process = 9;
+            gc.gc_end = 10;
+            gc.last_consensus_best_epoch = 10;
+            gc.expected_end_consensus_best_epoch = 11;
+        }
+        dm.database_gc_with_protected(11, |h| *h == h1_protected);
+        assert_eq!(dm.db_manager.gc_progress_from_db(), Some(10));
+        assert_eq!(dm.db_manager.deferred_prune_epochs_from_db(), Some(vec![1]));
+        assert!(dm.db_manager.local_block_info_from_db(&h1_protected).is_some());
+
+        // Re-running with no new range retries epoch 1 and clears deferred list.
+        dm.database_gc_with_protected(11, |_| false);
+        assert_eq!(dm.db_manager.deferred_prune_epochs_from_db(), Some(vec![]));
+        assert!(dm.db_manager.block_header_from_db(&h1_protected).is_none());
+        assert!(dm.db_manager.local_block_info_from_db(&h1_protected).is_none());
+        assert!(dm.all_epoch_set_hashes_from_db(1).is_none());
 
         // Pruning epoch 3 (cur_era_genesis) and epoch 4 (cur_era_stable) preserves them.
         dm.gc_base_epoch(11);
