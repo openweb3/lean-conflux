@@ -322,8 +322,8 @@ unsafe fn scan_nonces_avx2(
 }
 
 #[cfg(target_arch = "aarch64")]
-#[allow(unsafe_code)]
-unsafe fn scan_nonces_neon(
+#[target_feature(enable = "neon")]
+fn scan_nonces_neon(
     prefix: &[u64; 4], start: u64, end: u64, cutoff_hi: &mut Option<u64>,
     on_candidate: &mut impl FnMut(u64, HashValue, &mut Option<u64>),
 ) -> u64 {
@@ -549,6 +549,7 @@ mod tests {
                     let mut neon_out = Vec::new();
                     let mut cutoff = None;
                     #[allow(unsafe_code)]
+                    // SAFETY: NEON is mandatory on all aarch64 targets.
                     let next = unsafe {
                         scan_nonces_neon(
                             &prefix.lanes,
