@@ -317,13 +317,7 @@ impl DiscoveryService {
                 cmd = cmd_rx.recv() => {
                     match cmd {
                         Some(DiscoveryCommand::PingSeedNodes) => {
-                            let nodes = self.node_db.read().sample_trusted_nodes(
-                                self.config.discover_node_count,
-                                &self.ip_filter,
-                            );
-                            for node in nodes {
-                                self.try_ping(node).await;
-                            }
+                            self.ping_seed_nodes().await;
                         }
                         Some(DiscoveryCommand::UpdateRefreshFlags { general, archive }) => {
                             let should_start = merge_refresh_flags(
@@ -674,6 +668,7 @@ impl DiscoveryService {
                     entry.remove();
                 }
 
+                let observed_at = SystemTime::now();
                 for node in neighbors {
                     if !node.endpoint.is_valid()
                         || node.id == self.id
@@ -681,11 +676,22 @@ impl DiscoveryService {
                     {
                         continue;
                     }
-                    self.try_ping(node).await;
+                    self.try_ping_observed(node, observed_at).await;
                 }
             }
         }
         Ok(())
+    }
+
+    async fn ping_seed_nodes(&mut self) {
+        let observed_at = SystemTime::now();
+        let nodes = self.node_db.read().sample_trusted_nodes(
+            self.config.discover_node_count,
+            &self.ip_filter,
+        );
+        for node in nodes {
+            self.try_ping_observed(node, observed_at).await;
+        }
     }
 
     async fn try_ping(&mut self, node: NodeEntry) {
@@ -1052,6 +1058,7 @@ impl DiscoveryService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn merge_refresh_flags_preserves_active_classes() {
@@ -1228,6 +1235,7 @@ mod tests {
         let mut net_cfg =
             NetworkConfiguration::new(1, DiscoveryConfiguration::default());
         net_cfg.discovery_enabled = true;
+        net_cfg.discovery_config.expire_time = Duration::from_secs(60);
         net_cfg.discovery_config.discover_node_count = 4;
         let db = Arc::new(RwLock::new(NodeDatabase::new(None, 2)));
         db.write().insert_trusted(peer_entry.clone());
@@ -1297,6 +1305,7 @@ mod tests {
         let mut net_cfg =
             NetworkConfiguration::new(1, DiscoveryConfiguration::default());
         net_cfg.discovery_enabled = true;
+        net_cfg.discovery_config.expire_time = Duration::from_secs(60);
         let db = Arc::new(RwLock::new(NodeDatabase::new(None, 2)));
         db.write().insert_trusted(NodeEntry {
             id: peer_id,
@@ -1482,6 +1491,7 @@ mod tests {
         let mut net_cfg =
             NetworkConfiguration::new(1, DiscoveryConfiguration::default());
         net_cfg.discovery_config.discover_node_count = 1;
+        net_cfg.discovery_config.expire_time = Duration::from_secs(60);
         let db = Arc::new(RwLock::new(NodeDatabase::new(None, 2)));
         let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let local_ep = Arc::new(RwLock::new(NodeEndpoint {
@@ -1560,8 +1570,9 @@ mod tests {
         use crate::NetworkConfiguration;
 
         let local_keys = Random.generate().unwrap();
-        let net_cfg =
+        let mut net_cfg =
             NetworkConfiguration::new(1, DiscoveryConfiguration::default());
+        net_cfg.discovery_config.expire_time = Duration::from_secs(60);
         let db = Arc::new(RwLock::new(NodeDatabase::new(None, 2)));
         let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let local_ep = Arc::new(RwLock::new(NodeEndpoint {
@@ -1680,8 +1691,9 @@ mod tests {
             id: peer_id,
             endpoint: peer_ep.clone(),
         };
-        let net_cfg =
+        let mut net_cfg =
             NetworkConfiguration::new(1, DiscoveryConfiguration::default());
+        net_cfg.discovery_config.expire_time = Duration::from_secs(60);
         let db = Arc::new(RwLock::new(NodeDatabase::new(None, 2)));
         let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let local_ep = Arc::new(RwLock::new(NodeEndpoint {
@@ -1847,6 +1859,7 @@ mod tests {
         let mut net_cfg =
             NetworkConfiguration::new(1, DiscoveryConfiguration::default());
         net_cfg.discovery_config.discover_node_count = 1;
+        net_cfg.discovery_config.expire_time = Duration::from_secs(60);
         let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let local_ep = Arc::new(RwLock::new(NodeEndpoint {
             address: udp.local_addr().unwrap(),
@@ -1889,8 +1902,9 @@ mod tests {
             db.write().remove_dropped(&NodeId::from_low_u64_be(10_000 + i));
         }
 
-        let net_cfg =
+        let mut net_cfg =
             NetworkConfiguration::new(1, DiscoveryConfiguration::default());
+        net_cfg.discovery_config.expire_time = Duration::from_secs(60);
         let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let local_ep = Arc::new(RwLock::new(NodeEndpoint {
             address: udp.local_addr().unwrap(),
@@ -2195,5 +2209,53 @@ mod tests {
             newer_ep.address,
             "Pong for queued candidate must not roll back newer TCP port"
         );
+    }
+
+    #[tokio::test]
+    async fn ping_seed_nodes_captures_single_observed_at_before_sampling() {
+        use cfxkey::{Generator, Random};
+        use std::time::Duration;
+
+        let local_keys = Random.generate().unwrap();
+        let peer1_id = *Random.generate().unwrap().public();
+        let peer2_id = *Random.generate().unwrap().public();
+        let db = Arc::new(RwLock::new(NodeDatabase::new(None, 0)));
+        {
+            let mut w = db.write();
+            w.insert_trusted(NodeEntry {
+                id: peer1_id,
+                endpoint: NodeEndpoint {
+                    address: "127.0.0.1:43001".parse().unwrap(),
+                    udp_port: 43001,
+                },
+            });
+            w.insert_trusted(NodeEntry {
+                id: peer2_id,
+                endpoint: NodeEndpoint {
+                    address: "127.0.0.1:43002".parse().unwrap(),
+                    udp_port: 43002,
+                },
+            });
+        }
+        let mut net_cfg =
+            NetworkConfiguration::new(1, DiscoveryConfiguration::default());
+        net_cfg.discovery_config.max_nodes_ping = 4;
+        net_cfg.discovery_config.discover_node_count = 512;
+        net_cfg.discovery_config.expire_time = Duration::from_secs(60);
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let local_ep = Arc::new(RwLock::new(NodeEndpoint {
+            address: udp.local_addr().unwrap(),
+            udp_port: udp.local_addr().unwrap().port(),
+        }));
+        let mut svc =
+            DiscoveryService::new(&local_keys, local_ep, &net_cfg, db, udp);
+
+        let before = SystemTime::now();
+        svc.ping_seed_nodes().await;
+        let after = SystemTime::now();
+        let obs1 = svc.in_flight_pings.get(&peer1_id).unwrap().observed_at;
+        let obs2 = svc.in_flight_pings.get(&peer2_id).unwrap().observed_at;
+        assert!(before <= obs1 && obs1 <= after);
+        assert_eq!(obs1, obs2);
     }
 }

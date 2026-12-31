@@ -123,6 +123,7 @@ impl NatMappingCleanup {
 
 pub(crate) struct MappedExternalAddress {
     pub(crate) endpoint: NodeEndpoint,
+    pub(crate) lease_lifetime: Option<Duration>,
     cleanup: Option<NatMappingCleanup>,
 }
 
@@ -133,8 +134,28 @@ impl MappedExternalAddress {
     ) -> Self {
         Self {
             endpoint,
+            lease_lifetime: None,
             cleanup: Some(NatMappingCleanup::Custom(Box::new(f))),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_cleanup_and_lifetime(
+        endpoint: NodeEndpoint, lifetime: Duration,
+        f: impl FnOnce() + Send + 'static,
+    ) -> Self {
+        Self {
+            endpoint,
+            lease_lifetime: Some(lifetime),
+            cleanup: Some(NatMappingCleanup::Custom(Box::new(f))),
+        }
+    }
+
+    pub(crate) fn disarm_cleanup(&mut self) { self.cleanup = None; }
+
+    pub(crate) fn into_endpoint_keep_mapping(mut self) -> NodeEndpoint {
+        self.cleanup = None;
+        self.endpoint.clone()
     }
 
     pub(crate) fn cleanup(mut self) {
@@ -715,6 +736,7 @@ fn search_upnp_cancellable(
             SocketAddr::V4(SocketAddrV4::new(external_addr, tcp_port));
         Some(MappedExternalAddress {
             endpoint: NodeEndpoint { address, udp_port },
+            lease_lifetime: None,
             cleanup: Some(NatMappingCleanup::Upnp {
                 gateway,
                 tcp_port: Some(tcp_port),
@@ -858,6 +880,12 @@ fn search_natpmp_cancellable(
                 return Ok(None);
             }
 
+            let lease_lifetime = (*tcp_r.lifetime()).min(*udp_r.lifetime());
+            if lease_lifetime.is_zero() {
+                unmap(&mut n, true, true);
+                return Ok(None);
+            }
+
             Ok(Some(MappedExternalAddress {
                 endpoint: NodeEndpoint {
                     address: SocketAddr::V4(SocketAddrV4::new(
@@ -866,6 +894,7 @@ fn search_natpmp_cancellable(
                     )),
                     udp_port: udp_r.public_port(),
                 },
+                lease_lifetime: Some(lease_lifetime),
                 cleanup: Some(NatMappingCleanup::NatPmp {
                     gateway,
                     local_tcp_port: Some(local_port),
@@ -910,22 +939,39 @@ pub fn map_external_address(
 ) -> Option<NodeEndpoint> {
     match *nat_type {
         NatType::Any => match search_upnp_cancellable(local, None) {
-            Some(mapped) => Some(mapped.endpoint.clone()),
-            None => {
-                search_natpmp_cancellable(local, None).map(|m| m.endpoint.clone())
-            }
+            Some(mapped) => Some(mapped.into_endpoint_keep_mapping()),
+            None => search_natpmp_cancellable(local, None)
+                .map(MappedExternalAddress::into_endpoint_keep_mapping),
         },
-        NatType::NatPMP => {
-            search_natpmp_cancellable(local, None).map(|m| m.endpoint.clone())
-        }
-        NatType::UPnP => {
-            search_upnp_cancellable(local, None).map(|m| m.endpoint.clone())
-        }
+        NatType::NatPMP => search_natpmp_cancellable(local, None)
+            .map(MappedExternalAddress::into_endpoint_keep_mapping),
+        NatType::UPnP => search_upnp_cancellable(local, None)
+            .map(MappedExternalAddress::into_endpoint_keep_mapping),
         _ => {
             trace!("Can't map external address using NAT");
             None
         }
     }
+}
+
+#[test]
+fn into_endpoint_keep_mapping_does_not_run_cleanup_on_drop() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    let ran = Arc::new(AtomicBool::new(false));
+    let ran_t = ran.clone();
+    let ep = NodeEndpoint {
+        address: "203.0.113.7:32323".parse().unwrap(),
+        udp_port: 32323,
+    };
+    let mapped = MappedExternalAddress::with_cleanup(ep.clone(), move || {
+        ran_t.store(true, Ordering::Release);
+    });
+    assert_eq!(mapped.into_endpoint_keep_mapping(), ep);
+    thread::sleep(Duration::from_millis(20));
+    assert!(!ran.load(Ordering::Acquire));
 }
 
 #[test]

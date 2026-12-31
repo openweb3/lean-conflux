@@ -128,6 +128,7 @@ pub struct ActiveRecord {
     pub handle: Arc<ActiveSessionHandle>,
     pub reputation_state: ReputationState,
     pub provisional_archive_since: Option<tokio::time::Instant>,
+    pub unconfirmed_archive_dial: bool,
 }
 
 impl ActiveRecord {
@@ -277,6 +278,19 @@ impl RuntimeSessionManager {
             .count()
     }
 
+    pub fn non_reserved_pending_ordinary_outbound_count(
+        &self, reserved: &HashSet<NodeId>,
+    ) -> usize {
+        self.pending_by_conn
+            .values()
+            .filter(|r| {
+                r.originated
+                    && !r.is_archive_dial
+                    && r.remote_id.is_some_and(|id| !reserved.contains(&id))
+            })
+            .count()
+    }
+
     pub fn pending_archive_outbound_count(&self) -> usize {
         self.pending_by_conn
             .values()
@@ -327,6 +341,20 @@ impl RuntimeSessionManager {
     ) {
         if let Some(rec) = self.active_by_peer.get_mut(&peer_id) {
             rec.provisional_archive_since = Some(now);
+        }
+    }
+
+    pub fn mark_unconfirmed_archive_dial(&mut self, peer_id: usize) {
+        if let Some(rec) = self.active_by_peer.get_mut(&peer_id) {
+            rec.unconfirmed_archive_dial = true;
+        }
+    }
+
+    pub fn clear_unconfirmed_archive_by_node(&mut self, node_id: &NodeId) {
+        if let Some(&peer_id) = self.active_node_to_peer.get(node_id) {
+            if let Some(rec) = self.active_by_peer.get_mut(&peer_id) {
+                rec.unconfirmed_archive_dial = false;
+            }
         }
     }
 
@@ -741,6 +769,7 @@ impl RuntimeSessionManager {
                 handle,
                 reputation_state: ReputationState::Pending,
                 provisional_archive_since: None,
+                unconfirmed_archive_dial: false,
             },
         );
     }

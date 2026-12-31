@@ -49,6 +49,7 @@ const READ_FRAME_HEADER_TIMEOUT: Duration = Duration::from_secs(60);
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECTED_CALLBACK_TIMEOUT: Duration = Duration::from_secs(60);
 const READ_FRAME_BODY_TIMEOUT: Duration = Duration::from_secs(60);
+const DISPATCH_CONGESTION_TIMEOUT: Duration = Duration::from_secs(60);
 // Protocols whose peers are expected to transmit an initial status frame
 // immediately after HELLO. Quiet consensus-only sessions (e.g. `hsb`) are
 // excluded so idle peers are not disconnected.
@@ -93,6 +94,7 @@ pub async fn run_active_session(
         done_tx,
         FIRST_FRAME_TIMEOUT,
         CONNECTED_CALLBACK_TIMEOUT,
+        DISPATCH_CONGESTION_TIMEOUT,
     )
     .await;
 }
@@ -127,6 +129,7 @@ async fn run_active_session_with_first_frame_timeout(
         done_tx,
         first_frame_timeout,
         CONNECTED_CALLBACK_TIMEOUT,
+        DISPATCH_CONGESTION_TIMEOUT,
     )
     .await;
 }
@@ -147,6 +150,7 @@ async fn run_active_session_with_timeouts(
     done_tx: watch::Sender<bool>,
     first_frame_timeout: Duration,
     connected_callback_timeout: Duration,
+    dispatch_congestion_timeout: Duration,
 ) {
     struct SessionDoneGuard(watch::Sender<bool>);
     impl Drop for SessionDoneGuard {
@@ -768,6 +772,8 @@ async fn run_active_session_with_timeouts(
                         detach_if_large_slab(packet.data, read_buf_slab_cap);
                     let dispatch_cost =
                         data.len().clamp(1, DISPATCH_SHARD_BYTE_BUDGET) as u32;
+                    let dispatch_deadline =
+                        tokio::time::Instant::now() + dispatch_congestion_timeout;
                     let acquire_fut = shard
                         .byte_budget
                         .clone()
@@ -797,10 +803,28 @@ async fn run_active_session_with_timeouts(
                         } else {
                             None
                         };
-                        let (ld, ld_is_ff) = match active_liveness {
-                            Some(pair) => pair,
-                            None => (tokio::time::Instant::now(), false),
-                        };
+                        let (wait_deadline, timeout_close) =
+                            match active_liveness {
+                                Some((ld, is_ff)) if ld <= dispatch_deadline => (
+                                    ld,
+                                    if is_ff {
+                                        (
+                                            None,
+                                            "dispatch congestion timeout"
+                                                .to_string(),
+                                        )
+                                    } else {
+                                        liveness_timeout_close(false)
+                                    },
+                                ),
+                                _ => (
+                                    dispatch_deadline,
+                                    (
+                                        None,
+                                        "dispatch congestion timeout".to_string(),
+                                    ),
+                                ),
+                            };
                         tokio::select! {
                             biased;
                             res = wait_disconnect(&mut reader_stop_rx) => {
@@ -823,17 +847,12 @@ async fn run_active_session_with_timeouts(
                                     );
                                 }
                             }
-                            _ = tokio::time::sleep_until(ld), if active_liveness.is_some() => {
-                                let close = if ld_is_ff {
-                                    (None, "dispatch congestion timeout".to_string())
-                                } else {
-                                    liveness_timeout_close(ld_is_ff)
-                                };
+                            _ = tokio::time::sleep_until(wait_deadline) => {
                                 debug!(
                                     "Timed out waiting for dispatch byte budget ({}): peer={}, node={:?}",
-                                    close.1, peer_id, node_id
+                                    timeout_close.1, peer_id, node_id
                                 );
-                                break 'read_loop close;
+                                break 'read_loop timeout_close;
                             }
                             permit = &mut acquire_fut => {
                                 match permit {
@@ -877,10 +896,28 @@ async fn run_active_session_with_timeouts(
                         } else {
                             None
                         };
-                        let (ld, ld_is_ff) = match active_liveness {
-                            Some(pair) => pair,
-                            None => (tokio::time::Instant::now(), false),
-                        };
+                        let (wait_deadline, timeout_close) =
+                            match active_liveness {
+                                Some((ld, is_ff)) if ld <= dispatch_deadline => (
+                                    ld,
+                                    if is_ff {
+                                        (
+                                            None,
+                                            "dispatch congestion timeout"
+                                                .to_string(),
+                                        )
+                                    } else {
+                                        liveness_timeout_close(false)
+                                    },
+                                ),
+                                _ => (
+                                    dispatch_deadline,
+                                    (
+                                        None,
+                                        "dispatch congestion timeout".to_string(),
+                                    ),
+                                ),
+                            };
                         tokio::select! {
                             biased;
                             res = wait_disconnect(&mut reader_stop_rx) => {
@@ -903,17 +940,12 @@ async fn run_active_session_with_timeouts(
                                     );
                                 }
                             }
-                            _ = tokio::time::sleep_until(ld), if active_liveness.is_some() => {
-                                let close = if ld_is_ff {
-                                    (None, "dispatch congestion timeout".to_string())
-                                } else {
-                                    liveness_timeout_close(ld_is_ff)
-                                };
+                            _ = tokio::time::sleep_until(wait_deadline) => {
                                 debug!(
                                     "Timed out waiting for dispatch shard send ({}): peer={}, node={:?}",
-                                    close.1, peer_id, node_id
+                                    timeout_close.1, peer_id, node_id
                                 );
-                                break 'read_loop close;
+                                break 'read_loop timeout_close;
                             }
                             sent = &mut send_fut => break sent.is_ok(),
                         }
@@ -2304,6 +2336,7 @@ mod tests {
             done_tx,
             Duration::from_secs(5),
             Duration::from_millis(120),
+            DISPATCH_CONGESTION_TIMEOUT,
         ));
 
         // Hold `connected_done_tx` open without acknowledging Connected.
@@ -2586,6 +2619,7 @@ mod tests {
             done_tx,
             Duration::from_secs(5),
             Duration::from_millis(120),
+            DISPATCH_CONGESTION_TIMEOUT,
         ));
         let closed =
             tokio::time::timeout(Duration::from_secs(1), event_rx.recv())
@@ -2652,6 +2686,7 @@ mod tests {
             done_tx,
             Duration::from_secs(5),
             Duration::from_millis(160),
+            DISPATCH_CONGESTION_TIMEOUT,
         ));
         // Hold `connected_done_tx` open (simulating stalled on_peer_connected).
         let _held_connected_done = match shard_rx.recv().await.unwrap() {
@@ -2883,5 +2918,151 @@ mod tests {
             "partial header deadline must not reset on retry (elapsed={:?})",
             elapsed
         );
+    }
+
+    #[tokio::test]
+    async fn established_quiet_session_times_out_on_dispatch_byte_budget_and_shard_send()
+    {
+        for block_byte_budget in [true, false] {
+            let cfg = NetworkConfiguration::new_with_port(
+                1,
+                0,
+                crate::DiscoveryConfiguration::default(),
+            );
+            let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 32323);
+            let local_ep = NodeEndpoint {
+                address: addr,
+                udp_port: 32323,
+            };
+            let pub_ep = resolve_initial_public_endpoint(&cfg, &local_ep);
+            let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+            let (swarm_tx, _swarm_rx) = mpsc::unbounded_channel();
+            let (_nat_tx, nat_ready) = watch::channel(true);
+            let shared = Arc::new(TokioSharedState {
+                network_id: 1,
+                keys: Random.generate().unwrap(),
+                config: cfg,
+                local_address: addr,
+                public_endpoint: Arc::new(parking_lot::RwLock::new(pub_ep)),
+                protocols: parking_lot::RwLock::new(vec![]),
+                minimum_peer_protocol_version: parking_lot::RwLock::new(vec![]),
+                handlers: parking_lot::RwLock::new(std::collections::HashMap::new()),
+                handler_regs: parking_lot::RwLock::new(
+                    std::collections::HashMap::new(),
+                ),
+                next_handler_reg_id: std::sync::atomic::AtomicU64::new(1),
+                router: crate::runtime::session_router::SessionRouter::new(),
+                node_db: Arc::new(parking_lot::RwLock::new(
+                    crate::node_database::NodeDatabase::new(None, 1),
+                )),
+                reserved_nodes: parking_lot::RwLock::new(
+                    std::collections::HashSet::new(),
+                ),
+                pos_public_key: None,
+                delay: None,
+                swarm_tx,
+                dispatch: std::sync::OnceLock::new(),
+                rt_handle: tokio::runtime::Handle::current(),
+                shutdown_rx,
+                nat_ready,
+            });
+            shared
+                .handlers
+                .write()
+                .insert(*b"hsb", Arc::new(NoopHandler));
+            let (shard_tx, mut shard_rx) = mpsc::channel(2);
+            let byte_budget = Arc::new(tokio::sync::Semaphore::new(1024));
+            let _held_permit = if block_byte_budget {
+                Some(
+                    byte_budget
+                        .clone()
+                        .acquire_many_owned(1024)
+                        .await
+                        .unwrap(),
+                )
+            } else {
+                None
+            };
+            let shard = ShardHandle {
+                tx: shard_tx.clone(),
+                byte_budget,
+                closed: Arc::new(AtomicBool::new(false)),
+            };
+            let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+            let (handle, high_rx, normal_rx, low_rx, disc_rx) =
+                ActiveSessionHandle::new(
+                    if block_byte_budget { 91 } else { 92 },
+                    SessionId::default(),
+                    NodeId::from_low_u64_be(91),
+                    addr,
+                    false,
+                    vec![ProtocolInfo {
+                        protocol: *b"hsb",
+                        version: ProtocolVersion(1),
+                    }],
+                    0,
+                );
+            let (done_tx, _done_rx) = watch::channel(false);
+            let listener =
+                tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let laddr = listener.local_addr().unwrap();
+            let (c, s) =
+                tokio::join!(TcpStream::connect(laddr), listener.accept());
+            let mut client = c.unwrap();
+            let (server, _) = s.unwrap();
+            let task = tokio::spawn(run_active_session_with_timeouts(
+                server,
+                BytesMut::new(),
+                handle,
+                high_rx,
+                normal_rx,
+                low_rx,
+                disc_rx,
+                shard,
+                event_tx,
+                shared,
+                None,
+                None,
+                done_tx,
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+                Duration::from_millis(160),
+            ));
+            let connected_done_tx = match shard_rx.recv().await.unwrap() {
+                SessionCallback::Connected {
+                    on_connected_done, ..
+                } => on_connected_done.unwrap(),
+                _ => panic!("expected Connected"),
+            };
+            if !block_byte_budget {
+                let (b_tx, _b_rx) = tokio::sync::oneshot::channel();
+                shard_tx.try_send(SessionCallback::Barrier(b_tx)).unwrap();
+            }
+            let _ = connected_done_tx.send(());
+
+            let codec = ConfluxFrameCodec::default();
+            let hsb_frame =
+                SessionPacket::assemble(PACKET_USER, 0, Some(*b"hsb"), vec![5; 16])
+                    .unwrap();
+            write_frame(&mut client, &codec, hsb_frame).await.unwrap();
+
+            let closed =
+                tokio::time::timeout(Duration::from_secs(1), event_rx.recv())
+                    .await
+                    .expect("established session must time out on stalled dispatch")
+                    .unwrap();
+            match closed {
+                SwarmEvent::SessionClosed { op, reason, .. } => {
+                    assert!(
+                        op.is_none(),
+                        "block_byte_budget={}: dispatch congestion must not penalize peer",
+                        block_byte_budget
+                    );
+                    assert_eq!(reason, "dispatch congestion timeout");
+                }
+                _ => panic!("expected SessionClosed"),
+            }
+            task.await.unwrap();
+        }
     }
 }

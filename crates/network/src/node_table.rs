@@ -932,19 +932,50 @@ pub struct NodeTableSaveSnapshot {
 static SNAPSHOT_GEN: AtomicU64 = AtomicU64::new(1);
 static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+struct PathSaveState {
+    visible_gen: u64,
+    durable_gen: u64,
+}
+
+fn apply_save_write_outcome(
+    state: &mut PathSaveState, generation: u64,
+    outcome: Result<bool, (bool, bool)>,
+) -> bool {
+    match outcome {
+        Ok(dir_synced) => {
+            state.visible_gen = generation;
+            if dir_synced {
+                state.durable_gen = generation;
+            }
+            dir_synced
+        }
+        Err((published, durable)) => {
+            if published {
+                state.visible_gen = generation;
+            }
+            if durable {
+                state.durable_gen = generation;
+            }
+            durable
+        }
+    }
+}
+
 lazy_static! {
-    /// Per-destination locks holding the latest persisted snapshot generation so
-    /// unrelated node databases persist concurrently while same-path writers
-    /// stay serialized and cannot overwrite a newer snapshot with an older one.
-    static ref PATH_SAVE_LOCKS: Mutex<HashMap<PathBuf, std::sync::Arc<Mutex<u64>>>> =
+    /// Per-destination locks holding the latest visible and durable snapshot
+    /// generations so unrelated node databases persist concurrently while
+    /// same-path writers stay serialized and cannot overwrite a newer snapshot
+    /// with an older one or report un-synced writes as durable.
+    static ref PATH_SAVE_LOCKS: Mutex<HashMap<PathBuf, std::sync::Arc<Mutex<PathSaveState>>>> =
         Mutex::new(HashMap::new());
 }
 
-fn lock_for_path(path: &Path) -> std::sync::Arc<Mutex<u64>> {
+fn lock_for_path(path: &Path) -> std::sync::Arc<Mutex<PathSaveState>> {
     PATH_SAVE_LOCKS
         .lock()
         .entry(path.to_path_buf())
-        .or_insert_with(|| std::sync::Arc::new(Mutex::new(0)))
+        .or_insert_with(|| std::sync::Arc::new(Mutex::new(PathSaveState::default())))
         .clone()
 }
 
@@ -1066,6 +1097,7 @@ fn remove_recovery_file(recovery_path: &Path, target: &Path) {
 struct SnapshotWriteError {
     err: std::io::Error,
     published_recovery: bool,
+    durable_recovery: bool,
 }
 
 impl From<std::io::Error> for SnapshotWriteError {
@@ -1073,6 +1105,7 @@ impl From<std::io::Error> for SnapshotWriteError {
         Self {
             err,
             published_recovery: false,
+            durable_recovery: false,
         }
     }
 }
@@ -1133,6 +1166,7 @@ fn sync_stale_recovery_before_rename(
         return Err(SnapshotWriteError {
             err,
             published_recovery: true,
+            durable_recovery: false,
         });
     }
     Ok(true)
@@ -1154,6 +1188,7 @@ fn write_snapshot_in_place_with_recovery(
         return Err(SnapshotWriteError {
             err,
             published_recovery: true,
+            durable_recovery: false,
         });
     }
 
@@ -1163,6 +1198,7 @@ fn write_snapshot_in_place_with_recovery(
         SnapshotWriteError {
             err,
             published_recovery: true,
+            durable_recovery: true,
         }
     })?;
     remove_recovery_file(&recovery_path, target);
@@ -1288,6 +1324,7 @@ fn write_snapshot_with_tmp(
                     )
                     .map_err(|mut e| {
                         e.published_recovery |= published_recovery;
+                        e.durable_recovery |= published_recovery;
                         e
                     })?;
                     return Ok(None);
@@ -1296,6 +1333,7 @@ fn write_snapshot_with_tmp(
             return Err(SnapshotWriteError {
                 err,
                 published_recovery,
+                durable_recovery: published_recovery,
             });
         }
         created_tmp = false;
@@ -1382,9 +1420,9 @@ impl NodeTableSaveSnapshot {
 
         let lock_key = normalize_lock_key(&target);
         let path_lock = lock_for_path(&lock_key);
-        let mut last_gen = path_lock.lock();
-        if self.generation <= *last_gen {
-            return true;
+        let mut state = path_lock.lock();
+        if self.generation <= state.visible_gen {
+            return state.durable_gen >= self.generation;
         }
 
         match write_snapshot_with_retry(&target, &self.table, &mut || {
@@ -1392,29 +1430,34 @@ impl NodeTableSaveSnapshot {
         }) {
             Ok(dir_sync_err) => {
                 // Rename succeeded, so the replacement is already visible;
-                // advance generation even if parent-directory sync failed.
-                *last_gen = self.generation;
+                // advance `visible_gen` even if parent-directory sync failed,
+                // but only mark `durable_gen` (and return `true`) once synced.
+                let dir_synced = dir_sync_err.is_none();
                 if let Some(e) = dir_sync_err {
                     warn!(
                         "Error syncing node table parent directory for {:?}: {:?}",
                         target, e
                     );
                 }
-                true
+                apply_save_write_outcome(
+                    &mut state,
+                    self.generation,
+                    Ok(dir_synced),
+                )
             }
             Err(write_err) => {
-                let published = write_err.published_recovery;
-                if published {
-                    // Once the synced `.recovery` file is published, startup
-                    // treats it as authoritative, so advance generation even
-                    // if updating the live primary file subsequently failed.
-                    *last_gen = self.generation;
-                }
                 warn!(
                     "Error writing node table file {:?}: {:?}",
                     target, write_err.err
                 );
-                published
+                apply_save_write_outcome(
+                    &mut state,
+                    self.generation,
+                    Err((
+                        write_err.published_recovery,
+                        write_err.durable_recovery,
+                    )),
+                )
             }
         }
     }
@@ -2134,8 +2177,31 @@ mod unix_perm_tests {
         .expect_err("read-only target must fail in-place write");
         assert!(!created_tmp);
         assert!(err.published_recovery);
+        assert!(err.durable_recovery);
         assert!(recovery.exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_durability_is_tracked_separately_from_visible_generation() {
+        let mut state = PathSaveState::default();
+        // Failed dir sync after rename advances visible_gen but not durable_gen.
+        assert!(!apply_save_write_outcome(&mut state, 5, Ok(false)));
+        assert_eq!(state.visible_gen, 5);
+        assert_eq!(state.durable_gen, 0);
+        // Skipped older generation checks durable_gen.
+        assert!(state.durable_gen < 4);
+
+        // Recovery written without dir sync advances visible_gen only.
+        assert!(!apply_save_write_outcome(&mut state, 6, Err((true, false))));
+        assert_eq!(state.visible_gen, 6);
+        assert_eq!(state.durable_gen, 0);
+
+        // Durable recovery advances both and returns true.
+        assert!(apply_save_write_outcome(&mut state, 7, Err((true, true))));
+        assert_eq!(state.visible_gen, 7);
+        assert_eq!(state.durable_gen, 7);
+        assert!(state.durable_gen >= 6);
     }
 
     #[cfg(unix)]

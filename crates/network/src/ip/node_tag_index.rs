@@ -117,12 +117,11 @@ impl NodeTagIndex {
         }
         let start = rand::rng().random_range(0..buckets.len());
         let mut selected = Vec::new();
-        let slice: Vec<_> = buckets.iter().collect();
-        for offset in 0..slice.len() {
+        let slice = buckets.iter().as_slice();
+        for (_, bucket) in slice[start..].iter().chain(&slice[..start]) {
             if selected.len() >= count {
                 break;
             }
-            let (_, bucket) = slice[(start + offset) % slice.len()];
             for id in bucket.iter() {
                 if selected.len() >= count {
                     break;
