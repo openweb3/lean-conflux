@@ -357,7 +357,7 @@ impl Hash for Node {
     }
 }
 
-const MAX_NODES: usize = 4096;
+pub(crate) const MAX_NODES: usize = 4096;
 
 #[derive(
     Debug, Clone, Copy, Ord, PartialOrd, Eq, PartialEq, Enum, EnumIter, Default,
@@ -888,6 +888,16 @@ impl NodeTable {
         }
     }
 
+    pub fn touch_endpoint_update(&mut self, id: &NodeId, observed_at: SystemTime) {
+        if let Some(&index) = self.node_index.get(id) {
+            let node = &mut self.node_reputation_table[index.0][index.1];
+            node.last_endpoint_update = Some(
+                node.last_endpoint_update
+                    .map_or(observed_at, |prev| prev.max(observed_at)),
+            );
+        }
+    }
+
     /// Mark as useless, no further attempts to connect until next call to
     /// `clear_useless`.
     pub fn mark_as_useless(&mut self, id: &NodeId) {
@@ -906,35 +916,23 @@ impl NodeTable {
 
     /// Snapshot the table in memory for asynchronous serialization/persistence.
     pub fn snapshot_for_save(&self) -> Option<NodeTableSaveSnapshot> {
-        self.snapshot_for_save_with_extra(&[])
-    }
-
-    /// Snapshot the table in memory, appending any `extra_nodes` whose IDs are
-    /// not already present in this table (used to preserve unpersisted
-    /// promotions in `untrusted_nodes.json` when `trusted_nodes.json` fails to
-    /// save).
-    pub fn snapshot_for_save_with_extra(
-        &self, extra_nodes: &[Node],
-    ) -> Option<NodeTableSaveSnapshot> {
         let path = self.path.clone()?;
-        let node_ids = self.nodes(&IpFilter::default());
-        let mut nodes: Vec<json::Node> = node_ids
+        let selected_ids: Vec<NodeId> = self
+            .nodes(&IpFilter::default())
             .into_iter()
-            .map(|id| {
-                let index = &self.node_index[&id];
-                &self.node_reputation_table[index.0][index.1]
-            })
             .take(MAX_NODES)
-            .map(Into::into)
             .collect();
-        for extra in extra_nodes {
-            if !self.node_index.contains_key(&extra.id) {
-                nodes.push(extra.into());
-            }
-        }
+        let nodes: Vec<json::Node> = selected_ids
+            .iter()
+            .map(|id| {
+                let index = &self.node_index[id];
+                (&self.node_reputation_table[index.0][index.1]).into()
+            })
+            .collect();
         Some(NodeTableSaveSnapshot {
             path,
             generation: SNAPSHOT_GEN.fetch_add(1, Ordering::AcqRel),
+            node_ids: selected_ids,
             table: json::NodeTable { nodes },
         })
     }
@@ -947,7 +945,40 @@ impl NodeTable {
 pub struct NodeTableSaveSnapshot {
     path: PathBuf,
     generation: u64,
+    node_ids: Vec<NodeId>,
     table: json::NodeTable,
+}
+
+impl NodeTableSaveSnapshot {
+    pub(crate) fn node_ids(&self) -> &[NodeId] { &self.node_ids }
+
+    /// Merge preserved nodes (e.g. unpersisted promotions) into this snapshot
+    /// on the blocking persistence worker while strictly respecting `MAX_NODES`.
+    pub(crate) fn merge_preserved_nodes_bounded(
+        &mut self, preserved: Vec<Node>,
+    ) {
+        let mut seen: HashSet<NodeId> =
+            self.node_ids.iter().copied().collect();
+        let mut to_add: Vec<Node> = Vec::new();
+        for node in preserved {
+            if to_add.len() >= MAX_NODES {
+                break;
+            }
+            if seen.insert(node.id) {
+                to_add.push(node);
+            }
+        }
+        if to_add.is_empty() {
+            return;
+        }
+        let keep_base = MAX_NODES.saturating_sub(to_add.len());
+        self.table.nodes.truncate(keep_base);
+        self.node_ids.truncate(keep_base);
+        for node in to_add {
+            self.node_ids.push(node.id);
+            self.table.nodes.push((&node).into());
+        }
+    }
 }
 
 static SNAPSHOT_GEN: AtomicU64 = AtomicU64::new(1);
@@ -2298,6 +2329,7 @@ mod unix_perm_tests {
         let snap = NodeTableSaveSnapshot {
             path: target.clone(),
             generation: SNAPSHOT_GEN.fetch_add(1, Ordering::AcqRel),
+            node_ids: vec![id_b],
             table: table_b,
         };
         assert!(snap.write());

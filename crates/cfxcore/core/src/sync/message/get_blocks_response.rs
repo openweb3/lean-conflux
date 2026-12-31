@@ -85,11 +85,9 @@ impl Handleable for GetBlocksWithPublicResponse {
         );
         let req = ctx.match_request(self.request_id)?;
         let delay = req.delay;
-        let req_hashes: HashSet<H256> = if let Ok(req) = req
-            .downcast_ref::<GetCompactBlocks>(
-                ctx.io,
-                &ctx.manager.request_manager,
-            ) {
+        let req_hashes: HashSet<H256> = if let Some(req) =
+            req.request.as_any().downcast_ref::<GetCompactBlocks>()
+        {
             req.hashes.iter().cloned().collect()
         } else {
             let req = req.downcast_ref::<GetBlocks>(

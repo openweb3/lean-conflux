@@ -12,10 +12,7 @@ use log::warn;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     net::IpAddr,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
-    },
+    sync::Arc,
     time::{Duration, SystemTime},
 };
 
@@ -179,7 +176,7 @@ pub struct NodeDatabase {
     prev_evicted_window_end: u64,
     oldest_evicted_window_start: u64,
     promotion_gen: u64,
-    last_trusted_saved_gen: Arc<AtomicU64>,
+    persisted_promotion_acks: Arc<parking_lot::Mutex<Vec<(NodeId, u64)>>>,
     unpersisted_promotions: HashMap<NodeId, (u64, Node)>,
 }
 
@@ -219,7 +216,7 @@ impl NodeDatabase {
             prev_evicted_window_end: 0,
             oldest_evicted_window_start: 0,
             promotion_gen: 0,
-            last_trusted_saved_gen: Arc::new(AtomicU64::new(0)),
+            persisted_promotion_acks: Arc::new(parking_lot::Mutex::new(Vec::new())),
             unpersisted_promotions: HashMap::new(),
         };
 
@@ -304,9 +301,10 @@ impl NodeDatabase {
             ValidateInsertResult::QuotaEnough => None,
             ValidateInsertResult::OccupyIp(other)
             | ValidateInsertResult::Evict(other) => {
-                // A promotion within a full subnet can reuse the node's
-                // own slot. Keep its connection record for the caller.
-                if other != id || !promoting {
+                // A same-subnet IP update at full quota can reuse the node's
+                // own slot. Keep its record and any pending promotion for the
+                // caller to reinsert.
+                if other != id {
                     self.remove(&other);
                 }
                 Some(other)
@@ -389,6 +387,18 @@ impl NodeDatabase {
             return None;
         }
         let removed = self.untrusted_nodes.remove_with_id(id)?;
+        if !self.unpersisted_promotions.contains_key(id)
+            && self.unpersisted_promotions.len() >= crate::node_table::MAX_NODES
+        {
+            if let Some(oldest_id) = self
+                .unpersisted_promotions
+                .iter()
+                .min_by_key(|(_, (gen, _))| *gen)
+                .map(|(k, _)| *k)
+            {
+                self.unpersisted_promotions.remove(&oldest_id);
+            }
+        }
         self.promotion_gen = self.promotion_gen.wrapping_add(1);
         self.unpersisted_promotions
             .insert(*id, (self.promotion_gen, removed.clone()));
@@ -558,6 +568,14 @@ impl NodeDatabase {
         if !trusted_only {
             self.untrusted_nodes
                 .note_success(id, token.is_some(), token);
+        }
+    }
+
+    pub fn touch_endpoint_update(&mut self, id: &NodeId, observed_at: SystemTime) {
+        if self.trusted_nodes.contains(id) {
+            self.trusted_nodes.touch_endpoint_update(id, observed_at);
+        } else if self.untrusted_nodes.contains(id) {
+            self.untrusted_nodes.touch_endpoint_update(id, observed_at);
         }
     }
 
@@ -734,36 +752,57 @@ impl NodeDatabase {
     /// Snapshot all node tables in memory and clear useless entries so disk
     /// I/O can run on a blocking worker without holding the database lock.
     pub fn prepare_save(&mut self) -> NodeDatabaseSaveBatch {
-        let saved_gen = self.last_trusted_saved_gen.load(Ordering::Acquire);
-        self.unpersisted_promotions
-            .retain(|_, (gen, _)| *gen > saved_gen);
-        let snapshot_gen = self.promotion_gen;
+        let acks: Vec<(NodeId, u64)> =
+            self.persisted_promotion_acks.lock().drain(..).collect();
+        for (id, acked_gen) in acks {
+            if self
+                .unpersisted_promotions
+                .get(&id)
+                .is_some_and(|(gen, _)| *gen <= acked_gen)
+            {
+                self.unpersisted_promotions.remove(&id);
+            }
+        }
 
         let trusted = self.trusted_nodes.snapshot_for_save();
         self.trusted_nodes.clear_useless();
 
+        // Build the untrusted snapshot only ONCE under the DB write lock;
+        // preserved promotion extras are merged on the blocking persistence
+        // worker inside `NodeDatabaseSaveBatch::write`.
         let untrusted = self.untrusted_nodes.snapshot_for_save();
-        let untrusted_preserving_promotions =
-            if !self.unpersisted_promotions.is_empty() && untrusted.is_some() {
-                let extra: Vec<Node> = self
-                    .unpersisted_promotions
-                    .values()
-                    .map(|(_, n)| n.clone())
-                    .collect();
-                self.untrusted_nodes.snapshot_for_save_with_extra(&extra)
-            } else {
-                None
-            };
         self.untrusted_nodes.clear_useless();
+
+        let mut trusted_included_promotions = Vec::new();
+        let mut trusted_excluded_promotions = Vec::new();
+        if !self.unpersisted_promotions.is_empty() {
+            let trusted_ids: HashSet<NodeId> = trusted
+                .as_ref()
+                .map(|s| s.node_ids().iter().copied().collect())
+                .unwrap_or_default();
+            let mut pending: Vec<(NodeId, u64, Node)> = self
+                .unpersisted_promotions
+                .iter()
+                .map(|(id, (gen, node))| (*id, *gen, node.clone()))
+                .collect();
+            pending.sort_by(|a, b| b.1.cmp(&a.1));
+            for (id, gen, node) in pending {
+                if trusted_ids.contains(&id) {
+                    trusted_included_promotions.push((id, gen, node));
+                } else {
+                    trusted_excluded_promotions.push(node);
+                }
+            }
+        }
 
         let blacklisted = self.blacklisted_nodes.snapshot_for_save();
         NodeDatabaseSaveBatch {
             trusted,
             untrusted,
-            untrusted_preserving_promotions,
             blacklisted,
-            snapshot_gen,
-            last_trusted_saved_gen: self.last_trusted_saved_gen.clone(),
+            trusted_included_promotions,
+            trusted_excluded_promotions,
+            persisted_promotion_acks: self.persisted_promotion_acks.clone(),
         }
     }
 
@@ -1866,27 +1905,180 @@ mod tests {
         drop((reloaded_u2, db));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn same_subnet_self_replacement_preserves_pending_promotion_on_failed_trusted_write()
+    {
+        use super::UNTRUSTED_NODES_FILE;
+        use std::time::SystemTime;
+        let dir = std::env::temp_dir().join(format!(
+            "cfx-nodedb-self-evict-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(dir.join(TRUSTED_NODES_FILE)).unwrap();
+        let path = dir.to_string_lossy().to_string();
+
+        let mut db = NodeDatabase::new(Some(path.clone()), 1);
+        let id = NodeId::from_low_u64_be(10);
+        let ep1 = NodeEndpoint {
+            address: "198.51.100.10:32323".parse().unwrap(),
+            udp_port: 32323,
+        };
+        let ep2 = NodeEndpoint {
+            address: "198.51.100.11:32323".parse().unwrap(),
+            udp_port: 32323,
+        };
+        db.insert_with_token(NodeEntry { id, endpoint: ep1.clone() }, 1);
+        db.insert_with_conditional_promotion(NodeEntry { id, endpoint: ep1 });
+        // Same-subnet IP change at full quota (subnet_quota = 1) must NOT drop
+        // the pending promotion record.
+        db.insert_with_conditional_promotion(NodeEntry { id, endpoint: ep2 });
+        assert!(db.unpersisted_promotions.contains_key(&id));
+        db.prepare_save().write();
+        let reloaded_u = NodeTable::new(Some(path), UNTRUSTED_NODES_FILE);
+        assert!(reloaded_u.get(&id).is_some());
+        drop((reloaded_u, db));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trusted_write_only_acknowledges_promotions_present_in_trusted_snapshot_and_preserves_truncated_ones()
+    {
+        use super::UNTRUSTED_NODES_FILE;
+        use crate::node_table::MAX_NODES;
+        use std::time::{Duration, SystemTime};
+        let dir = std::env::temp_dir().join(format!(
+            "cfx-nodedb-trunc-promo-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.to_string_lossy().to_string();
+
+        let mut db = NodeDatabase::new(Some(path.clone()), 0);
+        let old_id = NodeId::from_low_u64_be(999_999);
+        let old_ep = NodeEndpoint {
+            address: "198.51.100.9:32323".parse().unwrap(),
+            udp_port: 32323,
+        };
+        db.insert_with_token(NodeEntry { id: old_id, endpoint: old_ep }, 1);
+        // Promote `old_id` with a very old last_contact (failure/demoted? no,
+        // promote via `promote` with old success time so it ranks below
+        // MAX_NODES newer trusted successes).
+        let old_time = SystemTime::now() - Duration::from_secs(3600);
+        db.untrusted_nodes
+            .get_mut(&old_id)
+            .unwrap()
+            .last_connected = Some(NodeContact::Success(old_time));
+        db.promote(vec![old_id], Duration::from_secs(0));
+        assert!(db.unpersisted_promotions.contains_key(&old_id));
+
+        for i in 0..MAX_NODES {
+            let ip_b2 = ((i / 250) % 250) as u8;
+            let ip_b3 = (i % 250) as u8;
+            let nid = NodeId::from_low_u64_be(1 + i as u64);
+            let mut node = Node::new(
+                nid,
+                NodeEndpoint {
+                    address: format!("203.{}.{}.1:32323", ip_b2, ip_b3)
+                        .parse()
+                        .unwrap(),
+                    udp_port: 32323,
+                },
+            );
+            node.last_contact = Some(NodeContact::success());
+            db.trusted_nodes.add_node(node, false);
+        }
+
+        let batch = db.prepare_save();
+        assert!(batch
+            .trusted_excluded_promotions
+            .iter()
+            .any(|n| n.id == old_id));
+        batch.write();
+        let reloaded_u = NodeTable::new(Some(path), UNTRUSTED_NODES_FILE);
+        assert!(
+            reloaded_u.get(&old_id).is_some(),
+            "promotion truncated from trusted snapshot must stay in untrusted_nodes.json"
+        );
+        // And next prepare_save must NOT ack `old_id` because it was excluded.
+        let _ = db.prepare_save();
+        assert!(db.unpersisted_promotions.contains_key(&old_id));
+        drop((reloaded_u, db));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_preserved_nodes_bounded_enforces_max_nodes_cap() {
+        use crate::node_table::MAX_NODES;
+        use std::time::SystemTime;
+        let dir = std::env::temp_dir().join(format!(
+            "cfx-nodetable-bounded-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.to_string_lossy().to_string();
+        let mut table = NodeTable::new(Some(path), super::UNTRUSTED_NODES_FILE);
+        for i in 0..MAX_NODES {
+            let mut n = Node::new(
+                NodeId::from_low_u64_be(1 + i as u64),
+                NodeEndpoint {
+                    address: "198.51.100.1:32323".parse().unwrap(),
+                    udp_port: 32323,
+                },
+            );
+            n.last_contact = Some(NodeContact::success());
+            table.add_node(n, false);
+        }
+        let mut snap = table.snapshot_for_save().unwrap();
+        let preserved: Vec<Node> = (0..10)
+            .map(|i| {
+                Node::new(
+                    NodeId::from_low_u64_be(100_000 + i),
+                    NodeEndpoint {
+                        address: "198.51.100.2:32323".parse().unwrap(),
+                        udp_port: 32323,
+                    },
+                )
+            })
+            .collect();
+        snap.merge_preserved_nodes_bounded(preserved);
+        assert_eq!(snap.node_ids().len(), MAX_NODES);
+        assert!(snap.node_ids().contains(&NodeId::from_low_u64_be(100_000)));
+        assert!(snap.node_ids().contains(&NodeId::from_low_u64_be(100_009)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// Ordered snapshot batch for `NodeDatabase`. Writing trusted before untrusted
-/// and preserving unpersisted promotions in untrusted if trusted fails to
-/// publish prevents losing promoted peers while still persisting unrelated
-/// untrusted updates on partial disk failure.
+/// and preserving unpersisted (or truncated) promotions in untrusted on the
+/// blocking worker prevents losing promoted peers while bounding snapshots to
+/// `MAX_NODES` and building each table snapshot only once under the DB lock.
 pub struct NodeDatabaseSaveBatch {
     trusted: Option<crate::node_table::NodeTableSaveSnapshot>,
     untrusted: Option<crate::node_table::NodeTableSaveSnapshot>,
-    untrusted_preserving_promotions:
-        Option<crate::node_table::NodeTableSaveSnapshot>,
     blacklisted: Option<crate::node_table::NodeTableSaveSnapshot>,
-    snapshot_gen: u64,
-    last_trusted_saved_gen: Arc<AtomicU64>,
+    trusted_included_promotions: Vec<(NodeId, u64, Node)>,
+    trusted_excluded_promotions: Vec<Node>,
+    persisted_promotion_acks: Arc<parking_lot::Mutex<Vec<(NodeId, u64)>>>,
 }
 
 impl NodeDatabaseSaveBatch {
     pub fn is_empty(&self) -> bool {
         self.trusted.is_none()
             && self.untrusted.is_none()
-            && self.untrusted_preserving_promotions.is_none()
             && self.blacklisted.is_none()
     }
 
@@ -1896,18 +2088,31 @@ impl NodeDatabaseSaveBatch {
             None => true,
         };
         if trusted_ok {
-            self.last_trusted_saved_gen
-                .fetch_max(self.snapshot_gen, Ordering::Release);
-            if let Some(s) = self.untrusted {
-                let _ = s.write();
+            if !self.trusted_included_promotions.is_empty() {
+                let mut acks = self.persisted_promotion_acks.lock();
+                for (id, gen, _) in self.trusted_included_promotions {
+                    acks.push((id, gen));
+                }
             }
-        } else if let Some(s) = self.untrusted_preserving_promotions {
-            warn!(
-                "Trusted node table failed to publish; saving untrusted table while preserving unpersisted promotions"
+            if let Some(mut u) = self.untrusted {
+                if !self.trusted_excluded_promotions.is_empty() {
+                    u.merge_preserved_nodes_bounded(
+                        self.trusted_excluded_promotions,
+                    );
+                }
+                let _ = u.write();
+            }
+        } else if let Some(mut u) = self.untrusted {
+            let mut preserved = self.trusted_excluded_promotions;
+            preserved.extend(
+                self.trusted_included_promotions
+                    .into_iter()
+                    .map(|(_, _, n)| n),
             );
-            let _ = s.write();
-        } else if let Some(s) = self.untrusted {
-            let _ = s.write();
+            if !preserved.is_empty() {
+                u.merge_preserved_nodes_bounded(preserved);
+            }
+            let _ = u.write();
         }
         if let Some(s) = self.blacklisted {
             let _ = s.write();

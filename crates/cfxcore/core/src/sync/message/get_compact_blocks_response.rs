@@ -145,11 +145,15 @@ impl Handleable for GetCompactBlocksResponse {
         // We cannot just mark `self.blocks` as completed here because they
         // might be invalid.
         let mut received_full_blocks = HashSet::new();
+        let mut matched_full_blocks_for_retry = HashSet::new();
         let mut compact_block_responded_requests =
             requested_except_inflight_txn;
         for block in &self.blocks {
-            received_full_blocks.insert(block.hash());
-            compact_block_responded_requests.remove(&block.hash());
+            let hash = block.hash();
+            received_full_blocks.insert(hash);
+            if compact_block_responded_requests.remove(&hash) {
+                matched_full_blocks_for_retry.insert(hash);
+            }
         }
 
         ctx.manager.blocks_received(
@@ -162,7 +166,6 @@ impl Handleable for GetCompactBlocksResponse {
             None, /* preferred_node_type_for_block_request */
         );
 
-        let received_full_blocks_for_retry = received_full_blocks.clone();
         if !ctx.manager.enqueue_recover_public_task(
             ctx.io,
             RecoverPublicTask::new(
@@ -172,11 +175,11 @@ impl Handleable for GetCompactBlocksResponse {
                 true,
                 delay,
             ),
-        ) && !received_full_blocks_for_retry.is_empty()
+        ) && !matched_full_blocks_for_retry.is_empty()
         {
             ctx.manager.blocks_received(
                 ctx.io,
-                received_full_blocks_for_retry,
+                matched_full_blocks_for_retry,
                 HashSet::new(),
                 true,
                 Some(ctx.node_id.clone()),

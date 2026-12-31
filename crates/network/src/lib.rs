@@ -250,6 +250,13 @@ pub trait NetworkProtocolHandler: Sync + Send {
 
     fn send_local_message(&self, _io: &dyn NetworkContext, _message: Vec<u8>);
 
+    fn try_send_local_message(
+        &self, io: &dyn NetworkContext, message: Vec<u8>,
+    ) -> bool {
+        self.send_local_message(io, message);
+        true
+    }
+
     fn on_work_dispatch(
         &self, _io: &dyn NetworkContext, _work_type: HandlerWorkType,
     );

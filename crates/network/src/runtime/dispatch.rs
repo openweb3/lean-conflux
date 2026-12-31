@@ -619,7 +619,11 @@ impl DispatchPool {
                                 break;
                             }
                             other => {
-                                handle_session_callback_guarded(&state, other);
+                                handle_session_callback_guarded(
+                                    &state,
+                                    other,
+                                    &shard_stop,
+                                );
                             }
                         }
                     }
@@ -880,7 +884,7 @@ fn retire_panicked_session(
 }
 
 fn handle_session_callback_guarded(
-    state: &Arc<TokioSharedState>, cb: SessionCallback,
+    state: &Arc<TokioSharedState>, cb: SessionCallback, force_stop: &AtomicBool,
 ) {
     if let SessionCallback::Barrier(tx) = cb {
         let _ = tx.send(());
@@ -906,9 +910,9 @@ fn handle_session_callback_guarded(
         SessionCallback::Barrier(_) | SessionCallback::Stop => unreachable!(),
     };
 
-    if let Err(payload) =
-        catch_unwind(AssertUnwindSafe(|| handle_session_callback(state, cb)))
-    {
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
+        handle_session_callback(state, cb, force_stop)
+    })) {
         let msg = payload
             .downcast_ref::<&str>()
             .copied()
@@ -942,7 +946,9 @@ fn handle_general_callback_guarded(
     }
 }
 
-fn handle_session_callback(state: &Arc<TokioSharedState>, cb: SessionCallback) {
+fn handle_session_callback(
+    state: &Arc<TokioSharedState>, cb: SessionCallback, force_stop: &AtomicBool,
+) {
     match cb {
         SessionCallback::Connected {
             handle,
@@ -952,24 +958,40 @@ fn handle_session_callback(state: &Arc<TokioSharedState>, cb: SessionCallback) {
             pos_public_key,
             on_connected_done,
         } => {
-            struct ConnectedDoneGuard(Option<tokio::sync::oneshot::Sender<()>>);
+            struct ConnectedDoneGuard {
+                tx: Option<tokio::sync::oneshot::Sender<()>>,
+                state: Arc<TokioSharedState>,
+                peer_id: usize,
+            }
             impl Drop for ConnectedDoneGuard {
                 fn drop(&mut self) {
-                    if let Some(tx) = self.0.take() {
+                    let _ = self.state.swarm_tx.send(
+                        SwarmCommand::SessionConnectedCompleted {
+                            peer_id: self.peer_id,
+                        },
+                    );
+                    if let Some(tx) = self.tx.take() {
                         let _ = tx.send(());
                     }
                 }
             }
-            let _connected_done = ConnectedDoneGuard(on_connected_done);
+            let peer_id = handle.peer_id;
+            let _connected_done = ConnectedDoneGuard {
+                tx: on_connected_done,
+                state: state.clone(),
+                peer_id,
+            };
             // Publish the replacement into `router` strictly on the NodeId's
             // FIFO dispatch shard after all callbacks from any previous
             // session for this NodeId have completed.
-            let peer_id = handle.peer_id;
             let drop_seq = handle.drop_seq();
             let handle_for_retire = handle.clone();
             state.router.insert_if_live(handle);
             let mut connect_panicked = false;
             for proto in peer_protocols {
+                if force_stop.load(Ordering::Acquire) {
+                    break;
+                }
                 let handler = state.handlers.read().get(&proto.protocol).cloned();
                 if let Some(handler) = handler {
                     let ctx = TokioNetworkContext::new_with_superseded(
@@ -1007,7 +1029,7 @@ fn handle_session_callback(state: &Arc<TokioSharedState>, cb: SessionCallback) {
                     }
                 }
             }
-            if connect_panicked {
+            if connect_panicked && !force_stop.load(Ordering::Acquire) {
                 retire_panicked_session(
                     state,
                     node_id,
@@ -1053,6 +1075,9 @@ fn handle_session_callback(state: &Arc<TokioSharedState>, cb: SessionCallback) {
             peer_protocols,
         } => {
             for proto in peer_protocols {
+                if force_stop.load(Ordering::Acquire) {
+                    break;
+                }
                 let handler = state.handlers.read().get(&proto.protocol).cloned();
                 if let Some(handler) = handler {
                     let ctx = TokioNetworkContext::new_with_superseded(
@@ -1576,6 +1601,7 @@ mod tests {
                     },
                 ],
             },
+            &AtomicBool::new(false),
         );
         assert!(second_called.load(Ordering::Acquire));
     }
@@ -1622,6 +1648,7 @@ mod tests {
                 data: Bytes::from_static(b"bad"),
                 _byte_permit: None,
             },
+            &AtomicBool::new(false),
         );
 
         assert!(!new_handle.is_expired());
@@ -1781,6 +1808,7 @@ mod tests {
                 pos_public_key: None,
                 on_connected_done: None,
             },
+            &AtomicBool::new(false),
         );
         assert!(second_called.load(Ordering::Acquire));
         assert!(handle.is_expired());
@@ -2120,6 +2148,7 @@ mod tests {
                 data: Bytes::from_static(b"panic"),
                 _byte_permit: None,
             },
+            &AtomicBool::new(false),
         );
         assert!(handle.is_expired());
         assert!(shared.router.get_by_id(&node_id).is_none());
@@ -2140,6 +2169,7 @@ mod tests {
                 data: Bytes::from_static(b"ok"),
                 _byte_permit: None,
             },
+            &AtomicBool::new(false),
         );
         assert!(seen_second.load(Ordering::Acquire));
     }
@@ -2720,5 +2750,200 @@ mod tests {
         assert_eq!(order, vec!["w1", "w1", "w1", "t99", "w1"]);
         assert_eq!(q.work_pending, 0);
         assert!(q.is_empty());
+    }
+
+    #[test]
+    fn force_stop_skips_remaining_protocol_handlers_in_connected_and_disconnected()
+    {
+        use crate::{
+            keylib::{Generator, Random},
+            node_database::NodeDatabase,
+            node_table::NodeEndpoint,
+            runtime::session_router::SessionRouter,
+            NetworkConfiguration, ProtocolInfo, ProtocolVersion,
+        };
+        use std::sync::OnceLock;
+
+        struct GateHandler {
+            first_entered: Arc<std::sync::atomic::AtomicBool>,
+            second_ran: Arc<std::sync::atomic::AtomicBool>,
+            force_stop: Arc<AtomicBool>,
+            is_first: bool,
+        }
+        impl crate::NetworkProtocolHandler for GateHandler {
+            fn minimum_supported_version(&self) -> ProtocolVersion {
+                ProtocolVersion(1)
+            }
+            fn initialize(&self, _: &dyn crate::NetworkContext) {}
+            fn on_message(
+                &self, _: &dyn crate::NetworkContext, _: &NodeId, _: &[u8],
+            ) {
+            }
+            fn on_peer_connected(
+                &self, _: &dyn crate::NetworkContext, _: &NodeId,
+                _: ProtocolVersion,
+                _: Option<(ConsensusPublicKey, ConsensusVRFPublicKey)>,
+            ) {
+                if self.is_first {
+                    self.first_entered.store(true, Ordering::SeqCst);
+                    self.force_stop.store(true, Ordering::Release);
+                } else {
+                    self.second_ran.store(true, Ordering::SeqCst);
+                }
+            }
+            fn on_peer_disconnected(
+                &self, _: &dyn crate::NetworkContext, _: &NodeId,
+            ) {
+                if self.is_first {
+                    self.first_entered.store(true, Ordering::SeqCst);
+                    self.force_stop.store(true, Ordering::Release);
+                } else {
+                    self.second_ran.store(true, Ordering::SeqCst);
+                }
+            }
+            fn on_timeout(
+                &self, _: &dyn crate::NetworkContext, _: crate::TimerToken,
+            ) {
+            }
+            fn send_local_message(
+                &self, _: &dyn crate::NetworkContext, _: Vec<u8>,
+            ) {
+            }
+            fn on_work_dispatch(
+                &self, _: &dyn crate::NetworkContext,
+                _: crate::HandlerWorkType,
+            ) {
+            }
+        }
+
+        let make_state = |force_stop: Arc<AtomicBool>| {
+            let first_entered = Arc::new(AtomicBool::new(false));
+            let second_ran = Arc::new(AtomicBool::new(false));
+            let mut handlers: HashMap<
+                ProtocolId,
+                Arc<dyn NetworkProtocolHandler + Sync>,
+            > = HashMap::new();
+            handlers.insert(
+                *b"p1\0",
+                Arc::new(GateHandler {
+                    first_entered: first_entered.clone(),
+                    second_ran: second_ran.clone(),
+                    force_stop: force_stop.clone(),
+                    is_first: true,
+                }),
+            );
+            handlers.insert(
+                *b"p2\0",
+                Arc::new(GateHandler {
+                    first_entered: first_entered.clone(),
+                    second_ran: second_ran.clone(),
+                    force_stop,
+                    is_first: false,
+                }),
+            );
+            let keys = Random.generate().unwrap();
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let (swarm_tx, _swarm_rx) = mpsc::unbounded_channel();
+            let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            let (_nat_tx, nat_rx) = tokio::sync::watch::channel(true);
+            let state = Arc::new(TokioSharedState {
+                network_id: 1,
+                keys,
+                config: NetworkConfiguration::new(
+                    1,
+                    crate::DiscoveryConfiguration::default(),
+                ),
+                local_address: "127.0.0.1:0".parse().unwrap(),
+                public_endpoint: Arc::new(parking_lot::RwLock::new(
+                    NodeEndpoint {
+                        address: "127.0.0.1:0".parse().unwrap(),
+                        udp_port: 0,
+                    },
+                )),
+                protocols: parking_lot::RwLock::new(Vec::new()),
+                minimum_peer_protocol_version: parking_lot::RwLock::new(
+                    Vec::new(),
+                ),
+                handlers: parking_lot::RwLock::new(handlers),
+                handler_regs: parking_lot::RwLock::new(HashMap::new()),
+                next_handler_reg_id: std::sync::atomic::AtomicU64::new(1),
+                router: SessionRouter::new(),
+                node_db: Arc::new(parking_lot::RwLock::new(NodeDatabase::new(
+                    None, 0,
+                ))),
+                reserved_nodes: parking_lot::RwLock::new(
+                    std::collections::HashSet::new(),
+                ),
+                nat_ready: nat_rx,
+                swarm_tx,
+                shutdown_rx,
+                pos_public_key: None,
+                dispatch: OnceLock::new(),
+                rt_handle: rt.handle().clone(),
+                delay: None,
+                receive_byte_budget: Arc::new(tokio::sync::Semaphore::new(
+                    crate::runtime::session_active::AGGREGATE_RECEIVE_BYTE_BUDGET,
+                )),
+            });
+            (state, first_entered, second_ran, rt)
+        };
+
+        let protos = vec![
+            ProtocolInfo {
+                protocol: *b"p1\0",
+                version: ProtocolVersion(1),
+            },
+            ProtocolInfo {
+                protocol: *b"p2\0",
+                version: ProtocolVersion(1),
+            },
+        ];
+        // Connected
+        let stop_c = Arc::new(AtomicBool::new(false));
+        let (state_c, entered_c, second_c, _rt_c) = make_state(stop_c.clone());
+        let (handle_c, _, _, _, _) = ActiveSessionHandle::new(
+            1,
+            SessionId::default(),
+            NodeId::random(),
+            "127.0.0.1:1".parse().unwrap(),
+            true,
+            protos.clone(),
+            0,
+        );
+        handle_session_callback(
+            &state_c,
+            SessionCallback::Connected {
+                node_id: handle_c.node_id,
+                session_id: handle_c.session_id.clone(),
+                handle: handle_c,
+                peer_protocols: protos.clone(),
+                pos_public_key: None,
+                on_connected_done: None,
+            },
+            &stop_c,
+        );
+        assert!(entered_c.load(Ordering::SeqCst));
+        assert!(!second_c.load(Ordering::SeqCst));
+
+        // Disconnected
+        let stop_d = Arc::new(AtomicBool::new(false));
+        let (state_d, entered_d, second_d, _rt_d) = make_state(stop_d.clone());
+        handle_session_callback(
+            &state_d,
+            SessionCallback::Disconnected {
+                peer_id: 2,
+                session_id: SessionId::default(),
+                node_id: NodeId::random(),
+                drop_seq: 0,
+                superseded: Arc::new(AtomicBool::new(false)),
+                peer_protocols: protos,
+            },
+            &stop_d,
+        );
+        assert!(entered_d.load(Ordering::SeqCst));
+        assert!(!second_d.load(Ordering::SeqCst));
     }
 }

@@ -1008,7 +1008,9 @@ impl<'a> NetworkContextTrait for TokioNetworkContext<'a> {
         }
 
         if expected.is_none() && *node_id == *self.shared.keys.public() {
-            self.handler.send_local_message(self, msg);
+            if !self.handler.try_send_local_message(self, msg) {
+                bail!(Error::Throttling(crate::ThrottlingReason::QueueFull));
+            }
             return Ok(());
         }
 
@@ -1717,5 +1719,86 @@ mod tests {
         assert_eq!(work_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert!(!svc.shared.handlers.read().contains_key(&proto));
         assert!(!svc.shared.handler_regs.read().contains_key(&proto));
+    }
+
+    #[test]
+    fn self_send_returns_queue_full_when_try_send_local_message_rejects() {
+        use crate::DiscoveryConfiguration;
+        use diem_crypto::{PrivateKey, Uniform};
+        use diem_types::validator_config::{
+            ConsensusPrivateKey, ConsensusVRFPrivateKey,
+        };
+
+        struct RejectLocalHandler;
+        impl NetworkProtocolHandler for RejectLocalHandler {
+            fn minimum_supported_version(&self) -> ProtocolVersion {
+                ProtocolVersion(1)
+            }
+            fn initialize(&self, _io: &dyn NetworkContext) {}
+            fn on_message(
+                &self, _io: &dyn NetworkContext, _peer: &NodeId, _data: &[u8],
+            ) {
+            }
+            fn on_peer_connected(
+                &self, _io: &dyn NetworkContext, _peer: &NodeId,
+                _ver: ProtocolVersion,
+                _pos: Option<(ConsensusPublicKey, ConsensusVRFPublicKey)>,
+            ) {
+            }
+            fn on_peer_disconnected(
+                &self, _io: &dyn NetworkContext, _peer: &NodeId,
+            ) {
+            }
+            fn on_timeout(&self, _io: &dyn NetworkContext, _token: TimerToken) {}
+            fn on_work_dispatch(
+                &self, _io: &dyn NetworkContext, _work_type: HandlerWorkType,
+            ) {
+            }
+            fn send_local_message(
+                &self, _io: &dyn NetworkContext, _message: Vec<u8>,
+            ) {
+            }
+            fn try_send_local_message(
+                &self, _io: &dyn NetworkContext, _message: Vec<u8>,
+            ) -> bool {
+                false
+            }
+        }
+
+        let keys = Random.generate().unwrap();
+        let mut cfg =
+            NetworkConfiguration::new(1, DiscoveryConfiguration::default());
+        cfg.discovery_enabled = false;
+        cfg.config_path = None;
+        cfg.nat_enabled = false;
+        cfg.udp_port = Some(0);
+        cfg.listen_address = Some("127.0.0.1:0".parse().unwrap());
+        cfg.public_address = None;
+        cfg.use_secret = Some(keys.secret().clone());
+        let mut rng =
+            <rand_08::rngs::StdRng as rand_08::SeedableRng>::seed_from_u64(83);
+        let bls = ConsensusPrivateKey::generate(&mut rng);
+        let vrf = ConsensusVRFPrivateKey::generate(&mut rng);
+        let svc =
+            TokioNetworkService::new(&cfg, (bls.public_key(), vrf.public_key()))
+                .unwrap();
+
+        let self_id = *svc.shared.keys.public();
+        let ctx = TokioNetworkContext::new(
+            &svc.shared,
+            Arc::new(RejectLocalHandler),
+            *b"lcl",
+            None,
+            None,
+            None,
+            None,
+        );
+        let err = ctx
+            .send(&self_id, None, vec![1, 2, 3], ProtocolVersion(1), ProtocolVersion(1), SendQueuePriority::Normal)
+            .expect_err("rejected local self-send must return error");
+        assert!(matches!(
+            err,
+            Error::Throttling(crate::ThrottlingReason::QueueFull)
+        ));
     }
 }

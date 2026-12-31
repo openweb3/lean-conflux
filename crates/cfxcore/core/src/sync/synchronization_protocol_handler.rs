@@ -161,11 +161,12 @@ impl<T: TaskSize> AsyncTaskQueue<T> {
         if !io.try_dispatch_work(self.work_type) {
             return Err(task);
         }
-        inner.size += task.size();
+        let size = task.size();
+        inner.size += size;
         // Compute moving average.
         if task.count() != 0 {
             inner.moving_average = self.alpha
-                * (task.size() / task.count()) as f64
+                * (size / task.count()) as f64
                 + (1.0 - self.alpha) * inner.moving_average;
         }
         inner.tasks.push_back(task);
@@ -179,11 +180,12 @@ impl<T: TaskSize> AsyncTaskQueue<T> {
 
     pub fn dispatch(&self, io: &dyn NetworkContext, task: T) {
         let mut inner = self.inner.write();
-        inner.size += task.size();
+        let size = task.size();
+        inner.size += size;
         // Compute moving average.
         if task.count() != 0 {
             inner.moving_average = self.alpha
-                * (task.size() / task.count()) as f64
+                * (size / task.count()) as f64
                 + (1.0 - self.alpha) * inner.moving_average;
         }
         io.dispatch_work(self.work_type);
@@ -1107,8 +1109,13 @@ impl SynchronizationProtocolHandler {
                 manager: self,
             };
 
-            ctx.send_response(&block_headers_resp)
-                .expect("send response should not be error");
+            if let Err(e) = ctx.send_response(&block_headers_resp) {
+                warn!(
+                    "Failed to enqueue DB-recovered header {:?} locally: {:?}; falling back to network request",
+                    hash, e
+                );
+                return false;
+            }
             return true;
         } else {
             return false;
@@ -2069,6 +2076,42 @@ impl SynchronizationProtocolHandler {
             false
         }
     }
+    fn enqueue_local_message(
+        &self, io: &dyn NetworkContext, message: Vec<u8>,
+    ) -> bool {
+        let task = LocalMessageTask { message };
+        let mut overflow = self.local_message_overflow.lock();
+        self.drain_local_message_overflow_locked(io, &mut overflow);
+        let rejected = if overflow.0.is_empty() && !self.local_message.is_full()
+        {
+            match self.local_message.try_dispatch(io, task) {
+                Ok(()) => return true,
+                Err(t) => t,
+            }
+        } else {
+            task
+        };
+        let size = rejected.size();
+        if overflow.0.len() < MAX_LOCAL_MESSAGE_OVERFLOW_TASKS
+            && overflow.1.saturating_add(size) <= MAX_LOCAL_MESSAGE_QUEUE_BYTES
+        {
+            overflow.1 = overflow.1.saturating_add(size);
+            overflow.0.push_back(rejected);
+            debug!(
+                "local_message queue saturated; buffered task in overflow (len={}, bytes={})",
+                overflow.0.len(),
+                overflow.1
+            );
+            true
+        } else {
+            warn!(
+                "local_message queue and overflow buffer full (len={}, bytes={}); dropping task",
+                overflow.0.len(),
+                overflow.1
+            );
+            false
+        }
+    }
 }
 
 impl NetworkProtocolHandler for SynchronizationProtocolHandler {
@@ -2128,36 +2171,13 @@ impl NetworkProtocolHandler for SynchronizationProtocolHandler {
     }
 
     fn send_local_message(&self, io: &dyn NetworkContext, message: Vec<u8>) {
-        let task = LocalMessageTask { message };
-        let mut overflow = self.local_message_overflow.lock();
-        self.drain_local_message_overflow_locked(io, &mut overflow);
-        let rejected = if overflow.0.is_empty() && !self.local_message.is_full()
-        {
-            match self.local_message.try_dispatch(io, task) {
-                Ok(()) => return,
-                Err(t) => t,
-            }
-        } else {
-            task
-        };
-        let size = rejected.size();
-        if overflow.0.len() < MAX_LOCAL_MESSAGE_OVERFLOW_TASKS
-            && overflow.1.saturating_add(size) <= MAX_LOCAL_MESSAGE_QUEUE_BYTES
-        {
-            overflow.1 = overflow.1.saturating_add(size);
-            overflow.0.push_back(rejected);
-            debug!(
-                "local_message queue saturated; buffered task in overflow (len={}, bytes={})",
-                overflow.0.len(),
-                overflow.1
-            );
-        } else {
-            warn!(
-                "local_message queue and overflow buffer full (len={}, bytes={}); dropping task",
-                overflow.0.len(),
-                overflow.1
-            );
-        }
+        let _ = self.enqueue_local_message(io, message);
+    }
+
+    fn try_send_local_message(
+        &self, io: &dyn NetworkContext, message: Vec<u8>,
+    ) -> bool {
+        self.enqueue_local_message(io, message)
     }
 
     fn on_message(&self, io: &dyn NetworkContext, peer: &NodeId, raw: &[u8]) {

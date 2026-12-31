@@ -995,17 +995,17 @@ fn natpmp_earliest_expiry_and_remaining(
     }
 }
 
-fn read_natpmp_response_with_retry<T, R, M>(
+fn read_natpmp_response_with_retry<Resp, T, R, M>(
     control: Option<&NatMappingControl>, max_retries: usize,
-    retry_delay: Duration, mut read_resp: R, mut map_resp: M,
+    retry_delay: Duration, max_wait: Duration, mut read_resp: R,
+    mut map_resp: M,
 ) -> Result<NatPmpReadOutcome<T>, natpmp::Error>
 where
-    R: FnMut() -> Result<Response, natpmp::Error>,
-    M: FnMut(Response) -> Option<T>,
+    R: FnMut() -> Result<Resp, natpmp::Error>,
+    M: FnMut(Resp) -> Option<T>,
 {
     const MAX_UNMATCHED_RESPONSES: usize = 64;
-    let deadline =
-        Instant::now() + retry_delay.saturating_mul(max_retries as u32 + 1);
+    let deadline = Instant::now() + max_wait;
     let mut retries = 0usize;
     let mut unmatched = 0usize;
     loop {
@@ -1101,6 +1101,8 @@ fn search_natpmp_inner(
                 control,
                 NAT_PMP_PORT_MAPPING_MAX_RETRY,
                 retry_delay,
+                retry_delay
+                    .saturating_mul(NAT_PMP_PORT_MAPPING_MAX_RETRY as u32 + 1),
                 || n.read_response_or_retry(),
                 |resp| match resp {
                     Response::Gateway(gw) => Some(gw),
@@ -1148,6 +1150,8 @@ fn search_natpmp_inner(
                 control,
                 NAT_PMP_PORT_MAPPING_MAX_RETRY,
                 retry_delay,
+                retry_delay
+                    .saturating_mul(NAT_PMP_PORT_MAPPING_MAX_RETRY as u32 + 1),
                 || n.read_response_or_retry(),
                 |resp| match resp {
                     Response::TCP(tcp) if tcp.private_port() == local_port => {
@@ -1195,6 +1199,8 @@ fn search_natpmp_inner(
                 control,
                 NAT_PMP_PORT_MAPPING_MAX_RETRY,
                 retry_delay,
+                retry_delay
+                    .saturating_mul(NAT_PMP_PORT_MAPPING_MAX_RETRY as u32 + 1),
                 || n.read_response_or_retry(),
                 |resp| match resp {
                     Response::UDP(udp)
@@ -1775,13 +1781,14 @@ fn read_natpmp_response_with_retry_succeeds_after_tryagain() {
         None,
         5,
         Duration::from_millis(1),
+        Duration::from_secs(5),
         || {
             attempts += 1;
             reads
                 .pop_front()
                 .unwrap_or(Err(natpmp::Error::NATPMP_TRYAGAIN))
         },
-        |_| Some(()),
+        |_: ()| Some(()),
     );
     assert_eq!(attempts, 3);
     assert!(matches!(err, Err(natpmp::Error::NATPMP_ERR_RECVFROM)));
@@ -1792,11 +1799,12 @@ fn read_natpmp_response_with_retry_succeeds_after_tryagain() {
         None,
         2,
         Duration::from_millis(1),
+        Duration::from_secs(5),
         || {
             exhausted_attempts += 1;
             Err(natpmp::Error::NATPMP_TRYAGAIN)
         },
-        |_| Some(()),
+        |_: ()| Some(()),
     );
     assert_eq!(exhausted_attempts, 3);
     assert!(matches!(
@@ -1811,6 +1819,7 @@ fn read_natpmp_response_with_retry_succeeds_after_tryagain() {
         Some(&ctrl),
         5,
         Duration::from_millis(1),
+        Duration::from_secs(5),
         || {
             cancel_attempts += 1;
             if cancel_attempts == 2 {
@@ -1818,7 +1827,7 @@ fn read_natpmp_response_with_retry_succeeds_after_tryagain() {
             }
             Err(natpmp::Error::NATPMP_TRYAGAIN)
         },
-        |_| Some(()),
+        |_: ()| Some(()),
     );
     assert!(matches!(cancelled, Ok(NatPmpReadOutcome::Cancelled)));
     assert_eq!(cancel_attempts, 2);
@@ -1924,21 +1933,37 @@ fn read_natpmp_response_ignores_stale_duplicate_and_matches_private_port() {
         Err(natpmp::Error::NATPMP_TRYAGAIN),
         Ok(2u16), // matching reply
     ]);
-    // Exercise the loop contract via `read_natpmp_response_with_retry` with
-    // synthetic `Err(TRYAGAIN)` and matching predicate; construct real
-    // `Response::UDP`? `natpmp::Response` fields are crate-private, so test
-    // unmatched-ignore + bounded deadline directly by returning `Ok(Gateway)`
-    // is also crate-private; verify `natpmp_earliest_expiry_and_remaining`
-    // and ensure `read_natpmp_response_with_retry` handles `TRYAGAIN` retries.
-    let _ = seq.pop_front();
     let res = read_natpmp_response_with_retry(
         None,
         2,
-        Duration::from_millis(5),
-        || Err(natpmp::Error::NATPMP_TRYAGAIN),
-        |_resp| Some(()),
+        Duration::from_millis(1),
+        Duration::from_secs(5),
+        || {
+            seq.pop_front()
+                .unwrap_or(Err(natpmp::Error::NATPMP_TRYAGAIN))
+        },
+        |resp| (resp == 2).then_some(resp),
     );
-    assert!(matches!(res, Err(natpmp::Error::NATPMP_ERR_UNDEFINEDERROR)));
+    assert!(matches!(res, Ok(NatPmpReadOutcome::Value(2))));
+
+    // Bounded unmatched-response cap prevents infinite spinning.
+    let mut seen = 0usize;
+    let capped = read_natpmp_response_with_retry(
+        None,
+        2,
+        Duration::from_millis(1),
+        Duration::from_secs(5),
+        || {
+            seen += 1;
+            Ok(1u16)
+        },
+        |resp| (resp == 2).then_some(resp),
+    );
+    assert_eq!(seen, 64);
+    assert!(matches!(
+        capped,
+        Err(natpmp::Error::NATPMP_ERR_UNDEFINEDERROR)
+    ));
 }
 
 #[test]

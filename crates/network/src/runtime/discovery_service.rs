@@ -516,7 +516,8 @@ impl DiscoveryService {
                     endpoint: pong_to,
                 };
                 if entry.endpoint.is_valid() && self.is_allowed(&entry) {
-                    let needs_endpoint_probe = {
+                    let observed_at = SystemTime::now();
+                    let (needs_endpoint_probe, confirmed_stored_endpoint) = {
                         let mut db = self.node_db.write();
                         match db.get(&sender_id, false) {
                             Some(n) => {
@@ -528,17 +529,45 @@ impl DiscoveryService {
                                     && n.endpoint.address.port()
                                         != ping_from.address.port();
                                 if same_udp && !tcp_port_changed {
+                                    let confirmed = if n.stream_token.is_none()
+                                        && ping_from.address.port() != 0
+                                    {
+                                        Some(n.endpoint.clone())
+                                    } else {
+                                        None
+                                    };
                                     db.note_success(
                                         &sender_id, None, false, /* trusted_only */
                                     );
-                                    false
+                                    if confirmed.is_some() {
+                                        db.touch_endpoint_update(
+                                            &sender_id,
+                                            observed_at,
+                                        );
+                                    }
+                                    (false, confirmed)
                                 } else {
-                                    true
+                                    (true, None)
                                 }
                             }
-                            None => false,
+                            None => (false, None),
                         }
                     };
+                    if let Some(stored_ep) = confirmed_stored_endpoint {
+                        self.pending_direct_probes.remove(&sender_id);
+                        self.adding_nodes.remove(&sender_id);
+                        let cleared_in_flight = self
+                            .in_flight_pings
+                            .get(&sender_id)
+                            .is_some_and(|p| {
+                                !p.confirm_liveness
+                                    && p.node.endpoint != stored_ep
+                            });
+                        if cleared_in_flight {
+                            self.in_flight_pings.remove(&sender_id);
+                            self.drain_pending_pings().await;
+                        }
+                    }
                     if needs_endpoint_probe {
                         let probe_entry = NodeEntry {
                             id: sender_id,
@@ -843,10 +872,13 @@ impl DiscoveryService {
             return;
         }
         let observed_at = SystemTime::now();
-        if let Some(in_flight) = self.in_flight_pings.get(&node.id) {
-            if in_flight.node.endpoint != node.endpoint
-                && (self.pending_direct_probes.contains_key(&node.id)
-                    || self.pending_direct_probes.len() < MAX_PENDING_PINGS)
+        if let Some(in_flight) = self.in_flight_pings.get_mut(&node.id) {
+            if in_flight.node.endpoint == node.endpoint {
+                in_flight.source = ProbeSource::Direct;
+                in_flight.observed_at = in_flight.observed_at.max(observed_at);
+                self.pending_direct_probes.remove(&node.id);
+            } else if self.pending_direct_probes.contains_key(&node.id)
+                || self.pending_direct_probes.len() < MAX_PENDING_PINGS
             {
                 self.pending_direct_probes.insert(
                     node.id,
@@ -3254,5 +3286,185 @@ mod tests {
             svc.in_flight_pings.get(&peer_id).unwrap().node.endpoint,
             ep_new
         );
+    }
+
+    #[tokio::test]
+    async fn direct_announcement_matching_in_flight_indirect_probe_upgrades_to_direct_and_commits()
+    {
+        use cfxkey::{Generator, Random};
+        let local_keys = Random.generate().unwrap();
+        let peer_keys = Random.generate().unwrap();
+        let peer_id = *peer_keys.public();
+        let _peer_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = _peer_sock.local_addr().unwrap();
+        let ep_a = NodeEndpoint {
+            address: SocketAddr::new(peer_addr.ip(), 36001),
+            udp_port: peer_addr.port(),
+        };
+        let ep_b = NodeEndpoint {
+            address: SocketAddr::new(peer_addr.ip(), 36002),
+            udp_port: peer_addr.port(),
+        };
+
+        let db = Arc::new(RwLock::new(NodeDatabase::new(None, 0)));
+        db.write().insert_with_conditional_promotion_at(
+            NodeEntry {
+                id: peer_id,
+                endpoint: ep_a,
+            },
+            SystemTime::now() - Duration::from_secs(120),
+        );
+
+        let mut net_cfg =
+            NetworkConfiguration::new(1, DiscoveryConfiguration::default());
+        net_cfg.discovery_config.max_nodes_ping = 4;
+        net_cfg.discovery_config.expire_time = Duration::from_secs(60);
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = udp.local_addr().unwrap();
+        let local_ep = Arc::new(RwLock::new(NodeEndpoint {
+            address: local_addr,
+            udp_port: local_addr.port(),
+        }));
+        let mut svc = DiscoveryService::new(
+            &local_keys,
+            local_ep,
+            &net_cfg,
+            db.clone(),
+            udp,
+        );
+
+        let echo_b = H256::from_low_u64_be(301);
+        svc.in_flight_pings.insert(
+            peer_id,
+            PingRequest {
+                sent_at: Instant::now(),
+                sent_system_time: SystemTime::now() - Duration::from_secs(10),
+                observed_at: SystemTime::now() - Duration::from_secs(10),
+                source: ProbeSource::Indirect,
+                ping_drop_seq: 0,
+                node: NodeEntry {
+                    id: peer_id,
+                    endpoint: ep_b.clone(),
+                },
+                echo_hash: echo_b,
+                confirm_liveness: false,
+            },
+        );
+        // Peer directly announces the same endpoint B while indirect probe is in flight.
+        svc.try_ping_direct(NodeEntry {
+            id: peer_id,
+            endpoint: ep_b.clone(),
+        })
+        .await;
+        assert_eq!(
+            svc.in_flight_pings.get(&peer_id).unwrap().source,
+            ProbeSource::Direct
+        );
+
+        let pong = DiscoveryPacket::Pong {
+            to: NodeEndpoint {
+                address: local_addr,
+                udp_port: local_addr.port(),
+            },
+            echo_hash: echo_b,
+            expire_timestamp: net_cfg.discovery_config.expire_timestamp(),
+        };
+        let (raw, _) =
+            encode_discovery_packet(&pong, peer_keys.secret()).unwrap();
+        svc.on_datagram(&raw, peer_addr).await.unwrap();
+        assert_eq!(db.read().get(&peer_id, true).unwrap().endpoint, ep_b);
+    }
+
+    #[tokio::test]
+    async fn direct_reannouncement_of_stored_tcp_port_supersedes_in_flight_port_change_probe()
+    {
+        use cfxkey::{Generator, Random};
+        let local_keys = Random.generate().unwrap();
+        let peer_keys = Random.generate().unwrap();
+        let peer_id = *peer_keys.public();
+        let _peer_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = _peer_sock.local_addr().unwrap();
+        let ep_a = NodeEndpoint {
+            address: SocketAddr::new(peer_addr.ip(), 37001),
+            udp_port: peer_addr.port(),
+        };
+        let ep_b = NodeEndpoint {
+            address: SocketAddr::new(peer_addr.ip(), 37002),
+            udp_port: peer_addr.port(),
+        };
+
+        let db = Arc::new(RwLock::new(NodeDatabase::new(None, 0)));
+        db.write().insert_with_conditional_promotion_at(
+            NodeEntry {
+                id: peer_id,
+                endpoint: ep_a.clone(),
+            },
+            SystemTime::now() - Duration::from_secs(120),
+        );
+
+        let mut net_cfg =
+            NetworkConfiguration::new(1, DiscoveryConfiguration::default());
+        net_cfg.discovery_config.max_nodes_ping = 4;
+        net_cfg.discovery_config.expire_time = Duration::from_secs(60);
+        net_cfg.discovery_config.throttling_limit_ping = 10;
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = udp.local_addr().unwrap();
+        let local_ep = Arc::new(RwLock::new(NodeEndpoint {
+            address: local_addr,
+            udp_port: local_addr.port(),
+        }));
+        let mut svc = DiscoveryService::new(
+            &local_keys,
+            local_ep,
+            &net_cfg,
+            db.clone(),
+            udp,
+        );
+
+        let echo_b = H256::from_low_u64_be(401);
+        svc.in_flight_pings.insert(
+            peer_id,
+            PingRequest {
+                sent_at: Instant::now(),
+                sent_system_time: SystemTime::now() - Duration::from_secs(1),
+                observed_at: SystemTime::now() - Duration::from_secs(1),
+                source: ProbeSource::Direct,
+                ping_drop_seq: 0,
+                node: NodeEntry {
+                    id: peer_id,
+                    endpoint: ep_b,
+                },
+                echo_hash: echo_b,
+                confirm_liveness: false,
+            },
+        );
+        // Peer reannounces stored port A directly.
+        let ping_a = DiscoveryPacket::Ping {
+            version: 1,
+            from: ep_a.clone(),
+            to: NodeEndpoint {
+                address: local_addr,
+                udp_port: local_addr.port(),
+            },
+            expire_timestamp: net_cfg.discovery_config.expire_timestamp(),
+        };
+        let (ping_raw, _) =
+            encode_discovery_packet(&ping_a, peer_keys.secret()).unwrap();
+        svc.on_datagram(&ping_raw, peer_addr).await.unwrap();
+        assert!(!svc.in_flight_pings.contains_key(&peer_id));
+
+        // Delayed Pong for B must not overwrite A.
+        let pong_b = DiscoveryPacket::Pong {
+            to: NodeEndpoint {
+                address: local_addr,
+                udp_port: local_addr.port(),
+            },
+            echo_hash: echo_b,
+            expire_timestamp: net_cfg.discovery_config.expire_timestamp(),
+        };
+        let (pong_raw, _) =
+            encode_discovery_packet(&pong_b, peer_keys.secret()).unwrap();
+        svc.on_datagram(&pong_raw, peer_addr).await.unwrap();
+        assert_eq!(db.read().get(&peer_id, true).unwrap().endpoint, ep_a);
     }
 }

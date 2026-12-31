@@ -101,35 +101,79 @@ fn spawn_nat_cleanup(
     done_rx
 }
 
+fn expire_current_lease_if_due(
+    current: &mut Option<(MappedExternalAddress, tokio::time::Instant)>,
+    public_endpoint: &Arc<RwLock<NodeEndpoint>>,
+    fallback_endpoint: &NodeEndpoint, task_tracker: &NatCleanupTracker,
+    pending_cleanups: &mut Vec<watch::Receiver<bool>>,
+    now: tokio::time::Instant,
+) {
+    if current.as_ref().is_some_and(|(_, exp)| now >= *exp) {
+        warn!("NAT lease expired before renewal succeeded; reverting public endpoint");
+        *public_endpoint.write() = fallback_endpoint.clone();
+        if let Some((expired, _)) = current.take() {
+            if let Some(done_rx) =
+                spawn_nat_cleanup(expired, task_tracker.acquire())
+            {
+                pending_cleanups.push(done_rx);
+            }
+        }
+    }
+}
+
 async fn wait_pending_before_remap(
     pending_cleanups: &mut Vec<watch::Receiver<bool>>,
     pending_workers: &mut Vec<oneshot::Receiver<()>>,
+    current: &mut Option<(MappedExternalAddress, tokio::time::Instant)>,
+    public_endpoint: &Arc<RwLock<NodeEndpoint>>,
+    fallback_endpoint: &NodeEndpoint, task_tracker: &NatCleanupTracker,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> bool {
-    for mut worker_rx in pending_workers.drain(..) {
-        tokio::select! {
-            biased;
-            _ = wait_shutdown(shutdown_rx) => return false,
-            _ = &mut worker_rx => {}
+    loop {
+        expire_current_lease_if_due(
+            current,
+            public_endpoint,
+            fallback_endpoint,
+            task_tracker,
+            pending_cleanups,
+            tokio::time::Instant::now(),
+        );
+        let lease_expiry_fut = async {
+            match current.as_ref().map(|(_, exp)| *exp) {
+                Some(exp) => tokio::time::sleep_until(exp).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        if let Some(worker_rx) = pending_workers.last_mut() {
+            tokio::select! {
+                biased;
+                _ = wait_shutdown(shutdown_rx) => return false,
+                _ = lease_expiry_fut => {}
+                _ = worker_rx => {
+                    pending_workers.pop();
+                }
+            }
+            continue;
         }
-    }
-    for mut done_rx in pending_cleanups.drain(..) {
-        loop {
+        if let Some(done_rx) = pending_cleanups.last_mut() {
             if *done_rx.borrow() {
-                break;
+                pending_cleanups.pop();
+                continue;
             }
             tokio::select! {
                 biased;
                 _ = wait_shutdown(shutdown_rx) => return false,
+                _ = lease_expiry_fut => {}
                 res = done_rx.changed() => {
-                    if res.is_err() {
-                        break;
+                    if res.is_err() || *done_rx.borrow() {
+                        pending_cleanups.pop();
                     }
                 }
             }
+            continue;
         }
+        return true;
     }
-    true
 }
 
 fn attach_drop_guard(
@@ -393,6 +437,10 @@ where
                 if !wait_pending_before_remap(
                     &mut pending_cleanups,
                     &mut pending_workers,
+                    &mut current,
+                    &public_endpoint,
+                    &fallback_endpoint,
+                    &task_tracker,
                     &mut shutdown_rx,
                 )
                 .await
@@ -1677,6 +1725,8 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let late_cleanup_done = Arc::new(AtomicBool::new(false));
         let saw_cleanup_done_before_retry = Arc::new(AtomicBool::new(false));
+        let saw_fallback_before_retry = Arc::new(AtomicBool::new(false));
+        let third_target_was_any = Arc::new(AtomicBool::new(false));
         let (third_call_tx, third_call_rx) = oneshot::channel();
         let third_call_tx =
             Arc::new(parking_lot::Mutex::new(Some(third_call_tx)));
@@ -1684,6 +1734,10 @@ mod tests {
         let calls_t = calls.clone();
         let late_done_t = late_cleanup_done.clone();
         let saw_t = saw_cleanup_done_before_retry.clone();
+        let saw_fb_t = saw_fallback_before_retry.clone();
+        let target_any_t = third_target_was_any.clone();
+        let pub_t = public_endpoint.clone();
+        let initial_t = initial.clone();
         let (mut ready_rx, tracker) = spawn_nat_mapping_with_mapper(
             &Handle::current(),
             &cfg,
@@ -1691,7 +1745,7 @@ mod tests {
             public_endpoint.clone(),
             shutdown_rx,
             Duration::from_millis(120),
-            move |_, _, _| {
+            move |_, target, _| {
                 let n = calls_t.fetch_add(1, Ordering::SeqCst);
                 if n == 0 {
                     Some(MappedExternalAddress::with_cleanup_lifetime_and_key(
@@ -1720,6 +1774,14 @@ mod tests {
                         late_done_t.load(Ordering::SeqCst),
                         Ordering::SeqCst,
                     );
+                    saw_fb_t.store(
+                        *pub_t.read() == initial_t,
+                        Ordering::SeqCst,
+                    );
+                    target_any_t.store(
+                        matches!(target, NatRenewalTarget::Any),
+                        Ordering::SeqCst,
+                    );
                     if let Some(tx) = third_call_tx.lock().take() {
                         let _ = tx.send(());
                     }
@@ -1742,6 +1804,14 @@ mod tests {
         assert!(
             saw_cleanup_done_before_retry.load(Ordering::SeqCst),
             "subsequent remap must wait for late cleanup completion"
+        );
+        assert!(
+            saw_fallback_before_retry.load(Ordering::SeqCst),
+            "expired lease must revert public_endpoint to fallback during cleanup wait"
+        );
+        assert!(
+            third_target_was_any.load(Ordering::SeqCst),
+            "fresh remap after expiry during cleanup wait must use NatRenewalTarget::Any"
         );
         let _ = shutdown_tx.send(true);
         assert!(

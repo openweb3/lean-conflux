@@ -119,6 +119,12 @@ pub enum ReputationState {
     Settled(AppliedPenalty),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArchiveConfirmState {
+    AwaitingConnected,
+    AwaitingTag(tokio::time::Instant),
+}
+
 pub struct ActiveRecord {
     pub node_id: NodeId,
     pub remote_addr: SocketAddr,
@@ -127,14 +133,14 @@ pub struct ActiveRecord {
     pub holds_ingress_slot: bool,
     pub handle: Arc<ActiveSessionHandle>,
     pub reputation_state: ReputationState,
-    pub provisional_archive_since: Option<tokio::time::Instant>,
-    pub unconfirmed_archive_since: Option<tokio::time::Instant>,
+    pub provisional_archive: Option<ArchiveConfirmState>,
+    pub unconfirmed_archive: Option<ArchiveConfirmState>,
     pub drop_seq: u64,
 }
 
 impl ActiveRecord {
     pub fn is_provisional_archive(&self) -> bool {
-        self.provisional_archive_since.is_some()
+        self.provisional_archive.is_some()
     }
 }
 
@@ -306,7 +312,7 @@ impl RuntimeSessionManager {
             .filter(|r| {
                 r.originated
                     && !r.handle.is_expired()
-                    && r.provisional_archive_since.is_some()
+                    && r.provisional_archive.is_some()
             })
             .count()
     }
@@ -318,8 +324,8 @@ impl RuntimeSessionManager {
             .filter(|r| {
                 r.originated
                     && !r.handle.is_expired()
-                    && (r.provisional_archive_since.is_some()
-                        || r.unconfirmed_archive_since.is_some())
+                    && (r.provisional_archive.is_some()
+                        || r.unconfirmed_archive.is_some())
             })
             .count()
     }
@@ -345,31 +351,50 @@ impl RuntimeSessionManager {
             .filter(|r| {
                 r.originated
                     && !r.handle.is_expired()
-                    && r.provisional_archive_since.is_none()
+                    && r.provisional_archive.is_none()
             })
             .count()
     }
 
-    pub fn mark_provisional_archive(
-        &mut self, peer_id: usize, now: tokio::time::Instant,
-    ) {
+    pub fn mark_provisional_archive(&mut self, peer_id: usize) {
         if let Some(rec) = self.active_by_peer.get_mut(&peer_id) {
-            rec.provisional_archive_since = Some(now);
+            rec.provisional_archive =
+                Some(ArchiveConfirmState::AwaitingConnected);
         }
     }
 
-    pub fn mark_unconfirmed_archive_dial(
+    pub fn mark_unconfirmed_archive_dial(&mut self, peer_id: usize) {
+        if let Some(rec) = self.active_by_peer.get_mut(&peer_id) {
+            rec.unconfirmed_archive =
+                Some(ArchiveConfirmState::AwaitingConnected);
+        }
+    }
+
+    pub fn on_connected_completed(
         &mut self, peer_id: usize, now: tokio::time::Instant,
     ) {
         if let Some(rec) = self.active_by_peer.get_mut(&peer_id) {
-            rec.unconfirmed_archive_since = Some(now);
+            if matches!(
+                rec.provisional_archive,
+                Some(ArchiveConfirmState::AwaitingConnected)
+            ) {
+                rec.provisional_archive =
+                    Some(ArchiveConfirmState::AwaitingTag(now));
+            }
+            if matches!(
+                rec.unconfirmed_archive,
+                Some(ArchiveConfirmState::AwaitingConnected)
+            ) {
+                rec.unconfirmed_archive =
+                    Some(ArchiveConfirmState::AwaitingTag(now));
+            }
         }
     }
 
     pub fn clear_unconfirmed_archive_by_node(&mut self, node_id: &NodeId) {
         if let Some(&peer_id) = self.active_node_to_peer.get(node_id) {
             if let Some(rec) = self.active_by_peer.get_mut(&peer_id) {
-                rec.unconfirmed_archive_since = None;
+                rec.unconfirmed_archive = None;
             }
         }
     }
@@ -379,7 +404,7 @@ impl RuntimeSessionManager {
     ) -> Option<(usize, Arc<ActiveSessionHandle>)> {
         let &peer_id = self.active_node_to_peer.get(node_id)?;
         let rec = self.active_by_peer.get_mut(&peer_id)?;
-        rec.provisional_archive_since.take()?;
+        rec.provisional_archive.take()?;
         Some((peer_id, rec.handle.clone()))
     }
 
@@ -388,19 +413,20 @@ impl RuntimeSessionManager {
     ) -> Vec<(usize, Arc<ActiveSessionHandle>, bool)> {
         let mut expired = Vec::new();
         for (&peer_id, rec) in self.active_by_peer.iter_mut() {
-            let prov_expired = rec
-                .provisional_archive_since
-                .is_some_and(|since| since <= cutoff);
-            let unconf_expired = rec
-                .unconfirmed_archive_since
-                .is_some_and(|since| since <= cutoff);
+            let prov_expired = matches!(
+                rec.provisional_archive,
+                Some(ArchiveConfirmState::AwaitingTag(since)) if since <= cutoff
+            );
+            let unconf_expired = matches!(
+                rec.unconfirmed_archive,
+                Some(ArchiveConfirmState::AwaitingTag(since)) if since <= cutoff
+            );
             if rec.originated
                 && !rec.handle.is_expired()
                 && (prov_expired || unconf_expired)
             {
-                let was_provisional =
-                    rec.provisional_archive_since.take().is_some();
-                rec.unconfirmed_archive_since = None;
+                let was_provisional = rec.provisional_archive.take().is_some();
+                rec.unconfirmed_archive = None;
                 expired.push((peer_id, rec.handle.clone(), was_provisional));
             }
         }
@@ -511,8 +537,8 @@ impl RuntimeSessionManager {
                 r.originated
                     && !r.handle.is_expired()
                     && !reserved.contains(&r.node_id)
-                    && r.provisional_archive_since.is_none()
-                    && r.unconfirmed_archive_since.is_none()
+                    && r.provisional_archive.is_none()
+                    && r.unconfirmed_archive.is_none()
                     && archive_sessions.is_none_or(|s| !s.contains(pid))
             })
             .map(|(pid, r)| (pid, r.handle.clone()))
@@ -531,8 +557,8 @@ impl RuntimeSessionManager {
                 r.originated
                     && !r.handle.is_expired()
                     && !reserved.contains(&r.node_id)
-                    && r.provisional_archive_since.is_none()
-                    && r.unconfirmed_archive_since.is_none()
+                    && r.provisional_archive.is_none()
+                    && r.unconfirmed_archive.is_none()
                     && archive_sessions.is_none_or(|s| !s.contains(pid))
             })
             .count()
@@ -793,8 +819,8 @@ impl RuntimeSessionManager {
                 holds_ingress_slot: !originated,
                 handle,
                 reputation_state: ReputationState::Pending,
-                provisional_archive_since: None,
-                unconfirmed_archive_since: None,
+                provisional_archive: None,
+                unconfirmed_archive: None,
                 drop_seq,
             },
         );

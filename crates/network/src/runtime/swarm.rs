@@ -7,21 +7,19 @@ use crate::{
     node_table::NodeId,
     runtime::{
         discovery_service::{DiscoveryCommand, DiscoveryService},
-        session_active::run_active_session,
+        session_active::{
+            run_active_session, send_metered_disconnect_and_shutdown,
+        },
         session_manager::{
             AppliedPenalty, IngressAdmission, ReputationState,
             RuntimeSessionManager,
         },
-        session_pending::{
-            run_pending_inbound, run_pending_outbound,
-            send_disconnect_best_effort, PendingReadyInfo,
-        },
+        session_pending::{run_pending_inbound, run_pending_outbound, PendingReadyInfo},
         session_router::ActiveSessionHandle,
         TokioSharedState, SWARM_DISPATCH_DRAIN_TIMEOUT,
         SWARM_SESSION_DRAIN_TIMEOUT,
     },
     service::SessionDetails,
-    wire::{frame::write_frame, frame::ConfluxFrameCodec, packet::SessionPacket},
     DisconnectReason, SessionId, UpdateNodeOperation, NODE_TAG_ARCHIVE,
     NODE_TAG_NODE_TYPE,
 };
@@ -39,8 +37,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::AsyncWriteExt,
-    net::{TcpListener, UdpSocket},
+    net::{TcpListener, TcpStream, UdpSocket},
     sync::{mpsc, watch},
     time::MissedTickBehavior,
 };
@@ -176,6 +173,9 @@ pub enum SwarmCommand {
     GetDetailedSessions {
         node_id: Option<NodeId>,
         reply: std::sync::mpsc::SyncSender<Vec<SessionDetails>>,
+    },
+    SessionConnectedCompleted {
+        peer_id: usize,
     },
     Shutdown,
 }
@@ -548,16 +548,32 @@ impl Swarm {
         self.begin_shutdown_teardown();
         let drain_deadline =
             tokio::time::Instant::now() + SWARM_SESSION_DRAIN_TIMEOUT;
-        while self.sessions.active_count() > 0 {
+        while self.sessions.active_count() > 0
+            || self.sessions.pending_count() > 0
+        {
             let sleep = tokio::time::sleep_until(drain_deadline);
             tokio::pin!(sleep);
             tokio::select! {
                 ev = self.event_rx.recv() => {
                     match ev {
-                        Some(ev @ SwarmEvent::SessionClosed { .. }) => {
+                        Some(
+                            ev @ (SwarmEvent::SessionClosed { .. }
+                            | SwarmEvent::PendingFailed { .. }),
+                        ) => {
                             self.handle_event(ev);
                         }
-                        Some(_) => {}
+                        Some(SwarmEvent::PendingReady(info)) => {
+                            if let Some(rec) =
+                                self.sessions.take_pending(info.conn_id)
+                            {
+                                self.sessions.release_rejected_pending(&rec);
+                            }
+                            spawn_metered_disconnect(
+                                info.stream,
+                                DisconnectReason::DisconnectRequested,
+                                info.peer_header_version,
+                            );
+                        }
                         None => break,
                     }
                 }
@@ -670,6 +686,10 @@ impl Swarm {
                 let _ = reply.try_send(
                     self.sessions.detailed_sessions(node_id),
                 );
+            }
+            SwarmCommand::SessionConnectedCompleted { peer_id } => {
+                self.sessions
+                    .on_connected_completed(peer_id, tokio::time::Instant::now());
             }
             SwarmCommand::Disconnect {
                 peer_id,
@@ -966,24 +986,25 @@ impl Swarm {
         let samples: Vec<NodeId> = if egress_attempt_count == 0 {
             Vec::new()
         } else {
-            self.shared
-                .node_db
-                .read()
-                .sample_trusted_nodes_excluding(
-                    egress_attempt_count as u32,
-                    &self.shared.config.ip_filter,
-                    |id| {
-                        *id == self_id
-                            || reserved_set.contains(id)
-                            || sampled_archive_nodes.contains(id)
-                            || self.sessions.contains_node(id)
-                            || self.archive_retry_backoff.contains_key(id)
-                            || self.reserved_backoff.contains_key(id)
-                    },
-                )
-                .into_iter()
-                .map(|e| e.id)
-                .collect()
+            let db = self.shared.node_db.read();
+            db.sample_trusted_nodes_excluding(
+                egress_attempt_count as u32,
+                &self.shared.config.ip_filter,
+                |id| {
+                    *id == self_id
+                        || reserved_set.contains(id)
+                        || sampled_archive_nodes.contains(id)
+                        || self.sessions.contains_node(id)
+                        || self.archive_retry_backoff.contains_key(id)
+                        || self.reserved_backoff.contains_key(id)
+                        || !db.get(id, true).is_some_and(|n| {
+                            self.sessions.is_ip_allowed(&n.endpoint.address.ip())
+                        })
+                },
+            )
+            .into_iter()
+            .map(|e| e.id)
+            .collect()
         };
 
         let mut reserved_nodes: Vec<NodeId> =
@@ -1236,19 +1257,21 @@ impl Swarm {
                         .check_dropped_since(&node_id, rec.drop_seq)
                         != DropCheck::NotDropped;
                     if !dropped_since_admit {
-                        let penalized_close = op.is_some()
-                            || matches!(
-                                rec.reputation_state,
-                                ReputationState::Settled(
-                                    AppliedPenalty::Failure
-                                        | AppliedPenalty::Demotion
-                                        | AppliedPenalty::Remove
-                                )
-                            );
+                        let penalized_close = match rec.reputation_state {
+                            ReputationState::Pending => op.is_some(),
+                            ReputationState::Settled(
+                                AppliedPenalty::Failure
+                                | AppliedPenalty::Demotion
+                                | AppliedPenalty::Remove,
+                            ) => true,
+                            ReputationState::Settled(AppliedPenalty::None) => {
+                                false
+                            }
+                        };
                         let is_reserved =
                             self.shared.reserved_nodes.read().contains(&node_id);
                         if (rec.is_provisional_archive()
-                            || rec.unconfirmed_archive_since.is_some())
+                            || rec.unconfirmed_archive.is_some())
                             && penalized_close
                             && !is_reserved
                         {
@@ -1272,16 +1295,11 @@ impl Swarm {
     fn on_pending_ready(&mut self, info: PendingReadyInfo) {
         let Some(mut rec) = self.sessions.take_pending(info.conn_id) else {
             // Cancelled or already cleaned up while PendingReady was in flight.
-            let mut stream = info.stream;
-            tokio::spawn(async move {
-                let codec = ConfluxFrameCodec::default();
-                send_disconnect_best_effort(
-                    &mut stream,
-                    &codec,
-                    &DisconnectReason::Custom("session cancelled".into()),
-                )
-                .await;
-            });
+            spawn_metered_disconnect(
+                info.stream,
+                DisconnectReason::Custom("session cancelled".into()),
+                info.peer_header_version,
+            );
             return;
         };
 
@@ -1291,21 +1309,11 @@ impl Swarm {
         // was blacklisted while its handshake was in flight.
         if self.shared.node_db.write().evaluate_blacklisted(&remote_id) {
             self.sessions.release_rejected_pending(&rec);
-            let mut stream = info.stream;
-            let header_version = info.peer_header_version;
-            tokio::spawn(async move {
-                let codec = ConfluxFrameCodec::default();
-                let disc = SessionPacket::encode_disconnect(
-                    &DisconnectReason::Blacklisted,
-                    header_version,
-                );
-                let _ = tokio::time::timeout(
-                    Duration::from_millis(500),
-                    write_frame(&mut stream, &codec, disc),
-                )
-                .await;
-                let _ = stream.shutdown().await;
-            });
+            spawn_metered_disconnect(
+                info.stream,
+                DisconnectReason::Blacklisted,
+                info.peer_header_version,
+            );
             return;
         }
         if !info.originated {
@@ -1317,34 +1325,24 @@ impl Swarm {
                 != DropCheck::NotDropped
             {
                 self.sessions.release_rejected_pending(&rec);
-                let mut stream = info.stream;
-                tokio::spawn(async move {
-                    let codec = ConfluxFrameCodec::default();
-                    send_disconnect_best_effort(
-                        &mut stream,
-                        &codec,
-                        &DisconnectReason::Custom("peer dropped".into()),
-                    )
-                    .await;
-                });
+                spawn_metered_disconnect(
+                    info.stream,
+                    DisconnectReason::Custom("peer dropped".into()),
+                    info.peer_header_version,
+                );
                 return;
             }
             match self.sessions.decide_ingress_admission(&remote_id) {
                 IngressAdmission::Insert => {
                     if !self.sessions.try_claim_ip_slot(&mut rec) {
                         self.sessions.release_rejected_pending(&rec);
-                        let mut stream = info.stream;
-                        tokio::spawn(async move {
-                            let codec = ConfluxFrameCodec::default();
-                            send_disconnect_best_effort(
-                                &mut stream,
-                                &codec,
-                                &DisconnectReason::Custom(
-                                    "IP policy limited".into(),
-                                ),
-                            )
-                            .await;
-                        });
+                        spawn_metered_disconnect(
+                            info.stream,
+                            DisconnectReason::Custom(
+                                "IP policy limited".into(),
+                            ),
+                            info.peer_header_version,
+                        );
                         return;
                     }
                 }
@@ -1359,18 +1357,13 @@ impl Swarm {
                         )
                     {
                         self.sessions.release_rejected_pending(&rec);
-                        let mut stream = info.stream;
-                        tokio::spawn(async move {
-                            let codec = ConfluxFrameCodec::default();
-                            send_disconnect_best_effort(
-                                &mut stream,
-                                &codec,
-                                &DisconnectReason::Custom(
-                                    "IP policy limited".into(),
-                                ),
-                            )
-                            .await;
-                        });
+                        spawn_metered_disconnect(
+                            info.stream,
+                            DisconnectReason::Custom(
+                                "IP policy limited".into(),
+                            ),
+                            info.peer_header_version,
+                        );
                         return;
                     }
                     debug!(
@@ -1385,18 +1378,13 @@ impl Swarm {
                     ));
                     if !self.sessions.try_claim_ip_slot(&mut rec) {
                         self.sessions.release_rejected_pending(&rec);
-                        let mut stream = info.stream;
-                        tokio::spawn(async move {
-                            let codec = ConfluxFrameCodec::default();
-                            send_disconnect_best_effort(
-                                &mut stream,
-                                &codec,
-                                &DisconnectReason::Custom(
-                                    "IP policy limited".into(),
-                                ),
-                            )
-                            .await;
-                        });
+                        spawn_metered_disconnect(
+                            info.stream,
+                            DisconnectReason::Custom(
+                                "IP policy limited".into(),
+                            ),
+                            info.peer_header_version,
+                        );
                         return;
                     }
                 }
@@ -1408,18 +1396,13 @@ impl Swarm {
                         )
                     {
                         self.sessions.release_rejected_pending(&rec);
-                        let mut stream = info.stream;
-                        tokio::spawn(async move {
-                            let codec = ConfluxFrameCodec::default();
-                            send_disconnect_best_effort(
-                                &mut stream,
-                                &codec,
-                                &DisconnectReason::Custom(
-                                    "IP policy limited".into(),
-                                ),
-                            )
-                            .await;
-                        });
+                        spawn_metered_disconnect(
+                            info.stream,
+                            DisconnectReason::Custom(
+                                "IP policy limited".into(),
+                            ),
+                            info.peer_header_version,
+                        );
                         return;
                     }
                     debug!(
@@ -1429,35 +1412,25 @@ impl Swarm {
                     self.sessions.cancel_pending_outbound(&remote_id);
                     if !self.sessions.try_claim_ip_slot(&mut rec) {
                         self.sessions.release_rejected_pending(&rec);
-                        let mut stream = info.stream;
-                        tokio::spawn(async move {
-                            let codec = ConfluxFrameCodec::default();
-                            send_disconnect_best_effort(
-                                &mut stream,
-                                &codec,
-                                &DisconnectReason::Custom(
-                                    "IP policy limited".into(),
-                                ),
-                            )
-                            .await;
-                        });
+                        spawn_metered_disconnect(
+                            info.stream,
+                            DisconnectReason::Custom(
+                                "IP policy limited".into(),
+                            ),
+                            info.peer_header_version,
+                        );
                         return;
                     }
                 }
                 IngressAdmission::DropNew => {
                     self.sessions.release_rejected_pending(&rec);
-                    let mut stream = info.stream;
-                    tokio::spawn(async move {
-                        let codec = ConfluxFrameCodec::default();
-                        send_disconnect_best_effort(
-                            &mut stream,
-                            &codec,
-                            &DisconnectReason::Custom(
-                                "simultaneous dial: drop new connection".into(),
-                            ),
-                        )
-                        .await;
-                    });
+                    spawn_metered_disconnect(
+                        info.stream,
+                        DisconnectReason::Custom(
+                            "simultaneous dial: drop new connection".into(),
+                        ),
+                        info.peer_header_version,
+                    );
                     return;
                 }
             }
@@ -1470,18 +1443,13 @@ impl Swarm {
             } else {
                 // An ingress that won the simultaneous-dial tie-break beat us.
                 self.sessions.release_rejected_pending(&rec);
-                let mut stream = info.stream;
-                tokio::spawn(async move {
-                    let codec = ConfluxFrameCodec::default();
-                    send_disconnect_best_effort(
-                        &mut stream,
-                        &codec,
-                        &DisconnectReason::Custom(
-                            "simultaneous dial: drop outbound".into(),
-                        ),
-                    )
-                    .await;
-                });
+                spawn_metered_disconnect(
+                    info.stream,
+                    DisconnectReason::Custom(
+                        "simultaneous dial: drop outbound".into(),
+                    ),
+                    info.peer_header_version,
+                );
                 return;
             }
         }
@@ -1527,18 +1495,13 @@ impl Swarm {
             };
             if !admitted {
                 self.sessions.release_rejected_pending(&rec);
-                let mut stream = info.stream;
-                tokio::spawn(async move {
-                    let codec = ConfluxFrameCodec::default();
-                    send_disconnect_best_effort(
-                        &mut stream,
-                        &codec,
-                        &DisconnectReason::Custom(
-                            "max outgoing peers reached".into(),
-                        ),
-                    )
-                    .await;
-                });
+                spawn_metered_disconnect(
+                    info.stream,
+                    DisconnectReason::Custom(
+                        "max outgoing peers reached".into(),
+                    ),
+                    info.peer_header_version,
+                );
                 return;
             }
         }
@@ -1566,12 +1529,11 @@ impl Swarm {
                 prev_flag.store(true, Ordering::Release);
             }
         }
-        let now = tokio::time::Instant::now();
         if admit_provisional_archive {
-            self.sessions.mark_provisional_archive(peer_id, now);
+            self.sessions.mark_provisional_archive(peer_id);
         }
         if track_unconfirmed_archive {
-            self.sessions.mark_unconfirmed_archive_dial(peer_id, now);
+            self.sessions.mark_unconfirmed_archive_dial(peer_id);
         }
 
         {
@@ -1708,6 +1670,19 @@ impl Swarm {
             }
         }
     }
+}
+
+fn spawn_metered_disconnect(
+    stream: TcpStream, reason: DisconnectReason, peer_header_version: u8,
+) {
+    tokio::spawn(async move {
+        send_metered_disconnect_and_shutdown(
+            stream,
+            &reason,
+            peer_header_version,
+        )
+        .await;
+    });
 }
 
 fn evict_ordinary_for_archive(
@@ -1956,7 +1931,7 @@ mod tests {
         shared.router.insert_if_live(cand_h.clone());
         swarm
             .sessions
-            .mark_provisional_archive(2, tokio::time::Instant::now());
+            .mark_provisional_archive(2);
 
         swarm.handle_command(SwarmCommand::AddTag {
             node_id: cand_id,
@@ -2002,7 +1977,7 @@ mod tests {
         shared.router.insert_if_live(cand_h.clone());
         swarm
             .sessions
-            .mark_provisional_archive(2, tokio::time::Instant::now());
+            .mark_provisional_archive(2);
 
         swarm.handle_command(SwarmCommand::AddTag {
             node_id: cand_id,
@@ -2067,8 +2042,10 @@ mod tests {
             swarm.sessions.insert_active(h.clone());
             shared.router.insert_if_live(h.clone());
         }
-        swarm.sessions.mark_provisional_archive(3, now);
-        swarm.sessions.mark_provisional_archive(4, now);
+        swarm.sessions.mark_provisional_archive(3);
+        swarm.sessions.mark_provisional_archive(4);
+        swarm.sessions.on_connected_completed(3, now);
+        swarm.sessions.on_connected_completed(4, now);
 
         // One ordinary peer leaves, freeing a slot before cand1 confirms.
         ord1_h.mark_expired();
@@ -2144,7 +2121,8 @@ mod tests {
         let expired_at = tokio::time::Instant::now()
             - PROVISIONAL_ARCHIVE_CONFIRM_TIMEOUT
             - Duration::from_secs(1);
-        swarm.sessions.mark_provisional_archive(2, expired_at);
+        swarm.sessions.mark_provisional_archive(2);
+        swarm.sessions.on_connected_completed(2, expired_at);
 
         swarm.on_housekeeping();
         assert!(cand_h.is_expired());
@@ -2537,7 +2515,7 @@ mod tests {
         swarm.sessions.insert_active(prov_h);
         swarm
             .sessions
-            .mark_provisional_archive(3, tokio::time::Instant::now());
+            .mark_provisional_archive(3);
         assert!(!swarm.can_admit_provisional_archive());
     }
 
@@ -3401,7 +3379,10 @@ mod tests {
         swarm.sessions.insert_active(handle);
         swarm
             .sessions
-            .mark_provisional_archive(7, tokio::time::Instant::now());
+            .mark_provisional_archive(7);
+        swarm
+            .sessions
+            .on_connected_completed(7, tokio::time::Instant::now());
 
         swarm.handle_event(SwarmEvent::SessionClosed {
             peer_id: 7,
@@ -3942,7 +3923,10 @@ mod tests {
         swarm.sessions.insert_active(handle);
         swarm
             .sessions
-            .mark_provisional_archive(701, tokio::time::Instant::now());
+            .mark_provisional_archive(701);
+        swarm
+            .sessions
+            .on_connected_completed(701, tokio::time::Instant::now());
 
         swarm.handle_command(SwarmCommand::Disconnect {
             peer_id: Some(701),
@@ -4544,9 +4528,11 @@ mod tests {
             - PROVISIONAL_ARCHIVE_CONFIRM_TIMEOUT
             - Duration::from_secs(1);
         swarm.sessions.insert_active(free_h.clone());
-        swarm.sessions.mark_unconfirmed_archive_dial(1, old_now);
+        swarm.sessions.mark_unconfirmed_archive_dial(1);
+        swarm.sessions.on_connected_completed(1, old_now);
         swarm.sessions.insert_active(res_h.clone());
-        swarm.sessions.mark_unconfirmed_archive_dial(2, old_now);
+        swarm.sessions.mark_unconfirmed_archive_dial(2);
+        swarm.sessions.on_connected_completed(2, old_now);
         assert_eq!(swarm.sessions.unconfirmed_or_provisional_archive_egress_count(), 2);
 
         swarm.on_housekeeping();
@@ -4600,7 +4586,8 @@ mod tests {
             - PROVISIONAL_ARCHIVE_CONFIRM_TIMEOUT
             - Duration::from_secs(1);
         swarm.sessions.insert_active(arch_h.clone());
-        swarm.sessions.mark_provisional_archive(2, old_now);
+        swarm.sessions.mark_provisional_archive(2);
+        swarm.sessions.on_connected_completed(2, old_now);
 
         swarm.on_housekeeping();
         assert!(
@@ -4826,5 +4813,175 @@ mod tests {
         let _ = shutdown_tx.send(true);
         let _ = flood_task.await;
         let _ = run_task.await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_drain_applies_pending_failed_even_with_zero_active_sessions()
+    {
+        let (mut swarm, _cmd_tx, shutdown_tx, shared) =
+            make_test_swarm(4, 1).await;
+        let node_id = NodeId::random();
+        let addr: SocketAddr = "198.51.100.51:32323".parse().unwrap();
+        shared.node_db.write().insert_with_conditional_promotion(
+            crate::node_table::NodeEntry {
+                id: node_id,
+                endpoint: crate::node_table::NodeEndpoint {
+                    address: addr,
+                    udp_port: addr.port(),
+                },
+            },
+        );
+        let (conn_id, _, _) =
+            swarm.sessions.try_begin_outbound(node_id, addr, false).unwrap();
+        assert_eq!(swarm.sessions.active_count(), 0);
+        assert_eq!(swarm.sessions.pending_count(), 1);
+        swarm.started = true;
+        swarm
+            .event_tx
+            .send(SwarmEvent::PendingFailed {
+                conn_id,
+                remote_id: Some(node_id),
+                originated: true,
+                op: Some(UpdateNodeOperation::Failure),
+            })
+            .unwrap();
+        let _ = shutdown_tx.send(true);
+        swarm.run().await;
+        assert!(matches!(
+            shared.node_db.read().get(&node_id, true).unwrap().last_contact,
+            Some(crate::node_table::NodeContact::Failure(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn replaced_archive_dial_transport_failure_does_not_apply_archive_cooldown()
+    {
+        let (mut swarm, _, _, _) = make_test_swarm(4, 1).await;
+        let node_id = NodeId::random();
+        let addr: SocketAddr = "198.51.100.52:32323".parse().unwrap();
+        let (old_h, _, _, _, _) = ActiveSessionHandle::new(
+            1, SessionId::default(), node_id, addr, true, Vec::new(), 0,
+        );
+        swarm.sessions.insert_active(old_h);
+        swarm.sessions.mark_unconfirmed_archive_dial(1);
+        swarm.sessions.detach_replaced_active(1);
+        swarm.handle_event(SwarmEvent::SessionClosed {
+            peer_id: 1,
+            node_id,
+            op: Some(UpdateNodeOperation::Failure),
+            reason: "late io failure after replacement".into(),
+        });
+        assert!(!swarm.archive_retry_backoff.contains_key(&node_id));
+    }
+
+    #[tokio::test]
+    async fn provisional_archive_confirmation_window_waits_for_connected_callback()
+    {
+        let (mut swarm, _, _, shared) = make_test_swarm(1, 1).await;
+        shared
+            .minimum_peer_protocol_version
+            .write()
+            .push(crate::ProtocolInfo {
+                protocol: *b"cfx",
+                version: crate::ProtocolVersion(1),
+            });
+        let ord_id = NodeId::random();
+        let ord_addr: SocketAddr = "198.51.100.52:32323".parse().unwrap();
+        let (ord_h, _, _, _, _) = ActiveSessionHandle::new(
+            1, SessionId::default(), ord_id, ord_addr, true, Vec::new(), 0,
+        );
+        let node_id = NodeId::random();
+        let addr: SocketAddr = "198.51.100.53:32323".parse().unwrap();
+        let (h, _, _, _, _) = ActiveSessionHandle::new(
+            42, SessionId::default(), node_id, addr, true, Vec::new(), 0,
+        );
+        swarm.sessions.insert_active(ord_h.clone());
+        swarm.sessions.insert_active(h.clone());
+        swarm.sessions.mark_provisional_archive(42);
+        // Before SessionConnectedCompleted, even an aggressive cutoff must not expire it.
+        swarm.on_housekeeping();
+        assert!(swarm
+            .sessions
+            .expired_unconfirmed_archive_egress(
+                tokio::time::Instant::now() + Duration::from_secs(3600)
+            )
+            .is_empty());
+        assert!(!h.is_expired());
+        assert!(!ord_h.is_expired());
+
+        // Once Connected finishes, the confirmation clock starts.
+        let past = tokio::time::Instant::now()
+            - PROVISIONAL_ARCHIVE_CONFIRM_TIMEOUT
+            - Duration::from_secs(1);
+        swarm.sessions.on_connected_completed(42, past);
+        swarm.on_housekeeping();
+        assert!(h.is_expired());
+        assert!(!ord_h.is_expired());
+    }
+
+    #[tokio::test]
+    async fn ordinary_sampling_skips_ip_quota_saturated_peers_to_backfill_egress_slot()
+    {
+        let (mut swarm, _, _, shared) = make_test_swarm(1, 0).await;
+        shared
+            .minimum_peer_protocol_version
+            .write()
+            .push(crate::ProtocolInfo {
+                protocol: *b"cfx",
+                version: crate::ProtocolVersion(1),
+            });
+        let ip_cfg =
+            crate::ip::SessionIpLimitConfig::try_from("1,8,4,2".to_string())
+                .unwrap();
+        swarm.sessions = RuntimeSessionManager::new(
+            *shared.keys.public(),
+            16,
+            8,
+            &ip_cfg,
+        );
+        let busy_ip = "198.51.100.60:32323".parse::<SocketAddr>().unwrap();
+        let free_ip = "203.0.113.61:32323".parse::<SocketAddr>().unwrap();
+        let free_candidate = NodeId::random();
+
+        // Saturate per-IP quota for busy_ip via a pending inbound session
+        // without consuming an egress or pending-outbound slot.
+        let _inbound = swarm.sessions.try_begin_inbound(busy_ip, 0).unwrap();
+        assert!(!swarm.sessions.is_ip_allowed(&busy_ip.ip()));
+        assert!(swarm.sessions.is_ip_allowed(&free_ip.ip()));
+
+        let busy_candidates: Vec<NodeId> = (0..16)
+            .map(|_| NodeId::random())
+            .collect();
+        {
+            let mut db = shared.node_db.write();
+            *db = NodeDatabase::new(None, 0);
+            for id in &busy_candidates {
+                db.insert_trusted(crate::node_table::NodeEntry {
+                    id: *id,
+                    endpoint: crate::node_table::NodeEndpoint {
+                        address: busy_ip,
+                        udp_port: busy_ip.port(),
+                    },
+                });
+            }
+            db.insert_trusted(crate::node_table::NodeEntry {
+                id: free_candidate,
+                endpoint: crate::node_table::NodeEndpoint {
+                    address: free_ip,
+                    udp_port: free_ip.port(),
+                },
+            });
+        }
+
+        swarm.on_housekeeping();
+        assert_eq!(
+            swarm.sessions.pending_outbound_count(),
+            1,
+            "sampler must skip IP-quota-saturated candidates and dial eligible peer"
+        );
+        assert!(swarm.sessions.contains_node(&free_candidate));
+        for id in &busy_candidates {
+            assert!(!swarm.sessions.contains_node(id));
+        }
     }
 }
