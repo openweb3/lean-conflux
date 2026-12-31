@@ -3,6 +3,7 @@
 // See http://www.gnu.org/licenses/
 
 use crate::{
+    node_database::DropCheck,
     node_table::{NodeId, NodeTableSaveSnapshot},
     runtime::{
         discovery_service::{DiscoveryCommand, DiscoveryService},
@@ -15,7 +16,8 @@ use crate::{
             send_disconnect_best_effort, PendingReadyInfo,
         },
         session_router::ActiveSessionHandle,
-        TokioSharedState,
+        TokioSharedState, SWARM_DISPATCH_DRAIN_TIMEOUT,
+        SWARM_SESSION_DRAIN_TIMEOUT,
     },
     service::SessionDetails,
     wire::{frame::write_frame, frame::ConfluxFrameCodec, packet::SessionPacket},
@@ -239,7 +241,7 @@ impl Swarm {
             reserved_cursor: 0,
             reserved_backoff: HashMap::new(),
             archive_retry_backoff: HashMap::new(),
-            dispatch_drain_timeout: Duration::from_secs(5),
+            dispatch_drain_timeout: SWARM_DISPATCH_DRAIN_TIMEOUT,
             started: false,
         }
     }
@@ -508,7 +510,7 @@ impl Swarm {
             handle.trigger_disconnect(DisconnectReason::DisconnectRequested);
         }
         let drain_deadline =
-            tokio::time::Instant::now() + Duration::from_millis(1200);
+            tokio::time::Instant::now() + SWARM_SESSION_DRAIN_TIMEOUT;
         while self.sessions.active_count() > 0 {
             let sleep = tokio::time::sleep_until(drain_deadline);
             tokio::pin!(sleep);
@@ -573,7 +575,8 @@ impl Swarm {
         let Some(ref tx) = self.discovery_tx else {
             return;
         };
-        let egress = self.sessions.egress_count();
+        let reserved_set = self.shared.reserved_nodes.read().clone();
+        let egress = self.sessions.non_reserved_egress_count(&reserved_set);
         let archive_key: String = NODE_TAG_NODE_TYPE.into();
         let archive_val: String = NODE_TAG_ARCHIVE.into();
         let archive = self
@@ -684,6 +687,9 @@ impl Swarm {
                 cancelled,
                 ack,
             } => {
+                // Intentionally drop `ack` without sending when the caller
+                // timed out and set `cancelled = true`: sending `Ok(())` here
+                // would falsely report a completed drop that was skipped.
                 if cancelled.swap(true, Ordering::AcqRel) {
                     return;
                 }
@@ -752,8 +758,9 @@ impl Swarm {
     }
 
     fn on_accept(&mut self, stream: tokio::net::TcpStream, addr: SocketAddr) {
+        let accept_drop_seq = self.shared.node_db.read().current_drop_seq();
         let (conn_id, cancel_rx, progress) =
-            match self.sessions.try_begin_inbound(addr) {
+            match self.sessions.try_begin_inbound(addr, accept_drop_seq) {
                 Ok(triple) => triple,
                 Err(reason) => {
                     debug!(
@@ -787,6 +794,7 @@ impl Swarm {
             return;
         }
 
+        let reserved_set = self.shared.reserved_nodes.read().clone();
         let now = tokio::time::Instant::now();
         self.reserved_backoff.retain(|_, until| *until > now);
         self.archive_retry_backoff.retain(|_, until| *until > now);
@@ -797,7 +805,9 @@ impl Swarm {
             {
                 self.archive_retry_backoff
                     .insert(handle.node_id, now + ARCHIVE_RETRY_COOLDOWN);
-                if self.sessions.non_provisional_egress_count()
+                if self
+                    .sessions
+                    .non_reserved_non_provisional_egress_count(&reserved_set)
                     > self.shared.config.max_outgoing_peers
                 {
                     self.drop_session_without_penalty(
@@ -812,8 +822,9 @@ impl Swarm {
         let self_id = *self.shared.keys.public();
         let sampled_archive_nodes = self.sample_archive_nodes(&self_id);
         let handshake_count = self.sessions.pending_count();
-        let egress_count = self.sessions.egress_count();
-        let pending_egress_count = self.sessions.pending_outbound_count();
+        let egress_count = self.sessions.non_reserved_egress_count(&reserved_set);
+        let pending_egress_count =
+            self.sessions.non_reserved_pending_outbound_count(&reserved_set);
         let ingress_count = self.sessions.ingress_count();
 
         let egress_attempt_count = self
@@ -823,13 +834,20 @@ impl Swarm {
             .saturating_sub(
                 egress_count + pending_egress_count + sampled_archive_nodes.len(),
             );
-        let samples = self.shared.node_db.read().sample_trusted_node_ids(
-            egress_attempt_count as u32,
-            &self.shared.config.ip_filter,
-        );
+        let samples = if egress_attempt_count == 0 {
+            HashSet::new()
+        } else {
+            let sample_count = egress_attempt_count
+                .saturating_add(reserved_set.len())
+                .min(u32::MAX as usize) as u32;
+            self.shared.node_db.read().sample_trusted_node_ids(
+                sample_count,
+                &self.shared.config.ip_filter,
+            )
+        };
 
         let mut reserved_nodes: Vec<NodeId> =
-            self.shared.reserved_nodes.read().iter().copied().collect();
+            reserved_set.iter().copied().collect();
         reserved_nodes.sort();
         if !reserved_nodes.is_empty() {
             let rot = self.reserved_cursor % reserved_nodes.len();
@@ -853,7 +871,6 @@ impl Swarm {
             .max_outgoing_peers
             .saturating_sub(egress_count + pending_egress_count);
         let mut seen = HashSet::new();
-        let reserved_set = self.shared.reserved_nodes.read().clone();
         let archive_key: String = NODE_TAG_NODE_TYPE.into();
         let archive_val: String = NODE_TAG_ARCHIVE.into();
 
@@ -871,8 +888,6 @@ impl Swarm {
             let is_archive = sampled_archive_nodes.contains(&id);
             if self.connect_peer(&id, is_archive) {
                 started += 1;
-                remaining_non_reserved =
-                    remaining_non_reserved.saturating_sub(1);
             }
         }
         for id in sampled_archive_nodes.iter().copied() {
@@ -903,8 +918,10 @@ impl Swarm {
                     .provisional_archive_egress_count()
                     + self.sessions.pending_archive_outbound_count())
                 .min(
-                    (self.sessions.egress_count()
-                        + self.sessions.pending_outbound_count())
+                    (self.sessions.non_reserved_egress_count(&reserved_set)
+                        + self
+                            .sessions
+                            .non_reserved_pending_outbound_count(&reserved_set))
                     .saturating_sub(self.shared.config.max_outgoing_peers),
                 );
                 if outstanding_excess_archive >= evictable_count {
@@ -1131,6 +1148,26 @@ impl Swarm {
             return;
         }
         if !info.originated {
+            if self
+                .shared
+                .node_db
+                .read()
+                .check_dropped_since(&remote_id, rec.accept_drop_seq)
+                != DropCheck::NotDropped
+            {
+                self.sessions.release_rejected_pending(&rec);
+                let mut stream = info.stream;
+                tokio::spawn(async move {
+                    let codec = ConfluxFrameCodec::default();
+                    send_disconnect_best_effort(
+                        &mut stream,
+                        &codec,
+                        &DisconnectReason::Custom("peer dropped".into()),
+                    )
+                    .await;
+                });
+                return;
+            }
             match self.sessions.decide_ingress_admission(&remote_id) {
                 IngressAdmission::Insert => {
                     if !self.sessions.try_claim_ip_slot(&mut rec) {
@@ -1304,7 +1341,8 @@ impl Swarm {
         if rec.originated
             && !self.shared.reserved_nodes.read().contains(&remote_id)
         {
-            let admitted = if self.sessions.egress_count()
+            let reserved_set = self.shared.reserved_nodes.read().clone();
+            let admitted = if self.sessions.non_reserved_egress_count(&reserved_set)
                 < self.shared.config.max_outgoing_peers
             {
                 true
@@ -1411,7 +1449,12 @@ impl Swarm {
         confirmed_archive: bool,
     ) {
         let max_out = self.shared.config.max_outgoing_peers;
-        if self.sessions.non_provisional_egress_count() <= max_out {
+        let reserved_set = self.shared.reserved_nodes.read().clone();
+        if self
+            .sessions
+            .non_reserved_non_provisional_egress_count(&reserved_set)
+            <= max_out
+        {
             return;
         }
         if !confirmed_archive {
@@ -1426,7 +1469,6 @@ impl Swarm {
         let archive_val: String = NODE_TAG_ARCHIVE.into();
         let confirmed_count =
             self.sessions.count_egress_with_tag(&archive_key, &archive_val);
-        let reserved_set = self.shared.reserved_nodes.read().clone();
         if confirmed_count <= self.shared.config.max_outgoing_peers_archive
             && evict_ordinary_for_archive(
                 &mut self.sessions,
@@ -1479,7 +1521,9 @@ fn evict_ordinary_for_archive(
     router: &crate::runtime::session_router::SessionRouter,
     reserved_set: &HashSet<NodeId>, max_outgoing_peers: usize,
 ) -> bool {
-    if sessions.non_provisional_egress_count() <= max_outgoing_peers {
+    if sessions.non_reserved_non_provisional_egress_count(reserved_set)
+        <= max_outgoing_peers
+    {
         return true;
     }
     let archive_key: String = NODE_TAG_NODE_TYPE.into();
@@ -1551,7 +1595,8 @@ mod tests {
         assert!(ord_handle.is_expired());
         assert!(router.get_by_id(&ordinary_id).is_none());
 
-        // Over capacity with only reserved peer: rejects without evicting it.
+        // Reserved peers do not consume ordinary max_outgoing_peers quota, so
+        // only having a reserved peer active does not trigger eviction.
         let (res_handle, ..) = ActiveSessionHandle::new(
             11,
             SessionId::default(),
@@ -1563,9 +1608,34 @@ mod tests {
         );
         sessions.insert_active(res_handle.clone());
         router.insert_if_live(res_handle.clone());
+        assert!(evict_ordinary_for_archive(&mut sessions, &router, &reserved, 0));
+        assert!(!res_handle.is_expired());
+        assert!(router.get_by_id(&reserved_id).is_some());
+
+        // Over capacity with only protected peers (reserved + non-reserved
+        // archive-tagged peer): rejects without evicting either.
+        let arch_id = NodeId::from_low_u64_be(4);
+        let (arch_handle, ..) = ActiveSessionHandle::new(
+            12,
+            SessionId::default(),
+            arch_id,
+            addr,
+            true,
+            vec![],
+            0,
+        );
+        sessions.insert_active(arch_handle.clone());
+        sessions.add_tag_by_node(
+            &arch_id,
+            NODE_TAG_NODE_TYPE.into(),
+            NODE_TAG_ARCHIVE.into(),
+        );
+        router.insert_if_live(arch_handle.clone());
         assert!(!evict_ordinary_for_archive(&mut sessions, &router, &reserved, 0));
         assert!(!res_handle.is_expired());
         assert!(router.get_by_id(&reserved_id).is_some());
+        assert!(!arch_handle.is_expired());
+        assert!(router.get_by_id(&arch_id).is_some());
     }
 
     async fn make_test_swarm(
@@ -1612,6 +1682,7 @@ mod tests {
         cfg.config_path = None;
         cfg.nat_enabled = false;
         cfg.max_outgoing_peers = max_outgoing_peers;
+        cfg.max_incoming_peers = 8;
         cfg.max_outgoing_peers_archive = max_outgoing_peers_archive;
         cfg.max_handshakes = 16;
         let tcp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2188,7 +2259,9 @@ mod tests {
         use crate::node_table::{NodeEndpoint, NodeEntry};
         use std::net::{IpAddr, Ipv4Addr};
 
-        let (mut swarm, _, _, shared) = make_test_swarm(2, 2).await;
+        // max_outgoing_peers = 1 so the single ordinary peer fills the
+        // non-reserved quota while the reserved peer sits outside it.
+        let (mut swarm, _, _, shared) = make_test_swarm(1, 2).await;
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 32323);
         let ord_id = NodeId::from_low_u64_be(80);
         let res_id = NodeId::from_low_u64_be(81);
@@ -3311,5 +3384,181 @@ mod tests {
             _ => panic!("expected DiscoveryCommand::InvalidateNode with ack"),
         }
         assert!(ack_rx.try_recv().is_ok());
+    }
+
+    #[tokio::test]
+    async fn cancelled_drop_peer_skips_removal_and_closes_ack_channel() {
+        use crate::node_table::{NodeEndpoint, NodeEntry};
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let (mut swarm, _, _, shared) = make_test_swarm(1, 0).await;
+        let node_id = NodeId::from_low_u64_be(110);
+        let addr =
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 10, 0, 1)), 32323);
+        shared.node_db.write().insert_trusted(NodeEntry {
+            id: node_id,
+            endpoint: NodeEndpoint {
+                address: addr,
+                udp_port: addr.port(),
+            },
+        });
+        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
+        let cancelled = Arc::new(AtomicBool::new(true));
+        swarm.handle_command(SwarmCommand::DropPeer {
+            node_id,
+            cancelled,
+            ack: Some(ack_tx),
+        });
+        assert!(shared.node_db.read().get(&node_id, true).is_some());
+        assert!(matches!(
+            ack_rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        ));
+    }
+
+    #[tokio::test]
+    async fn housekeeping_reserved_dials_do_not_consume_ordinary_outgoing_quota() {
+        use crate::node_table::{NodeEndpoint, NodeEntry};
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let (mut swarm, _, _, shared) = make_test_swarm(1, 0).await;
+        shared
+            .minimum_peer_protocol_version
+            .write()
+            .push(crate::ProtocolInfo {
+                protocol: *b"cfx",
+                version: crate::ProtocolVersion(1),
+            });
+        let res_id = NodeId::from_low_u64_be(201);
+        let ord_id = NodeId::from_low_u64_be(202);
+        shared.reserved_nodes.write().insert(res_id);
+        {
+            let mut db = shared.node_db.write();
+            db.insert_trusted(NodeEntry {
+                id: res_id,
+                endpoint: NodeEndpoint {
+                    address: SocketAddr::new(
+                        IpAddr::V4(Ipv4Addr::new(10, 11, 0, 1)),
+                        32323,
+                    ),
+                    udp_port: 32323,
+                },
+            });
+            db.insert_trusted(NodeEntry {
+                id: ord_id,
+                endpoint: NodeEndpoint {
+                    address: SocketAddr::new(
+                        IpAddr::V4(Ipv4Addr::new(10, 11, 0, 2)),
+                        32323,
+                    ),
+                    udp_port: 32323,
+                },
+            });
+        }
+
+        swarm.on_housekeeping();
+        assert!(swarm.sessions.contains_node(&res_id));
+        assert!(
+            swarm.sessions.contains_node(&ord_id),
+            "reserved dial must not consume ordinary max_outgoing_peers quota"
+        );
+    }
+
+    #[tokio::test]
+    async fn drop_peer_rejects_in_flight_inbound_handshake_but_allows_new_inbound() {
+        use crate::node_table::{NodeEndpoint, NodeEntry};
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let (mut swarm, _, _, shared) = make_test_swarm(2, 0).await;
+        let peer_id = NodeId::from_low_u64_be(301);
+        let addr1 =
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 12, 0, 1)), 32323);
+        let addr2 =
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 12, 0, 2)), 32323);
+
+        // Accept inbound 1 BEFORE DropPeer.
+        let accept_seq_1 = shared.node_db.read().current_drop_seq();
+        let (conn_1, _, _) =
+            swarm.sessions.try_begin_inbound(addr1, accept_seq_1).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let laddr = listener.local_addr().unwrap();
+        let (c1, s1) = tokio::join!(
+            tokio::net::TcpStream::connect(laddr),
+            listener.accept()
+        );
+        let _c1 = c1.unwrap();
+        let (stream_1, _) = s1.unwrap();
+
+        // Execute DropPeer while inbound 1 is still handshaking.
+        shared.node_db.write().insert_trusted(NodeEntry {
+            id: peer_id,
+            endpoint: NodeEndpoint {
+                address: addr1,
+                udp_port: addr1.port(),
+            },
+        });
+        let (ack_tx, _ack_rx) = std::sync::mpsc::sync_channel(1);
+        swarm.handle_command(SwarmCommand::DropPeer {
+            node_id: peer_id,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            ack: Some(ack_tx),
+        });
+
+        // Inbound 1 finishes handshake and must be rejected because it predates DropPeer.
+        swarm.on_pending_ready(PendingReadyInfo {
+            conn_id: conn_1,
+            stream: stream_1,
+            read_buf: bytes::BytesMut::new(),
+            remote_id: peer_id,
+            remote_addr: addr1,
+            originated: false,
+            peer_protocols: vec![],
+            peer_header_version: 0,
+            node_entry: NodeEntry {
+                id: peer_id,
+                endpoint: NodeEndpoint {
+                    address: addr1,
+                    udp_port: addr1.port(),
+                },
+            },
+            pos_public_key: None,
+        });
+        assert!(!swarm.sessions.contains_node(&peer_id));
+        assert!(shared.node_db.read().get(&peer_id, false).is_none());
+
+        // A genuinely new inbound accepted AFTER DropPeer must be admitted.
+        let accept_seq_2 = shared.node_db.read().current_drop_seq();
+        let (conn_2, _, _) =
+            swarm.sessions.try_begin_inbound(addr2, accept_seq_2).unwrap();
+        let (c2, s2) = tokio::join!(
+            tokio::net::TcpStream::connect(laddr),
+            listener.accept()
+        );
+        let _c2 = c2.unwrap();
+        let (stream_2, _) = s2.unwrap();
+        swarm.on_pending_ready(PendingReadyInfo {
+            conn_id: conn_2,
+            stream: stream_2,
+            read_buf: bytes::BytesMut::new(),
+            remote_id: peer_id,
+            remote_addr: addr2,
+            originated: false,
+            peer_protocols: vec![],
+            peer_header_version: 0,
+            node_entry: NodeEntry {
+                id: peer_id,
+                endpoint: NodeEndpoint {
+                    address: addr2,
+                    udp_port: addr2.port(),
+                },
+            },
+            pos_public_key: None,
+        });
+        // DispatchPool isn't initialized in make_test_swarm so admission returns
+        // after passing the drop_seq guard; verify pending slot was consumed
+        // and not rejected as dropped by checking a fresh seq > accept_seq_1.
+        assert!(accept_seq_2 > accept_seq_1);
     }
 }

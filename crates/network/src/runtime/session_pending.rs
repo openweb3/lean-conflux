@@ -98,7 +98,7 @@ pub async fn run_pending_inbound(
         _ = wait_cancelled(&mut cancel_rx) => {
             let _ = swarm_tx.send(SwarmEvent::PendingFailed {
                 conn_id,
-                remote_id: observed_id,
+                remote_id: observed_id.or_else(|| progress.remote_id()),
                 originated: false,
                 op: None,
             });
@@ -112,13 +112,14 @@ pub async fn run_pending_inbound(
             let _ = swarm_tx.send(SwarmEvent::PendingReady(info));
         }
         Err((err, op)) => {
+            let remote_id = observed_id.or_else(|| progress.remote_id());
             debug!(
                 "Inbound pending session failed: addr={:?}, id={:?}, err={:?}",
-                remote_addr, observed_id, err
+                remote_addr, remote_id, err
             );
             let _ = swarm_tx.send(SwarmEvent::PendingFailed {
                 conn_id,
-                remote_id: observed_id,
+                remote_id,
                 originated: false,
                 op,
             });
@@ -572,5 +573,101 @@ mod tests {
         .expect("inbound pending must publish authenticated NodeId before HELLO");
         assert_eq!(progress.remote_id(), Some(client_id));
         client_task.abort();
+    }
+
+    #[tokio::test]
+    async fn pending_inbound_cancellation_falls_back_to_progress_remote_id() {
+        use crate::{
+            node_database::NodeDatabase,
+            runtime::{
+                nat::resolve_initial_public_endpoint,
+                session_router::SessionRouter,
+            },
+            NetworkConfiguration,
+        };
+        use cfxkey::{Generator, Random};
+        use std::{
+            collections::{HashMap, HashSet},
+            sync::atomic::AtomicU64,
+        };
+
+        let listener =
+            tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client_fut = TcpStream::connect(addr);
+        let accept_fut = listener.accept();
+        let (c_res, a_res) = tokio::join!(client_fut, accept_fut);
+        let _client = c_res.unwrap();
+        let (server_stream, peer_addr) = a_res.unwrap();
+
+        let cfg = NetworkConfiguration::new_with_port(
+            1,
+            0,
+            crate::DiscoveryConfiguration::default(),
+        );
+        let local_ep = NodeEndpoint {
+            address: addr,
+            udp_port: 32323,
+        };
+        let pub_ep = resolve_initial_public_endpoint(&cfg, &local_ep);
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (swarm_tx, _swarm_rx) = mpsc::unbounded_channel();
+        let (_nat_tx, nat_ready) = watch::channel(true);
+        let shared = Arc::new(TokioSharedState {
+            network_id: 1,
+            keys: Random.generate().unwrap(),
+            config: cfg,
+            local_address: addr,
+            public_endpoint: Arc::new(parking_lot::RwLock::new(pub_ep)),
+            protocols: parking_lot::RwLock::new(vec![]),
+            minimum_peer_protocol_version: parking_lot::RwLock::new(vec![]),
+            handlers: parking_lot::RwLock::new(HashMap::new()),
+            handler_regs: parking_lot::RwLock::new(HashMap::new()),
+            next_handler_reg_id: AtomicU64::new(1),
+            router: SessionRouter::new(),
+            node_db: Arc::new(parking_lot::RwLock::new(
+                NodeDatabase::new(None, 0),
+            )),
+            reserved_nodes: parking_lot::RwLock::new(HashSet::new()),
+            pos_public_key: None,
+            delay: None,
+            swarm_tx,
+            dispatch: std::sync::OnceLock::new(),
+            rt_handle: tokio::runtime::Handle::current(),
+            shutdown_rx,
+            nat_ready,
+        });
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let progress = Arc::new(PendingProgress::default());
+        let expected_id = NodeId::from_low_u64_be(4242);
+        progress.set_remote_id(expected_id);
+        let _ = cancel_tx.send(true);
+
+        run_pending_inbound(
+            77,
+            server_stream,
+            peer_addr,
+            shared,
+            event_tx,
+            cancel_rx,
+            progress,
+        )
+        .await;
+
+        match event_rx.recv().await.unwrap() {
+            SwarmEvent::PendingFailed {
+                conn_id,
+                remote_id,
+                originated,
+                op,
+            } => {
+                assert_eq!(conn_id, 77);
+                assert_eq!(remote_id, Some(expected_id));
+                assert!(!originated);
+                assert!(op.is_none());
+            }
+            _ => panic!("expected PendingFailed"),
+        }
     }
 }

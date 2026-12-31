@@ -29,9 +29,6 @@ use tokio::sync::{mpsc, Notify, OwnedSemaphorePermit, Semaphore};
 
 pub const DISPATCH_SHARD_CAPACITY: usize = 4096;
 pub const DISPATCH_SHARD_BYTE_BUDGET: usize = 64 * 1024 * 1024;
-pub const DISPATCH_SHARD_LARGE_READ_BUDGET: usize = 48 * 1024 * 1024;
-pub const DISPATCH_SHARD_SMALL_READ_BUDGET: usize = 16 * 1024 * 1024;
-pub const SMALL_FRAME_THRESHOLD: usize = 64 * 1024;
 const GENERAL_WORKERS: usize = 4;
 const WORK_BURST_BEFORE_TIMEOUT: usize = 8;
 const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -40,8 +37,25 @@ const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct ShardHandle {
     pub tx: mpsc::Sender<SessionCallback>,
     pub byte_budget: Arc<Semaphore>,
-    pub read_budget: Arc<Semaphore>,
-    pub small_read_budget: Arc<Semaphore>,
+    pub closed: Arc<AtomicBool>,
+}
+
+impl ShardHandle {
+    pub async fn send(&self, cb: SessionCallback) -> Result<(), SessionCallback> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(cb);
+        }
+        self.tx.send(cb).await.map_err(|e| e.0)
+    }
+
+    pub async fn reserve_owned(
+        &self,
+    ) -> Result<mpsc::OwnedPermit<SessionCallback>, ()> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(());
+        }
+        self.tx.clone().reserve_owned().await.map_err(|_| ())
+    }
 }
 
 #[derive(Default)]
@@ -349,6 +363,7 @@ pub enum SessionCallback {
         peer_protocols: Vec<ProtocolInfo>,
     },
     Barrier(tokio::sync::oneshot::Sender<()>),
+    Stop,
 }
 
 pub enum GeneralCallback {
@@ -391,16 +406,35 @@ impl GeneralCallback {
 ///   and `on_work_dispatch`.
 pub struct DispatchPool {
     shard_senders: Mutex<Option<Vec<ShardHandle>>>,
+    shard_stop_senders: Mutex<Vec<mpsc::Sender<SessionCallback>>>,
+    shard_byte_budgets: Vec<Arc<Semaphore>>,
+    shards_closed: Arc<AtomicBool>,
     general_queue: GeneralQueue,
     threads: Mutex<Vec<(JoinHandle<()>, Arc<AtomicBool>)>>,
     active_workers: Arc<(Mutex<usize>, Condvar)>,
     force_stop: Arc<AtomicBool>,
 }
 
+fn wake_shard_workers(
+    shard_stop_senders: &Mutex<Vec<mpsc::Sender<SessionCallback>>>,
+    shard_byte_budgets: &[Arc<Semaphore>], shards_closed: &AtomicBool,
+) {
+    shards_closed.store(true, Ordering::Release);
+    for tx in shard_stop_senders.lock().drain(..) {
+        let _ = tx.try_send(SessionCallback::Stop);
+    }
+    for sem in shard_byte_budgets {
+        sem.close();
+    }
+}
+
 fn join_workers_with_timeout(
     threads: Vec<(JoinHandle<()>, Arc<AtomicBool>)>,
     active_workers: &Arc<(Mutex<usize>, Condvar)>, force_stop: &AtomicBool,
-    general_queue: &GeneralQueue, timeout: Duration,
+    shards_closed: &AtomicBool,
+    shard_stop_senders: &Mutex<Vec<mpsc::Sender<SessionCallback>>>,
+    shard_byte_budgets: &[Arc<Semaphore>], general_queue: &GeneralQueue,
+    timeout: Duration,
 ) {
     let cur = thread::current().id();
     let expected_remaining =
@@ -419,6 +453,11 @@ fn join_workers_with_timeout(
     }
     if timed_out {
         force_stop.store(true, Ordering::Release);
+        wake_shard_workers(
+            shard_stop_senders,
+            shard_byte_budgets,
+            shards_closed,
+        );
         general_queue.force_abort();
     }
     for (handle, finished) in threads {
@@ -446,23 +485,23 @@ impl DispatchPool {
         let total_workers = num_shards + GENERAL_WORKERS;
         let active_workers = Arc::new((Mutex::new(0), Condvar::new()));
         let force_stop = Arc::new(AtomicBool::new(false));
+        let shards_closed = Arc::new(AtomicBool::new(false));
         let mut shard_senders = Vec::with_capacity(num_shards);
+        let shard_stop_senders = Mutex::new(Vec::with_capacity(num_shards));
+        let mut shard_byte_budgets = Vec::with_capacity(num_shards);
         let mut threads = Vec::with_capacity(total_workers);
         let general_queue = GeneralQueue::new();
 
         for idx in 0..num_shards {
             let (tx, mut rx) = mpsc::channel(DISPATCH_SHARD_CAPACITY);
+            let byte_budget =
+                Arc::new(Semaphore::new(DISPATCH_SHARD_BYTE_BUDGET));
+            shard_stop_senders.lock().push(tx.clone());
+            shard_byte_budgets.push(byte_budget.clone());
             shard_senders.push(ShardHandle {
                 tx,
-                byte_budget: Arc::new(Semaphore::new(
-                    DISPATCH_SHARD_BYTE_BUDGET,
-                )),
-                read_budget: Arc::new(Semaphore::new(
-                    DISPATCH_SHARD_LARGE_READ_BUDGET,
-                )),
-                small_read_budget: Arc::new(Semaphore::new(
-                    DISPATCH_SHARD_SMALL_READ_BUDGET,
-                )),
+                byte_budget,
+                closed: shards_closed.clone(),
             });
             let state = shared.clone();
             let shard_stop = force_stop.clone();
@@ -483,7 +522,18 @@ impl DispatchPool {
                         if shard_stop.load(Ordering::Acquire) {
                             break;
                         }
-                        handle_session_callback_guarded(&state, cb);
+                        match cb {
+                            SessionCallback::Stop => break,
+                            SessionCallback::Barrier(tx) => {
+                                let _ = tx.send(());
+                                // Stop executing anything that raced from a
+                                // cloned ShardHandle behind the barrier.
+                                break;
+                            }
+                            other => {
+                                handle_session_callback_guarded(&state, other);
+                            }
+                        }
                     }
                 }) {
                 Ok(handle) => threads.push((handle, finished)),
@@ -491,12 +541,21 @@ impl DispatchPool {
                     let mut active = active_workers.0.lock();
                     *active = active.saturating_sub(1);
                     drop(active);
+                    force_stop.store(true, Ordering::Release);
+                    wake_shard_workers(
+                        &shard_stop_senders,
+                        &shard_byte_budgets,
+                        &shards_closed,
+                    );
                     drop(shard_senders);
                     general_queue.close();
                     join_workers_with_timeout(
                         threads,
                         &active_workers,
                         &force_stop,
+                        &shards_closed,
+                        &shard_stop_senders,
+                        &shard_byte_budgets,
                         &general_queue,
                         SHUTDOWN_JOIN_TIMEOUT,
                     );
@@ -534,12 +593,21 @@ impl DispatchPool {
                     let mut active = active_workers.0.lock();
                     *active = active.saturating_sub(1);
                     drop(active);
+                    force_stop.store(true, Ordering::Release);
+                    wake_shard_workers(
+                        &shard_stop_senders,
+                        &shard_byte_budgets,
+                        &shards_closed,
+                    );
                     drop(shard_senders);
                     general_queue.close();
                     join_workers_with_timeout(
                         threads,
                         &active_workers,
                         &force_stop,
+                        &shards_closed,
+                        &shard_stop_senders,
+                        &shard_byte_budgets,
                         &general_queue,
                         SHUTDOWN_JOIN_TIMEOUT,
                     );
@@ -550,6 +618,9 @@ impl DispatchPool {
 
         Ok(Self {
             shard_senders: Mutex::new(Some(shard_senders)),
+            shard_stop_senders,
+            shard_byte_budgets,
+            shards_closed,
             general_queue,
             threads: Mutex::new(threads),
             active_workers,
@@ -576,6 +647,7 @@ impl DispatchPool {
     /// finishes all callbacks queued before shutdown (bounded by `timeout`).
     /// Returns `true` if all shards drained before the deadline.
     pub async fn wait_shards_barrier(&self, timeout: Duration) -> bool {
+        self.shards_closed.store(true, Ordering::Release);
         let senders: Vec<ShardHandle> = match self.shard_senders.lock().take() {
             Some(s) => s,
             None => return true,
@@ -636,6 +708,11 @@ impl DispatchPool {
     pub fn force_stop_callbacks(&self) {
         self.force_stop.store(true, Ordering::Release);
         self.shard_senders.lock().take();
+        wake_shard_workers(
+            &self.shard_stop_senders,
+            &self.shard_byte_budgets,
+            &self.shards_closed,
+        );
         self.general_queue.force_abort();
     }
 
@@ -650,12 +727,20 @@ impl DispatchPool {
 
     fn shutdown_with_timeout(&self, timeout: Duration) {
         self.shard_senders.lock().take();
+        wake_shard_workers(
+            &self.shard_stop_senders,
+            &self.shard_byte_budgets,
+            &self.shards_closed,
+        );
         self.general_queue.close();
         let threads: Vec<_> = self.threads.lock().drain(..).collect();
         join_workers_with_timeout(
             threads,
             &self.active_workers,
             &self.force_stop,
+            &self.shards_closed,
+            &self.shard_stop_senders,
+            &self.shard_byte_budgets,
             &self.general_queue,
             timeout,
         );
@@ -713,7 +798,7 @@ fn handle_session_callback_guarded(
             node_id,
             ..
         } => (*node_id, session_id.clone(), None),
-        SessionCallback::Barrier(_) => unreachable!(),
+        SessionCallback::Barrier(_) | SessionCallback::Stop => unreachable!(),
     };
 
     if let Err(payload) =
@@ -887,6 +972,7 @@ fn handle_session_callback(state: &Arc<TokioSharedState>, cb: SessionCallback) {
         SessionCallback::Barrier(tx) => {
             let _ = tx.send(());
         }
+        SessionCallback::Stop => {}
     }
 }
 
@@ -1070,18 +1156,21 @@ mod tests {
     fn shard_sender_is_stable_per_node_id() {
         let mut senders = Vec::new();
         let mut receivers = Vec::new();
+        let closed = Arc::new(AtomicBool::new(false));
         for _ in 0..8 {
             let (tx, rx) = mpsc::channel(4);
             senders.push(ShardHandle {
                 tx,
                 byte_budget: Arc::new(Semaphore::new(1024)),
-                read_budget: Arc::new(Semaphore::new(1024)),
-                small_read_budget: Arc::new(Semaphore::new(1024)),
+                closed: closed.clone(),
             });
             receivers.push(rx);
         }
         let pool = DispatchPool {
             shard_senders: Mutex::new(Some(senders)),
+            shard_stop_senders: Mutex::new(Vec::new()),
+            shard_byte_budgets: Vec::new(),
+            shards_closed: closed,
             general_queue: GeneralQueue::new(),
             threads: Mutex::new(Vec::new()),
             active_workers: Arc::new((Mutex::new(0), Condvar::new())),
@@ -1118,6 +1207,9 @@ mod tests {
             .unwrap();
         let pool = Arc::new(DispatchPool {
             shard_senders: Mutex::new(Some(Vec::new())),
+            shard_stop_senders: Mutex::new(Vec::new()),
+            shard_byte_budgets: Vec::new(),
+            shards_closed: Arc::new(AtomicBool::new(false)),
             general_queue: GeneralQueue::new(),
             threads: Mutex::new(vec![(handle, finished)]),
             active_workers,
@@ -2272,5 +2364,130 @@ mod tests {
         drop(lease2);
         assert!(q.is_closed_and_drained());
         assert!(q.pop().is_none());
+    }
+
+    #[tokio::test]
+    async fn force_stop_wakes_idle_shard_workers_with_cloned_handles() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let closed = Arc::new(AtomicBool::new(false));
+        let byte_budget = Arc::new(Semaphore::new(1024));
+        let cloned_handle = ShardHandle {
+            tx: tx.clone(),
+            byte_budget: byte_budget.clone(),
+            closed: closed.clone(),
+        };
+        let active_workers = Arc::new((Mutex::new(1), Condvar::new()));
+        let finished = Arc::new(AtomicBool::new(false));
+        let force_stop = Arc::new(AtomicBool::new(false));
+        let gf = finished.clone();
+        let ga = active_workers.clone();
+        let fs = force_stop.clone();
+        let worker = thread::Builder::new()
+            .name("p2p-dispatch-wake-test".into())
+            .spawn(move || {
+                let _exit = WorkerExitGuard {
+                    finished: gf,
+                    active_workers: ga,
+                };
+                while let Some(cb) = rx.blocking_recv() {
+                    if fs.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if matches!(cb, SessionCallback::Stop) {
+                        break;
+                    }
+                }
+            })
+            .unwrap();
+
+        let pool = DispatchPool {
+            shard_senders: Mutex::new(Some(vec![ShardHandle {
+                tx: tx.clone(),
+                byte_budget: byte_budget.clone(),
+                closed: closed.clone(),
+            }])),
+            shard_stop_senders: Mutex::new(vec![tx]),
+            shard_byte_budgets: vec![byte_budget],
+            shards_closed: closed,
+            general_queue: GeneralQueue::new(),
+            threads: Mutex::new(vec![(worker, finished)]),
+            active_workers,
+            force_stop,
+        };
+
+        // Keep `cloned_handle` alive across force_stop + shutdown; worker must
+        // still wake immediately and exit.
+        pool.force_stop_callbacks();
+        assert!(cloned_handle.closed.load(Ordering::Acquire));
+        pool.shutdown_with_timeout(Duration::from_secs(2));
+        assert!(cloned_handle.reserve_owned().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn wait_shards_barrier_blocks_post_barrier_callbacks_from_cloned_handles() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let closed = Arc::new(AtomicBool::new(false));
+        let byte_budget = Arc::new(Semaphore::new(1024));
+        let cloned_handle = ShardHandle {
+            tx: tx.clone(),
+            byte_budget: byte_budget.clone(),
+            closed: closed.clone(),
+        };
+        let active_workers = Arc::new((Mutex::new(1), Condvar::new()));
+        let finished = Arc::new(AtomicBool::new(false));
+        let executed_post_barrier = Arc::new(AtomicBool::new(false));
+        let exec_flag = executed_post_barrier.clone();
+        let gf = finished.clone();
+        let ga = active_workers.clone();
+        let worker = thread::Builder::new()
+            .name("p2p-dispatch-barrier-test".into())
+            .spawn(move || {
+                let _exit = WorkerExitGuard {
+                    finished: gf,
+                    active_workers: ga,
+                };
+                while let Some(cb) = rx.blocking_recv() {
+                    match cb {
+                        SessionCallback::Stop => break,
+                        SessionCallback::Barrier(ack) => {
+                            let _ = ack.send(());
+                            break;
+                        }
+                        SessionCallback::Disconnected { .. } => {
+                            exec_flag.store(true, Ordering::Release);
+                        }
+                        _ => {}
+                    }
+                }
+            })
+            .unwrap();
+
+        let pool = DispatchPool {
+            shard_senders: Mutex::new(Some(vec![ShardHandle {
+                tx: tx.clone(),
+                byte_budget: byte_budget.clone(),
+                closed: closed.clone(),
+            }])),
+            shard_stop_senders: Mutex::new(vec![tx]),
+            shard_byte_budgets: vec![byte_budget],
+            shards_closed: closed,
+            general_queue: GeneralQueue::new(),
+            threads: Mutex::new(vec![(worker, finished)]),
+            active_workers,
+            force_stop: Arc::new(AtomicBool::new(false)),
+        };
+
+        assert!(pool.wait_shards_barrier(Duration::from_secs(2)).await);
+        // Simulate a callback sent directly via raw cloned channel racing
+        // behind the barrier.
+        let post_cb = SessionCallback::Disconnected {
+            peer_id: 1,
+            session_id: SessionId::default(),
+            node_id: NodeId::from_low_u64_be(99),
+            peer_protocols: vec![],
+        };
+        assert!(cloned_handle.send(post_cb).await.is_err());
+        pool.shutdown_with_timeout(Duration::from_secs(2));
+        assert!(!executed_post_barrier.load(Ordering::Acquire));
     }
 }

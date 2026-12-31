@@ -89,6 +89,7 @@ pub struct PendingRecord {
     pub originated: bool,
     pub is_archive_dial: bool,
     pub holds_ip_slot: bool,
+    pub accept_drop_seq: u64,
     pub cancel_tx: watch::Sender<bool>,
     pub progress: Arc<PendingProgress>,
 }
@@ -262,8 +263,18 @@ impl RuntimeSessionManager {
         details
     }
 
+    #[cfg(test)]
     pub fn pending_outbound_count(&self) -> usize {
         self.pending_outbound_by_node.len()
+    }
+
+    pub fn non_reserved_pending_outbound_count(
+        &self, reserved: &HashSet<NodeId>,
+    ) -> usize {
+        self.pending_outbound_by_node
+            .keys()
+            .filter(|id| !reserved.contains(*id))
+            .count()
     }
 
     pub fn pending_archive_outbound_count(&self) -> usize {
@@ -285,9 +296,30 @@ impl RuntimeSessionManager {
             .count()
     }
 
-    pub fn non_provisional_egress_count(&self) -> usize {
-        self.egress_count()
-            .saturating_sub(self.provisional_archive_egress_count())
+    pub fn non_reserved_egress_count(
+        &self, reserved: &HashSet<NodeId>,
+    ) -> usize {
+        self.active_node_to_peer
+            .iter()
+            .filter(|(id, _)| !reserved.contains(*id))
+            .filter_map(|(_, pid)| self.active_by_peer.get(pid))
+            .filter(|r| r.originated && !r.handle.is_expired())
+            .count()
+    }
+
+    pub fn non_reserved_non_provisional_egress_count(
+        &self, reserved: &HashSet<NodeId>,
+    ) -> usize {
+        self.active_node_to_peer
+            .iter()
+            .filter(|(id, _)| !reserved.contains(*id))
+            .filter_map(|(_, pid)| self.active_by_peer.get(pid))
+            .filter(|r| {
+                r.originated
+                    && !r.handle.is_expired()
+                    && r.provisional_archive_since.is_none()
+            })
+            .count()
     }
 
     pub fn mark_provisional_archive(
@@ -352,14 +384,6 @@ impl RuntimeSessionManager {
             return true;
         }
         false
-    }
-
-    pub fn egress_count(&self) -> usize {
-        self.active_node_to_peer
-            .values()
-            .filter_map(|pid| self.active_by_peer.get(pid))
-            .filter(|r| r.originated && !r.handle.is_expired())
-            .count()
     }
 
     pub fn ingress_count(&self) -> usize {
@@ -553,6 +577,7 @@ impl RuntimeSessionManager {
                 originated: true,
                 is_archive_dial,
                 holds_ip_slot: true,
+                accept_drop_seq: 0,
                 cancel_tx,
                 progress: progress.clone(),
             },
@@ -561,7 +586,7 @@ impl RuntimeSessionManager {
     }
 
     pub fn try_begin_inbound(
-        &mut self, remote_addr: SocketAddr,
+        &mut self, remote_addr: SocketAddr, accept_drop_seq: u64,
     ) -> Result<(usize, watch::Receiver<bool>, Arc<PendingProgress>), String> {
         if self.cur_ingress >= self.max_ingress {
             return Err("maximum ingress sessions reached".to_string());
@@ -594,6 +619,7 @@ impl RuntimeSessionManager {
                 originated: false,
                 is_archive_dial: false,
                 holds_ip_slot,
+                accept_drop_seq,
                 cancel_tx,
                 progress: progress.clone(),
             },
@@ -898,13 +924,13 @@ mod tests {
             mgr.try_begin_outbound(remote, addr, false).unwrap();
         assert_eq!(mgr.pending_outbound_count(), 1);
         assert_eq!(mgr.pending_archive_outbound_count(), 0);
-        assert!(mgr.try_begin_inbound(addr).is_err());
+        assert!(mgr.try_begin_inbound(addr, 0).is_err());
 
         assert!(mgr.cancel_pending_outbound(&remote));
         assert_eq!(mgr.pending_outbound_count(), 0);
         assert_eq!(mgr.pending_count(), 0);
         assert!(*cancel_rx.borrow());
-        assert!(mgr.try_begin_inbound(addr).is_ok());
+        assert!(mgr.try_begin_inbound(addr, 0).is_ok());
     }
 
     #[test]
@@ -1168,7 +1194,7 @@ mod tests {
             &SessionIpLimitConfig::default(),
         );
         mgr.try_begin_outbound(r1, addr1, false).unwrap();
-        mgr.try_begin_inbound(addr2).unwrap();
+        mgr.try_begin_inbound(addr2, 0).unwrap();
 
         let all = mgr.pending_session_details(None);
         assert_eq!(all.len(), 2);
@@ -1196,9 +1222,9 @@ mod tests {
             mgr.try_begin_outbound(remote, addr_out, false).unwrap();
         assert!(!mgr.is_ip_allowed(&ip));
 
-        let (in_conn, _, _) = mgr.try_begin_inbound(addr_in).unwrap();
+        let (in_conn, _, _) = mgr.try_begin_inbound(addr_in, 0).unwrap();
         // Second provisional inbound for the same single pending outbound is rejected.
-        assert!(mgr.try_begin_inbound(SocketAddr::new(ip, 44445)).is_err());
+        assert!(mgr.try_begin_inbound(SocketAddr::new(ip, 44445), 0).is_err());
 
         let mut in_rec = mgr.take_pending(in_conn).unwrap();
         assert!(!in_rec.holds_ip_slot);
@@ -1236,7 +1262,7 @@ mod tests {
         let mut mgr = RuntimeSessionManager::new(own, 4, 8, &ip_cfg);
         let (_out_conn, _, _) =
             mgr.try_begin_outbound(remote, addr_out, false).unwrap();
-        let (in_conn, _, _) = mgr.try_begin_inbound(addr_in).unwrap();
+        let (in_conn, _, _) = mgr.try_begin_inbound(addr_in, 0).unwrap();
         let in_rec = mgr.take_pending(in_conn).unwrap();
         assert!(!in_rec.holds_ip_slot);
         assert!(matches!(
@@ -1256,7 +1282,7 @@ mod tests {
         let mut mgr = RuntimeSessionManager::new(own, 4, 8, &ip_cfg);
         let (_out_conn, _, _) =
             mgr.try_begin_outbound(remote, addr_out, false).unwrap();
-        let (in_conn, _, _) = mgr.try_begin_inbound(addr_in).unwrap();
+        let (in_conn, _, _) = mgr.try_begin_inbound(addr_in, 0).unwrap();
         let mut in_rec = mgr.take_pending(in_conn).unwrap();
         assert!(matches!(
             mgr.decide_ingress_admission(&other),
@@ -1287,7 +1313,7 @@ mod tests {
         mgr.insert_active(out_handle);
         assert!(!mgr.is_ip_allowed(&ip));
 
-        let (in_conn, _, _) = mgr.try_begin_inbound(addr_in).unwrap();
+        let (in_conn, _, _) = mgr.try_begin_inbound(addr_in, 0).unwrap();
         let mut in_rec = mgr.take_pending(in_conn).unwrap();
         assert!(!in_rec.holds_ip_slot);
         assert!(matches!(
@@ -1326,7 +1352,7 @@ mod tests {
         let addr: SocketAddr = "10.0.8.1:32323".parse().unwrap();
 
         let (conn_id, _cancel_rx, progress) =
-            mgr.try_begin_inbound(addr).unwrap();
+            mgr.try_begin_inbound(addr, 0).unwrap();
         assert!(mgr.detailed_sessions(Some(remote)).is_empty());
         assert_eq!(mgr.detailed_sessions(None)[0].node_id, None);
 
@@ -1357,7 +1383,7 @@ mod tests {
         let addr_d: SocketAddr = "10.0.9.4:32323".parse().unwrap();
         let addr_e: SocketAddr = "10.0.9.5:32323".parse().unwrap();
 
-        let (conn_a, ..) = mgr.try_begin_inbound(addr_a).unwrap();
+        let (conn_a, ..) = mgr.try_begin_inbound(addr_a, 0).unwrap();
         mgr.take_pending(conn_a).unwrap();
         let (handle_a, ..) = ActiveSessionHandle::new(
             conn_a,
@@ -1371,7 +1397,7 @@ mod tests {
         mgr.insert_active(handle_a);
 
         // Second inbound for the same node replaces active A.
-        let (conn_b, ..) = mgr.try_begin_inbound(addr_b).unwrap();
+        let (conn_b, ..) = mgr.try_begin_inbound(addr_b, 0).unwrap();
         mgr.take_pending(conn_b).unwrap();
         mgr.detach_replaced_active(conn_a);
         let (handle_b, ..) = ActiveSessionHandle::new(
@@ -1387,13 +1413,13 @@ mod tests {
 
         // Replacing A must have released its ingress slot so C is admitted.
         let (conn_c, ..) = mgr
-            .try_begin_inbound(addr_c)
+            .try_begin_inbound(addr_c, 0)
             .expect("replacement must release old inbound ingress slot");
 
         // Closing detached A must not double-decrement cur_ingress.
         mgr.on_session_closed(conn_a);
         assert!(
-            mgr.try_begin_inbound(addr_d).is_err(),
+            mgr.try_begin_inbound(addr_d, 0).is_err(),
             "closing detached inbound must not double-decrement cur_ingress"
         );
 
@@ -1412,8 +1438,8 @@ mod tests {
         // Closing B and C frees both slots for two fresh inbounds.
         mgr.on_session_closed(conn_b);
         mgr.on_session_closed(conn_c);
-        assert!(mgr.try_begin_inbound(addr_d).is_ok());
-        assert!(mgr.try_begin_inbound(addr_e).is_ok());
-        assert!(mgr.try_begin_inbound("10.0.9.6:32323".parse().unwrap()).is_err());
+        assert!(mgr.try_begin_inbound(addr_d, 0).is_ok());
+        assert!(mgr.try_begin_inbound(addr_e, 0).is_ok());
+        assert!(mgr.try_begin_inbound("10.0.9.6:32323".parse().unwrap(), 0).is_err());
     }
 }

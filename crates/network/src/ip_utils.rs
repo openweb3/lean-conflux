@@ -23,7 +23,7 @@
 use crate::{node_table::NodeEndpoint, NatType};
 use igd::{search_gateway, PortMappingProtocol, SearchOptions};
 use ipnetwork::IpNetwork;
-use log::{debug, trace};
+use log::{debug, trace, warn};
 use natpmp::{Natpmp, Protocol, Response};
 use std::{
     io,
@@ -77,11 +77,48 @@ enum NatMappingCleanup {
         udp_port: Option<u16>,
     },
     NatPmp {
+        gateway: Ipv4Addr,
         local_tcp_port: Option<u16>,
         local_udp_port: Option<u16>,
     },
     #[cfg(test)]
     Custom(Box<dyn FnOnce() + Send>),
+}
+
+impl NatMappingCleanup {
+    fn run(self) {
+        match self {
+            NatMappingCleanup::Upnp {
+                gateway,
+                tcp_port,
+                udp_port,
+            } => {
+                if let Some(port) = tcp_port {
+                    if let Err(e) =
+                        gateway.remove_port(PortMappingProtocol::TCP, port)
+                    {
+                        debug!("UPnP remove TCP port {} error: {}", port, e);
+                    }
+                }
+                if let Some(port) = udp_port {
+                    if let Err(e) =
+                        gateway.remove_port(PortMappingProtocol::UDP, port)
+                    {
+                        debug!("UPnP remove UDP port {} error: {}", port, e);
+                    }
+                }
+            }
+            NatMappingCleanup::NatPmp {
+                gateway,
+                local_tcp_port,
+                local_udp_port,
+            } => {
+                remove_natpmp_mappings(gateway, local_tcp_port, local_udp_port);
+            }
+            #[cfg(test)]
+            NatMappingCleanup::Custom(f) => f(),
+        }
+    }
 }
 
 pub(crate) struct MappedExternalAddress {
@@ -102,52 +139,158 @@ impl MappedExternalAddress {
 
     pub(crate) fn cleanup(mut self) {
         if let Some(cleanup) = self.cleanup.take() {
-            match cleanup {
-                NatMappingCleanup::Upnp {
-                    gateway,
-                    tcp_port,
-                    udp_port,
-                } => {
-                    if let Some(port) = tcp_port {
-                        if let Err(e) =
-                            gateway.remove_port(PortMappingProtocol::TCP, port)
-                        {
-                            debug!("UPnP remove TCP port {} error: {}", port, e);
-                        }
-                    }
-                    if let Some(port) = udp_port {
-                        if let Err(e) =
-                            gateway.remove_port(PortMappingProtocol::UDP, port)
-                        {
-                            debug!("UPnP remove UDP port {} error: {}", port, e);
-                        }
-                    }
-                }
-                NatMappingCleanup::NatPmp {
-                    local_tcp_port,
-                    local_udp_port,
-                } => {
-                    remove_natpmp_mappings(local_tcp_port, local_udp_port);
-                }
-                #[cfg(test)]
-                NatMappingCleanup::Custom(f) => f(),
+            cleanup.run();
+        }
+    }
+}
+
+impl Drop for MappedExternalAddress {
+    fn drop(&mut self) {
+        if let Some(cleanup) = self.cleanup.take() {
+            if let Err(e) = thread::Builder::new()
+                .name("p2p-nat-unmap".into())
+                .spawn(move || cleanup.run())
+            {
+                warn!(
+                    "Failed to spawn p2p-nat-unmap thread on drop ({:?}); skipping NAT cleanup",
+                    e
+                );
             }
         }
     }
 }
 
-fn remove_natpmp_mappings(
-    local_tcp_port: Option<u16>, local_udp_port: Option<u16>,
-) {
-    let Ok(mut n) = Natpmp::new() else {
-        return;
+const NAT_PMP_CLEANUP_TIMEOUT_PER_PROTOCOL: Duration =
+    Duration::from_millis(750);
+const NAT_PMP_CLEANUP_RETRY_INTERVAL: Duration = Duration::from_millis(200);
+
+fn natpmp_response_matches_delete(
+    resp: &Response, protocol: Protocol, local_port: u16,
+) -> bool {
+    let mapping = match (protocol, resp) {
+        (Protocol::TCP, Response::TCP(r)) => r,
+        (Protocol::UDP, Response::UDP(r)) => r,
+        _ => return false,
     };
+    mapping.private_port() == local_port && *mapping.lifetime() == Duration::ZERO
+}
+
+fn remove_natpmp_protocol_with_retry<T, S, R>(
+    ctx: &mut T, protocol: Protocol, local_port: u16, deadline: Instant,
+    mut send_req: S, mut read_resp: R,
+) -> bool
+where
+    S: FnMut(&mut T) -> Result<(), natpmp::Error>,
+    R: FnMut(&mut T) -> Result<Response, natpmp::Error>,
+{
+    while Instant::now() < deadline {
+        if let Err(e) = send_req(ctx) {
+            debug!(
+                "NAT-PMP remove {:?} port {} send error: {:?}",
+                protocol, local_port, e
+            );
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            thread::sleep(rem.min(Duration::from_millis(50)));
+            continue;
+        }
+        let attempt_deadline =
+            (Instant::now() + NAT_PMP_CLEANUP_RETRY_INTERVAL).min(deadline);
+        let initial_wait = attempt_deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(50));
+        if !initial_wait.is_zero() {
+            thread::sleep(initial_wait);
+        }
+        loop {
+            match read_resp(ctx) {
+                Ok(resp) => {
+                    if natpmp_response_matches_delete(
+                        &resp, protocol, local_port,
+                    ) {
+                        return true;
+                    }
+                    // Ignore stale/unrelated responses (e.g. non-zero lifetime
+                    // from an earlier request) and keep waiting.
+                }
+                Err(natpmp::Error::NATPMP_TRYAGAIN) => {}
+                Err(e) => {
+                    debug!(
+                        "NAT-PMP remove {:?} port {} read error: {:?}",
+                        protocol, local_port, e
+                    );
+                    break;
+                }
+            }
+            let now = Instant::now();
+            if now >= attempt_deadline {
+                break;
+            }
+            thread::sleep(
+                attempt_deadline
+                    .saturating_duration_since(now)
+                    .min(Duration::from_millis(25)),
+            );
+        }
+    }
+    false
+}
+
+fn remove_natpmp_mappings_on(
+    n: &mut Natpmp, local_tcp_port: Option<u16>, local_udp_port: Option<u16>,
+) {
     if let Some(port) = local_tcp_port {
-        let _ = n.send_port_mapping_request(Protocol::TCP, port, 0, 0);
+        let deadline = Instant::now() + NAT_PMP_CLEANUP_TIMEOUT_PER_PROTOCOL;
+        let ok = remove_natpmp_protocol_with_retry(
+            n,
+            Protocol::TCP,
+            port,
+            deadline,
+            |n| n.send_port_mapping_request(Protocol::TCP, port, 0, 0),
+            |n| n.read_response_or_retry(),
+        );
+        if !ok {
+            warn!(
+                "NAT-PMP TCP port {} deletion was not confirmed before deadline",
+                port
+            );
+        }
     }
     if let Some(port) = local_udp_port {
-        let _ = n.send_port_mapping_request(Protocol::UDP, port, 0, 0);
+        let deadline = Instant::now() + NAT_PMP_CLEANUP_TIMEOUT_PER_PROTOCOL;
+        let ok = remove_natpmp_protocol_with_retry(
+            n,
+            Protocol::UDP,
+            port,
+            deadline,
+            |n| n.send_port_mapping_request(Protocol::UDP, port, 0, 0),
+            |n| n.read_response_or_retry(),
+        );
+        if !ok {
+            warn!(
+                "NAT-PMP UDP port {} deletion was not confirmed before deadline",
+                port
+            );
+        }
     }
+}
+
+fn remove_natpmp_mappings(
+    gateway: Ipv4Addr, local_tcp_port: Option<u16>, local_udp_port: Option<u16>,
+) {
+    let mut n = match Natpmp::new_with(gateway) {
+        Ok(n) => n,
+        Err(e) => {
+            warn!(
+                "NAT-PMP cleanup failed to connect to original gateway {}: {:?}",
+                gateway, e
+            );
+            return;
+        }
+    };
+    remove_natpmp_mappings_on(&mut n, local_tcp_port, local_udp_port);
 }
 
 fn sleep_cancellable(
@@ -592,6 +735,7 @@ fn search_natpmp_cancellable(
         let local_udp_port = local.udp_port;
         let run = || -> Result<Option<MappedExternalAddress>, natpmp::Error> {
             let mut n = Natpmp::new()?;
+            let gateway = *n.gateway();
 
             // this function call want to receive `Response::Gateway` response
             // from router, if other then it is an Error.
@@ -637,22 +781,11 @@ fn search_natpmp_cancellable(
             };
 
             let unmap = |n: &mut Natpmp, tcp: bool, udp: bool| {
-                if tcp {
-                    let _ = n.send_port_mapping_request(
-                        Protocol::TCP,
-                        local_port,
-                        0,
-                        0,
-                    );
-                }
-                if udp {
-                    let _ = n.send_port_mapping_request(
-                        Protocol::UDP,
-                        local_udp_port,
-                        0,
-                        0,
-                    );
-                }
+                remove_natpmp_mappings_on(
+                    n,
+                    tcp.then_some(local_port),
+                    udp.then_some(local_udp_port),
+                );
             };
 
             if control.is_some_and(|c| c.is_cancelled()) {
@@ -734,6 +867,7 @@ fn search_natpmp_cancellable(
                     udp_port: udp_r.public_port(),
                 },
                 cleanup: Some(NatMappingCleanup::NatPmp {
+                    gateway,
                     local_tcp_port: Some(local_port),
                     local_udp_port: Some(local_udp_port),
                 }),
@@ -776,13 +910,17 @@ pub fn map_external_address(
 ) -> Option<NodeEndpoint> {
     match *nat_type {
         NatType::Any => match search_upnp_cancellable(local, None) {
-            Some(mapped) => Some(mapped.endpoint),
-            None => search_natpmp_cancellable(local, None).map(|m| m.endpoint),
+            Some(mapped) => Some(mapped.endpoint.clone()),
+            None => {
+                search_natpmp_cancellable(local, None).map(|m| m.endpoint.clone())
+            }
         },
         NatType::NatPMP => {
-            search_natpmp_cancellable(local, None).map(|m| m.endpoint)
+            search_natpmp_cancellable(local, None).map(|m| m.endpoint.clone())
         }
-        NatType::UPnP => search_upnp_cancellable(local, None).map(|m| m.endpoint),
+        NatType::UPnP => {
+            search_upnp_cancellable(local, None).map(|m| m.endpoint.clone())
+        }
         _ => {
             trace!("Can't map external address using NAT");
             None
@@ -1149,4 +1287,59 @@ fn ipv6_properties() {
     //    unspec loopbk global
     check("::", true, false, true);
     check("::1", false, true, false);
+}
+
+#[test]
+fn remove_natpmp_protocol_with_retry_ignores_stale_and_retries() {
+    use std::collections::VecDeque;
+
+    // Synthesize natpmp::MappingResponse via raw crate helper? We don't have a
+    // public constructor for MappingResponse in natpmp 0.2.0, so test retry
+    // behavior on send/read errors and bounded timeout.
+    let mut state = (
+        0usize,
+        VecDeque::from([
+            Err(natpmp::Error::NATPMP_TRYAGAIN),
+            Err(natpmp::Error::NATPMP_ERR_RECVFROM),
+            Err(natpmp::Error::NATPMP_TRYAGAIN),
+        ]),
+    );
+    let ok = remove_natpmp_protocol_with_retry(
+        &mut state,
+        Protocol::TCP,
+        32323,
+        Instant::now() + Duration::from_millis(120),
+        |(sends, _)| {
+            *sends += 1;
+            if *sends == 1 {
+                Err(natpmp::Error::NATPMP_ERR_SENDERR)
+            } else {
+                Ok(())
+            }
+        },
+        |(_, reads)| reads.pop_front().unwrap_or(Err(natpmp::Error::NATPMP_TRYAGAIN)),
+    );
+    let sends = state.0;
+    assert!(!ok);
+    assert!(sends >= 2, "expected retry after send/read failure, sends={sends}");
+}
+
+#[test]
+fn mapped_external_address_drop_runs_cleanup_once() {
+    use std::sync::{Arc, Mutex};
+    let (tx, rx) = std::sync::mpsc::channel();
+    let tx = Arc::new(Mutex::new(Some(tx)));
+    let ep = NodeEndpoint {
+        address: "203.0.113.1:32323".parse().unwrap(),
+        udp_port: 32323,
+    };
+    {
+        let _mapped = MappedExternalAddress::with_cleanup(ep, move || {
+            if let Some(tx) = tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+        });
+    }
+    rx.recv_timeout(Duration::from_secs(2))
+        .expect("Drop must schedule NAT cleanup");
 }

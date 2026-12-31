@@ -8,7 +8,7 @@ use crate::{
     wire::discovery::{
         chunk_neighbors, decode_discovery_packet, encode_discovery_packet,
         DiscoveryPacket, DISCOVER_PROTOCOL_VERSION, MAX_DATAGRAM_SIZE,
-        MAX_NEIGHBORS_CHUNKS,
+        MAX_NEIGHBORS_CHUNKS, UDP_PROTOCOL_DISCOVERY,
     },
     DiscoveryConfiguration, Error, IpFilter, NetworkConfiguration,
     ThrottlingReason, NODE_TAG_ARCHIVE, NODE_TAG_NODE_TYPE,
@@ -221,6 +221,8 @@ pub struct DiscoveryService {
     ip_filter: IpFilter,
     disc_general: bool,
     disc_archive: bool,
+    pre_auth_ip_throttling: TimeWindowBucket<IpAddr>,
+    pre_auth_global_throttling: TimeWindowBucket<()>,
     ping_throttling: TimeWindowBucket<IpAddr>,
     find_nodes_throttling: TimeWindowBucket<IpAddr>,
     config: DiscoveryConfiguration,
@@ -235,6 +237,17 @@ impl DiscoveryService {
         node_db: Arc<RwLock<NodeDatabase>>, udp_socket: UdpSocket,
     ) -> Self {
         let cfg = net_config.discovery_config.clone();
+        let pre_auth_interval = if cfg.throttling_interval.is_zero() {
+            std::time::Duration::from_secs(1)
+        } else {
+            cfg.throttling_interval
+        };
+        let pre_auth_ip_limit = cfg
+            .throttling_limit_ping
+            .saturating_add(cfg.throttling_limit_find_nodes)
+            .saturating_add(MAX_NEIGHBORS_CHUNKS * 4)
+            .max(64);
+        let pre_auth_global_limit = pre_auth_ip_limit.saturating_mul(16).max(512);
         Self {
             id: *keys.public(),
             secret: keys.secret().clone(),
@@ -252,6 +265,14 @@ impl DiscoveryService {
             ip_filter: net_config.ip_filter.clone(),
             disc_general: true,
             disc_archive: false,
+            pre_auth_ip_throttling: TimeWindowBucket::new(
+                pre_auth_interval,
+                pre_auth_ip_limit,
+            ),
+            pre_auth_global_throttling: TimeWindowBucket::new(
+                pre_auth_interval,
+                pre_auth_global_limit,
+            ),
             ping_throttling: TimeWindowBucket::new(
                 cfg.throttling_interval,
                 cfg.throttling_limit_ping,
@@ -387,6 +408,18 @@ impl DiscoveryService {
     async fn on_datagram(
         &mut self, datagram: &[u8], from: SocketAddr,
     ) -> Result<(), Error> {
+        if datagram.len() < 1 + 32 + 65 + 5
+            || datagram[0] != UDP_PROTOCOL_DISCOVERY
+        {
+            return Err(Error::BadProtocol);
+        }
+        if !self.pre_auth_ip_throttling.try_acquire(from.ip())
+            || !self.pre_auth_global_throttling.try_acquire(())
+        {
+            return Err(Error::Throttling(ThrottlingReason::PacketThrottled(
+                "DISCOVERY_PRE_AUTH",
+            )));
+        }
         let Some(decoded) = decode_discovery_packet(datagram)? else {
             return Ok(());
         };
@@ -429,9 +462,38 @@ impl DiscoveryService {
                     endpoint: pong_to,
                 };
                 if entry.endpoint.is_valid() && self.is_allowed(&entry) {
-                    self.node_db.write().note_success(
-                        &sender_id, None, false, /* trusted_only */
-                    );
+                    let matched_endpoint = {
+                        let mut db = self.node_db.write();
+                        match db.get(&sender_id, false).map(|n| {
+                            canonical_socket_addr(n.endpoint.udp_address())
+                                == canonical_socket_addr(from)
+                        }) {
+                            Some(true) => {
+                                db.note_success(
+                                    &sender_id, None, false, /* trusted_only */
+                                );
+                                Some(true)
+                            }
+                            other => other,
+                        }
+                    };
+                    if matched_endpoint == Some(false) {
+                        let probe_entry = NodeEntry {
+                            id: sender_id,
+                            endpoint: NodeEndpoint {
+                                address: SocketAddr::new(
+                                    from.ip(),
+                                    ping_from.address.port(),
+                                ),
+                                udp_port: from.port(),
+                            },
+                        };
+                        if probe_entry.endpoint.is_valid()
+                            && self.is_allowed(&probe_entry)
+                        {
+                            self.try_ping(probe_entry).await;
+                        }
+                    }
                 }
             }
             DiscoveryPacket::Pong {
@@ -874,6 +936,7 @@ impl DiscoveryService {
             let db = self.node_db.read();
             let tagged = db.sample_trusted_node_ids_with_tag_excluding(
                 self.config.discover_node_count / 2,
+                &self.ip_filter,
                 &key,
                 &value,
                 |id| {
@@ -1826,5 +1889,113 @@ mod tests {
         let (raw, _) = encode_discovery_packet(&pong, peer_keys.secret()).unwrap();
         svc.on_datagram(&raw, peer_ep.udp_address()).await.unwrap();
         assert!(db.read().get(&peer_id, true).is_some());
+    }
+
+    #[tokio::test]
+    async fn pre_auth_throttling_drops_invalid_signature_flood_before_recovery() {
+        use cfxkey::{Generator, Random};
+        use keccak_hash::keccak;
+
+        let local_keys = Random.generate().unwrap();
+        let mut net_cfg =
+            NetworkConfiguration::new(1, DiscoveryConfiguration::default());
+        net_cfg.discovery_config.throttling_interval =
+            std::time::Duration::from_secs(60);
+        net_cfg.discovery_config.throttling_limit_ping = 2;
+        net_cfg.discovery_config.throttling_limit_find_nodes = 2;
+        let db = Arc::new(RwLock::new(NodeDatabase::new(None, 0)));
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let local_ep = Arc::new(RwLock::new(NodeEndpoint {
+            address: udp.local_addr().unwrap(),
+            udp_port: udp.local_addr().unwrap().port(),
+        }));
+        let mut svc =
+            DiscoveryService::new(&local_keys, local_ep, &net_cfg, db, udp);
+
+        // Build a datagram with a valid packet hash but garbage signature.
+        let mut bad = vec![UDP_PROTOCOL_DISCOVERY];
+        bad.resize(1 + 32 + 65, 0xaa);
+        bad.extend_from_slice(&[0x01, 0xc0, 0x00, 0x00, 0x00]);
+        let h = keccak(&bad[(1 + 32)..]);
+        bad[1..=32].copy_from_slice(h.as_bytes());
+
+        let from: SocketAddr = "10.77.0.1:32323".parse().unwrap();
+        let mut throttled = false;
+        for _ in 0..200 {
+            match svc.on_datagram(&bad, from).await {
+                Err(Error::Throttling(ThrottlingReason::PacketThrottled(
+                    "DISCOVERY_PRE_AUTH",
+                ))) => {
+                    throttled = true;
+                    break;
+                }
+                Err(_) => {}
+                Ok(()) => {}
+            }
+        }
+        assert!(throttled, "invalid-signature flood must hit pre-auth throttle");
+    }
+
+    #[tokio::test]
+    async fn ping_from_different_udp_endpoint_does_not_refresh_old_endpoint_reputation() {
+        use cfxkey::{Generator, Random};
+
+        let local_keys = Random.generate().unwrap();
+        let peer_keys = Random.generate().unwrap();
+        let peer_id = *peer_keys.public();
+        let old_ep = NodeEndpoint {
+            address: "10.88.1.1:32323".parse().unwrap(),
+            udp_port: 32323,
+        };
+        let new_addr: SocketAddr = "127.0.0.1:45555".parse().unwrap();
+        let db = Arc::new(RwLock::new(NodeDatabase::new(None, 0)));
+        {
+            let mut w = db.write();
+            w.insert_trusted(NodeEntry {
+                id: peer_id,
+                endpoint: old_ep.clone(),
+            });
+            w.note_failure(&peer_id, false, true);
+        }
+        let before_contact = db.read().get(&peer_id, true).unwrap().last_contact;
+        assert!(matches!(before_contact, Some(NodeContact::Failure(_))));
+
+        let mut net_cfg =
+            NetworkConfiguration::new(1, DiscoveryConfiguration::default());
+        net_cfg.discovery_config.max_nodes_ping = 4;
+        net_cfg.discovery_config.expire_time =
+            std::time::Duration::from_secs(60);
+        net_cfg.discovery_config.throttling_interval =
+            std::time::Duration::from_secs(1);
+        net_cfg.discovery_config.throttling_limit_ping = 10;
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let local_ep = Arc::new(RwLock::new(NodeEndpoint {
+            address: udp.local_addr().unwrap(),
+            udp_port: udp.local_addr().unwrap().port(),
+        }));
+        let mut svc =
+            DiscoveryService::new(&local_keys, local_ep.clone(), &net_cfg, db.clone(), udp);
+
+        let ping = DiscoveryPacket::Ping {
+            version: DISCOVER_PROTOCOL_VERSION,
+            from: NodeEndpoint {
+                address: new_addr,
+                udp_port: new_addr.port(),
+            },
+            to: local_ep.read().clone(),
+            expire_timestamp: svc.config.expire_timestamp(),
+        };
+        let (raw, _) = encode_discovery_packet(&ping, peer_keys.secret()).unwrap();
+        svc.on_datagram(&raw, new_addr).await.unwrap();
+
+        let after_contact = db.read().get(&peer_id, true).unwrap().last_contact;
+        assert!(
+            matches!(after_contact, Some(NodeContact::Failure(_))),
+            "Ping from moved UDP endpoint must not mark old endpoint healthy"
+        );
+        assert!(
+            svc.in_flight_pings.contains_key(&peer_id),
+            "Ping from moved UDP endpoint should trigger a separate probe"
+        );
     }
 }

@@ -379,6 +379,10 @@ impl TokioNetworkService {
                 Err(Error::Expired)
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                // `cancelled.swap(true)` returns `true` only when the swarm
+                // already claimed this command and started executing the drop
+                // (it intentionally leaves `ack` unsent when it sees `true`
+                // and skips the command). Wait briefly for that in-flight drop.
                 if !cancelled.swap(true, Ordering::AcqRel) {
                     return Err(Error::Msg(
                         "drop_peer timed out waiting for swarm".into(),
@@ -689,6 +693,14 @@ impl Drop for RuntimeInitGuard {
     }
 }
 
+pub(crate) const SWARM_SESSION_DRAIN_TIMEOUT: Duration =
+    Duration::from_millis(1200);
+pub(crate) const SWARM_DISPATCH_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+// Shared shutdown budget covering Swarm session teardown + dispatch drain +
+// final snapshot enqueue margin.
+pub(crate) const SWARM_SHUTDOWN_WAIT_TIMEOUT: Duration =
+    Duration::from_millis(6700);
+
 struct ShutdownHandoff {
     rt: Runtime,
     swarm_done_rx: Option<std::sync::mpsc::Receiver<()>>,
@@ -719,7 +731,7 @@ fn shutdown_runtime_fallback(in_tokio: bool, handoff: ShutdownHandoff) {
         handoff.rt.shutdown_background();
     } else {
         if let Some(rx) = handoff.swarm_done_rx {
-            let _ = rx.recv_timeout(Duration::from_millis(3500));
+            let _ = rx.recv_timeout(SWARM_SHUTDOWN_WAIT_TIMEOUT);
         }
         handoff.rt.shutdown_timeout(Duration::from_secs(2));
     }
@@ -801,11 +813,11 @@ impl Drop for TokioNetworkService {
                 }
             }
             if let Some(rx) = swarm_done_rx {
-                let _ = rx.recv_timeout(Duration::from_millis(3500));
+                let _ = rx.recv_timeout(SWARM_SHUTDOWN_WAIT_TIMEOUT);
             }
             rt.shutdown_timeout(Duration::from_secs(2));
         } else if let Some(rx) = swarm_done_rx {
-            let _ = rx.recv_timeout(Duration::from_millis(3500));
+            let _ = rx.recv_timeout(SWARM_SHUTDOWN_WAIT_TIMEOUT);
         }
         self.dispatch.shutdown();
         finish_saves(save_queue, save_thread, shared);

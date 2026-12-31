@@ -8,6 +8,7 @@ use crate::{
     IpFilter,
 };
 use crate::StreamToken;
+use log::warn;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     net::IpAddr,
@@ -160,40 +161,62 @@ pub struct NodeDatabase {
     // 4. remove tag indices when delete a trusted node
     trusted_node_tag_index: NodeTagIndex,
 
-    // Monotonic drop generations prevent in-flight discovery Pongs sent before
-    // `DropPeer` from re-inserting the removed peer.
+    // Monotonic drop generations prevent in-flight discovery Pongs/handshakes
+    // initiated before `DropPeer` from re-inserting the removed peer.
+    // Evicted IDs rotate through two bounded Bloom windows so historical churn
+    // does not cause unbounded false-positive growth.
     drop_seq: u64,
     dropped_peers: HashMap<NodeId, u64>,
     dropped_peers_order: VecDeque<(NodeId, u64)>,
     dropped_evicted_epoch: u64,
-    evicted_dropped_filter: EvictedDropFilter,
+    current_evicted_filter: EvictedDropFilter,
+    current_evicted_count: usize,
+    prev_evicted_filter: EvictedDropFilter,
+    prev_evicted_window_end: u64,
+    oldest_evicted_window_start: u64,
 }
 
 impl NodeDatabase {
     pub fn new(path: Option<String>, subnet_quota: usize) -> Self {
         let trusted_nodes = NodeTable::new(path.clone(), TRUSTED_NODES_FILE);
-        let untrusted_nodes =
+        let mut untrusted_nodes =
             NodeTable::new(path.clone(), UNTRUSTED_NODES_FILE);
-        let ip_limit = NodeIpLimit::new(subnet_quota);
-        let trusted_node_tag_index =
-            NodeTagIndex::new_with_node_table(&trusted_nodes);
 
+        // Reconcile duplicates left by a partial save after promotion (e.g.
+        // trusted table persisted while untrusted table write failed) so
+        // `init` never trips on `AlreadyExists` with subnet quotas enabled.
+        for id in trusted_nodes.all() {
+            if untrusted_nodes.remove_with_id(&id).is_some() {
+                warn!(
+                    "Reconciling duplicate node {:?} in trusted and untrusted tables; keeping trusted entry",
+                    id
+                );
+            }
+        }
+
+        let ip_limit = NodeIpLimit::new(subnet_quota);
         let mut db = NodeDatabase {
             trusted_nodes,
             untrusted_nodes,
             blacklisted_nodes: NodeTable::new(path, BLACKLISTED_NODES_FILE),
             blacklisted_lifetime: Duration::from_secs(7 * 24 * 3600),
             ip_limit,
-            trusted_node_tag_index,
+            trusted_node_tag_index: NodeTagIndex::default(),
             drop_seq: 0,
             dropped_peers: HashMap::new(),
             dropped_peers_order: VecDeque::new(),
             dropped_evicted_epoch: 0,
-            evicted_dropped_filter: EvictedDropFilter::new(),
+            current_evicted_filter: EvictedDropFilter::new(),
+            current_evicted_count: 0,
+            prev_evicted_filter: EvictedDropFilter::new(),
+            prev_evicted_window_end: 0,
+            oldest_evicted_window_start: 0,
         };
 
         db.init(false /* trusted */);
         db.init(true /* trusted */);
+        db.trusted_node_tag_index =
+            NodeTagIndex::new_with_node_table(&db.trusted_nodes);
 
         db
     }
@@ -389,8 +412,21 @@ impl NodeDatabase {
         if self.dropped_evicted_epoch <= since_drop_seq {
             return DropCheck::NotDropped;
         }
-        if !self.evicted_dropped_filter.might_contain(id) {
-            return DropCheck::NotDropped;
+        if since_drop_seq >= self.prev_evicted_window_end {
+            return if self.current_evicted_filter.might_contain(id) {
+                DropCheck::Indeterminate
+            } else {
+                DropCheck::NotDropped
+            };
+        }
+        if since_drop_seq >= self.oldest_evicted_window_start {
+            return if self.current_evicted_filter.might_contain(id)
+                || self.prev_evicted_filter.might_contain(id)
+            {
+                DropCheck::Indeterminate
+            } else {
+                DropCheck::NotDropped
+            };
         }
         DropCheck::Indeterminate
     }
@@ -404,12 +440,25 @@ impl NodeDatabase {
         while self.dropped_peers_order.len() > MAX_DROPPED_PEER_GENERATIONS {
             if let Some((old_id, old_gen)) = self.dropped_peers_order.pop_front()
             {
-                if old_gen > self.dropped_evicted_epoch {
-                    self.dropped_evicted_epoch = old_gen;
-                }
                 if self.dropped_peers.get(&old_id) == Some(&old_gen) {
                     self.dropped_peers.remove(&old_id);
-                    self.evicted_dropped_filter.insert(&old_id);
+                    if self.current_evicted_count >= MAX_DROPPED_PEER_GENERATIONS
+                    {
+                        self.oldest_evicted_window_start =
+                            self.prev_evicted_window_end;
+                        self.prev_evicted_window_end =
+                            self.dropped_evicted_epoch;
+                        self.prev_evicted_filter = std::mem::replace(
+                            &mut self.current_evicted_filter,
+                            EvictedDropFilter::new(),
+                        );
+                        self.current_evicted_count = 0;
+                    }
+                    self.current_evicted_filter.insert(&old_id);
+                    self.current_evicted_count += 1;
+                }
+                if old_gen > self.dropped_evicted_epoch {
+                    self.dropped_evicted_epoch = old_gen;
                 }
             }
         }
@@ -557,7 +606,7 @@ impl NodeDatabase {
     }
 
     pub fn sample_trusted_node_ids_with_tag_excluding(
-        &self, count: u32, key: &String, value: &String,
+        &self, count: u32, filter: &IpFilter, key: &String, value: &String,
         mut exclude: impl FnMut(&NodeId) -> bool,
     ) -> HashSet<NodeId> {
         let target = count as usize;
@@ -570,15 +619,22 @@ impl NodeDatabase {
                 if selected.len() >= target {
                     return selected;
                 }
-                if !selected.contains(&id) && !exclude(&id) {
-                    selected.insert(id);
+                if selected.contains(&id)
+                    || !self
+                        .get(&id, true)
+                        .is_some_and(|n| n.endpoint.is_allowed(filter))
+                    || exclude(&id)
+                {
+                    continue;
                 }
+                selected.insert(id);
             }
         }
         if selected.len() < target {
             let remaining = target - selected.len();
             let entries = self.trusted_nodes.collect_nodes_with_tag_excluding(
                 remaining,
+                filter,
                 key,
                 value,
                 &mut |id| selected.contains(id) || exclude(id),
@@ -723,7 +779,16 @@ impl NodeDatabase {
 
             match self.ip_limit.validate_insertion(&id, &ip, self) {
                 ValidateInsertResult::AlreadyExists => {
-                    panic!("node id is not unique in database")
+                    warn!(
+                        "Duplicate node id {:?} encountered during init (trusted={}); removing duplicate entry",
+                        id, trusted
+                    );
+                    if trusted {
+                        self.trusted_nodes.remove_with_id(&id);
+                    } else {
+                        self.untrusted_nodes.remove_with_id(&id);
+                    }
+                    continue;
                 }
                 ValidateInsertResult::QuotaNotEnough => allowed = false,
                 ValidateInsertResult::QuotaEnough => {}
@@ -733,11 +798,8 @@ impl NodeDatabase {
 
             if allowed {
                 if let Some(evictee_id) = evictee {
-                    if trusted {
-                        self.trusted_nodes.remove_with_id(&evictee_id);
-                    } else {
-                        self.untrusted_nodes.remove_with_id(&evictee_id);
-                    }
+                    self.trusted_nodes.remove_with_id(&evictee_id);
+                    self.untrusted_nodes.remove_with_id(&evictee_id);
                 }
 
                 assert!(self.ip_limit.insert(id, ip, trusted, evictee));
@@ -1351,10 +1413,108 @@ mod tests {
 
         let sampled_tagged = db.sample_trusted_node_ids_with_tag_excluding(
             3,
+            &filter,
             &key,
             &archive,
             |id| excluded.contains(id),
         );
         assert_eq!(sampled_tagged, expected);
+
+        // Disallowed tagged peers must not consume target slots.
+        let disallowed = new_entry("192.168.1.50:32323");
+        let disallowed_id = disallowed.id;
+        db.insert_trusted(disallowed);
+        db.set_tag(disallowed_id, &key, &archive);
+        let only_10 = crate::IpFilter::parse("all -192.168.0.0/16").unwrap();
+        let filtered_tagged = db.sample_trusted_node_ids_with_tag_excluding(
+            3,
+            &only_10,
+            &key,
+            &archive,
+            |id| excluded.contains(id),
+        );
+        assert_eq!(filtered_tagged, expected);
+        assert!(!filtered_tagged.contains(&disallowed_id));
+    }
+
+    #[test]
+    fn restart_reconciles_duplicate_peer_after_partial_promotion_save() {
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/cfx-node-db-reconcile-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir_str = dir.to_string_lossy().to_string();
+
+        let entry = new_entry("10.20.0.1:32323");
+        let id = entry.id;
+        let key = crate::NODE_TAG_NODE_TYPE.to_string();
+        let archive = crate::NODE_TAG_ARCHIVE.to_string();
+        {
+            let mut db = NodeDatabase::new(Some(dir_str.clone()), 1);
+            db.set_save_on_drop(false);
+            db.insert_with_token(entry.clone(), 1);
+            db.set_tag(id, &key, &archive);
+            db.save();
+        }
+        // Snapshot the untrusted file before promotion, promote, save, and
+        // restore the stale untrusted file to simulate trusted succeeding while
+        // untrusted write failed.
+        let untrusted_path = dir.join(super::UNTRUSTED_NODES_FILE);
+        let stale_untrusted = std::fs::read(&untrusted_path).unwrap();
+        {
+            let mut db = NodeDatabase::new(Some(dir_str.clone()), 1);
+            db.set_save_on_drop(false);
+            db.insert_trusted(entry);
+            db.save();
+        }
+        std::fs::write(&untrusted_path, stale_untrusted).unwrap();
+
+        let mut reopened = NodeDatabase::new(Some(dir_str), 1);
+        reopened.set_save_on_drop(false);
+        assert!(reopened.get(&id, true).is_some());
+        assert_eq!(
+            reopened.sample_trusted_node_ids_with_tag(4, &key, &archive),
+            [id].into_iter().collect()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_dropped_since_rotates_filter_and_bounds_false_positives() {
+        let mut db = NodeDatabase::new(None, 0);
+        let historical_id = NodeId::from_low_u64_be(500_000);
+        db.remove_dropped(&historical_id);
+        for i in 0..(super::MAX_DROPPED_PEER_GENERATIONS * 4) {
+            db.remove_dropped(&NodeId::from_low_u64_be(10_000 + i as u64));
+        }
+        let seq = db.current_drop_seq();
+
+        // Fill a fresh eviction window strictly after `seq`.
+        let newly_dropped = NodeId::from_low_u64_be(999_001);
+        db.remove_dropped(&newly_dropped);
+        assert_eq!(
+            db.check_dropped_since(&newly_dropped, seq),
+            super::DropCheck::Dropped
+        );
+        for i in 0..(super::MAX_DROPPED_PEER_GENERATIONS + 10) {
+            db.remove_dropped(&NodeId::from_low_u64_be(2_000_000 + i as u64));
+        }
+        assert_eq!(
+            db.check_dropped_since(&newly_dropped, seq),
+            super::DropCheck::Indeterminate
+        );
+        // Once the current window rotates past the old historical drop, the
+        // old ID no longer pollutes `check_dropped_since` for `seq`.
+        assert_eq!(
+            db.check_dropped_since(&historical_id, seq),
+            super::DropCheck::NotDropped
+        );
+        // Queries older than the two retained windows remain conservative.
+        assert_eq!(
+            db.check_dropped_since(&historical_id, 0),
+            super::DropCheck::Indeterminate
+        );
     }
 }

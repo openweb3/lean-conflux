@@ -423,19 +423,27 @@ impl NodeTable {
             None => return,
         };
 
-        let table = match try_load_table_file(&path) {
-            Ok(table) => Some(table),
-            Err(primary_err) => {
-                if primary_err.kind() != std::io::ErrorKind::NotFound {
-                    warn!(
-                        "Error reading node table file {:?}: {:?}",
-                        path, primary_err
-                    );
-                } else {
-                    debug!("node table file not found: {:?}", primary_err);
+        // Prefer a valid `.recovery` file even if the primary parses: the
+        // in-place fallback persists and dir-syncs `.recovery` immediately
+        // before overwriting the primary and unlinks it once the write finishes,
+        // so a surviving `.recovery` indicates an interrupted in-place write
+        // (or identical content if interrupted right before unlink).
+        let table = match load_from_recovery_candidates(&path) {
+            Some(recovered) => Some(recovered),
+            None => match try_load_table_file(&path) {
+                Ok(table) => Some(table),
+                Err(primary_err) => {
+                    if primary_err.kind() != std::io::ErrorKind::NotFound {
+                        warn!(
+                            "Error reading node table file {:?}: {:?}",
+                            path, primary_err
+                        );
+                    } else {
+                        debug!("node table file not found: {:?}", primary_err);
+                    }
+                    None
                 }
-                load_from_recovery_candidates(&path)
-            }
+            },
         };
 
         if let Some(table) = table {
@@ -467,12 +475,12 @@ impl NodeTable {
     }
 
     pub(crate) fn collect_nodes_with_tag_excluding(
-        &self, count: usize, key: &str, value: &str,
+        &self, count: usize, filter: &IpFilter, key: &str, value: &str,
         exclude: &mut impl FnMut(&NodeId) -> bool,
     ) -> Vec<NodeEntry> {
         self.collect_nodes_matching_excluding(
             count,
-            None,
+            Some(filter),
             |n| n.tags.get(key).map(|v| v.as_str()) == Some(value),
             exclude,
         )
@@ -1064,20 +1072,38 @@ fn load_from_recovery_candidates(path: &Path) -> Option<json::NodeTable> {
 }
 
 fn write_snapshot_in_place(
-    file: &mut fs::File, table: &json::NodeTable,
+    file: &mut fs::File, serialized: &[u8],
 ) -> std::io::Result<()> {
-    let buf = serde_json::to_vec_pretty(table)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
     file.seek(SeekFrom::Start(0))?;
-    file.write_all(&buf)?;
-    file.set_len(buf.len() as u64)?;
+    file.write_all(serialized)?;
+    file.set_len(serialized.len() as u64)?;
     file.sync_all()?;
     Ok(())
 }
 
+fn remove_recovery_file(recovery_path: &Path, target: &Path) {
+    match fs::remove_file(recovery_path) {
+        Ok(()) => {
+            if let Some(err) = sync_parent_dir(target) {
+                warn!(
+                    "Failed to sync parent directory after removing recovery snapshot {:?}: {:?}",
+                    recovery_path, err
+                );
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            warn!(
+                "Failed to remove recovery snapshot {:?}: {:?}",
+                recovery_path, e
+            );
+        }
+    }
+}
+
 fn write_snapshot_in_place_with_recovery(
     existing_file: &mut fs::File, target: &Path, synced_tmp: &Path,
-    table: &json::NodeTable, created_tmp: &mut bool,
+    serialized: &[u8], created_tmp: &mut bool,
 ) -> std::io::Result<()> {
     let recovery_path = recovery_path_for(target).ok_or_else(|| {
         std::io::Error::new(
@@ -1093,9 +1119,8 @@ fn write_snapshot_in_place_with_recovery(
 
     // If updating the live file fails, leave `recovery_path` on disk so the
     // next startup can recover the latest synced snapshot.
-    write_snapshot_in_place(existing_file, table)?;
-    let _ = fs::remove_file(&recovery_path);
-    let _ = sync_parent_dir(target);
+    write_snapshot_in_place(existing_file, serialized)?;
+    remove_recovery_file(&recovery_path, target);
     Ok(())
 }
 
@@ -1178,9 +1203,10 @@ fn write_snapshot_with_tmp(
                 file.set_permissions(meta.permissions())?;
             }
         }
-        let mut writer = BufWriter::new(&file);
-        serde_json::to_writer_pretty(&mut writer, table)
+        let serialized = serde_json::to_vec_pretty(table)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+        let mut writer = BufWriter::new(&file);
+        writer.write_all(&serialized)?;
         writer.flush()?;
         drop(writer);
         file.sync_all()?;
@@ -1192,7 +1218,7 @@ fn write_snapshot_with_tmp(
                     existing_file,
                     target,
                     tmp_path,
-                    table,
+                    &serialized,
                     &mut created_tmp,
                 )?;
                 return Ok(None);
@@ -1209,7 +1235,7 @@ fn write_snapshot_with_tmp(
                         existing_file,
                         target,
                         tmp_path,
-                        table,
+                        &serialized,
                         &mut created_tmp,
                     )?;
                     return Ok(None);
@@ -1222,7 +1248,7 @@ fn write_snapshot_with_tmp(
         drop(existing_target);
         let dir_sync_err = sync_parent_dir(target);
         if let Some(recovery_path) = recovery_path_for(target) {
-            let _ = fs::remove_file(recovery_path);
+            remove_recovery_file(&recovery_path, target);
         }
         Ok(dir_sync_err)
     })();
@@ -1760,7 +1786,7 @@ mod unix_perm_tests {
         let expected = serde_json::to_vec_pretty(&snap.table).unwrap();
 
         let mut file = fs::OpenOptions::new().write(true).open(&target).unwrap();
-        write_snapshot_in_place(&mut file, &snap.table).unwrap();
+        write_snapshot_in_place(&mut file, &expected).unwrap();
         drop(file);
 
         let actual = fs::read(&target).unwrap();
@@ -1865,7 +1891,7 @@ mod unix_perm_tests {
             &mut existing,
             &target,
             &tmp,
-            &snap.table,
+            &serialized,
             &mut created_tmp,
         )
         .unwrap();
@@ -1886,6 +1912,65 @@ mod unix_perm_tests {
         );
         recovered.set_save_on_drop(false);
         assert!(recovered.get(&node_id).is_some());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_prefers_pending_recovery_over_valid_mixed_primary() {
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/cfx-node-table-mixed-recovery-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("nodes.json");
+        let recovery = recovery_path_for(&target).unwrap();
+
+        let old_id = NodeId::from_low_u64_be(61);
+        let new_id = NodeId::from_low_u64_be(62);
+        let old_node = Node::new(
+            old_id,
+            NodeEndpoint {
+                address: "127.0.0.1:32331".parse().unwrap(),
+                udp_port: 32331,
+            },
+        );
+        let new_node = Node::new(
+            new_id,
+            NodeEndpoint {
+                address: "127.0.0.1:32332".parse().unwrap(),
+                udp_port: 32332,
+            },
+        );
+
+        let mixed_table = json::NodeTable {
+            nodes: vec![
+                json::Node::from(&old_node),
+                json::Node::from(&new_node),
+            ],
+        };
+        let authoritative_table = json::NodeTable {
+            nodes: vec![json::Node::from(&new_node)],
+        };
+        fs::write(&target, serde_json::to_vec_pretty(&mixed_table).unwrap())
+            .unwrap();
+        fs::write(
+            &recovery,
+            serde_json::to_vec_pretty(&authoritative_table).unwrap(),
+        )
+        .unwrap();
+
+        let mut loaded = NodeTable::new(
+            Some(dir.to_string_lossy().to_string()),
+            "nodes.json",
+        );
+        loaded.set_save_on_drop(false);
+        assert!(
+            loaded.get(&old_id).is_none(),
+            "stale peer from mixed primary must not survive when .recovery exists"
+        );
+        assert!(loaded.get(&new_id).is_some());
 
         let _ = fs::remove_dir_all(&dir);
     }

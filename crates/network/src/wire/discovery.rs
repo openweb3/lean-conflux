@@ -191,9 +191,6 @@ pub fn decode_discovery_packet(
     }
 
     let signed = &packet[(32 + 65)..];
-    let signature = H520::from_slice(&packet[32..(32 + 65)]);
-    let sender_id = recover(&signature.into(), &keccak(signed))?;
-
     let packet_id = signed[0];
     let rlp = Rlp::new(&signed[1..]);
     let decoded = match packet_id {
@@ -250,6 +247,11 @@ pub fn decode_discovery_packet(
             return Ok(None);
         }
     };
+
+    // Recover sender identity only after packet ID and RLP payload validation
+    // so malformed/unknown packets never pay for secp256k1 recovery.
+    let signature = H520::from_slice(&packet[32..(32 + 65)]);
+    let sender_id = recover(&signature.into(), &keccak(signed))?;
 
     Ok(Some(DecodedDiscoveryPacket {
         sender_id,
