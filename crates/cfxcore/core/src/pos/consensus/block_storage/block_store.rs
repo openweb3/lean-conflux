@@ -25,7 +25,11 @@ use diem_types::ledger_info::LedgerInfoWithSignatures;
 use executor_types::{Error, StateComputeResult};
 use parking_lot::RwLock;
 use pow_types::PowInterface;
-use std::{collections::vec_deque::VecDeque, sync::Arc, time::Duration};
+use std::{
+    collections::{vec_deque::VecDeque, HashMap},
+    sync::Arc,
+    time::Duration,
+};
 
 #[path = "sync_manager.rs"]
 pub mod sync_manager;
@@ -234,18 +238,6 @@ impl BlockStore {
     pub fn execute_and_insert_block(
         &self, block: Block, catch_up_mode: bool, force_compute: bool,
     ) -> anyhow::Result<Arc<ExecutedBlock>> {
-        self.execute_and_insert_block_inner(
-            block,
-            catch_up_mode,
-            force_compute,
-            true,
-        )
-    }
-
-    pub(super) fn execute_and_insert_block_inner(
-        &self, block: Block, catch_up_mode: bool, force_compute: bool,
-        persist: bool,
-    ) -> anyhow::Result<Arc<ExecutedBlock>> {
         diem_debug!("execute_and_insert_block: block={:?}", block.id());
         if !force_compute {
             if let Some(existing_block) = self.get_block(block.id()) {
@@ -279,12 +271,52 @@ impl BlockStore {
         let block_time =
             Duration::from_micros(executed_block.timestamp_usecs());
         self.time_service.wait_until(block_time);
-        if persist {
-            self.storage
-                .save_tree(vec![executed_block.block().clone()], vec![])
-                .context("Insert block failed when saving block")?;
-        }
+        self.storage
+            .save_tree(vec![executed_block.block().clone()], vec![])
+            .context("Insert block failed when saving block")?;
         self.inner.write().insert_block(executed_block)
+    }
+
+    pub(super) fn execute_block_for_catch_up(
+        &self, block: Block, staged_blocks: &[ExecutedBlock],
+        staged_by_id: &HashMap<HashValue, usize>,
+    ) -> anyhow::Result<ExecutedBlock> {
+        diem_debug!("execute_block_for_catch_up: block={:?}", block.id());
+        ensure!(
+            self.inner.read().root().round() < block.round(),
+            "Block with old round"
+        );
+
+        let executed_block = match self.execute_block(block.clone(), true) {
+            Ok(res) => Ok(res),
+            Err(Error::BlockNotFound(parent_block_id)) => {
+                let mut staged_ancestors = Vec::new();
+                let mut cur_id = parent_block_id;
+                while let Some(&idx) = staged_by_id.get(&cur_id) {
+                    let ancestor = staged_blocks[idx].block().clone();
+                    cur_id = ancestor.parent_id();
+                    staged_ancestors.push(ancestor);
+                }
+                staged_ancestors.reverse();
+
+                let blocks_to_reexecute =
+                    self.path_from_root(cur_id).unwrap_or_else(Vec::new);
+                for ancestor in blocks_to_reexecute {
+                    self.execute_block(ancestor.block().clone(), true)?;
+                }
+                for ancestor in staged_ancestors {
+                    self.execute_block(ancestor, true)?;
+                }
+                self.execute_block(block, true)
+            }
+            err => err,
+        }?;
+
+        // ensure local time past the block time
+        let block_time =
+            Duration::from_micros(executed_block.timestamp_usecs());
+        self.time_service.wait_until(block_time);
+        Ok(executed_block)
     }
 
     fn execute_block(
@@ -306,12 +338,6 @@ impl BlockStore {
     /// dependencies exist.
     pub fn insert_single_quorum_cert(
         &self, qc: QuorumCert,
-    ) -> anyhow::Result<()> {
-        self.insert_single_quorum_cert_inner(qc, true)
-    }
-
-    pub(super) fn insert_single_quorum_cert_inner(
-        &self, qc: QuorumCert, persist: bool,
     ) -> anyhow::Result<()> {
         diem_debug!("insert_single_quorum_cert: qc={:?}", qc);
         // If the parent block is not the root block (i.e not None), ensure the
@@ -335,12 +361,66 @@ impl BlockStore {
             }
         };
 
-        if persist {
-            self.storage
-                .save_tree(vec![], vec![qc.clone()])
-                .context("Insert block failed when saving quorum")?;
-        }
+        self.storage
+            .save_tree(vec![], vec![qc.clone()])
+            .context("Insert block failed when saving quorum")?;
         self.inner.write().insert_quorum_cert(qc)
+    }
+
+    pub(super) fn validate_quorum_cert_with_staged(
+        &self, qc: &QuorumCert, staged_blocks: &[ExecutedBlock],
+        staged_by_id: &HashMap<HashValue, usize>,
+    ) -> anyhow::Result<()> {
+        let certified_id = qc.certified_block().id();
+        let block_info = staged_by_id
+            .get(&certified_id)
+            .map(|&idx| staged_blocks[idx].block_info())
+            .or_else(|| self.get_block(certified_id).map(|b| b.block_info()));
+        match block_info {
+            Some(block_info) => {
+                ensure!(
+                    block_info == *qc.certified_block(),
+                    "QC for block {} has different {:?} than local {:?}",
+                    certified_id,
+                    qc.certified_block(),
+                    block_info
+                );
+                Ok(())
+            }
+            None => {
+                bail!("Insert {} without having the block in store first", qc)
+            }
+        }
+    }
+
+    /// Persists staged catch-up blocks and QCs to `ConsensusDB` first, and
+    /// only inserts them into the in-memory `BlockTree` after `save_tree`
+    /// succeeds so a persistence failure leaves the tree unchanged and safe
+    /// to retry.
+    pub(super) fn persist_and_insert_staged(
+        &self, staged_blocks: &mut Vec<ExecutedBlock>,
+        staged_by_id: &mut HashMap<HashValue, usize>,
+        staged_qcs: &mut Vec<QuorumCert>,
+    ) -> anyhow::Result<()> {
+        if staged_blocks.is_empty() && staged_qcs.is_empty() {
+            return Ok(());
+        }
+        let blocks_to_save: Vec<Block> =
+            staged_blocks.iter().map(|b| b.block().clone()).collect();
+        let qcs_to_save: Vec<QuorumCert> = staged_qcs.clone();
+        self.storage
+            .save_tree(blocks_to_save, qcs_to_save)
+            .context("Failed to persist staged catch-up blocks and QCs")?;
+
+        let mut tree = self.inner.write();
+        staged_by_id.clear();
+        for executed_block in staged_blocks.drain(..) {
+            tree.insert_block(executed_block)?;
+        }
+        for qc in staged_qcs.drain(..) {
+            tree.insert_quorum_cert(qc)?;
+        }
+        Ok(())
     }
 
     /// Replace the highest timeout certificate in case the given one has a

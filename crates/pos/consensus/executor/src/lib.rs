@@ -777,6 +777,12 @@ impl BlockExecutor for Executor {
             // Populate LedgerInfoByBlockSchema for B_{k-1} from a direct child
             // B_{k+1} of last_block (B_k), since B_{k+1} is not in `blocks`
             // and at epoch end it will never be committed in a later batch.
+            // Note: during epoch-proof catch-up (`sync_to_ledger_info`), only
+            // B_k, its ancestors, and the epoch-ending LedgerInfo are fetched
+            // (EpochChangeProof does not carry QC_k/QC_{k+1} and peers do not
+            // persist uncommitted post-reconfig NIL children in LedgerBlock), so
+            // `children()` is empty there — matching pre-existing per-block
+            // behavior where B_{k-2}/B_{k-1} have no entry.
             let last_spec_block = blocks.last().expect("not empty");
             let last_parent_id =
                 committed_blocks.last().expect("not empty").parent_hash;
