@@ -975,11 +975,22 @@ fn write_snapshot_with_tmp(
         #[cfg(unix)]
         let file = {
             use std::os::unix::fs::OpenOptionsExt;
-            fs::OpenOptions::new()
+            match fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
-                .open(tmp_path)?
+                .open(tmp_path)
+            {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    if let Some((ref mut existing_file, _)) = existing_target {
+                        write_snapshot_in_place(existing_file, table)?;
+                        return Ok(None);
+                    }
+                    return Err(e);
+                }
+                Err(e) => return Err(e),
+            }
         };
         #[cfg(not(unix))]
         let file = fs::OpenOptions::new()
@@ -1584,5 +1595,58 @@ mod unix_perm_tests {
         let _: json::NodeTable = serde_json::from_slice(&actual).unwrap();
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn node_table_save_falls_back_in_place_when_parent_dir_readonly() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        struct DirGuard(std::path::PathBuf);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(
+                    &self.0,
+                    fs::Permissions::from_mode(0o755),
+                );
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/cfx-node-table-rodir-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let _guard = DirGuard(dir.clone());
+        let target = dir.join("nodes.json");
+        fs::write(&target, r#"{"nodes":[]}"#).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644))
+            .unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let mut table = NodeTable::new(
+            Some(dir.to_string_lossy().to_string()),
+            "nodes.json",
+        );
+        table.set_save_on_drop(false);
+        table.add_node(
+            Node::new(
+                NodeId::from_low_u64_be(59),
+                NodeEndpoint {
+                    address: "127.0.0.1:32329".parse().unwrap(),
+                    udp_port: 32329,
+                },
+            ),
+            false,
+        );
+        let snap = table.snapshot_for_save().unwrap();
+        snap.write();
+
+        let saved = fs::read_to_string(&target).unwrap();
+        assert!(saved.contains("127.0.0.1:32329"));
+        let _: json::NodeTable = serde_json::from_str(&saved).unwrap();
     }
 }

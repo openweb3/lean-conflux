@@ -306,6 +306,19 @@ impl Encodable for ProtocolInfo {
 
 impl Decodable for ProtocolInfo {
     fn decode(rlp: &Rlp) -> Result<Self, DecoderError> {
+        if !rlp.is_list() {
+            return Err(DecoderError::RlpExpectedToBeList);
+        }
+        let info = rlp.payload_info()?;
+        let mut count = 0usize;
+        let mut consumed = 0usize;
+        for item in rlp.iter().take(3) {
+            count += 1;
+            consumed += item.as_raw().len();
+        }
+        if count != 2 || consumed != info.value_len {
+            return Err(DecoderError::RlpInvalidLength);
+        }
         let p: Vec<u8> = rlp.val_at(0)?;
         if p.len() != 3 {
             return Err(DecoderError::Custom(

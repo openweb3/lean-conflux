@@ -15,7 +15,7 @@ use tokio::{
     sync::{oneshot, watch},
 };
 
-const NAT_MAPPING_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const NAT_MAPPING_TIMEOUT: Duration = Duration::from_secs(10);
 
 async fn wait_shutdown(shutdown_rx: &mut watch::Receiver<bool>) {
     loop {

@@ -215,11 +215,13 @@ impl TokioNetworkService {
         let worker_threads = std::thread::available_parallelism()
             .map(|n| n.get().clamp(2, 8))
             .unwrap_or(2);
-        let runtime = RuntimeBuilder::new_multi_thread()
-            .worker_threads(worker_threads)
-            .thread_name("p2p-io")
-            .enable_all()
-            .build()?;
+        let runtime = RuntimeInitGuard::new(
+            RuntimeBuilder::new_multi_thread()
+                .worker_threads(worker_threads)
+                .thread_name("p2p-io")
+                .enable_all()
+                .build()?,
+        );
         let rt_handle = runtime.handle().clone();
 
         let (tcp_listener, udp_socket) = {
@@ -299,12 +301,19 @@ impl TokioNetworkService {
             nat_ready,
         });
 
-        let dispatch = Arc::new(DispatchPool::start(shared.clone()).map_err(Error::Io)?);
+        let dispatch = match DispatchPool::start(shared.clone()) {
+            Ok(pool) => Arc::new(pool),
+            Err(e) => {
+                let _ = shutdown_tx.send(true);
+                return Err(Error::Io(e));
+            }
+        };
         let _ = shared.dispatch.set(dispatch.clone());
 
         let (save_queue, save_thread) = match SaveQueue::spawn() {
             Ok(pair) => pair,
             Err(e) => {
+                let _ = shutdown_tx.send(true);
                 dispatch.shutdown();
                 return Err(Error::Io(e));
             }
@@ -329,7 +338,7 @@ impl TokioNetworkService {
         });
 
         Ok(Self {
-            runtime: Some(runtime),
+            runtime: Some(runtime.into_inner()),
             shared,
             dispatch,
             shutdown_tx,
@@ -634,6 +643,32 @@ impl TokioNetworkService {
             }
         }
         self.shared.node_db.write().save();
+    }
+}
+
+struct RuntimeInitGuard(Option<Runtime>);
+
+impl RuntimeInitGuard {
+    fn new(rt: Runtime) -> Self { Self(Some(rt)) }
+
+    fn handle(&self) -> &tokio::runtime::Handle {
+        self.0.as_ref().expect("runtime present during init").handle()
+    }
+
+    fn into_inner(mut self) -> Runtime {
+        self.0.take().expect("runtime present during init")
+    }
+}
+
+impl Drop for RuntimeInitGuard {
+    fn drop(&mut self) {
+        if let Some(rt) = self.0.take() {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                rt.shutdown_background();
+            } else {
+                rt.shutdown_timeout(Duration::from_secs(2));
+            }
+        }
     }
 }
 
@@ -968,6 +1003,18 @@ impl<'a> NetworkContextTrait for TokioNetworkContext<'a> {
                 // peer_id so replacement sessions are never touched.
                 let _ = self.shared.swarm_tx.send(SwarmCommand::Disconnect {
                     peer_id: Some(cb_peer_id),
+                    node_id: *node_id,
+                    op,
+                    reason: reason.into(),
+                    ack: None,
+                });
+            }
+        } else if is_explicit_penalty {
+            if let Some(shutdown_peer_id) =
+                self.shared.router.lookup_shutdown_peer(node_id)
+            {
+                let _ = self.shared.swarm_tx.send(SwarmCommand::Disconnect {
+                    peer_id: Some(shutdown_peer_id),
                     node_id: *node_id,
                     op,
                     reason: reason.into(),
@@ -1317,5 +1364,16 @@ mod tests {
         drop(handoff_rx);
         handoff_runtime_or_fallback(true, handoff_tx, handoff);
         assert!(svc.save_queue.is_closed());
+    }
+
+    #[tokio::test]
+    async fn runtime_init_guard_early_drop_inside_tokio_does_not_panic() {
+        let rt = RuntimeBuilder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let guard = RuntimeInitGuard::new(rt);
+        drop(guard);
     }
 }

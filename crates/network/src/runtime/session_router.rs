@@ -468,6 +468,7 @@ impl ActiveSessionHandle {
 #[derive(Default)]
 pub struct SessionRouter {
     sessions: RwLock<HashMap<NodeId, Arc<ActiveSessionHandle>>>,
+    shutdown_peers: RwLock<HashMap<NodeId, usize>>,
 }
 
 impl SessionRouter {
@@ -525,6 +526,14 @@ impl SessionRouter {
 
     pub fn all(&self) -> Vec<Arc<ActiveSessionHandle>> {
         self.sessions.read().values().cloned().collect()
+    }
+
+    pub fn record_shutdown_peer(&self, node_id: NodeId, peer_id: usize) {
+        self.shutdown_peers.write().insert(node_id, peer_id);
+    }
+
+    pub fn lookup_shutdown_peer(&self, node_id: &NodeId) -> Option<usize> {
+        self.shutdown_peers.read().get(node_id).copied()
     }
 }
 

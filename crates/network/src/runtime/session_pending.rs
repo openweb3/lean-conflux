@@ -5,7 +5,8 @@
 use crate::{
     node_table::{NodeEndpoint, NodeEntry, NodeId},
     runtime::{
-        session_manager::PendingProgress, swarm::SwarmEvent, TokioSharedState,
+        nat::NAT_MAPPING_TIMEOUT, session_manager::PendingProgress,
+        swarm::SwarmEvent, TokioSharedState,
     },
     wire::{
         frame::{
@@ -13,7 +14,7 @@ use crate::{
             ConfluxFrameCodec, DATA_LEN_BYTES,
         },
         handshake::{
-            is_loopback_ip, run_handshake, run_handshake_inbound_with_test_mode,
+            run_handshake, run_handshake_inbound_with_test_mode,
             HandshakeRole, AUTH_PACKET_SIZE, HANDSHAKE_TIMEOUT,
         },
         hello::{HelloMessage, HelloValidationError},
@@ -208,11 +209,10 @@ async fn pending_inbound_inner(
         Some(DATA_LEN_BYTES + AUTH_PACKET_SIZE),
     );
     let mut read_buf = BytesMut::new();
-    let local_socket_is_loopback = stream
-        .local_addr()
-        .ok()
-        .is_some_and(|addr| is_loopback_ip(addr.ip()));
-    let allow_test_bypass = shared.config.test_mode && local_socket_is_loopback;
+    let (allow_test_bypass, local_socket_addr) = match stream.local_addr() {
+        Ok(addr) => (shared.config.test_mode, addr),
+        Err(_) => (false, shared.local_address),
+    };
 
     let remote_id = tokio::time::timeout(
         HANDSHAKE_TIMEOUT,
@@ -223,7 +223,7 @@ async fn pending_inbound_inner(
             *shared.keys.public(),
             shared.keys.secret(),
             allow_test_bypass,
-            shared.local_address,
+            local_socket_addr,
             remote_addr,
         ),
     )
@@ -270,18 +270,32 @@ async fn complete_hello_exchange(
 ) -> Result<PendingReadyInfo, (Error, Option<UpdateNodeOperation>)> {
     let mut nat_ready = shared.nat_ready.clone();
     if !*nat_ready.borrow() {
-        let nat_res = tokio::time::timeout(Duration::from_secs(2), async {
-            while !*nat_ready.borrow() {
-                if nat_ready.changed().await.is_err() {
+        let mut shutdown_rx = shared.shutdown_rx.clone();
+        let nat_res = tokio::time::timeout(NAT_MAPPING_TIMEOUT, async {
+            loop {
+                if *nat_ready.borrow() || *shutdown_rx.borrow() {
                     break;
+                }
+                tokio::select! {
+                    biased;
+                    res = shutdown_rx.changed() => {
+                        if res.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    res = nat_ready.changed() => {
+                        if res.is_err() || *nat_ready.borrow() {
+                            break;
+                        }
+                    }
                 }
             }
         })
         .await;
         if nat_res.is_err() {
             warn!(
-                "NAT discovery did not finish within 2s before HELLO to {:?}; advertising fallback endpoint",
-                remote_addr
+                "NAT discovery did not finish within {:?} before HELLO to {:?}; advertising fallback endpoint",
+                NAT_MAPPING_TIMEOUT, remote_addr
             );
         }
     }

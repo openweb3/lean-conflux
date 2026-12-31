@@ -104,19 +104,20 @@ impl HandshakeMachine {
     }
 
     /// Construct an inbound handshake state machine that only allows raw
-    /// public-key bypass when `test_mode` is enabled and both the local bind
-    /// address and peer address are strictly loopback.
+    /// public-key bypass when `test_mode` is enabled and both the accepted
+    /// socket's local address (`TcpStream::local_addr()`) and peer address are
+    /// strictly loopback.
     pub(crate) fn try_new_inbound_with_test_mode(
         local_public: Public, local_secret: Secret, test_mode: bool,
-        local_bind_addr: SocketAddr, peer_addr: SocketAddr,
+        local_addr: SocketAddr, peer_addr: SocketAddr,
     ) -> Result<(Self, Option<Vec<u8>>), Error> {
         let bypass_crypto = test_mode
-            && is_loopback_ip(local_bind_addr.ip())
+            && is_loopback_ip(local_addr.ip())
             && is_loopback_ip(peer_addr.ip());
         if !bypass_crypto && test_mode {
             debug!(
-                "Disabling test_mode crypto bypass for non-loopback peer/bind (local={}, peer={})",
-                local_bind_addr, peer_addr
+                "Disabling test_mode crypto bypass for non-loopback peer/local (local={}, peer={})",
+                local_addr, peer_addr
             );
         }
         Ok((
@@ -269,21 +270,21 @@ pub async fn run_handshake<S: AsyncRead + AsyncWrite + Unpin>(
 }
 
 /// Execute an inbound handshake, allowing raw public-key bypass only when
-/// `test_mode` is enabled and both `local_bind_addr` and `peer_addr` are
-/// loopback addresses.
+/// `test_mode` is enabled and both the accepted socket's `local_addr` and
+/// `peer_addr` are loopback addresses.
 pub(crate) async fn run_handshake_inbound_with_test_mode<
     S: AsyncRead + AsyncWrite + Unpin,
 >(
     stream: &mut S, read_buf: &mut BytesMut, codec: &ConfluxFrameCodec,
     local_public: NodeId, local_secret: &Secret, test_mode: bool,
-    local_bind_addr: SocketAddr, peer_addr: SocketAddr,
+    local_addr: SocketAddr, peer_addr: SocketAddr,
 ) -> Result<NodeId, Error> {
     let (machine, initial_frame) =
         HandshakeMachine::try_new_inbound_with_test_mode(
             local_public,
             local_secret.clone(),
             test_mode,
-            local_bind_addr,
+            local_addr,
             peer_addr,
         )?;
     run_handshake_machine(stream, read_buf, codec, machine, initial_frame).await
@@ -533,6 +534,45 @@ mod tests {
         .unwrap();
         assert_eq!(remote_a, a_pub);
         assert_eq!(outbound.await.unwrap().unwrap(), b_pub);
+
+        // Localhost connection accepted on a wildcard 0.0.0.0 listener has
+        // loopback accepted local_addr and peer_addr, so test_mode bypass
+        // remains compatible with Python mininode.py's 64-byte write_auth.
+        let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let client_task = tokio::spawn(async move {
+            let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
+            write_frame(&mut stream, &codec, a_pub.as_bytes().to_vec())
+                .await
+                .unwrap();
+            let mut buf = BytesMut::new();
+            read_frame(&mut stream, &mut buf, &codec)
+                .await
+                .unwrap()
+                .unwrap()
+        });
+        let (mut accepted, peer_addr) = listener.accept().await.unwrap();
+        let accepted_local_addr = accepted.local_addr().unwrap();
+        assert!(is_loopback_ip(accepted_local_addr.ip()));
+        assert!(is_loopback_ip(peer_addr.ip()));
+        let mut s_buf = BytesMut::new();
+        let seen_a = run_handshake_inbound_with_test_mode(
+            &mut accepted,
+            &mut s_buf,
+            &codec,
+            b_pub,
+            &b_sec,
+            true,
+            accepted_local_addr,
+            peer_addr,
+        )
+        .await
+        .unwrap();
+        let seen_b = client_task.await.unwrap();
+        assert_eq!(seen_a, a_pub);
+        assert_eq!(&seen_b[..], b_pub.as_bytes());
     }
 
     #[tokio::test]

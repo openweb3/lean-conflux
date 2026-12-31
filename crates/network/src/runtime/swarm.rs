@@ -265,15 +265,15 @@ impl Swarm {
     }
 
     async fn drain_dispatch_and_finish(&mut self) {
-        // Wait for dispatch shards and general workers (Timeout/Work/Initialize)
-        // to finish callbacks that may emit final reputation commands
-        // (Remove/Demotion), then drain all remaining commands before
-        // persisting the final node-table snapshot.
+        // Drain shard callbacks BEFORE closing the general queue so any `Work`
+        // notifications emitted by queued `on_message`/`on_peer_disconnected`
+        // callbacks are still accepted and drained before persisting the final
+        // node-table snapshot.
         if let Some(dispatch) = self.shared.dispatch.get() {
-            tokio::join!(
-                dispatch.wait_shards_barrier(Duration::from_millis(500)),
-                dispatch.close_and_wait_general(Duration::from_millis(500)),
-            );
+            dispatch.wait_shards_barrier(Duration::from_millis(500)).await;
+            dispatch
+                .close_and_wait_general(Duration::from_millis(500))
+                .await;
         }
         self.drain_all_remaining_commands();
         self.finish_save_queue();
@@ -346,6 +346,8 @@ impl Swarm {
         };
 
         let mut accept_backoff_until: Option<tokio::time::Instant> = None;
+        let mut nat_ready = self.shared.nat_ready.clone();
+        let mut waiting_for_nat = !*nat_ready.borrow();
 
         loop {
             if accept_backoff_until
@@ -372,6 +374,12 @@ impl Swarm {
                     match ev {
                         Some(e) => self.handle_event(e),
                         None => break,
+                    }
+                }
+                res = nat_ready.changed(), if waiting_for_nat => {
+                    if res.is_err() || *nat_ready.borrow() {
+                        waiting_for_nat = false;
+                        self.on_housekeeping();
                     }
                 }
                 _ = housekeeping.tick() => {
@@ -443,6 +451,9 @@ impl Swarm {
         self.sessions.cancel_all_pending();
         for handle in self.sessions.active_handles() {
             handle.mark_expired();
+            self.shared
+                .router
+                .record_shutdown_peer(handle.node_id, handle.peer_id);
             self.shared
                 .router
                 .remove_if_peer_id(&handle.node_id, handle.peer_id);
@@ -692,6 +703,9 @@ impl Swarm {
         if self.shared.config.is_consortium {
             return;
         }
+        if !*self.shared.nat_ready.borrow() {
+            return;
+        }
         if self
             .shared
             .minimum_peer_protocol_version
@@ -839,6 +853,8 @@ impl Swarm {
             if id == self_id
                 || !seen.insert(id)
                 || self.sessions.contains_node(&id)
+                || self.archive_retry_backoff.contains_key(&id)
+                || self.reserved_backoff.contains_key(&id)
             {
                 continue;
             }
@@ -1471,6 +1487,26 @@ mod tests {
         watch::Sender<bool>,
         Arc<TokioSharedState>,
     ) {
+        let (nat_tx, nat_rx) = watch::channel(true);
+        let res = make_test_swarm_with_nat(
+            max_outgoing_peers,
+            max_outgoing_peers_archive,
+            nat_rx,
+        )
+        .await;
+        drop(nat_tx);
+        res
+    }
+
+    async fn make_test_swarm_with_nat(
+        max_outgoing_peers: usize, max_outgoing_peers_archive: usize,
+        nat_ready: watch::Receiver<bool>,
+    ) -> (
+        Swarm,
+        mpsc::UnboundedSender<SwarmCommand>,
+        watch::Sender<bool>,
+        Arc<TokioSharedState>,
+    ) {
         use crate::{
             DiscoveryConfiguration,
             keylib::{Generator, Random},
@@ -1494,7 +1530,7 @@ mod tests {
         let local_addr = tcp_listener.local_addr().unwrap();
         let (swarm_tx, cmd_rx) = mpsc::unbounded_channel();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let (_nat_tx, nat_ready) = watch::channel(true);
+        let (_nat_tx, _nat_rx_unused) = watch::channel(true);
         let shared = Arc::new(TokioSharedState {
             network_id: cfg.id,
             config: cfg.clone(),
@@ -2331,7 +2367,20 @@ mod tests {
         );
 
         let _ = cmd_tx.send(SwarmCommand::Start);
+        // Synchronize on Swarm having processed Start so this test genuinely
+        // exercises the Phase 2 post-Start shutdown path where router entries
+        // are removed before general workers drain.
+        let (sync_tx, sync_rx) = std::sync::mpsc::sync_channel(1);
+        let _ = cmd_tx.send(SwarmCommand::GetDetailedSessions {
+            node_id: None,
+            reply: sync_tx,
+        });
         let swarm_task = tokio::spawn(swarm.run());
+        let _ = tokio::task::spawn_blocking(move || {
+            sync_rx.recv_timeout(Duration::from_secs(2)).unwrap()
+        })
+        .await
+        .unwrap();
 
         assert!(dispatch.send_general(GeneralCallback::Work {
             protocol: proto,
@@ -2348,5 +2397,213 @@ mod tests {
 
         assert!(shared.node_db.write().evaluate_blacklisted(&target_id));
         dispatch.shutdown();
+    }
+
+    #[tokio::test]
+    async fn shutdown_drains_shard_work_into_general_worker_before_saving() {
+        use crate::{
+            node_table::{NodeEndpoint, NodeEntry},
+            runtime::dispatch::{DispatchPool, SessionCallback},
+            HandlerWorkType, NetworkContext, NetworkProtocolHandler,
+            ProtocolVersion, TimerToken,
+        };
+        use bytes::Bytes;
+        use diem_types::validator_config::{
+            ConsensusPublicKey, ConsensusVRFPublicKey,
+        };
+        use std::net::{IpAddr, Ipv4Addr};
+
+        struct ForwardToWorkHandler {
+            target_id: NodeId,
+            started_tx: std::sync::mpsc::SyncSender<()>,
+        }
+        impl NetworkProtocolHandler for ForwardToWorkHandler {
+            fn minimum_supported_version(&self) -> ProtocolVersion {
+                ProtocolVersion(1)
+            }
+            fn initialize(&self, _io: &dyn NetworkContext) {}
+            fn on_message(
+                &self, io: &dyn NetworkContext, _node: &NodeId, _data: &[u8],
+            ) {
+                let _ = self.started_tx.send(());
+                std::thread::sleep(Duration::from_millis(100));
+                io.dispatch_work(7);
+            }
+            fn on_peer_connected(
+                &self, _io: &dyn NetworkContext, _node: &NodeId,
+                _peer_protocol_version: ProtocolVersion,
+                _pos_public_key: Option<(
+                    ConsensusPublicKey,
+                    ConsensusVRFPublicKey,
+                )>,
+            ) {
+            }
+            fn on_peer_disconnected(
+                &self, _io: &dyn NetworkContext, _node: &NodeId,
+            ) {
+            }
+            fn on_timeout(&self, _io: &dyn NetworkContext, _token: TimerToken) {}
+            fn send_local_message(
+                &self, _io: &dyn NetworkContext, _message: Vec<u8>,
+            ) {
+            }
+            fn on_work_dispatch(
+                &self, io: &dyn NetworkContext, work_type: HandlerWorkType,
+            ) {
+                assert_eq!(work_type, 7);
+                io.disconnect_peer(
+                    &self.target_id,
+                    Some(UpdateNodeOperation::Remove),
+                    "shard-to-general-ban",
+                );
+            }
+        }
+
+        let (mut swarm, cmd_tx, shutdown_tx, shared) =
+            make_test_swarm(1, 1).await;
+        let dispatch = Arc::new(DispatchPool::start(shared.clone()).unwrap());
+        let _ = shared.dispatch.set(dispatch.clone());
+
+        let target_id = NodeId::from_low_u64_be(92);
+        let sid = SessionId::default();
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 32323);
+        shared.node_db.write().insert_trusted(NodeEntry {
+            id: target_id,
+            endpoint: NodeEndpoint {
+                address: addr,
+                udp_port: addr.port(),
+            },
+        });
+        let (handle, ..) = ActiveSessionHandle::new(
+            92,
+            sid.clone(),
+            target_id,
+            addr,
+            true,
+            vec![],
+            0,
+        );
+        shared.router.insert_if_live(handle.clone());
+        swarm.sessions.insert_active(handle);
+
+        let (started_tx, started_rx) = std::sync::mpsc::sync_channel(1);
+        let proto = *b"s2g";
+        shared.handlers.write().insert(
+            proto,
+            Arc::new(ForwardToWorkHandler {
+                target_id,
+                started_tx,
+            }),
+        );
+
+        let _ = cmd_tx.send(SwarmCommand::Start);
+        let (sync_tx, sync_rx) = std::sync::mpsc::sync_channel(1);
+        let _ = cmd_tx.send(SwarmCommand::GetDetailedSessions {
+            node_id: None,
+            reply: sync_tx,
+        });
+        let swarm_task = tokio::spawn(swarm.run());
+        let _ = tokio::task::spawn_blocking(move || {
+            sync_rx.recv_timeout(Duration::from_secs(2)).unwrap()
+        })
+        .await
+        .unwrap();
+
+        let shard = dispatch.shard_sender(&target_id).unwrap();
+        shard
+            .tx
+            .send(SessionCallback::Message {
+                protocol: proto,
+                peer_id: 92,
+                session_id: sid,
+                node_id: target_id,
+                data: Bytes::from_static(b"hi"),
+                _byte_permit: None,
+            })
+            .await
+            .unwrap();
+        drop(shard);
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let _ = shutdown_tx.send(true);
+        let _ = cmd_tx.send(SwarmCommand::Shutdown);
+        swarm_task.await.unwrap();
+
+        assert!(shared.node_db.write().evaluate_blacklisted(&target_id));
+        dispatch.shutdown();
+    }
+
+    #[tokio::test]
+    async fn archive_retry_backoff_blocks_ordinary_redial_with_spare_capacity()
+    {
+        use crate::node_table::{NodeEndpoint, NodeEntry};
+        use std::net::{IpAddr, Ipv4Addr};
+
+        // Spare ordinary capacity (max_outgoing_peers = 2, 0 active peers).
+        let (mut swarm, _, _, shared) = make_test_swarm(2, 1).await;
+        shared
+            .minimum_peer_protocol_version
+            .write()
+            .push(crate::ProtocolInfo {
+                protocol: *b"cfx",
+                version: crate::ProtocolVersion(1),
+            });
+        let cand_id = NodeId::from_low_u64_be(93);
+        let cand_addr =
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 2, 0, 1)), 32323);
+        shared.node_db.write().insert_trusted(NodeEntry {
+            id: cand_id,
+            endpoint: NodeEndpoint {
+                address: cand_addr,
+                udp_port: cand_addr.port(),
+            },
+        });
+        shared
+            .node_db
+            .write()
+            .set_tag(cand_id, NODE_TAG_NODE_TYPE, NODE_TAG_ARCHIVE);
+        swarm.archive_retry_backoff.insert(
+            cand_id,
+            tokio::time::Instant::now() + ARCHIVE_RETRY_COOLDOWN,
+        );
+
+        swarm.on_housekeeping();
+        assert_eq!(swarm.sessions.pending_outbound_count(), 0);
+        assert!(!swarm.sessions.contains_node(&cand_id));
+    }
+
+    #[tokio::test]
+    async fn housekeeping_defers_initial_dial_until_nat_ready() {
+        use crate::node_table::{NodeEndpoint, NodeEntry};
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let (nat_tx, nat_rx) = watch::channel(false);
+        let (mut swarm, _, _, shared) =
+            make_test_swarm_with_nat(1, 0, nat_rx).await;
+
+        shared
+            .minimum_peer_protocol_version
+            .write()
+            .push(crate::ProtocolInfo {
+                protocol: *b"cfx",
+                version: crate::ProtocolVersion(1),
+            });
+        let cand_id = NodeId::from_low_u64_be(94);
+        let cand_addr =
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 3, 0, 1)), 32323);
+        shared.node_db.write().insert_trusted(NodeEntry {
+            id: cand_id,
+            endpoint: NodeEndpoint {
+                address: cand_addr,
+                udp_port: cand_addr.port(),
+            },
+        });
+
+        swarm.on_housekeeping();
+        assert_eq!(swarm.sessions.pending_outbound_count(), 0);
+
+        nat_tx.send(true).unwrap();
+        swarm.on_housekeeping();
+        assert_eq!(swarm.sessions.pending_outbound_count(), 1);
     }
 }

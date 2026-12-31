@@ -59,6 +59,25 @@ impl HelloMessage {
         rlp.out().to_vec()
     }
 
+    fn ensure_exact_list_len(
+        rlp: &Rlp, expected: usize,
+    ) -> Result<(), rlp::DecoderError> {
+        if !rlp.is_list() {
+            return Err(rlp::DecoderError::RlpExpectedToBeList);
+        }
+        let info = rlp.payload_info()?;
+        let mut count = 0usize;
+        let mut consumed = 0usize;
+        for item in rlp.iter().take(expected + 1) {
+            count += 1;
+            consumed += item.as_raw().len();
+        }
+        if count != expected || consumed != info.value_len {
+            return Err(rlp::DecoderError::RlpInvalidLength);
+        }
+        Ok(())
+    }
+
     /// Decode and validate network id, protocol list cap/uniqueness, endpoint
     /// RLP, and optional PoS keys.
     pub fn decode(
@@ -128,7 +147,9 @@ impl HelloMessage {
             }
         }
 
-        let public_endpoint = NodeEndpoint::from_rlp(&rlp.at(2)?)?;
+        let endpoint_rlp = rlp.at(2)?;
+        Self::ensure_exact_list_len(&endpoint_rlp, 3)?;
+        let public_endpoint = NodeEndpoint::from_rlp(&endpoint_rlp)?;
 
         let mut outer_count = 0usize;
         let mut outer_consumed = 0usize;
@@ -478,5 +499,61 @@ mod tests {
         let mut wrapped = vec![0xc0u8 + payload.len() as u8];
         wrapped.extend_from_slice(&payload);
         assert!(HelloMessage::decode(&wrapped, 1029).is_err());
+    }
+
+    #[test]
+    fn reject_hello_capability_and_endpoint_with_extra_fields() {
+        // 3-field capability must be rejected.
+        let mut cap3 = RlpStream::new_list(3);
+        cap3.append(&1029u64);
+        cap3.begin_list(1);
+        cap3.begin_list(3);
+        cap3.append(&&b"cfx"[..]);
+        cap3.append(&1u8);
+        cap3.append(&99u8);
+        sample_endpoint(32323).to_rlp_list(&mut cap3);
+        assert!(HelloMessage::decode(&cap3.out(), 1029).is_err());
+
+        // 4-field endpoint must be rejected by HELLO even though discovery
+        // parses 4-field node entries with NodeEndpoint::from_rlp.
+        let mut ep4 = RlpStream::new_list(3);
+        ep4.append(&1029u64);
+        ep4.begin_list(0);
+        ep4.begin_list(4);
+        ep4.append(&&[127u8, 0, 0, 1][..]);
+        ep4.append(&32323u16);
+        ep4.append(&32323u16);
+        ep4.append(&42u8);
+        assert!(HelloMessage::decode(&ep4.out(), 1029).is_err());
+
+        // Trailing garbage inside capability list payload must be rejected.
+        let mut cap_inner = RlpStream::new();
+        cap_inner.append(&&b"cfx"[..]);
+        cap_inner.append(&1u8);
+        let mut cap_payload = cap_inner.out().to_vec();
+        cap_payload.extend_from_slice(&[0x85, 0xaa]);
+        let mut bad_cap = RlpStream::new_list(3);
+        bad_cap.append(&1029u64);
+        bad_cap.begin_list(1);
+        let mut cap_raw = vec![0xc0u8 + cap_payload.len() as u8];
+        cap_raw.extend_from_slice(&cap_payload);
+        bad_cap.append_raw(&cap_raw, 1);
+        sample_endpoint(32323).to_rlp_list(&mut bad_cap);
+        assert!(HelloMessage::decode(&bad_cap.out(), 1029).is_err());
+
+        // Trailing garbage inside endpoint list payload must be rejected.
+        let mut ep_inner = RlpStream::new();
+        ep_inner.append(&&[127u8, 0, 0, 1][..]);
+        ep_inner.append(&32323u16);
+        ep_inner.append(&32323u16);
+        let mut ep_payload = ep_inner.out().to_vec();
+        ep_payload.extend_from_slice(&[0x85, 0xaa]);
+        let mut bad_ep = RlpStream::new_list(3);
+        bad_ep.append(&1029u64);
+        bad_ep.begin_list(0);
+        let mut ep_raw = vec![0xc0u8 + ep_payload.len() as u8];
+        ep_raw.extend_from_slice(&ep_payload);
+        bad_ep.append_raw(&ep_raw, 1);
+        assert!(HelloMessage::decode(&bad_ep.out(), 1029).is_err());
     }
 }
