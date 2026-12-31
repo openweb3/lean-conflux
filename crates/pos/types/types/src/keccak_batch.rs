@@ -6,11 +6,13 @@
 //! `vrf_output[0..32] || nonce.to_be_bytes()[0..8]` (40 bytes total).
 //!
 //! Uses 4-way AVX2 on `x86_64` (runtime-dispatched), 2-way NEON on `aarch64`,
-//! and a 1-way scalar fallback elsewhere. Zero external dependencies and zero
-//! raw pointer arithmetic.
+//! and falls back to `HashValue::sha3_256_of` (`tiny_keccak`) for tail nonces
+//! and non-SIMD targets. Zero external dependencies and zero raw pointer
+//! arithmetic.
 
 use diem_crypto::HashValue;
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 const RC: [u64; 24] = [
     0x0000_0000_0000_0001,
     0x0000_0000_0000_8082,
@@ -40,12 +42,15 @@ const RC: [u64; 24] = [
 
 /// FIPS 202 SHA3 domain separator `0x06` placed immediately after the 40-byte
 /// election input (at byte offset 40, the start of lane 5).
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 const SHA3_PAD_START: u64 = 0x0000_0000_0000_0006;
 
 /// Final `0x80` padding bit at the end of the 136-byte SHA3-256 rate (byte 135,
 /// the MSB of lane 16).
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 const SHA3_PAD_END: u64 = 0x8000_0000_0000_0000;
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 macro_rules! keccak_f1600 {
     ($a:ident, $xor:ident, $andnot:ident, $rotl:ident, $splat:ident) => {{
         for &rc in &RC {
@@ -182,6 +187,7 @@ pub(crate) fn hash_hi_u64(hash: &HashValue) -> u64 {
     ])
 }
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[inline]
 fn lanes_to_hash(l0: u64, l1: u64, l2: u64, l3: u64) -> HashValue {
     let mut out = [0u8; 32];
@@ -190,42 +196,6 @@ fn lanes_to_hash(l0: u64, l1: u64, l2: u64, l3: u64) -> HashValue {
     out[16..24].copy_from_slice(&l2.to_le_bytes());
     out[24..32].copy_from_slice(&l3.to_le_bytes());
     HashValue::new(out)
-}
-
-#[inline]
-fn keccak_sha3_256_scalar(prefix: &[u64; 4], nonce: u64) -> [u64; 4] {
-    macro_rules! s_xor {
-        ($x:expr, $y:expr) => {
-            $x ^ $y
-        };
-    }
-    macro_rules! s_andnot {
-        ($x:expr, $y:expr) => {
-            (!$x) & $y
-        };
-    }
-    macro_rules! s_rotl {
-        ($x:expr, $n:expr) => {
-            $x.rotate_left($n)
-        };
-    }
-    macro_rules! s_splat {
-        ($x:expr) => {
-            $x
-        };
-    }
-
-    let mut a = [0u64; 25];
-    a[0] = prefix[0];
-    a[1] = prefix[1];
-    a[2] = prefix[2];
-    a[3] = prefix[3];
-    a[4] = nonce.swap_bytes();
-    a[5] = SHA3_PAD_START;
-    a[16] = SHA3_PAD_END;
-
-    keccak_f1600!(a, s_xor, s_andnot, s_rotl, s_splat);
-    [a[0], a[1], a[2], a[3]]
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -410,15 +380,19 @@ fn scan_nonces_neon(
 }
 
 #[inline]
-fn scan_nonces_scalar(
-    prefix: &[u64; 4], start: u64, end: u64, cutoff_hi: &mut Option<u64>,
+fn scan_nonces_fallback(
+    vrf_bytes: &[u8; HashValue::LENGTH], start: u64, end: u64,
+    cutoff_hi: &mut Option<u64>,
     on_candidate: &mut impl FnMut(u64, HashValue, &mut Option<u64>),
 ) {
+    let mut buf = [0u8; HashValue::LENGTH + std::mem::size_of::<u64>()];
+    buf[..HashValue::LENGTH].copy_from_slice(vrf_bytes);
     let mut nonce = start;
     while nonce < end {
-        let [l0, l1, l2, l3] = keccak_sha3_256_scalar(prefix, nonce);
-        if cutoff_hi.map_or(true, |c| l0.swap_bytes() <= c) {
-            on_candidate(nonce, lanes_to_hash(l0, l1, l2, l3), cutoff_hi);
+        buf[HashValue::LENGTH..].copy_from_slice(&nonce.to_be_bytes());
+        let hash = HashValue::sha3_256_of(&buf);
+        if cutoff_hi.map_or(true, |c| hash_hi_u64(&hash) <= c) {
+            on_candidate(nonce, hash, cutoff_hi);
         }
         nonce += 1;
     }
@@ -426,25 +400,34 @@ fn scan_nonces_scalar(
 
 /// Pre-decoded 32-byte VRF output prefix for scanning election nonces.
 pub(crate) struct VrfSha3Prefix {
+    vrf_bytes: [u8; HashValue::LENGTH],
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     lanes: [u64; 4],
 }
 
 impl VrfSha3Prefix {
     pub(crate) fn new(vrf_output: &HashValue) -> Self {
-        let b = vrf_output.as_ref();
+        let mut vrf_bytes = [0u8; HashValue::LENGTH];
+        vrf_bytes.copy_from_slice(vrf_output.as_ref());
         Self {
+            vrf_bytes,
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             lanes: [
                 u64::from_le_bytes([
-                    b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+                    vrf_bytes[0], vrf_bytes[1], vrf_bytes[2], vrf_bytes[3],
+                    vrf_bytes[4], vrf_bytes[5], vrf_bytes[6], vrf_bytes[7],
                 ]),
                 u64::from_le_bytes([
-                    b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15],
+                    vrf_bytes[8], vrf_bytes[9], vrf_bytes[10], vrf_bytes[11],
+                    vrf_bytes[12], vrf_bytes[13], vrf_bytes[14], vrf_bytes[15],
                 ]),
                 u64::from_le_bytes([
-                    b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23],
+                    vrf_bytes[16], vrf_bytes[17], vrf_bytes[18], vrf_bytes[19],
+                    vrf_bytes[20], vrf_bytes[21], vrf_bytes[22], vrf_bytes[23],
                 ]),
                 u64::from_le_bytes([
-                    b[24], b[25], b[26], b[27], b[28], b[29], b[30], b[31],
+                    vrf_bytes[24], vrf_bytes[25], vrf_bytes[26], vrf_bytes[27],
+                    vrf_bytes[28], vrf_bytes[29], vrf_bytes[30], vrf_bytes[31],
                 ]),
             ],
         }
@@ -460,6 +443,7 @@ impl VrfSha3Prefix {
         if start >= end {
             return;
         }
+        #[allow(unused_mut)]
         let mut next = start;
 
         #[cfg(target_arch = "x86_64")]
@@ -496,7 +480,13 @@ impl VrfSha3Prefix {
             }
         }
 
-        scan_nonces_scalar(&self.lanes, next, end, cutoff_hi, &mut on_candidate);
+        scan_nonces_fallback(
+            &self.vrf_bytes,
+            next,
+            end,
+            cutoff_hi,
+            &mut on_candidate,
+        );
     }
 }
 
@@ -518,19 +508,19 @@ mod tests {
             HashValue::new([0xffu8; HashValue::LENGTH]),
             HashValue::sha3_256_of(b"pos-election-simd-test-vrf"),
         ];
-        let ranges = [(0u64, 64u64), (u64::MAX - 9, u64::MAX)];
+        let ranges = [(0u64, 129u64), (u64::MAX - 9, u64::MAX)];
 
         for vrf in &vrfs {
             let prefix = VrfSha3Prefix::new(vrf);
             for &(start, end) in &ranges {
-                let mut scalar_out = Vec::new();
+                let mut fallback_out = Vec::new();
                 let mut cutoff = None;
-                scan_nonces_scalar(
-                    &prefix.lanes,
+                scan_nonces_fallback(
+                    &prefix.vrf_bytes,
                     start,
                     end,
                     &mut cutoff,
-                    &mut |n, h, _| scalar_out.push((n, h)),
+                    &mut |n, h, _| fallback_out.push((n, h)),
                 );
 
                 let mut batch_out = Vec::new();
@@ -541,7 +531,7 @@ mod tests {
 
                 let expected: Vec<(u64, HashValue)> =
                     (start..end).map(|n| (n, reference_hash(vrf, n))).collect();
-                assert_eq!(scalar_out, expected);
+                assert_eq!(fallback_out, expected);
                 assert_eq!(batch_out, expected);
 
                 #[cfg(target_arch = "aarch64")]
