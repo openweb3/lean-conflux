@@ -88,9 +88,17 @@ impl EraCheckpointConfig {
                 self.stable_hash
             ));
         }
-        if stable_header.height() < self.era_epoch {
+        if self.stable_hash == self.era_pivot_hash {
+            if stable_header.height() != self.era_epoch {
+                return Err(format!(
+                    "stable header height {} must equal era_epoch {} when stable_hash == era_pivot_hash",
+                    stable_header.height(),
+                    self.era_epoch
+                ));
+            }
+        } else if stable_header.height() <= self.era_epoch {
             return Err(format!(
-                "stable header height {} must be >= era_epoch {}",
+                "stable header height {} must be > era_epoch {} when stable_hash != era_pivot_hash",
                 stable_header.height(),
                 self.era_epoch
             ));
@@ -182,10 +190,14 @@ impl EraCheckpointConfig {
             }
         }
         match data_man.block_header_by_hash(&self.stable_hash) {
-            Some(header) if header.height() >= self.era_epoch => {}
+            Some(header)
+                if (self.stable_hash == self.era_pivot_hash
+                    && header.height() == self.era_epoch)
+                    || (self.stable_hash != self.era_pivot_hash
+                        && header.height() > self.era_epoch) => {}
             Some(header) => {
                 return Err(format!(
-                    "checkpoint stable header {:?} has height {}, must be >= era_epoch {}",
+                    "checkpoint stable header {:?} has height {}, invalid for era_epoch {}",
                     self.stable_hash,
                     header.height(),
                     self.era_epoch
@@ -238,6 +250,20 @@ impl EraCheckpointConfig {
                     self.stable_hash
                 )
             })?;
+        if pivot_info.get_status() != BlockStatus::Valid {
+            return Err(format!(
+                "checkpoint pivot block {:?} has invalid status {}",
+                self.era_pivot_hash,
+                pivot_info.get_status() as u8
+            ));
+        }
+        if stable_info.get_status() != BlockStatus::Valid {
+            return Err(format!(
+                "checkpoint stable block {:?} has invalid status {}",
+                self.stable_hash,
+                stable_info.get_status() as u8
+            ));
+        }
         if self.stable_hash != self.era_pivot_hash
             && stable_info.get_seq_num() < pivot_info.get_seq_num()
         {
@@ -375,6 +401,88 @@ mod tests {
             )
             .is_err());
         assert!(data_man.db_manager.checkpoint_hashes_from_db().is_none());
+
+        // Distinct stable block at the same height as pivot must be rejected.
+        let same_height_stable = build_header(40_000, 99);
+        assert_ne!(same_height_stable.hash(), pivot_header.hash());
+        let same_height_ckpt = EraCheckpointConfig {
+            era_epoch: 40_000,
+            era_pivot_hash: pivot_header.hash(),
+            stable_hash: same_height_stable.hash(),
+            trusted_blame_block: None,
+        };
+        assert!(same_height_ckpt
+            .bootstrap_fresh_db(
+                &data_man,
+                20_000,
+                pivot_header.clone(),
+                same_height_stable.clone(),
+                EpochExecutionContext {
+                    start_block_number: 100
+                },
+                vec![pivot_header.hash()],
+                100,
+                120,
+            )
+            .is_err());
+        assert!(data_man.db_manager.checkpoint_hashes_from_db().is_none());
+
+        // apply_to_fresh_db must also reject distinct same-height stable block
+        // and BlockStatus::Invalid local records.
+        let bad_dir = TempDir::new();
+        let bad_dm = make_data_man(bad_dir.path());
+        bad_dm.insert_block_header(
+            pivot_header.hash(),
+            Arc::new(pivot_header.clone()),
+            true,
+        );
+        bad_dm.insert_block_header(
+            same_height_stable.hash(),
+            Arc::new(same_height_stable.clone()),
+            true,
+        );
+        bad_dm.insert_epoch_execution_context(
+            pivot_header.hash(),
+            EpochExecutionContext {
+                start_block_number: 100,
+            },
+            true,
+        );
+        bad_dm.insert_executed_epoch_set_hashes_to_db(
+            40_000,
+            &vec![pivot_header.hash()],
+        );
+        bad_dm.insert_local_block_info(
+            &pivot_header.hash(),
+            LocalBlockInfo::new(BlockStatus::Valid, 100, 0),
+        );
+        bad_dm.insert_local_block_info(
+            &same_height_stable.hash(),
+            LocalBlockInfo::new(BlockStatus::Valid, 120, 0),
+        );
+        assert!(same_height_ckpt.apply_to_fresh_db(&bad_dm, 20_000).is_err());
+        assert!(bad_dm.db_manager.checkpoint_hashes_from_db().is_none());
+
+        let invalid_status_stable = build_header(45_000, 77);
+        bad_dm.insert_block_header(
+            invalid_status_stable.hash(),
+            Arc::new(invalid_status_stable.clone()),
+            true,
+        );
+        bad_dm.insert_local_block_info(
+            &invalid_status_stable.hash(),
+            LocalBlockInfo::new(BlockStatus::Invalid, u64::MAX, 0),
+        );
+        let invalid_status_ckpt = EraCheckpointConfig {
+            era_epoch: 40_000,
+            era_pivot_hash: pivot_header.hash(),
+            stable_hash: invalid_status_stable.hash(),
+            trusted_blame_block: None,
+        };
+        assert!(invalid_status_ckpt
+            .apply_to_fresh_db(&bad_dm, 20_000)
+            .is_err());
+        assert!(bad_dm.db_manager.checkpoint_hashes_from_db().is_none());
 
         let stable_header = build_header(45_000, 2);
         let ckpt1 = EraCheckpointConfig {

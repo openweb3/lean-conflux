@@ -886,12 +886,13 @@ impl StorageManager {
                     self.get_snapshot_epoch_count(),
                 ) as u64,
             );
+            let confirmed_snapshot_height =
+                confirmed_intermediate_height.saturating_sub(snap_count);
+            let keep_windows = 2u64
+                + self.storage_conf.additional_maintained_snapshot_count as u64;
+            let retain_span = keep_windows.saturating_mul(snap_count);
             let first_live_height =
-                if confirmed_intermediate_height > 2 * snap_count {
-                    confirmed_intermediate_height + 1
-                } else {
-                    0
-                };
+                confirmed_snapshot_height.saturating_sub(retain_span);
             let new_lower_bound = first_live_height.min(current_upper);
             if new_lower_bound > current_lower {
                 state_availability_boundary

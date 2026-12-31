@@ -479,6 +479,10 @@ impl V2RocksDb {
         prune_reverse_diff_epochs: &[EpochId],
         encoded_reverse_diff_epochs: &[u8],
         reverse_diff_base_epoch: &EpochId,
+        clear_restored_intermediate_root: bool,
+        encode_rebased_flat: impl FnOnce(
+            &HashMap<Vec<u8>, Option<Box<[u8]>>>,
+        ) -> (Vec<u8>, Vec<u8>, EpochId),
     ) -> Result<HashMap<Vec<u8>, Option<Box<[u8]>>>> {
         let cf_mpt = self.cf(CF_SNAPSHOT_MPT);
         let cf_flat = self.cf(CF_FLAT_STATE);
@@ -535,22 +539,24 @@ impl V2RocksDb {
             old_snapshot_vals.insert(k.clone(), old_v);
         }
 
-        // 4. Update metadata atomically.
+        // 4. Update metadata atomically (including rebased flat overlay/diffs so
+        // an unclean shutdown after transition remains safely reopenable).
+        let (encoded_overlay, encoded_diffs, flat_tip_epoch) =
+            encode_rebased_flat(&old_snapshot_vals);
         batch
             .put_cf(cf_meta, META_CURRENT_SNAPSHOT_EPOCH, new_snapshot_epoch.as_bytes())
             .map_err(map_rdb_err)?;
         batch
             .put_cf(cf_meta, META_CURRENT_SNAPSHOT_ROOT, new_snapshot_root.as_bytes())
             .map_err(map_rdb_err)?;
-        // Invalidate any stale shutdown overlay/diff persisted against the prior snapshot.
         batch
-            .put_cf(cf_meta, META_FLAT_TIP_EPOCH, new_snapshot_epoch.as_bytes())
+            .put_cf(cf_meta, META_FLAT_TIP_EPOCH, flat_tip_epoch.as_bytes())
             .map_err(map_rdb_err)?;
         batch
-            .delete_cf(cf_meta, META_FLAT_OVERLAY)
+            .put_cf(cf_meta, META_FLAT_OVERLAY, &encoded_overlay)
             .map_err(map_rdb_err)?;
         batch
-            .delete_cf(cf_meta, META_FLAT_EPOCH_DIFFS)
+            .put_cf(cf_meta, META_FLAT_EPOCH_DIFFS, &encoded_diffs)
             .map_err(map_rdb_err)?;
         batch
             .put_cf(cf_meta, META_REVERSE_DIFF_EPOCHS, encoded_reverse_diff_epochs)
@@ -572,9 +578,11 @@ impl V2RocksDb {
         batch
             .put_cf(cf_meta, META_STAGE_PROGRESS, b"snapshot_committed")
             .map_err(map_rdb_err)?;
-        batch
-            .delete_cf(cf_meta, META_RESTORED_INTERMEDIATE_ROOT)
-            .map_err(map_rdb_err)?;
+        if clear_restored_intermediate_root {
+            batch
+                .delete_cf(cf_meta, META_RESTORED_INTERMEDIATE_ROOT)
+                .map_err(map_rdb_err)?;
+        }
 
         self.inner
             .write_opt(&batch, &default_write_opts())
@@ -596,6 +604,11 @@ impl V2RocksDb {
         prev_snapshot_epoch: &EpochId,
         prev_snapshot_root: &MerkleHash,
         encoded_reverse_diff_epochs: &[u8],
+        encode_rebased_flat: impl FnOnce(
+            &[(Vec<u8>, ())],
+            &[(Vec<u8>, Box<[u8]>)],
+            &HashMap<Vec<u8>, Option<Box<[u8]>>>,
+        ) -> (Vec<u8>, Vec<u8>, EpochId),
     ) -> Result<(
         Vec<(Vec<u8>, ())>,
         Vec<(Vec<u8>, Box<[u8]>)>,
@@ -654,6 +667,8 @@ impl V2RocksDb {
             batch.delete_cf(cf_rev, &full_key).map_err(map_rdb_err)?;
         }
 
+        let (encoded_overlay, encoded_diffs, flat_tip_epoch) =
+            encode_rebased_flat(&kv_deletes, &kv_sets, &pre_rollback_vals);
         batch
             .put_cf(cf_meta, META_CURRENT_SNAPSHOT_EPOCH, prev_snapshot_epoch.as_bytes())
             .map_err(map_rdb_err)?;
@@ -661,7 +676,7 @@ impl V2RocksDb {
             .put_cf(cf_meta, META_CURRENT_SNAPSHOT_ROOT, prev_snapshot_root.as_bytes())
             .map_err(map_rdb_err)?;
         batch
-            .put_cf(cf_meta, META_FLAT_TIP_EPOCH, prev_snapshot_epoch.as_bytes())
+            .put_cf(cf_meta, META_FLAT_TIP_EPOCH, flat_tip_epoch.as_bytes())
             .map_err(map_rdb_err)?;
         batch
             .put_cf(cf_meta, META_REVERSE_DIFF_EPOCHS, encoded_reverse_diff_epochs)
@@ -670,10 +685,10 @@ impl V2RocksDb {
             .delete_cf(cf_meta, &Self::snapshot_root_meta_key(snapshot_epoch_id))
             .map_err(map_rdb_err)?;
         batch
-            .delete_cf(cf_meta, META_FLAT_OVERLAY)
+            .put_cf(cf_meta, META_FLAT_OVERLAY, &encoded_overlay)
             .map_err(map_rdb_err)?;
         batch
-            .delete_cf(cf_meta, META_FLAT_EPOCH_DIFFS)
+            .put_cf(cf_meta, META_FLAT_EPOCH_DIFFS, &encoded_diffs)
             .map_err(map_rdb_err)?;
 
         self.inner
@@ -924,6 +939,7 @@ impl V2RocksDb {
         &self,
         snapshot_epoch_id: &EpochId,
         snapshot_root: &MerkleHash,
+        snapshot_height: u64,
         parent_snapshot: Option<(&EpochId, &MerkleHash)>,
         intermediate_trie_root_merkle: &MerkleHash,
     ) -> Result<()> {
@@ -939,9 +955,10 @@ impl V2RocksDb {
         batch
             .put_cf(cf_meta, META_FLAT_TIP_EPOCH, snapshot_epoch_id.as_bytes())
             .map_err(map_rdb_err)?;
-        let mut restored_inter = [0u8; 64];
+        let mut restored_inter = [0u8; 72];
         restored_inter[..32].copy_from_slice(snapshot_epoch_id.as_bytes());
-        restored_inter[32..].copy_from_slice(intermediate_trie_root_merkle.as_bytes());
+        restored_inter[32..64].copy_from_slice(intermediate_trie_root_merkle.as_bytes());
+        restored_inter[64..72].copy_from_slice(&snapshot_height.to_be_bytes());
         batch
             .put_cf(cf_meta, META_RESTORED_INTERMEDIATE_ROOT, &restored_inter)
             .map_err(map_rdb_err)?;

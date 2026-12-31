@@ -552,6 +552,10 @@ impl Configuration {
             );
         }
 
+        if self.raw_conf.era_epoch_count == 0 {
+            return Err("era_epoch_count must be > 0".into());
+        }
+
         let any_ws = self.raw_conf.weak_subjectivity_era_epoch.is_some()
             || self.raw_conf.weak_subjectivity_era_hash.is_some()
             || self.raw_conf.weak_subjectivity_stable_hash.is_some()
@@ -2078,6 +2082,11 @@ mod tests {
         // Partial weak_subjectivity config must fail.
         let mut conf = super::Configuration::default();
         conf.raw_conf.weak_subjectivity_era_epoch = Some(20_000);
+        assert!(conf.validate().is_err());
+
+        // era_epoch_count = 0 must fail even without weak_subjectivity config.
+        let mut conf = super::Configuration::default();
+        conf.raw_conf.era_epoch_count = 0;
         assert!(conf.validate().is_err());
 
         // Case-insensitive "V1" with storage_profile still promotes to V2.

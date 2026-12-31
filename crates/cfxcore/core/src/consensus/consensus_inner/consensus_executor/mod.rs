@@ -2053,14 +2053,19 @@ impl ConsensusExecutionHandler {
                     .unwrap()
                     .state_root_with_aux_info;
                 // When the state have expired, don't inform TransactionPool.
-                // TransactionPool doesn't require a precise best_executed_state
-                // when pivot chain oscillates.
-                if self
-                    .data_man
-                    .state_availability_boundary
-                    .read()
-                    .check_availability(pivot_block_header.height(), epoch_hash)
-                {
+                // Only update if the candidate matches the current boundary
+                // upper bound so an older skipped deferred task cannot rewind
+                // txpool's best state while reorgs still work.
+                let is_upper_pivot = {
+                    let boundary =
+                        self.data_man.state_availability_boundary.read();
+                    pivot_block_header.height() == boundary.upper_bound
+                        && boundary.check_availability(
+                            pivot_block_header.height(),
+                            epoch_hash,
+                        )
+                };
+                if is_upper_pivot {
                     self.tx_pool
                         .set_best_executed_state_by_epoch(
                             StateIndex::new_for_readonly(
@@ -2144,14 +2149,14 @@ impl ConsensusExecutionHandler {
         if !self.tx_pool.ready_for_mining() {
             return;
         }
-        if !self
-            .data_man
-            .state_availability_boundary
-            .read()
-            .check_availability(pivot_height, epoch_hash)
-        {
+        let is_upper_pivot = {
+            let boundary = self.data_man.state_availability_boundary.read();
+            pivot_height == boundary.upper_bound
+                && boundary.check_availability(pivot_height, epoch_hash)
+        };
+        if !is_upper_pivot {
             debug!(
-                "Skip notifying txpool for unavailable epoch {} at height {}",
+                "Skip notifying txpool for unavailable or stale epoch {} at height {}",
                 epoch_hash, pivot_height
             );
             return;

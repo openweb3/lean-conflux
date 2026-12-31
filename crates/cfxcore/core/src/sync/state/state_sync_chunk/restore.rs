@@ -59,11 +59,20 @@ impl Restorer {
         let verified = match &mut self.verifier {
             // Not waiting for chunks
             None => false,
-            Some(verifier) => verifier.restore_chunk(
+            Some(verifier) => match verifier.restore_chunk(
                 &key.upper_bound_excl,
                 &chunk.keys,
                 &chunk.values,
-            )?,
+            ) {
+                Ok(verified) => verified,
+                Err(e) => {
+                    if let Some(verifier) = self.verifier.take() {
+                        verifier.mark_temp_snapshot_for_removal();
+                    }
+                    self.v2_restorer = None;
+                    return Err(e);
+                }
+            },
         };
         if verified {
             if let Some(restorer) = self.v2_restorer.as_mut() {

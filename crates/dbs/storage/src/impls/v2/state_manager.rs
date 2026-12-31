@@ -106,9 +106,10 @@ pub struct V2StateManager {
     pub current_snapshot_root: RwLock<MerkleHash>,
     pub reverse_diff_epochs: RwLock<VecDeque<EpochId>>,
     pub reverse_diff_base_epoch: RwLock<EpochId>,
-    /// `(restored_snapshot_epoch_id, intermediate_trie_root_merkle)` used when
-    /// shifting past a streaming-restored snapshot boundary.
-    pub restored_intermediate_trie_root_merkle: RwLock<Option<(EpochId, MerkleHash)>>,
+    /// `(restored_snapshot_epoch_id, intermediate_trie_root_merkle, snapshot_height)`
+    /// used when shifting past a streaming-restored snapshot boundary.
+    pub restored_intermediate_trie_root_merkle:
+        RwLock<Option<(EpochId, MerkleHash, Option<u64>)>>,
     reverse_diff_pruned_since_compact: AtomicUsize,
     unavailable: AtomicBool,
     pub(crate) snapshot_transition_lock: Mutex<()>,
@@ -204,11 +205,16 @@ impl V2StateManager {
 
         let restored_intermediate_trie_root_merkle = db
             .get_meta(META_RESTORED_INTERMEDIATE_ROOT)?
-            .filter(|b| b.len() == 64)
+            .filter(|b| b.len() == 64 || b.len() == 72)
             .map(|b| {
                 let ep = h256_from_bytes(&b[..32])?;
                 let root = h256_from_bytes(&b[32..64])?;
-                Ok::<_, Error>((ep, root))
+                let height = if b.len() == 72 {
+                    Some(u64::from_be_bytes(b[64..72].try_into().unwrap()))
+                } else {
+                    None
+                };
+                Ok::<_, Error>((ep, root, height))
             })
             .transpose()?;
 
@@ -428,26 +434,12 @@ impl V2StateManager {
                 && !self.epochs.read().contains_key(&new_intermediate_epoch_id);
 
             if is_post_restore_special {
-                let new_snapshot_merkle_root = if new_snapshot_epoch_id == NULL_EPOCH {
-                    MERKLE_NULL_NODE
-                } else if let Some(root) = self
-                    .snapshot_roots_by_epoch
-                    .read()
-                    .get(&new_snapshot_epoch_id)
-                    .copied()
-                {
-                    root
-                } else {
-                    warn!(
-                        "v2 get_state_for_next_epoch (post-restore): snapshot root missing for {:?}",
-                        new_snapshot_epoch_id
-                    );
-                    return Ok(None);
-                };
-                let intermediate_trie_root_merkle = {
+                let (intermediate_trie_root_merkle, restored_snapshot_height) = {
                     let guard = self.restored_intermediate_trie_root_merkle.read();
                     match *guard {
-                        Some((ep, root)) if ep == new_intermediate_epoch_id => root,
+                        Some((ep, root, h)) if ep == new_intermediate_epoch_id => {
+                            (root, h)
+                        }
                         _ => {
                             warn!(
                                 "v2 get_state_for_next_epoch (post-restore): persisted intermediate_trie_root_merkle missing for {:?}",
@@ -457,6 +449,29 @@ impl V2StateManager {
                         }
                     }
                 };
+                let is_first_snapshot_window =
+                    restored_snapshot_height == Some(snapshot_epoch_count as u64)
+                        || parent_state_index.maybe_height
+                            == Some(snapshot_epoch_count as u64);
+                let (effective_snapshot_epoch_id, new_snapshot_merkle_root) =
+                    if new_snapshot_epoch_id == NULL_EPOCH {
+                        (NULL_EPOCH, MERKLE_NULL_NODE)
+                    } else if let Some(root) = self
+                        .snapshot_roots_by_epoch
+                        .read()
+                        .get(&new_snapshot_epoch_id)
+                        .copied()
+                    {
+                        (new_snapshot_epoch_id, root)
+                    } else if is_first_snapshot_window {
+                        (NULL_EPOCH, MERKLE_NULL_NODE)
+                    } else {
+                        warn!(
+                            "v2 get_state_for_next_epoch (post-restore): snapshot root missing for {:?}",
+                            new_snapshot_epoch_id
+                        );
+                        return Ok(None);
+                    };
                 let new_delta_mpt_key_padding = StorageKeyWithSpace::delta_mpt_padding(
                     &new_snapshot_merkle_root,
                     &intermediate_trie_root_merkle,
@@ -464,7 +479,7 @@ impl V2StateManager {
                 return Ok(Some(V2State::new_writable(
                     self.clone(),
                     parent_state_index.epoch_id,
-                    new_snapshot_epoch_id,
+                    effective_snapshot_epoch_id,
                     new_snapshot_merkle_root,
                     new_intermediate_epoch_id,
                     intermediate_trie_root_merkle,
@@ -714,7 +729,12 @@ impl V2StateManager {
 
         let max_reverse_diff_windows =
             2 + self.conf.additional_maintained_snapshot_count as usize;
-        let (prune_reverse_diff_epochs, encoded_reverse_diff_epochs, new_reverse_diff_base) = {
+        let (
+            prune_reverse_diff_epochs,
+            encoded_reverse_diff_epochs,
+            new_reverse_diff_base,
+            keep_restored_intermediate,
+        ) = {
             let mut q = self.reverse_diff_epochs.read().clone();
             let mut base = *self.reverse_diff_base_epoch.read();
             q.push_back(*target_snapshot_epoch);
@@ -725,7 +745,14 @@ impl V2StateManager {
                     base = old_ep;
                 }
             }
-            (pruned, encode_epoch_queue(&q), base)
+            let keep_restored = self
+                .restored_intermediate_trie_root_merkle
+                .read()
+                .map(|(ep, _, _)| {
+                    ep == *target_snapshot_epoch || ep == base || q.contains(&ep)
+                })
+                .unwrap_or(false);
+            (pruned, encode_epoch_queue(&q), base, keep_restored)
         };
 
         {
@@ -742,6 +769,17 @@ impl V2StateManager {
                 &prune_reverse_diff_epochs,
                 &encoded_reverse_diff_epochs,
                 &new_reverse_diff_base,
+                !keep_restored_intermediate,
+                |old_vals| {
+                    flat_guard.encode_rebased_state(
+                        FLAT_OVERLAY_MAGIC,
+                        FLAT_DIFFS_MAGIC,
+                        target_snapshot_epoch,
+                        &delete_keys,
+                        &set_keys,
+                        old_vals,
+                    )
+                },
             )?;
             {
                 let mut q = self.reverse_diff_epochs.write();
@@ -773,7 +811,9 @@ impl V2StateManager {
 
         *self.current_snapshot_epoch.write() = *target_snapshot_epoch;
         *self.current_snapshot_root.write() = new_snapshot_root;
-        *self.restored_intermediate_trie_root_merkle.write() = None;
+        if !keep_restored_intermediate {
+            *self.restored_intermediate_trie_root_merkle.write() = None;
+        }
         self.snapshot_roots_by_epoch
             .write()
             .insert(*target_snapshot_epoch, new_snapshot_root);
@@ -842,6 +882,16 @@ impl V2StateManager {
                         &prev_ep,
                         &prev_root,
                         &encoded_q,
+                        |del, set, pre_vals| {
+                            flat_guard.encode_rebased_state(
+                                FLAT_OVERLAY_MAGIC,
+                                FLAT_DIFFS_MAGIC,
+                                &prev_ep,
+                                del,
+                                set,
+                                pre_vals,
+                            )
+                        },
                     )?;
                 self.reverse_diff_epochs.write().pop_back();
                 self.snapshot_roots_by_epoch.write().remove(&cur);
@@ -1105,7 +1155,10 @@ impl V2StateManager {
         let mut node_cache: HashMap<u64, Arc<V2TrieNode>> = HashMap::new();
 
         let count = cur.take_u32()? as usize;
-        let mut epochs = HashMap::with_capacity(count);
+        let min_entry_bytes =
+            32 * 6 + 8 + 4 + 1 + DeltaMptKeyPadding::default().len() + 1 + 8;
+        let mut epochs =
+            HashMap::with_capacity(count.min(cur.remaining() / min_entry_bytes));
         for _ in 0..count {
             let (meta, delta_row) = decode_epoch_meta(&mut cur)?;
             let delta_root = if delta_row == 0 {
@@ -1160,7 +1213,7 @@ impl V2SnapshotRestorer {
 
     pub fn finalize(
         mut self,
-        _snapshot_height: u64,
+        snapshot_height: u64,
         parent_snapshot_info: Option<(EpochId, MerkleHash)>,
         intermediate_trie_root_merkle: MerkleHash,
     ) -> Result<MerkleHash> {
@@ -1210,6 +1263,7 @@ impl V2SnapshotRestorer {
         self.manager.db.commit_restored_snapshot_meta(
             &self.snapshot_epoch_id,
             &computed_root,
+            snapshot_height,
             parent_ref,
             &intermediate_trie_root_merkle,
         )?;
@@ -1232,7 +1286,7 @@ impl V2SnapshotRestorer {
         self.manager.reverse_diff_epochs.write().clear();
         *self.manager.reverse_diff_base_epoch.write() = self.snapshot_epoch_id;
         *self.manager.restored_intermediate_trie_root_merkle.write() =
-            Some((self.snapshot_epoch_id, intermediate_trie_root_merkle));
+            Some((self.snapshot_epoch_id, intermediate_trie_root_merkle, Some(snapshot_height)));
         *self.manager.flat_state.write() =
             FlatStateManager::new(self.manager.db.clone(), self.snapshot_epoch_id);
         self.manager.epochs.write().clear();

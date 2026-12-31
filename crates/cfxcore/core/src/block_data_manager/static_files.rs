@@ -29,6 +29,8 @@ const IDX_ENTRY_SIZE_V2: u64 = 48; // key (32) + frame_offset (8) + in_frame_off
 const FRAME_HEADER_SIZE: usize = 8; // compressed_len (4) + raw_len (4)
 const FRAME_TARGET_RAW_BYTES: usize = 64 * 1024;
 const MAX_STATIC_RECORD_BYTES: usize = 64 * 1024 * 1024;
+const MAX_STATIC_COMPRESSED_FRAME_BYTES: usize =
+    MAX_STATIC_RECORD_BYTES + (MAX_STATIC_RECORD_BYTES / 1024) + 1024;
 const MAX_OPEN_SEGMENT_HANDLES: usize = 64;
 const BLOOM_BITS_PER_KEY: usize = 10;
 const BLOOM_NUM_PROBES: usize = 7;
@@ -452,7 +454,9 @@ impl SegmentMeta {
             u32::from_le_bytes(hdr[0..4].try_into().unwrap()) as usize;
         let raw_len =
             u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
-        if compressed_len > MAX_STATIC_RECORD_BYTES || raw_len > MAX_STATIC_RECORD_BYTES {
+        if compressed_len > MAX_STATIC_COMPRESSED_FRAME_BYTES
+            || raw_len > MAX_STATIC_RECORD_BYTES
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
@@ -640,24 +644,26 @@ impl StaticFileStore {
     pub fn open(dir: &Path) -> io::Result<Self> {
         fs::create_dir_all(dir)?;
 
-        // Trust frozen_era.meta strictly; fail if corrupt, default to 0 if absent.
-        // Read it before loading segments so uncommitted eras are discarded.
+        // Trust frozen_era.meta strictly; fail if corrupt or on non-NotFound
+        // I/O errors. If absent (legacy store without frozen_era.meta), default
+        // next_era_to_freeze to 0 WITHOUT deleting existing segments on disk.
         let meta_path = dir.join(FROZEN_META_FILE);
-        let next_era_to_freeze = if meta_path.exists() {
-            let bytes = fs::read(&meta_path)?;
-            if bytes.len() != 8 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "corrupt {}: expected 8 bytes, got {}",
-                        FROZEN_META_FILE,
-                        bytes.len()
-                    ),
-                ));
+        let (has_frozen_meta, next_era_to_freeze) = match fs::read(&meta_path) {
+            Ok(bytes) => {
+                if bytes.len() != 8 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "corrupt {}: expected 8 bytes, got {}",
+                            FROZEN_META_FILE,
+                            bytes.len()
+                        ),
+                    ));
+                }
+                (true, u64::from_be_bytes(bytes[..8].try_into().unwrap()))
             }
-            u64::from_be_bytes(bytes[..8].try_into().unwrap())
-        } else {
-            0
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (false, 0),
+            Err(e) => return Err(e),
         };
 
         let mut segments: HashMap<StaticFileKind, Vec<Arc<SegmentMeta>>> =
@@ -680,7 +686,7 @@ impl StaticFileStore {
                 continue;
             };
             let (seg_path, idx_path, flt_path) = segment_paths(dir, kind, era_id);
-            if era_id >= next_era_to_freeze {
+            if has_frozen_meta && era_id >= next_era_to_freeze {
                 log::warn!(
                     "Removing uncommitted static file segment {:?} era {} (next_era_to_freeze={})",
                     kind,
@@ -852,6 +858,16 @@ impl StaticFileStore {
                     DeflateEncoder::new(Vec::new(), Compression::fast());
                 encoder.write_all(frame_raw)?;
                 let compressed = encoder.finish()?;
+                if compressed.len() > MAX_STATIC_COMPRESSED_FRAME_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "compressed static file frame exceeds max frame size ({} > {})",
+                            compressed.len(),
+                            MAX_STATIC_COMPRESSED_FRAME_BYTES
+                        ),
+                    ));
+                }
                 let compressed_len =
                     u32::try_from(compressed.len()).map_err(|_| {
                         io::Error::new(
@@ -1130,10 +1146,27 @@ mod tests {
             .unwrap();
         drop(store);
 
-        // Without frozen_era.meta, next_era_to_freeze MUST be 0 (not inferred from files).
+        // Without frozen_era.meta, next_era_to_freeze MUST be 0 (not inferred from files),
+        // and existing segments MUST be preserved and readable (not deleted).
         let reopened = StaticFileStore::open(dir.path()).unwrap();
         assert_eq!(reopened.next_era_to_freeze(), 0);
+        assert_eq!(
+            reopened.get(StaticFileKind::Headers, &key_u64(1)).unwrap(),
+            Some(b"h".to_vec())
+        );
         drop(reopened);
+
+        // With frozen_era.meta present and set to 0, uncommitted era 0 IS removed.
+        fs::write(dir.path().join(FROZEN_META_FILE), 0u64.to_be_bytes()).unwrap();
+        let reopened_committed = StaticFileStore::open(dir.path()).unwrap();
+        assert_eq!(reopened_committed.next_era_to_freeze(), 0);
+        assert_eq!(
+            reopened_committed
+                .get(StaticFileKind::Headers, &key_u64(1))
+                .unwrap(),
+            None
+        );
+        drop(reopened_committed);
 
         // Corrupt frozen_era.meta (wrong length) MUST return Err.
         fs::write(dir.path().join(FROZEN_META_FILE), b"bad").unwrap();

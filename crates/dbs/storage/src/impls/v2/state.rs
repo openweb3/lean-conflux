@@ -155,8 +155,15 @@ impl V2State {
         self.pending_flat_writes.clear();
     }
 
+    #[inline]
+    fn has_disk_snapshot_base(&self) -> bool {
+        self.snapshot_epoch_id != NULL_EPOCH
+            || (self.maybe_intermediate_mpt_key_padding.is_none()
+                && self.intermediate_epoch_id != NULL_EPOCH)
+    }
+
     fn verify_snapshot_matches_disk_for_proof(&self) -> Result<()> {
-        if self.snapshot_epoch_id == NULL_EPOCH {
+        if !self.has_disk_snapshot_base() {
             return Ok(());
         }
         let cur_snap = *self.manager.current_snapshot_epoch.read();
@@ -215,7 +222,7 @@ impl V2State {
             }
         }
 
-        if self.snapshot_epoch_id == NULL_EPOCH {
+        if !self.has_disk_snapshot_base() {
             return Ok(None);
         }
         let raw_key = access_key.to_key_bytes();
@@ -246,7 +253,7 @@ impl V2State {
             _ => None,
         };
 
-        let snapshot_kvs = if self.snapshot_epoch_id == NULL_EPOCH {
+        let snapshot_kvs = if !self.has_disk_snapshot_base() {
             Vec::new()
         } else {
             let lower_bound_incl = access_key_prefix.to_key_bytes();
@@ -463,7 +470,7 @@ impl StateTrait for V2State {
             }
         }
 
-        if self.snapshot_epoch_id != NULL_EPOCH {
+        if self.has_disk_snapshot_base() {
             let lower_bound_incl = access_key_prefix.to_key_bytes();
             let upper_bound_excl = to_key_prefix_iter_upper_bound(&lower_bound_incl);
             let snapshot_kvs = self
@@ -595,7 +602,7 @@ impl StateTraitExt for V2State {
             }
         }
 
-        if self.snapshot_epoch_id == NULL_EPOCH {
+        if !self.has_disk_snapshot_base() {
             return Ok((None, proof));
         }
 
@@ -655,7 +662,7 @@ impl StateTraitExt for V2State {
             _ => MptValue::None,
         };
 
-        let snapshot = if self.snapshot_epoch_id == NULL_EPOCH {
+        let snapshot = if !self.has_disk_snapshot_base() {
             None
         } else {
             let _snap_guard = self.manager.snapshot_transition_lock.lock();

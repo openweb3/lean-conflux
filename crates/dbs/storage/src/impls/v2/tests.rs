@@ -1177,7 +1177,7 @@ fn test_v2_restore_finalize_clears_archive_and_persists_intermediate_root() {
         assert_eq!(v2_dst.full_state_start_height(), None);
         assert_eq!(
             *v2_dst.restored_intermediate_trie_root_merkle.read(),
-            Some((snap_epoch, inter_root))
+            Some((snap_epoch, inter_root, Some(8)))
         );
     }
 
@@ -1187,7 +1187,7 @@ fn test_v2_restore_finalize_clears_archive_and_persists_intermediate_root() {
     assert_eq!(v2_reopen.full_state_start_height(), None);
     assert_eq!(
         *v2_reopen.restored_intermediate_trie_root_merkle.read(),
-        Some((snap_epoch, inter_root))
+        Some((snap_epoch, inter_root, Some(8)))
     );
 }
 
@@ -1307,9 +1307,44 @@ fn test_v2_restore_clears_obsolete_snapshot_roots_and_rolls_back_to_base() {
             v2_dst.db.get_snapshot_kv(&k.to_key_bytes()).unwrap().as_deref(),
             Some(b"base-val".as_slice())
         );
+
+        // Opening a child of S immediately after rollback MUST still succeed
+        // because S's intermediate root is kept while S is in the rollback window.
+        let s_idx = StateIndex::new_for_next_epoch(
+            &snap_epoch,
+            &cfx_internal_common::StateRootWithAuxInfo {
+                state_root: primitives::StateRoot {
+                    snapshot_root: snap_root,
+                    intermediate_delta_root: inter_root,
+                    delta_root: MERKLE_NULL_NODE,
+                },
+                aux_info: cfx_internal_common::StateRootAuxInfo {
+                    snapshot_epoch_id: snap_epoch,
+                    intermediate_epoch_id: snap_epoch,
+                    maybe_intermediate_mpt_key_padding: None,
+                    delta_mpt_key_padding:
+                        StorageKeyWithSpace::delta_mpt_padding(
+                            &snap_root,
+                            &inter_root,
+                        ),
+                    state_root_hash: MerkleHash::zero(),
+                },
+            },
+            8,
+            4,
+        );
+        let child_after_rollback = v2_dst
+            .get_state_for_next_epoch(&s_idx)
+            .unwrap()
+            .expect("child of S must open after rollback");
+        assert_eq!(
+            child_after_rollback.get(k).unwrap().as_deref(),
+            Some(b"base-val".as_slice())
+        );
     }
 
-    // Reopen and verify obsolete snapshot_root_* stayed deleted and base persisted.
+    // Reopen and verify obsolete snapshot_root_* stayed deleted, base persisted,
+    // and opening a child of S STILL succeeds after restart.
     let m_reopen = make_manager(dst_dir, StorageEngine::V2, 4, false);
     let v2_reopen = m_reopen.get_v2_manager().unwrap();
     assert!(v2_reopen
@@ -1320,4 +1355,209 @@ fn test_v2_restore_clears_obsolete_snapshot_roots_and_rolls_back_to_base() {
         .unwrap()
         .is_none());
     assert_eq!(*v2_reopen.reverse_diff_base_epoch.read(), snap_epoch);
+    let s_idx_reopen = StateIndex::new_for_next_epoch(
+        &snap_epoch,
+        &cfx_internal_common::StateRootWithAuxInfo {
+            state_root: primitives::StateRoot {
+                snapshot_root: snap_root,
+                intermediate_delta_root: inter_root,
+                delta_root: MERKLE_NULL_NODE,
+            },
+            aux_info: cfx_internal_common::StateRootAuxInfo {
+                snapshot_epoch_id: snap_epoch,
+                intermediate_epoch_id: snap_epoch,
+                maybe_intermediate_mpt_key_padding: None,
+                delta_mpt_key_padding:
+                    StorageKeyWithSpace::delta_mpt_padding(
+                        &snap_root,
+                        &inter_root,
+                    ),
+                state_root_hash: MerkleHash::zero(),
+            },
+        },
+        8,
+        4,
+    );
+    let child_after_reopen = v2_reopen
+        .get_state_for_next_epoch(&s_idx_reopen)
+        .unwrap()
+        .expect("child of S must open after reopen");
+    assert_eq!(
+        child_after_reopen.get(k).unwrap().as_deref(),
+        Some(b"base-val".as_slice())
+    );
+}
+
+#[test]
+fn test_v2_archive_reopen_after_unclean_snapshot_transition_and_rollback() {
+    let dir = TempDir::new();
+    let dir_str = dir.path().to_str().unwrap();
+    let a = addr_bytes(0x41);
+    let k = StorageKey::AccountKey(&a).with_native_space();
+    let ep4;
+    let ep8;
+
+    // 1. Advance archive DB past a snapshot transition and drop WITHOUT graceful_shutdown.
+    {
+        let m = make_archive_manager(dir_str, 4);
+        let mut s = m.get_state_for_genesis_write();
+        s.set(k, b"v0".to_vec().into_boxed_slice()).unwrap();
+        let mut sr = s.compute_state_root().unwrap();
+        let mut parent = epoch_id_from_u64(0x800);
+        s.commit(parent).unwrap();
+        let mut eps = vec![parent];
+        for h in 1..=9u64 {
+            let mut st = m
+                .get_state_for_next_epoch(
+                    StateIndex::new_for_next_epoch(&parent, &sr, h - 1, 4),
+                    false,
+                )
+                .unwrap()
+                .unwrap();
+            let val = format!("v{}", h);
+            st.set(k, val.into_bytes().into_boxed_slice()).unwrap();
+            sr = st.compute_state_root().unwrap();
+            let ep = epoch_id_from_u64(0x800 + h);
+            st.commit(ep).unwrap();
+            parent = ep;
+            eps.push(ep);
+        }
+        ep4 = eps[4];
+        ep8 = eps[8];
+        let v2 = m.get_v2_manager().unwrap();
+        let _ = v2.advance_snapshot_to(&ep4).unwrap();
+        let _ = v2.advance_snapshot_to(&ep8).unwrap();
+        // Deliberately do NOT call graceful_shutdown().
+    }
+
+    // 2. Reopen MUST succeed and historical + tip reads MUST match.
+    {
+        let m_reopen = make_archive_manager(dir_str, 4);
+        let v2_reopen = m_reopen.get_v2_manager().unwrap();
+        assert_eq!(
+            v2_reopen.archive_get_at_height(4, &k.to_key_bytes()).unwrap().as_deref(),
+            Some(b"v4".as_slice())
+        );
+        assert_eq!(
+            v2_reopen.flat_state.read().get_tip_value(&k.to_key_bytes()).unwrap().as_deref(),
+            Some(b"v9".as_slice())
+        );
+        // Roll back snapshot and again drop WITHOUT graceful_shutdown().
+        let _ = v2_reopen.advance_snapshot_to(&ep4).unwrap();
+    }
+
+    // 3. Reopen after unclean rollback MUST also succeed and preserve reads.
+    let m_reopen2 = make_archive_manager(dir_str, 4);
+    let v2_reopen2 = m_reopen2.get_v2_manager().unwrap();
+    assert_eq!(*v2_reopen2.current_snapshot_epoch.read(), ep4);
+    assert_eq!(
+        v2_reopen2.archive_get_at_height(4, &k.to_key_bytes()).unwrap().as_deref(),
+        Some(b"v4".as_slice())
+    );
+    assert_eq!(
+        v2_reopen2.flat_state.read().get_tip_value(&k.to_key_bytes()).unwrap().as_deref(),
+        Some(b"v9".as_slice())
+    );
+}
+
+#[test]
+fn test_v2_restore_first_snapshot_opens_next_epoch() {
+    use crate::state::StateTrait;
+    use primitives::{StorageKeyWithSpace, MERKLE_NULL_NODE, NULL_EPOCH};
+
+    let d_ref = TempDir::new();
+    let m_ref = make_manager(d_ref.path().to_str().unwrap(), StorageEngine::V2, 4, false);
+    let a = addr_bytes(0x52);
+    let k = StorageKey::AccountKey(&a).with_native_space();
+    let genesis_ep = epoch_id_from_u64(0x900);
+    let mut s = m_ref.get_state_for_genesis_write();
+    s.set(k, b"first-snap-val".to_vec().into_boxed_slice()).unwrap();
+    let mut sr = s.compute_state_root().unwrap();
+    let mut parent = genesis_ep;
+    s.commit(parent).unwrap();
+    for h in 1..=4u64 {
+        let mut st = m_ref
+            .get_state_for_next_epoch(
+                StateIndex::new_for_next_epoch(&parent, &sr, h - 1, 4),
+                false,
+            )
+            .unwrap()
+            .unwrap();
+        sr = st.compute_state_root().unwrap();
+        let ep = epoch_id_from_u64(0x900 + h);
+        st.commit(ep).unwrap();
+        parent = ep;
+    }
+    let v2_ref = m_ref.get_v2_manager().unwrap();
+    let snap_epoch = parent;
+    let snap_root = v2_ref.advance_snapshot_to(&snap_epoch).unwrap();
+    let all_kvs = v2_ref.db.scan_snapshot_kv_range(&[], None).unwrap();
+    assert!(!all_kvs.is_empty());
+    let keys: Vec<Vec<u8>> = all_kvs.iter().map(|(k, _)| k.clone()).collect();
+    let vals: Vec<Vec<u8>> = all_kvs.iter().map(|(_, v)| v.to_vec()).collect();
+
+    let d_dst = TempDir::new();
+    let dst_dir = d_dst.path().to_str().unwrap();
+    let inter_root = MerkleHash::from_low_u64_be(0x6666);
+    let make_first_idx = || {
+        StateIndex::new_for_next_epoch(
+            &snap_epoch,
+            &cfx_internal_common::StateRootWithAuxInfo {
+                state_root: primitives::StateRoot {
+                    snapshot_root: snap_root,
+                    intermediate_delta_root: inter_root,
+                    delta_root: MERKLE_NULL_NODE,
+                },
+                aux_info: cfx_internal_common::StateRootAuxInfo {
+                    snapshot_epoch_id: snap_epoch,
+                    // Mirrors validate_blame_states(): non-NULL genesis hash,
+                    // with parent_snapshot_info = None at height == snapshot_epoch_count.
+                    intermediate_epoch_id: genesis_ep,
+                    maybe_intermediate_mpt_key_padding: None,
+                    delta_mpt_key_padding:
+                        StorageKeyWithSpace::delta_mpt_padding(
+                            &snap_root,
+                            &inter_root,
+                        ),
+                    state_root_hash: MerkleHash::zero(),
+                },
+            },
+            4,
+            4,
+        )
+    };
+    {
+        let m_dst = make_manager(dst_dir, StorageEngine::V2, 4, false);
+        let v2_dst = m_dst.get_v2_manager().unwrap();
+        let mut restorer = v2_dst
+            .begin_streaming_snapshot_restore(snap_epoch, snap_root)
+            .unwrap();
+        restorer.append_chunk(&keys, &vals).unwrap();
+        restorer.finalize(4, None, inter_root).unwrap();
+
+        let mut next = v2_dst
+            .get_state_for_next_epoch(&make_first_idx())
+            .unwrap()
+            .expect("first snapshot restore must allow opening next epoch");
+        assert_eq!(
+            next.get(k).unwrap().as_deref(),
+            Some(b"first-snap-val".as_slice())
+        );
+        let next_sr = next.compute_state_root().unwrap();
+        assert_eq!(next_sr.aux_info.snapshot_epoch_id, NULL_EPOCH);
+        assert_eq!(next_sr.state_root.snapshot_root, MERKLE_NULL_NODE);
+        next.commit(epoch_id_from_u64(0x910)).unwrap();
+    }
+
+    // Reopen and verify first-window post-restore state still opens cleanly.
+    let m_reopen = make_manager(dst_dir, StorageEngine::V2, 4, false);
+    let v2_reopen = m_reopen.get_v2_manager().unwrap();
+    let next_reopen = v2_reopen
+        .get_state_for_next_epoch(&make_first_idx())
+        .unwrap()
+        .expect("first snapshot restore must open next epoch after reopen");
+    assert_eq!(
+        next_reopen.get(k).unwrap().as_deref(),
+        Some(b"first-snap-val".as_slice())
+    );
 }
