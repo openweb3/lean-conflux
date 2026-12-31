@@ -49,7 +49,10 @@ use rlp::Rlp;
 use std::{
     cmp::{self, min},
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -113,6 +116,7 @@ const BLOCK_SYNC_MAX_INFLIGHT: usize = 1000;
 pub enum SyncHandlerWorkType {
     RecoverPublic = 1,
     LocalMessage = 2,
+    DatabaseGc = 3,
 }
 
 pub trait TaskSize {
@@ -462,6 +466,12 @@ pub struct SynchronizationProtocolHandler {
 
     // provider for serving light protocol queries
     light_provider: Arc<LightProvider>,
+
+    #[ignore_malloc_size_of = "bounded gc pos pivot cache"]
+    gc_pos_pivot_cache: Mutex<GcPosPivotCache>,
+
+    #[ignore_malloc_size_of = "atomic flag"]
+    database_gc_followup_scheduled: AtomicBool,
 }
 
 #[derive(Clone, Default, DeriveMallocSizeOf)]
@@ -584,6 +594,8 @@ impl SynchronizationProtocolHandler {
             state_sync,
             synced_epoch_id: Default::default(),
             light_provider,
+            gc_pos_pivot_cache: Mutex::new(GcPosPivotCache::new(0)),
+            database_gc_followup_scheduled: AtomicBool::new(false),
         }
     }
 
@@ -1798,50 +1810,105 @@ impl SynchronizationProtocolHandler {
         self.broadcast_heartbeat(io);
     }
 
-    fn gc(&self) {
+    fn gc(&self, io: &dyn NetworkContext) {
         self.graph.clear_old_era_blocks();
         self.graph.data_man.cache_gc();
-        let best_epoch = self.graph.consensus.best_epoch_number();
-        let graph = &self.graph;
-        let mut pos_pivot_cache = GcPosPivotCache::new(512);
-        self.graph.data_man.database_gc_with_batch_pruner(
-            best_epoch,
-            |epochs_to_prune| {
-                let inner = graph.inner.read();
-                let future_inner = graph.future_blocks.read_guard();
-                let mut external_protected: Option<
-                    Result<HashSet<H256>, ()>,
-                > = None;
-                let mut deferred = Vec::new();
-                for &epoch_to_prune in epochs_to_prune {
-                    if graph.data_man.prune_old_era_metadata_for_epoch(
-                        epoch_to_prune,
-                        |hash| {
-                            if inner.hash_to_arena_indices.contains_key(hash) {
-                                return true;
-                            }
-                            let ext = external_protected.get_or_insert_with(|| {
-                                SynchronizationGraph::external_protected_hashes_for_gc_locked(
-                                    &inner,
-                                    &future_inner,
-                                    &mut pos_pivot_cache,
-                                )
-                            });
-                            match ext {
-                                Ok(set) => set.contains(hash),
-                                // Conservatively defer pruning when PoS pivot
-                                // lookup cannot be resolved reliably or the
-                                // per-tick PoS lookup budget is exhausted.
-                                Err(()) => true,
-                            }
-                        },
-                    ) {
-                        deferred.push(epoch_to_prune);
+        self.gc_database(io);
+    }
+
+    fn gc_database(&self, io: &dyn NetworkContext) {
+        const MAX_PRUNE_BLOCKS_PER_LOCK_BATCH: usize = 64;
+        const POS_PIVOT_LOOKUP_BUDGET_PER_TICK: usize = 512;
+
+        let has_more_pending = {
+            let Some(mut pos_pivot_cache) = self.gc_pos_pivot_cache.try_lock()
+            else {
+                debug!("Skip overlapping database GC tick (PoS cache busy)");
+                return;
+            };
+            pos_pivot_cache.begin_tick(POS_PIVOT_LOOKUP_BUDGET_PER_TICK);
+            let best_epoch = self.graph.consensus.best_epoch_number();
+            let graph = &self.graph;
+            graph.data_man.database_gc_with_batch_pruner(
+                best_epoch,
+                |epochs_to_prune| {
+                    let candidates = graph
+                        .data_man
+                        .load_old_era_metadata_prune_candidates(
+                            epochs_to_prune,
+                        );
+                    if candidates.is_empty() {
+                        return Vec::new();
                     }
-                }
-                deferred
-            },
-        );
+                    let mut deferred = Vec::new();
+                    let mut start_idx = 0;
+                    while start_idx < candidates.len() {
+                        let mut block_count = candidates[start_idx].1.len();
+                        let mut end_idx = start_idx + 1;
+                        while end_idx < candidates.len() {
+                            let next_count = candidates[end_idx].1.len();
+                            if block_count + next_count
+                                > MAX_PRUNE_BLOCKS_PER_LOCK_BATCH
+                            {
+                                break;
+                            }
+                            block_count += next_count;
+                            end_idx += 1;
+                        }
+                        let group = &candidates[start_idx..end_idx];
+                        let inner = graph.inner.read();
+                        let future_inner = graph.future_blocks.read_guard();
+                        let mut external_protected: Option<
+                            Result<HashSet<H256>, ()>,
+                        > = None;
+                        deferred.extend(
+                            graph.data_man.prune_old_era_metadata_candidates(
+                                group,
+                                |hash| {
+                                    if inner
+                                        .hash_to_arena_indices
+                                        .contains_key(hash)
+                                    {
+                                        return true;
+                                    }
+                                    let ext = external_protected
+                                        .get_or_insert_with(|| {
+                                            SynchronizationGraph::external_protected_hashes_for_gc_locked(
+                                                &inner,
+                                                &future_inner,
+                                                &mut pos_pivot_cache,
+                                            )
+                                        });
+                                    match ext {
+                                        Ok(set) => set.contains(hash),
+                                        // Conservatively defer pruning when PoS
+                                        // pivot lookup cannot be resolved
+                                        // reliably or the per-tick PoS lookup
+                                        // budget is exhausted.
+                                        Err(()) => true,
+                                    }
+                                },
+                            ),
+                        );
+                        start_idx = end_idx;
+                    }
+                    deferred
+                },
+            )
+        };
+        if has_more_pending
+            && self
+                .database_gc_followup_scheduled
+                .compare_exchange(
+                    false,
+                    true,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+        {
+            io.dispatch_work(SyncHandlerWorkType::DatabaseGc as HandlerWorkType);
+        }
     }
 
     fn log_statistics(&self) { self.graph.log_statistics(); }
@@ -2208,6 +2275,11 @@ impl NetworkProtocolHandler for SynchronizationProtocolHandler {
             == SyncHandlerWorkType::LocalMessage as HandlerWorkType
         {
             self.on_local_message_task(io);
+        } else if work_type == SyncHandlerWorkType::DatabaseGc as HandlerWorkType
+        {
+            self.database_gc_followup_scheduled
+                .store(false, Ordering::Release);
+            self.gc_database(io);
         } else {
             warn!("Unknown SyncHandlerWorkType");
         }
@@ -2264,7 +2336,7 @@ impl NetworkProtocolHandler for SynchronizationProtocolHandler {
                 self.send_heartbeat(io);
             }
             BLOCK_CACHE_GC_TIMER => {
-                self.gc();
+                self.gc(io);
             }
             CHECK_CATCH_UP_MODE_TIMER => {
                 self.update_sync_phase(io);

@@ -321,6 +321,23 @@ impl SynchronizationGraphInner {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn has_pending_children_for(&self, parent_hash: &H256) -> bool {
+        self.children_by_hash.contains_key(parent_hash)
+    }
+
+    fn unlink_from_children_by_hash(&mut self, index: usize) {
+        let parent_hash = *self.arena[index].block_header.parent_hash();
+        let mut remove_parent_hash = false;
+        if let Some(children) = self.children_by_hash.get_mut(&parent_hash) {
+            children.retain(|&x| x != index);
+            remove_parent_hash = children.is_empty();
+        }
+        if remove_parent_hash {
+            self.children_by_hash.remove(&parent_hash);
+        }
+    }
+
     pub(super) fn try_clear_old_era_blocks(
         &mut self, max_num_of_cleared_blocks: usize,
     ) -> usize {
@@ -366,17 +383,7 @@ impl SynchronizationGraphInner {
 
             if is_invalid {
                 self.data_man.invalidate_block(hash);
-                let parent_hash = *self.arena[index].block_header.parent_hash();
-                let mut remove_parent_hash = false;
-                if let Some(children) =
-                    self.children_by_hash.get_mut(&parent_hash)
-                {
-                    children.retain(|&x| x != index);
-                    remove_parent_hash = children.is_empty();
-                }
-                if remove_parent_hash {
-                    self.children_by_hash.remove(&parent_hash);
-                }
+                self.unlink_from_children_by_hash(index);
 
                 let referees: Vec<usize> =
                     self.arena[index].referees.iter().copied().collect();
@@ -425,6 +432,8 @@ impl SynchronizationGraphInner {
                                 .children
                                 .retain(|&x| x != referrer);
                             self.arena[referrer].parent = NULL;
+                        } else {
+                            self.unlink_from_children_by_hash(referrer);
                         }
                         self.arena[referrer].parent_reclaimed = false;
                         self.set_graph_status(referrer, BLOCK_INVALID);
@@ -517,16 +526,7 @@ impl SynchronizationGraphInner {
                 self.arena[referrer].referees.retain(|&x| x != index);
             }
 
-            let parent_hash = *self.arena[index].block_header.parent_hash();
-            let mut remove_parent_hash = false;
-            if let Some(children) = self.children_by_hash.get_mut(&parent_hash)
-            {
-                children.retain(|&x| x != index);
-                remove_parent_hash = children.is_empty();
-            }
-            if remove_parent_hash {
-                self.children_by_hash.remove(&parent_hash);
-            }
+            self.unlink_from_children_by_hash(index);
 
             self.not_ready_blocks_frontier.remove(&index);
             self.pos_not_ready_blocks_frontier.remove(&index);
@@ -1251,15 +1251,105 @@ pub(crate) struct GcPosPivotCache {
     uncommitted: HashSet<PosBlockId>,
     uncommitted_tip: Option<PosBlockId>,
     remaining_lookups: usize,
+    max_entries: usize,
 }
 
 impl GcPosPivotCache {
+    pub(crate) const DEFAULT_MAX_ENTRIES: usize = 16_384;
+
     pub(crate) fn new(lookup_budget: usize) -> Self {
+        Self::with_max_entries(lookup_budget, Self::DEFAULT_MAX_ENTRIES)
+    }
+
+    pub(crate) fn with_max_entries(
+        lookup_budget: usize, max_entries: usize,
+    ) -> Self {
         Self {
             committed: HashMap::new(),
             uncommitted: HashSet::new(),
             uncommitted_tip: None,
             remaining_lookups: lookup_budget,
+            max_entries,
+        }
+    }
+
+    pub(crate) fn begin_tick(&mut self, lookup_budget: usize) {
+        self.remaining_lookups = lookup_budget;
+    }
+
+    pub(crate) fn sync_tip(&mut self, current_tip: Option<PosBlockId>) {
+        if current_tip != self.uncommitted_tip {
+            self.uncommitted.clear();
+            self.uncommitted_tip = current_tip;
+        }
+    }
+
+    pub(crate) fn resolve_with<F>(
+        &mut self, pos_ref: &PosBlockId, seen_refs: &mut HashSet<PosBlockId>,
+        mut lookup: F,
+    ) -> Result<Option<H256>, ()>
+    where
+        F: FnMut(&PosBlockId) -> Result<Option<H256>, ()>,
+    {
+        seen_refs.insert(*pos_ref);
+        if let Some(&pivot) = self.committed.get(pos_ref) {
+            return Ok(Some(pivot));
+        }
+        if self.uncommitted.contains(pos_ref) {
+            return Ok(None);
+        }
+        if self.remaining_lookups == 0 {
+            return Err(());
+        }
+        self.remaining_lookups -= 1;
+        match lookup(pos_ref)? {
+            Some(pivot) => {
+                if self.committed.len() >= self.max_entries {
+                    if let Some(evict_key) = self
+                        .committed
+                        .keys()
+                        .find(|k| !seen_refs.contains(*k))
+                        .copied()
+                    {
+                        self.committed.remove(&evict_key);
+                    }
+                }
+                if self.committed.len() < self.max_entries {
+                    self.committed.insert(*pos_ref, pivot);
+                }
+                Ok(Some(pivot))
+            }
+            None => {
+                if self.uncommitted.len() >= self.max_entries {
+                    if let Some(evict_key) = self
+                        .uncommitted
+                        .iter()
+                        .find(|k| !seen_refs.contains(*k))
+                        .copied()
+                    {
+                        self.uncommitted.remove(&evict_key);
+                    }
+                }
+                if self.uncommitted.len() < self.max_entries {
+                    self.uncommitted.insert(*pos_ref);
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    pub(crate) fn retain_active(&mut self, seen_refs: &HashSet<PosBlockId>) {
+        self.committed.retain(|k, _| seen_refs.contains(k));
+        self.uncommitted.retain(|k| seen_refs.contains(k));
+        if self.committed.capacity()
+            > self.committed.len().saturating_mul(4).max(1024)
+        {
+            self.committed.shrink_to_fit();
+        }
+        if self.uncommitted.capacity()
+            > self.uncommitted.len().saturating_mul(4).max(1024)
+        {
+            self.uncommitted.shrink_to_fit();
         }
     }
 }
@@ -2003,40 +2093,19 @@ impl SynchronizationGraph {
         future_inner: &FutureBlockContainerInner,
         pos_cache: &mut GcPosPivotCache,
     ) -> Result<HashSet<H256>, ()> {
-        let current_tip = inner.pos_verifier.try_get_latest_pos_reference();
-        if current_tip != pos_cache.uncommitted_tip {
-            pos_cache.uncommitted.clear();
-            pos_cache.uncommitted_tip = current_tip;
-        }
+        pos_cache.sync_tip(inner.pos_verifier.try_get_latest_pos_reference());
+        let mut seen_refs: HashSet<PosBlockId> = HashSet::new();
         let mut protected: HashSet<H256> = HashSet::new();
         let mut protect_pos_pivot =
             |pos_reference: &Option<PosBlockId>,
              protected: &mut HashSet<H256>|
              -> Result<(), ()> {
                 if let Some(pos_ref) = pos_reference {
-                    let resolved = if let Some(&pivot) =
-                        pos_cache.committed.get(pos_ref)
-                    {
-                        Some(pivot)
-                    } else if pos_cache.uncommitted.contains(pos_ref) {
-                        None
-                    } else if pos_cache.remaining_lookups == 0 {
-                        return Err(());
-                    } else {
-                        pos_cache.remaining_lookups -= 1;
-                        match inner.pos_verifier.try_get_pivot_decision(pos_ref)
-                        {
-                            Ok(Some(pivot)) => {
-                                pos_cache.committed.insert(*pos_ref, pivot);
-                                Some(pivot)
-                            }
-                            Ok(None) => {
-                                pos_cache.uncommitted.insert(*pos_ref);
-                                None
-                            }
-                            Err(()) => return Err(()),
-                        }
-                    };
+                    let resolved = pos_cache.resolve_with(
+                        pos_ref,
+                        &mut seen_refs,
+                        |r| inner.pos_verifier.try_get_pivot_decision(r),
+                    )?;
                     if let Some(pivot_decision) = resolved {
                         if !inner
                             .hash_to_arena_indices
@@ -2098,6 +2167,7 @@ impl SynchronizationGraph {
         if future_pos_err {
             return Err(());
         }
+        pos_cache.retain_active(&seen_refs);
         Ok(protected)
     }
 

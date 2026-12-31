@@ -824,3 +824,241 @@ fn test_try_clear_old_era_blocks_handles_invalid_block_without_reclaiming_parent
         assert!(!data_man.verified_invalid(&b_good_hash).0);
     }
 }
+
+#[test]
+fn test_try_clear_old_era_blocks_unlinks_orphan_invalid_referrer() {
+    use crate::{
+        block_data_manager::{BlockStatus, LocalBlockInfo},
+        pow::{PowComputer, ProofOfWorkProblem, ProofOfWorkSolution},
+    };
+    use primitives::{
+        block_header::CIP112_TRANSITION_HEIGHT, BlockHeaderBuilder,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let (sync, g0) = test_sync_graph(&dir);
+    let data_man = sync.data_man.clone();
+
+    let mut b_bad = test_header(&sync, g0, 1, U256::from(1), GENESIS_GAS_LIMIT);
+    let mut b_good =
+        test_header(&sync, g0, 1, U256::from(2), GENESIS_GAS_LIMIT);
+    let missing_parent =
+        test_header(&sync, g0, 1, U256::from(3), GENESIS_GAS_LIMIT);
+    let b_bad_hash = b_bad.hash();
+    let b_good_hash = b_good.hash();
+    let missing_parent_hash = missing_parent.hash();
+
+    let machine = sync.machine();
+    let params = machine.params();
+    CIP112_TRANSITION_HEIGHT.get_or_init(|| params.transition_heights.cip112);
+    let nonce = U256::from(4);
+    let mut b_ref_orphan = BlockHeaderBuilder::new()
+        .with_parent_hash(missing_parent_hash)
+        .with_referee_hashes(vec![b_bad_hash])
+        .with_height(2)
+        .with_nonce(nonce)
+        .with_gas_limit(GENESIS_GAS_LIMIT.into())
+        .with_difficulty(10.into())
+        .with_custom(params.custom_prefix(2).unwrap_or_default())
+        .build();
+    let pow = PowComputer::new(false);
+    let solution = ProofOfWorkSolution { nonce };
+    let mut found = false;
+    for timestamp in 2000..3000 {
+        b_ref_orphan.set_timestamp(timestamp);
+        if pow.validate(
+            &ProofOfWorkProblem::from_block_header(&b_ref_orphan),
+            &solution,
+        ) {
+            found = true;
+            break;
+        }
+    }
+    assert!(found);
+    let b_ref_orphan_hash = b_ref_orphan.hash();
+
+    assert!(sync
+        .insert_block_header(&mut b_bad, true, false, false, true)
+        .0
+        .is_new_valid());
+    assert!(sync
+        .insert_block_header(&mut b_good, true, false, false, true)
+        .0
+        .is_new_valid());
+    assert!(sync
+        .insert_block_header(&mut b_ref_orphan, true, false, false, true)
+        .0
+        .is_new_valid());
+
+    data_man.insert_local_block_info(
+        &g0,
+        LocalBlockInfo::new(BlockStatus::Valid, 1, data_man.get_instance_id()),
+    );
+    data_man.insert_local_block_info(
+        &b_bad_hash,
+        LocalBlockInfo::new(
+            BlockStatus::Invalid,
+            50,
+            data_man.get_instance_id(),
+        ),
+    );
+    data_man.insert_local_block_info(
+        &b_good_hash,
+        LocalBlockInfo::new(
+            BlockStatus::Valid,
+            100,
+            data_man.get_instance_id(),
+        ),
+    );
+    data_man.set_cur_consensus_era_genesis_hash(&b_good_hash, &b_good_hash);
+
+    {
+        let mut inner = sync.inner.write();
+        let bad_idx = *inner.hash_to_arena_indices.get(&b_bad_hash).unwrap();
+        inner.arena[bad_idx].submitted_to_consensus = true;
+
+        // With budget = 2, G0 and b_bad are cleared while b_ref_orphan stays
+        // queued as BLOCK_INVALID with parent == NULL. It must be unlinked
+        // from children_by_hash before yielding between batches.
+        inner.try_clear_old_era_blocks(2);
+
+        assert!(!inner.hash_to_arena_indices.contains_key(&g0));
+        assert!(!inner.hash_to_arena_indices.contains_key(&b_bad_hash));
+        assert!(!inner.has_pending_children_for(&missing_parent_hash));
+        let ref_idx =
+            *inner.hash_to_arena_indices.get(&b_ref_orphan_hash).unwrap();
+        assert_eq!(inner.arena[ref_idx].parent, usize::MAX);
+        assert!(inner.old_era_blocks_frontier_set.contains(&ref_idx));
+    }
+
+    // Arriving missing_parent must NOT reattach the queued invalid referrer.
+    // Call `inner.insert` directly so we can assert `parent == NULL` before
+    // the next `try_clear_old_era_blocks` pass runs (which `insert_block_header`
+    // also invokes automatically).
+    {
+        let mut inner = sync.inner.write();
+        inner.insert(Arc::new(missing_parent));
+        let ref_idx =
+            *inner.hash_to_arena_indices.get(&b_ref_orphan_hash).unwrap();
+        assert_eq!(inner.arena[ref_idx].parent, usize::MAX);
+
+        inner.try_clear_old_era_blocks(16);
+        assert!(!inner.hash_to_arena_indices.contains_key(&b_ref_orphan_hash));
+        assert!(data_man.verified_invalid(&b_ref_orphan_hash).0);
+    }
+}
+
+#[test]
+fn test_gc_pos_pivot_cache_persists_across_ticks_and_bounds_size() {
+    use crate::sync::synchronization_graph::GcPosPivotCache;
+    use primitives::pos::PosBlockId;
+    use std::collections::HashSet;
+
+    let mut cache = GcPosPivotCache::with_max_entries(512, 600);
+    let tip1 = PosBlockId::from_low_u64_be(1);
+    let tip2 = PosBlockId::from_low_u64_be(2);
+    let refs: Vec<PosBlockId> =
+        (100..700).map(PosBlockId::from_low_u64_be).collect();
+    let uncommitted_ref = PosBlockId::from_low_u64_be(999);
+
+    // Tick 1 hits budget after 512 lookups out of 600 active refs.
+    cache.sync_tip(Some(tip1));
+    let mut seen1 = HashSet::new();
+    let mut lookups1 = 0;
+    let mut err_seen = false;
+    for r in &refs {
+        match cache.resolve_with(r, &mut seen1, |id| {
+            lookups1 += 1;
+            Ok(Some(H256::from_slice(id.as_bytes())))
+        }) {
+            Ok(_) => {}
+            Err(()) => {
+                err_seen = true;
+                break;
+            }
+        }
+    }
+    assert!(err_seen);
+    assert_eq!(lookups1, 512);
+
+    // Tick 2 resets lookup budget while retaining the first 512 entries,
+    // allowing all 600 active refs to resolve cleanly in 88 more lookups.
+    cache.begin_tick(512);
+    let mut seen2 = HashSet::new();
+    let mut lookups2 = 0;
+    for r in &refs {
+        let res = cache
+            .resolve_with(r, &mut seen2, |id| {
+                lookups2 += 1;
+                Ok(Some(H256::from_slice(id.as_bytes())))
+            })
+            .expect("tick 2 should resolve all 600 refs");
+        assert_eq!(res, Some(H256::from_slice(r.as_bytes())));
+    }
+    assert_eq!(lookups2, 88);
+    cache.retain_active(&seen2);
+
+    // Cache an uncommitted entry under tip1; tip change clears uncommitted
+    // while keeping committed entries warm.
+    cache.begin_tick(16);
+    let mut seen_uncommitted = HashSet::new();
+    assert_eq!(
+        cache
+            .resolve_with(&uncommitted_ref, &mut seen_uncommitted, |_| Ok(None))
+            .unwrap(),
+        None
+    );
+    let mut lookups_same_tip = 0;
+    assert_eq!(
+        cache
+            .resolve_with(&uncommitted_ref, &mut seen_uncommitted, |_| {
+                lookups_same_tip += 1;
+                Ok(None)
+            })
+            .unwrap(),
+        None
+    );
+    assert_eq!(lookups_same_tip, 0);
+
+    cache.sync_tip(Some(tip2));
+    let mut lookups_new_tip = 0;
+    assert_eq!(
+        cache
+            .resolve_with(&uncommitted_ref, &mut seen_uncommitted, |_| {
+                lookups_new_tip += 1;
+                Ok(Some(H256::from_low_u64_be(42)))
+            })
+            .unwrap(),
+        Some(H256::from_low_u64_be(42))
+    );
+    assert_eq!(lookups_new_tip, 1);
+
+    // Committed entry is still cached without extra lookup, and retain_active
+    // prunes inactive refs.
+    let mut lookups_committed = 0;
+    assert_eq!(
+        cache
+            .resolve_with(&refs[0], &mut seen_uncommitted, |_| {
+                lookups_committed += 1;
+                Ok(None)
+            })
+            .unwrap(),
+        Some(H256::from_slice(refs[0].as_bytes()))
+    );
+    assert_eq!(lookups_committed, 0);
+
+    let active_only: HashSet<PosBlockId> = [refs[0]].into_iter().collect();
+    cache.retain_active(&active_only);
+
+    // After pruning, max_entries cap still holds on a small cache.
+    let mut small = GcPosPivotCache::with_max_entries(10, 2);
+    let mut seen_small = HashSet::new();
+    for i in 1..=3 {
+        let r = PosBlockId::from_low_u64_be(i);
+        assert!(small
+            .resolve_with(&r, &mut seen_small, |id| {
+                Ok(Some(H256::from_slice(id.as_bytes())))
+            })
+            .is_ok());
+    }
+}

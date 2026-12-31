@@ -61,6 +61,7 @@ impl EraCheckpointConfig {
             &self.era_pivot_hash,
             &self.stable_hash,
         );
+        data_man.advance_gc_progress_for_fresh_checkpoint(self.era_epoch);
         Ok(true)
     }
 }
@@ -159,6 +160,11 @@ mod tests {
         assert_eq!(
             data_man.get_cur_consensus_era_stable_hash(),
             ckpt1.stable_hash
+        );
+        assert_eq!(data_man.db_manager.gc_progress_from_db(), Some(40_000));
+        assert_eq!(
+            data_man.db_manager.gc_progress_state_from_db(),
+            Some((40_000, 40_000, 0, 0, None))
         );
 
         // Must not overwrite an already anchored database.

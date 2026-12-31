@@ -566,6 +566,54 @@ impl DBManager {
         );
     }
 
+    pub fn batch_remove_old_era_metadata_from_db(
+        &self, block_hashes: &[H256], prune_headers: bool,
+        epoch_sets_to_remove: &[u64],
+    ) {
+        if block_hashes.is_empty() && epoch_sets_to_remove.is_empty() {
+            return;
+        }
+        if let Some(ref db) = self.system_db {
+            let mut tx = db.key_value().transaction();
+            for hash in block_hashes {
+                tx.delete(COL_BLOCKS, &epoch_execution_context_key(hash));
+                tx.delete(
+                    COL_BLOCKS,
+                    &epoch_consensus_epoch_execution_commitment_key(hash),
+                );
+                tx.delete(COL_BLOCKS, &local_block_info_key(hash));
+                if prune_headers {
+                    tx.delete(COL_BLOCKS, hash.as_bytes());
+                }
+            }
+            for &epoch in epoch_sets_to_remove {
+                tx.delete(
+                    COL_EPOCH_NUMBER,
+                    &executed_epoch_set_key(epoch)[0..9],
+                );
+                tx.delete(
+                    COL_EPOCH_NUMBER,
+                    &skipped_epoch_set_key(epoch)[0..9],
+                );
+            }
+            db.key_value()
+                .write(tx)
+                .expect("db old-era metadata batch removal failure");
+        } else {
+            for hash in block_hashes {
+                self.remove_epoch_execution_context_from_db(hash);
+                self.remove_epoch_execution_commitment_from_db(hash);
+                self.remove_local_block_info_from_db(hash);
+                if prune_headers {
+                    self.remove_block_header_from_db(hash);
+                }
+            }
+            for &epoch in epoch_sets_to_remove {
+                self.remove_all_epoch_set_hashes_from_db(epoch);
+            }
+        }
+    }
+
     pub fn insert_terminals_to_db(&self, terminals: &Vec<H256>) {
         self.insert_encodable_list(
             DBTable::Misc,
