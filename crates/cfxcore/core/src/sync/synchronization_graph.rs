@@ -331,10 +331,10 @@ impl SynchronizationGraphInner {
                 else {
                     break;
                 };
+                deferred_checked += 1;
                 if !self.old_era_blocks_frontier_set.contains(&index) {
                     continue;
                 }
-                deferred_checked += 1;
                 index
             } else {
                 break;
