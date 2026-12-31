@@ -193,6 +193,35 @@ async fn drain_latest_pow_decision(
     }
 }
 
+fn is_prefetch_complete(
+    target_id: HashValue, root_round: Round, prefetched: Option<&[Block]>,
+    mut block_exists: impl FnMut(HashValue) -> bool,
+) -> bool {
+    if block_exists(target_id) {
+        return true;
+    }
+    let Some((tip, ancestors)) = prefetched.and_then(|b| b.split_first())
+    else {
+        return false;
+    };
+    if tip.id() != target_id {
+        return false;
+    }
+    let mut expected_qc = tip.quorum_cert();
+    for block in ancestors {
+        let expected_id = expected_qc.certified_block().id();
+        if block_exists(expected_id)
+            || block.id() != expected_id
+            || block.round() <= root_round
+        {
+            break;
+        }
+        expected_qc = block.quorum_cert();
+    }
+    let tail_certified = expected_qc.certified_block();
+    block_exists(tail_certified.id()) || tail_certified.round() <= root_round
+}
+
 // Manager the components that shared across epoch and spawn per-epoch
 // RoundManager with epoch-specific input.
 pub struct EpochManager {
@@ -542,13 +571,15 @@ impl EpochManager {
             let current_epoch = self.processor_mut().epoch_state().epoch;
             if target_epoch == current_epoch {
                 let target_id = ledger_info.ledger_info().consensus_block_id();
-                let has_valid_prefetch = prefetched
-                    .as_ref()
-                    .and_then(|blocks| blocks.first())
-                    .map(Block::id)
-                    == Some(target_id)
-                    || self.processor_mut().block_exists(target_id);
-                if has_valid_prefetch {
+                let root_round_before =
+                    self.processor_mut().block_store_root_round();
+                let has_complete_prefetch = is_prefetch_complete(
+                    target_id,
+                    root_round_before,
+                    prefetched.as_deref(),
+                    |id| self.processor_mut().block_exists(id),
+                );
+                if has_complete_prefetch {
                     in_flight_peers.set_current_epoch_fetched(true);
                 }
                 reserve_pow_lead_slot(
@@ -557,8 +588,6 @@ impl EpochManager {
                     POS_CATCHUP_POW_LEAD_EPOCHS,
                 )
                 .await;
-                let root_round_before =
-                    self.processor_mut().block_store_root_round();
                 let sync_result = self
                     .processor_mut()
                     .sync_to_ledger_info_with_prefetched(
@@ -1435,5 +1464,96 @@ mod tests {
             .await
             .expect("cancelled await should abort task promptly")
             .expect("drop signal sent");
+    }
+
+    #[test]
+    fn is_prefetch_complete_requires_tail_at_root_or_local() {
+        use consensus_types::{
+            quorum_cert::QuorumCert, vote_data::VoteData,
+        };
+        use diem_crypto::{hash::CryptoHash, Uniform};
+        use diem_types::{
+            block_info::BlockInfo, ledger_info::LedgerInfo,
+            validator_signer::ValidatorSigner,
+        };
+        use std::collections::{BTreeMap, HashSet};
+
+        let key = ConsensusPrivateKey::generate_for_testing();
+        let signer = ValidatorSigner::new(AccountAddress::new([1u8; 32]), key, None);
+        let make_qc = |round: Round, id: HashValue, parent_id: HashValue| {
+            let info = BlockInfo::new(1, round, id, HashValue::zero(), 0, round, None, None);
+            let parent = BlockInfo::new(
+                1,
+                round.saturating_sub(1),
+                parent_id,
+                HashValue::zero(),
+                0,
+                round.saturating_sub(1),
+                None,
+                None,
+            );
+            let data = VoteData::new(info, parent);
+            let li = LedgerInfo::new(data.proposed().clone(), data.hash());
+            QuorumCert::new(data, LedgerInfoWithSignatures::new(li, BTreeMap::new()))
+        };
+
+        let id0 = HashValue::zero();
+        let qc0 = make_qc(0, id0, id0);
+        let b1 = Block::new_proposal(vec![], 1, 1, qc0, &signer);
+        let qc1 = make_qc(1, b1.id(), id0);
+        let b2 = Block::new_proposal(vec![], 2, 2, qc1, &signer);
+        let qc2 = make_qc(2, b2.id(), b1.id());
+        let b3 = Block::new_proposal(vec![], 3, 3, qc2, &signer);
+        let qc3 = make_qc(3, b3.id(), b2.id());
+        let b4 = Block::new_proposal(vec![], 4, 4, qc3, &signer);
+
+        let empty: HashSet<HashValue> = HashSet::new();
+
+        // 1. Local target is complete even with None prefetch.
+        let mut local = HashSet::new();
+        local.insert(b4.id());
+        assert!(is_prefetch_complete(b4.id(), 0, None, |id| local.contains(&id)));
+
+        // 2. Tip-only prefetch whose QC is above root and not local -> false.
+        assert!(!is_prefetch_complete(
+            b4.id(),
+            0,
+            Some(&[b4.clone()]),
+            |id| empty.contains(&id),
+        ));
+
+        // 3. Partial chain ending above root -> false.
+        assert!(!is_prefetch_complete(
+            b4.id(),
+            0,
+            Some(&[b4.clone(), b3.clone()]),
+            |id| empty.contains(&id),
+        ));
+
+        // 4. Non-contiguous chain (gap missing b3) -> false.
+        assert!(!is_prefetch_complete(
+            b4.id(),
+            0,
+            Some(&[b4.clone(), b2.clone(), b1.clone()]),
+            |id| empty.contains(&id),
+        ));
+
+        // 5. Full chain reaching root round -> true.
+        assert!(is_prefetch_complete(
+            b4.id(),
+            0,
+            Some(&[b4.clone(), b3.clone(), b2.clone(), b1.clone()]),
+            |id| empty.contains(&id),
+        ));
+
+        // 6. Partial chain whose tail's QC is already local -> true.
+        let mut local_b2 = HashSet::new();
+        local_b2.insert(b2.id());
+        assert!(is_prefetch_complete(
+            b4.id(),
+            0,
+            Some(&[b4.clone(), b3.clone()]),
+            |id| local_b2.contains(&id),
+        ));
     }
 }

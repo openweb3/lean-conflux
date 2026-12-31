@@ -86,6 +86,9 @@ impl RequestHandler {
         &self, io: &dyn NetworkContext, peer: Option<NodeId>,
         mut request: Box<dyn Request>, delay: Option<Duration>,
     ) -> Result<(), Box<dyn Request>> {
+        if request.is_cancelled() {
+            return Ok(());
+        }
         let peer = match peer {
             Some(peer) => peer,
             None => return Err(request),
@@ -342,6 +345,14 @@ impl RequestContainer {
                 .removed
                 .store(true, AtomicOrdering::Relaxed);
             while self.has_pending_requests() {
+                if self
+                    .pending_requests
+                    .front()
+                    .is_some_and(|msg| msg.request.is_cancelled())
+                {
+                    self.pop_pending_request();
+                    continue;
+                }
                 if let Some(new_request_id) = self.get_next_request_id() {
                     let mut pending_msg = self.pop_pending_request().unwrap();
                     pending_msg.set_request_id(new_request_id);
@@ -426,6 +437,9 @@ pub trait Request: Send + Debug + AsAny + Message + SetRequestId {
     fn set_response_notification(
         &mut self, res_tx: oneshot::Sender<Result<Box<dyn RpcResponse>, Error>>,
     );
+
+    /// Returns true if the caller has dropped its response receiver.
+    fn is_cancelled(&self) -> bool { false }
 }
 
 #[derive(Debug)]
@@ -534,4 +548,74 @@ fn a_collected_timeout_cannot_expire_a_reused_request_id() {
     assert!(handler.match_timeout(&io, &old).is_none());
     assert!(handler.peers.lock()[&peer].timeout_statistics.is_empty());
     assert!(handler.match_timeout(&io, &current).is_some());
+}
+
+#[test]
+fn cancelled_pending_request_is_not_sent_later() {
+    use crate::pos::protocol::sync_protocol::consensus_queue_tests::{
+        block_request, TestSession,
+    };
+    let handler = RequestHandler::new(&ProtocolConfiguration {
+        max_inflight_request_count: 1,
+        ..Default::default()
+    });
+    let peer = NodeId::from([2; 64]);
+    let io = TestSession::default();
+    handler.add_peer(peer, SessionId::default());
+
+    // Already-cancelled request is dropped immediately before sending/queueing.
+    let (tx0, rx0) = oneshot::channel();
+    drop(rx0);
+    let mut cancelled_req = block_request(0);
+    cancelled_req.set_response_notification(tx0);
+    handler
+        .send_request(&io, Some(peer), Box::new(cancelled_req), None)
+        .unwrap();
+    {
+        let peers = handler.peers.lock();
+        let p = &peers[&peer];
+        assert!(p.inflight_requests.is_empty());
+        assert!(p.pending_requests.is_empty());
+        assert_eq!(p.next_request_id, 0);
+    }
+
+    // Fill the single in-flight slot with req1.
+    let (tx1, _rx1) = oneshot::channel();
+    let mut req1 = block_request(0);
+    req1.set_response_notification(tx1);
+    handler
+        .send_request(&io, Some(peer), Box::new(req1), None)
+        .unwrap();
+
+    // Queue req2 (cancelled after queueing) and req3 (still live).
+    let (tx2, rx2) = oneshot::channel();
+    let mut req2 = block_request(0);
+    req2.set_response_notification(tx2);
+    handler
+        .send_request(&io, Some(peer), Box::new(req2), None)
+        .unwrap();
+    drop(rx2);
+
+    let (tx3, _rx3) = oneshot::channel();
+    let mut req3 = block_request(0);
+    req3.set_response_notification(tx3);
+    handler
+        .send_request(&io, Some(peer), Box::new(req3), None)
+        .unwrap();
+
+    // Completing req1 (id 0) skips cancelled req2 and sends live req3 as id 1.
+    let mut peers = handler.peers.lock();
+    let p = peers.get_mut(&peer).expect("peer present");
+    p.match_request(
+        &io,
+        0,
+        &mut handler.requests_queue.lock(),
+        &handler.protocol_config,
+    )
+    .unwrap();
+    assert!(p.pending_requests.is_empty());
+    assert_eq!(p.inflight_requests.len(), 1);
+    assert_eq!(p.next_request_id, 2);
+    let sent = p.inflight_requests.get(&1).expect("req3 sent as id 1");
+    assert!(!sent.message.request.is_cancelled());
 }

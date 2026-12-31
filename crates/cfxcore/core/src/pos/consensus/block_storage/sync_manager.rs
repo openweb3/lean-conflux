@@ -354,9 +354,10 @@ impl BlockStore {
                 .await?
             }
             NeedFetchResult::QCBlockExist => {
-                self.insert_single_quorum_cert(qc.clone())?
+                self.insert_single_quorum_cert(qc.clone())?;
+                retriever.mark_current_epoch_fetched();
             }
-            _ => (),
+            _ => retriever.mark_current_epoch_fetched(),
         }
         if self.root().round() < qc.commit_info().round() {
             let finality_proof = qc.ledger_info();
@@ -455,6 +456,7 @@ impl BlockStore {
                 .clone();
             pending.append(&mut blocks);
         }
+        retriever.mark_current_epoch_fetched();
 
         self.insert_catch_up_blocks_and_qc(pending, qc).await
     }
@@ -719,6 +721,14 @@ impl BlockRetriever {
         }
     }
 
+    pub fn mark_current_epoch_fetched(&self) {
+        if self.request_epoch.is_none() {
+            if let Some(tracker) = &self.in_flight_peers {
+                tracker.set_current_epoch_fetched(true);
+            }
+        }
+    }
+
     /// Retrieve chain of n blocks for given QC
     ///
     /// Returns Result with Vec that has a size of `[1, num_blocks]`.
@@ -756,65 +766,49 @@ impl BlockRetriever {
         &mut self, ledger_info: &LedgerInfoWithSignatures, stop_round: Round,
         max_blocks: usize,
     ) -> anyhow::Result<Vec<Block>> {
-        let max_blocks = max_blocks.max(1);
-        let mut blocks = Vec::new();
-        let mut next_block_id = ledger_info.ledger_info().consensus_block_id();
-        let mut next_round = ledger_info.ledger_info().round();
-
-        while next_round > stop_round && blocks.len() < max_blocks {
-            let remaining = (max_blocks - blocks.len()) as u64;
-            let num_blocks = (next_round - stop_round)
-                .min(BLOCK_FETCH_BATCH_MAX_SIZE)
-                .min(remaining)
-                .max(1);
-            let mut batch =
-                match self.request_block(num_blocks, next_block_id).await {
-                    Ok(batch) => batch,
-                    Err(e) if !blocks.is_empty() => {
-                        diem_debug!(
-                            error = ?e,
-                            next_block_id = next_block_id,
-                            accumulated_blocks = blocks.len(),
-                            "Follow-up batch fetch failed; returning verified prefix",
-                        );
-                        break;
-                    }
-                    Err(e) => return Err(e),
-                };
-            let last = match batch.last() {
-                Some(block) => block,
-                None => bail!(
-                    "retrieve_blocks_for_ledger_info received empty batch for {}",
-                    next_block_id
-                ),
-            };
-            let last_round = last.round();
-            let last_qc = last.quorum_cert().certified_block();
-            let last_qc_round = last_qc.round();
-            let last_qc_id = last_qc.id();
-            blocks.append(&mut batch);
-
-            if last_round <= stop_round
-                || last_qc_round <= stop_round
-                || last_qc_round >= next_round
-            {
-                break;
-            }
-            next_block_id = last_qc_id;
-            next_round = last_qc_round;
-        }
-
-        if blocks.is_empty() {
-            return self.request_block(1, next_block_id).await;
-        }
-        Ok(blocks)
+        let initial_block_id = ledger_info.ledger_info().consensus_block_id();
+        let initial_round = ledger_info.ledger_info().round();
+        let all_peers = self.collect_peers();
+        let all_peers = &all_peers;
+        let network = &self.network;
+        let preferred_peer = self.preferred_peer;
+        let in_flight_peers = self.in_flight_peers.as_ref();
+        let request_epoch = self.request_epoch;
+        retrieve_blocks_chain(
+            initial_block_id,
+            initial_round,
+            stop_round,
+            max_blocks,
+            |num_blocks, block_id| async move {
+                request_block_with_fallback(
+                    all_peers,
+                    preferred_peer,
+                    in_flight_peers,
+                    request_epoch,
+                    num_blocks,
+                    block_id,
+                    RETRIEVAL_MAX_TOTAL_WAIT,
+                    |peer, batch_size, timeout| async move {
+                        network
+                            .request_block(
+                                BlockRetrievalRequest::new(
+                                    block_id,
+                                    batch_size,
+                                ),
+                                peer,
+                                timeout,
+                            )
+                            .await
+                    },
+                )
+                .await
+            },
+        )
+        .await
     }
 
-    async fn request_block(
-        &mut self, num_blocks: u64, block_id: HashValue,
-    ) -> anyhow::Result<Vec<Block>> {
-        let all_peers: Vec<AccountAddress> = self
-            .network
+    fn collect_peers(&self) -> Vec<AccountAddress> {
+        self.network
             .network_sender()
             .protocol_handler
             .pos_peer_mapping
@@ -822,7 +816,13 @@ impl BlockRetriever {
             .keys()
             .filter(|p| **p != self.network.author)
             .map(Clone::clone)
-            .collect();
+            .collect()
+    }
+
+    async fn request_block(
+        &mut self, num_blocks: u64, block_id: HashValue,
+    ) -> anyhow::Result<Vec<Block>> {
+        let all_peers = self.collect_peers();
         let network = &self.network;
         request_block_with_fallback(
             &all_peers,
@@ -843,7 +843,76 @@ impl BlockRetriever {
             },
         )
         .await
+        .map(|(blocks, _)| blocks)
     }
+}
+
+async fn retrieve_blocks_chain<F, Fut>(
+    initial_block_id: HashValue, initial_round: Round, stop_round: Round,
+    max_blocks: usize, mut fetch_batch: F,
+) -> anyhow::Result<Vec<Block>>
+where
+    F: FnMut(u64, HashValue) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<(Vec<Block>, u64)>>,
+{
+    let max_blocks = max_blocks.max(1);
+    let mut blocks = Vec::new();
+    let mut next_block_id = initial_block_id;
+    let mut next_round = initial_round;
+    let mut batch_size_cap = BLOCK_FETCH_BATCH_MAX_SIZE;
+
+    while next_round > stop_round && blocks.len() < max_blocks {
+        let remaining = (max_blocks - blocks.len()) as u64;
+        let num_blocks = (next_round - stop_round)
+            .min(batch_size_cap)
+            .min(remaining)
+            .max(1);
+        let (mut batch, used_batch_size) =
+            match fetch_batch(num_blocks, next_block_id).await {
+                Ok(batch) => batch,
+                Err(e) if !blocks.is_empty() => {
+                    diem_debug!(
+                        error = ?e,
+                        next_block_id = next_block_id,
+                        accumulated_blocks = blocks.len(),
+                        "Follow-up batch fetch failed; returning verified prefix",
+                    );
+                    break;
+                }
+                Err(e) => return Err(e),
+            };
+        if used_batch_size < num_blocks {
+            batch_size_cap = batch_size_cap.min(used_batch_size.max(1));
+        }
+        let last = match batch.last() {
+            Some(block) => block,
+            None => bail!(
+                "retrieve_blocks_for_ledger_info received empty batch for {}",
+                next_block_id
+            ),
+        };
+        let last_round = last.round();
+        let last_qc = last.quorum_cert().certified_block();
+        let last_qc_round = last_qc.round();
+        let last_qc_id = last_qc.id();
+        blocks.append(&mut batch);
+
+        if last_round <= stop_round
+            || last_qc_round <= stop_round
+            || last_qc_round >= next_round
+        {
+            break;
+        }
+        next_block_id = last_qc_id;
+        next_round = last_qc_round;
+    }
+
+    if blocks.is_empty() {
+        return fetch_batch(1, next_block_id)
+            .await
+            .map(|(blocks, _)| blocks);
+    }
+    Ok(blocks)
 }
 
 fn next_smaller_batch_size(current: u64) -> Option<u64> {
@@ -855,7 +924,7 @@ async fn request_block_with_fallback<F, Fut>(
     in_flight_peers: Option<&PeerInFlightTracker>, request_epoch: Option<u64>,
     num_blocks: u64, block_id: HashValue, max_total_wait: Duration,
     mut fetch_from_peer: F,
-) -> anyhow::Result<Vec<Block>>
+) -> anyhow::Result<(Vec<Block>, u64)>
 where
     F: FnMut(AccountAddress, u64, Duration) -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<BlockRetrievalResponse>>,
@@ -864,6 +933,7 @@ where
     let mut current_batch_size = num_blocks.max(1);
     let mut id_not_found_peers: HashSet<AccountAddress> = HashSet::new();
     let mut total_attempts = 0_u32;
+    let mut total_failures = 0_u32;
 
     loop {
         let mut peers: Vec<AccountAddress> = all_peers
@@ -936,7 +1006,7 @@ where
                     max_total_wait
                 );
             }
-            let timeout = retrieval_timeout(size_failures + 1).min(remaining);
+            let timeout = retrieval_timeout(total_failures + 1).min(remaining);
             round_attempt += 1;
             total_attempts += 1;
 
@@ -947,13 +1017,25 @@ where
                 "Fetching block, attempt {}",
                 total_attempts
             );
-            let response =
-                fetch_from_peer(peer, current_batch_size, timeout).await;
+            let response = match tokio::time::timeout_at(
+                deadline,
+                fetch_from_peer(peer, current_batch_size, timeout),
+            )
+            .await
+            {
+                Ok(response) => response,
+                Err(_) => bail!(
+                    "Failed to fetch block {} in {} attempts: retry budget {:?} exceeded",
+                    block_id,
+                    total_attempts,
+                    max_total_wait
+                ),
+            };
             match response {
                 Ok(result)
                     if result.status() == BlockRetrievalStatus::Succeeded =>
                 {
-                    return Ok(result.blocks().clone());
+                    return Ok((result.blocks().clone(), current_batch_size));
                 }
                 Ok(result)
                     if result.status() == BlockRetrievalStatus::IdNotFound =>
@@ -968,6 +1050,7 @@ where
                 }
                 Ok(result) => {
                     size_failures += 1;
+                    total_failures += 1;
                     diem_warn!(
                         remote_peer = peer,
                         block_id = block_id,
@@ -983,6 +1066,7 @@ where
                 }
                 Err(e) => {
                     size_failures += 1;
+                    total_failures += 1;
                     diem_warn!(
                         remote_peer = peer,
                         block_id = block_id,
@@ -2292,7 +2376,9 @@ mod tests {
             },
         )
         .await;
-        assert!(res.is_ok());
+        let (blocks, used_batch_size) = res?;
+        assert!(blocks.is_empty());
+        assert_eq!(used_batch_size, 32);
         assert_eq!(
             *calls.lock(),
             vec![
@@ -2362,7 +2448,9 @@ mod tests {
             },
         )
         .await;
-        assert!(res.is_ok());
+        let (blocks, used_batch_size) = res?;
+        assert!(blocks.is_empty());
+        assert_eq!(used_batch_size, 64);
         assert_eq!(*calls.lock(), vec![(p1, 128), (p2, 128), (p2, 64)]);
 
         // Tight total retry budget stops retrying across batch sizes.
@@ -2400,7 +2488,7 @@ mod tests {
         let block_id = HashValue::zero();
 
         // 1. Six peers failing on batch_size > 60 shrink after 2 failures per
-        // size and reset per-size timeout backoff, succeeding at 32.
+        // size while preserving timeout backoff across shrinks, succeeding at 32.
         let calls = Arc::new(Mutex::new(Vec::<(u64, Duration)>::new()));
         let calls_ref = Arc::clone(&calls);
         let res = request_block_with_fallback(
@@ -2428,39 +2516,45 @@ mod tests {
             },
         )
         .await;
-        assert!(res.is_ok());
+        let (_blocks, used_batch_size) = res?;
+        assert_eq!(used_batch_size, 32);
         assert_eq!(
             *calls.lock(),
             vec![
                 (128, retrieval_timeout(1)),
                 (128, retrieval_timeout(2)),
-                (64, retrieval_timeout(1)),
-                (64, retrieval_timeout(2)),
-                (32, retrieval_timeout(1)),
+                (64, retrieval_timeout(3)),
+                (64, retrieval_timeout(4)),
+                (32, retrieval_timeout(5)),
             ]
         );
 
-        // 2. All 6 peers timing out for the full supplied timeout stop within
-        // the total retry budget.
+        // 2. timeout_at enforces the absolute retry deadline even if the RPC
+        // ignores the supplied timeout, and releases the peer lease on expiry.
+        let tracker = PeerInFlightTracker::new();
         let budget = Duration::from_millis(80);
         let started = tokio::time::Instant::now();
         let res = request_block_with_fallback(
-            &peers,
+            &[p1],
             p1,
-            None,
+            Some(&tracker),
             None,
             128,
             block_id,
             budget,
             move |_peer, _batch_size, timeout| async move {
                 assert!(timeout <= budget);
-                tokio::time::sleep(timeout).await;
-                Err(format_err!("timeout"))
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                Ok(BlockRetrievalResponse::new(
+                    BlockRetrievalStatus::Succeeded,
+                    vec![],
+                ))
             },
         )
         .await;
         assert!(res.is_err());
         assert!(started.elapsed() < Duration::from_millis(250));
+        assert!(!tracker.is_in_flight(&p1));
 
         // 3. Speculative scheduling wait longer than max_total_wait does not
         // consume the RPC retry budget.
@@ -2504,9 +2598,10 @@ mod tests {
         assert!(!spec_task.is_finished());
         drop(guard10);
         tracker.set_current_epoch_fetched(true);
-        let res = tokio::time::timeout(Duration::from_secs(1), spec_task)
-            .await???;
+        let (res, used_batch_size) =
+            tokio::time::timeout(Duration::from_secs(1), spec_task).await???;
         assert!(res.is_empty());
+        assert_eq!(used_batch_size, 64);
         assert_eq!(*calls.lock(), vec![128, 64]);
 
         // 4. In-retry peer acquisition respects Some(deadline) promptly.
@@ -2526,6 +2621,107 @@ mod tests {
         let elapsed = started.elapsed();
         assert!(elapsed >= Duration::from_millis(70));
         assert!(elapsed < Duration::from_millis(250));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retrieve_blocks_chain_carries_fallback_cap_and_preserves_prefix(
+    ) -> anyhow::Result<()> {
+        let (nodes, committee, signers) = make_validators();
+        let builder = make_test_node(&nodes, &committee)?;
+        let (blocks, _qcs) = build_epoch_chain(&signers, &builder)?;
+        let descending: Vec<Block> = blocks.into_iter().rev().collect();
+        assert!(descending.len() >= 5);
+        let tip = &descending[0];
+        let tip_id = tip.id();
+        let tip_round = tip.round();
+
+        // 1. Reduced used_batch_size after fallback is carried forward as a cap.
+        let requested = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let req_ref = Arc::clone(&requested);
+        let by_id: HashMap<HashValue, usize> = descending
+            .iter()
+            .enumerate()
+            .map(|(idx, b)| (b.id(), idx))
+            .collect();
+        let chain_a = descending.clone();
+        let fetched = retrieve_blocks_chain(
+            tip_id,
+            tip_round,
+            0,
+            descending.len(),
+            move |num_blocks, block_id| {
+                req_ref.lock().push(num_blocks);
+                let idx = by_id[&block_id];
+                let used = if idx == 0 {
+                    2.min(num_blocks)
+                } else {
+                    num_blocks
+                };
+                let take = if idx == 0 {
+                    1
+                } else {
+                    (used as usize).min(chain_a.len() - idx)
+                };
+                let batch = chain_a[idx..idx + take].to_vec();
+                async move { Ok((batch, used)) }
+            },
+        )
+        .await?;
+        assert_eq!(fetched.len(), descending.len());
+        let reqs = requested.lock().clone();
+        assert_eq!(reqs[0], tip_round);
+        assert!(reqs.len() >= 3);
+        assert!(reqs[1..].iter().all(|&r| r <= 2));
+
+        // 2. Short response without fallback (used_batch_size == requested) does
+        // not lower batch_size_cap.
+        let requested = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let req_ref = Arc::clone(&requested);
+        let chain_b = descending.clone();
+        let by_id_b: HashMap<HashValue, usize> = chain_b
+            .iter()
+            .enumerate()
+            .map(|(idx, b)| (b.id(), idx))
+            .collect();
+        let fetched = retrieve_blocks_chain(
+            tip_id,
+            tip_round,
+            0,
+            chain_b.len(),
+            move |num_blocks, block_id| {
+                req_ref.lock().push(num_blocks);
+                let idx = by_id_b[&block_id];
+                let take = if idx == 0 { 1 } else { chain_b.len() - idx };
+                let batch = chain_b[idx..idx + take].to_vec();
+                async move { Ok((batch, num_blocks)) }
+            },
+        )
+        .await?;
+        assert_eq!(fetched.len(), descending.len());
+        assert_eq!(*requested.lock(), vec![tip_round, tip_round - 1]);
+
+        // 3. Follow-up error returns the accumulated verified prefix.
+        let tip_clone = tip.clone();
+        let fetched = retrieve_blocks_chain(
+            tip_id,
+            tip_round,
+            0,
+            descending.len(),
+            move |num_blocks, block_id| {
+                let tip_clone = tip_clone.clone();
+                async move {
+                    if block_id == tip_id {
+                        Ok((vec![tip_clone], num_blocks))
+                    } else {
+                        Err(format_err!("follow-up failed"))
+                    }
+                }
+            },
+        )
+        .await?;
+        assert_eq!(fetched.len(), 1);
+        assert_eq!(fetched[0].id(), tip_id);
         Ok(())
     }
 

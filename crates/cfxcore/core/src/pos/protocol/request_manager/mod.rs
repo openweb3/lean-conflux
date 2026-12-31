@@ -136,6 +136,9 @@ impl RequestManager {
             debug!("Send waiting req {:?} to peer={}", req, chosen_peer);
 
             let WaitingRequest(request, delay) = req.request;
+            if request.is_cancelled() {
+                continue;
+            }
             let next_delay = delay + *REQUEST_START_WAITING_TIME;
 
             if let Err(mut req) = self.request_handler.send_request(
