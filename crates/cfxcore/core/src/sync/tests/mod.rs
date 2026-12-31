@@ -606,7 +606,11 @@ fn test_try_clear_old_era_blocks_retains_deferred_consensus_lag() {
 
 #[test]
 fn test_try_clear_old_era_blocks_clears_invalid_branch_without_stalling() {
-    use crate::block_data_manager::{BlockStatus, LocalBlockInfo};
+    use crate::{
+        block_data_manager::{BlockStatus, LocalBlockInfo},
+        pow::{PowComputer, ProofOfWorkProblem, ProofOfWorkSolution},
+    };
+    use primitives::BlockHeaderBuilder;
 
     let dir = tempfile::tempdir().unwrap();
     let (sync, g0) = test_sync_graph(&dir);
@@ -627,6 +631,36 @@ fn test_try_clear_old_era_blocks_clears_invalid_branch_without_stalling() {
     let bad_child_hash = bad_child.hash();
     let era_g_hash = era_g.hash();
 
+    // Child of current era_genesis that references the invalid old-era block.
+    let machine = sync.machine();
+    let params = machine.params();
+    let mut era_g_ref = BlockHeaderBuilder::new()
+        .with_parent_hash(era_g_hash)
+        .with_referee_hashes(vec![bad_root_hash])
+        .with_height(2)
+        .with_nonce(U256::from(11))
+        .with_gas_limit(GENESIS_GAS_LIMIT.into())
+        .with_difficulty(10.into())
+        .with_custom(params.custom_prefix(2).unwrap_or_default())
+        .build();
+    let pow = PowComputer::new(false);
+    let solution = ProofOfWorkSolution {
+        nonce: U256::from(11),
+    };
+    let mut found = false;
+    for timestamp in 2000..3000 {
+        era_g_ref.set_timestamp(timestamp);
+        if pow.validate(
+            &ProofOfWorkProblem::from_block_header(&era_g_ref),
+            &solution,
+        ) {
+            found = true;
+            break;
+        }
+    }
+    assert!(found, "no test proof found for era_g_ref");
+    let era_g_ref_hash = era_g_ref.hash();
+
     assert!(sync
         .insert_block_header(&mut bad_root, true, false, false, true)
         .0
@@ -637,6 +671,10 @@ fn test_try_clear_old_era_blocks_clears_invalid_branch_without_stalling() {
         .is_new_valid());
     assert!(sync
         .insert_block_header(&mut era_g, true, false, false, true)
+        .0
+        .is_new_valid());
+    assert!(sync
+        .insert_block_header(&mut era_g_ref, true, false, false, true)
         .0
         .is_new_valid());
 
@@ -669,13 +707,16 @@ fn test_try_clear_old_era_blocks_clears_invalid_branch_without_stalling() {
         assert!(!inner.hash_to_arena_indices.contains_key(&g0));
         assert!(!inner.hash_to_arena_indices.contains_key(&bad_root_hash));
         assert!(!inner.hash_to_arena_indices.contains_key(&bad_child_hash));
+        assert!(!inner.hash_to_arena_indices.contains_key(&era_g_ref_hash));
         assert!(inner.hash_to_arena_indices.contains_key(&era_g_hash));
         let era_g_idx = *inner.hash_to_arena_indices.get(&era_g_hash).unwrap();
         assert!(inner.old_era_blocks_frontier.contains(&era_g_idx));
+        assert!(inner.arena[era_g_idx].children.is_empty());
     }
 
     assert!(data_man.verified_invalid(&bad_root_hash).0);
     assert!(data_man.verified_invalid(&bad_child_hash).0);
+    assert!(data_man.verified_invalid(&era_g_ref_hash).0);
     assert!(!data_man.verified_invalid(&era_g_hash).0);
 }
 
@@ -741,5 +782,58 @@ fn test_try_clear_old_era_blocks_rotates_deferred_past_ready_siblings() {
         assert!(inner.hash_to_arena_indices.contains_key(&era_g_hash));
         let era_g_idx = *inner.hash_to_arena_indices.get(&era_g_hash).unwrap();
         assert!(inner.old_era_blocks_frontier.contains(&era_g_idx));
+    }
+}
+
+#[test]
+fn test_clear_old_era_blocks_skips_when_locked_for_catchup() {
+    use crate::block_data_manager::{BlockStatus, LocalBlockInfo};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (sync, g0) = test_sync_graph(&dir);
+    let data_man = sync.data_man.clone();
+
+    let mut era_g =
+        test_header(&sync, g0, 1, U256::from(1), GENESIS_GAS_LIMIT);
+    let era_g_hash = era_g.hash();
+    assert!(sync
+        .insert_block_header(&mut era_g, true, false, false, true)
+        .0
+        .is_new_valid());
+
+    data_man.insert_local_block_info(
+        &g0,
+        LocalBlockInfo::new(BlockStatus::Valid, 1, data_man.get_instance_id()),
+    );
+    data_man.insert_local_block_info(
+        &era_g_hash,
+        LocalBlockInfo::new(
+            BlockStatus::Valid,
+            100,
+            data_man.get_instance_id(),
+        ),
+    );
+    data_man.set_cur_consensus_era_genesis_hash(&era_g_hash, &era_g_hash);
+
+    {
+        let mut inner = sync.inner.write();
+        inner.locked_for_catchup = true;
+        inner.block_to_fill_set.insert(g0);
+    }
+
+    sync.clear_old_era_blocks();
+    {
+        let inner = sync.inner.read();
+        assert!(inner.hash_to_arena_indices.contains_key(&g0));
+        assert!(inner.block_to_fill_set.contains(&g0));
+    }
+
+    sync.inner.write().locked_for_catchup = false;
+    sync.clear_old_era_blocks();
+    {
+        let inner = sync.inner.read();
+        assert!(!inner.hash_to_arena_indices.contains_key(&g0));
+        assert!(!inner.block_to_fill_set.contains(&g0));
+        assert!(inner.hash_to_arena_indices.contains_key(&era_g_hash));
     }
 }

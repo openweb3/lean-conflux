@@ -204,6 +204,8 @@ mod tests {
         for i in 0..2000u64 {
             cache_man.note_used(CacheId::HashByBlockNumber(i));
         }
+        // `note_used` does not rotate buckets, so bucket 0 grows past capacity 1024.
+        assert!(cache_man.cache_usage[0].capacity() > 1024);
         cache_man.rotate_cache_if_needed();
         for i in 2000..2500u64 {
             cache_man.note_used(CacheId::HashByBlockNumber(i));

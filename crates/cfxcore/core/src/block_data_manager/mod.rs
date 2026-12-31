@@ -1686,6 +1686,10 @@ impl BlockDataManager {
     }
 
     fn block_cache_gc(&self) {
+        // Reclaim empty over-allocated tracking buckets before measuring size
+        // so stale bucket capacity does not trigger unnecessary evictions.
+        self.cache_man.lock().shrink_to_fit();
+        let current_size = self.cache_size().total();
         let mut block_headers = self.block_headers.write();
         let mut blocks = self.blocks.write();
         let mut compact_blocks = self.compact_blocks.write();
@@ -1698,23 +1702,6 @@ impl BlockDataManager {
             self.blamed_header_verified_roots.write();
         let mut hash_by_block_number = self.hash_by_block_number.write();
         let mut cache_man = self.cache_man.lock();
-
-        // Reclaim empty over-allocated tracking buckets before measuring size
-        // so stale bucket capacity does not trigger unnecessary evictions.
-        cache_man.shrink_to_fit();
-
-        let malloc_ops = &mut new_malloc_size_ops();
-        let current_size = block_headers.size_of(malloc_ops)
-            + blocks.size_of(malloc_ops)
-            + compact_blocks.size_of(malloc_ops)
-            + executed_results.size_of(malloc_ops)
-            + reward_results.size_of(malloc_ops)
-            + block_traces.size_of(malloc_ops)
-            + tx_indices.size_of(malloc_ops)
-            + local_block_info.size_of(malloc_ops)
-            + blamed_header_verified_roots.size_of(malloc_ops)
-            + hash_by_block_number.size_of(malloc_ops)
-            + cache_man.size_of(malloc_ops);
 
         debug!(
             "Before gc cache_size={} {} {} {} {} {} {} {} {} {} {}",
