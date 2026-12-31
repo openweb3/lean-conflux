@@ -142,12 +142,17 @@ impl ConsensusGraph {
     /// Check if we have downloaded all the headers to find the lowest needed
     /// checkpoint. We can enter `CatchUpCheckpoint` if it's true.
     pub fn catch_up_completed(&self, peer_median_epoch: u64) -> bool {
+        let stable_hash = self.data_man.get_cur_consensus_era_stable_hash();
         let stable_genesis_height = self
             .data_man
-            .block_height_by_hash(
-                &self.data_man.get_cur_consensus_era_stable_hash(),
-            )
+            .block_height_by_hash(&stable_hash)
             .expect("stable exists");
+        let cur_era_genesis_hash =
+            self.data_man.get_cur_consensus_era_genesis_hash();
+        let cur_era_genesis_height = self
+            .data_man
+            .block_height_by_hash(&cur_era_genesis_hash)
+            .expect("era genesis exists");
 
         if self.best_epoch_number() < stable_genesis_height {
             // For an archive node, if its terminals are overwritten with
@@ -156,6 +161,26 @@ impl ConsensusGraph {
             // checkpoint. Here we wait for it to recover the missing headers
             // after the overwritten terminals.
             return false;
+        }
+        // After a checkpoint-sync import (or any non-zero era genesis whose
+        // stable epoch still lacks an execution commitment), entering
+        // CatchUpCheckpointPhase before stable advances by two snapshot
+        // intervals causes SnapshotManifestManager -> get_parent_epochs_for to
+        // walk past cur_consensus_era_genesis_hash into absent history.
+        if cur_era_genesis_height > 0
+            && self
+                .data_man
+                .load_epoch_execution_commitment_from_db(&stable_hash)
+                .is_none()
+        {
+            let min_stable_height = cur_era_genesis_height
+                .saturating_add(
+                    2 * self.data_man.get_snapshot_epoch_count() as u64,
+                )
+                .max(cur_era_genesis_height.saturating_add(1));
+            if stable_genesis_height < min_stable_height {
+                return false;
+            }
         }
         if let Some(target_epoch) = self.config.sync_state_starting_epoch {
             if stable_genesis_height < target_epoch {

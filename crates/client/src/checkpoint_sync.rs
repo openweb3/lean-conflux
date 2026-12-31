@@ -23,7 +23,11 @@ use cfxcore::{
 };
 use log::{info, warn};
 use reqwest::Url;
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    net::SocketAddr,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::runtime::Runtime as TokioRuntime;
 
 pub const CHECKPOINT_LATEST_PATH: &str = "/v1/checkpoint/latest";
@@ -32,6 +36,7 @@ pub const CHECKPOINT_STATUS_PATH: &str = "/v1/checkpoint/status";
 const DEFAULT_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_BUNDLE_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_HTTP_REDIRECTS: usize = 5;
+const NOT_READY_CACHE_TTL: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 struct CachedLatestBundle {
@@ -54,6 +59,7 @@ enum LatestBundleOutcome {
 
 struct LatestBundleCacheState {
     cached: Option<CachedLatestBundle>,
+    last_not_ready: Option<(H256, Instant, LatestBundleOutcome)>,
     in_flight: Option<(
         H256,
         tokio::sync::watch::Receiver<Option<LatestBundleOutcome>>,
@@ -252,6 +258,15 @@ async fn fetch_checkpoint_bundle_with_limit(
 ) -> Result<EraCheckpointBundle, String> {
     let normalized_url = normalize_checkpoint_bundle_url(url)?;
     let display_url = redact_url_for_display(&normalized_url);
+    if !allow_remote_http
+        && Url::parse(&normalized_url)
+            .is_ok_and(|u| u.scheme() == "http" && !is_loopback_url(&u))
+    {
+        return Err(format!(
+            "refusing unpinned remote HTTP checkpoint_sync_url {}; use https:// or pinned bootstrap",
+            display_url
+        ));
+    }
     let client = build_checkpoint_http_client(
         &normalized_url,
         timeout,
@@ -323,6 +338,12 @@ pub fn bootstrap_from_checkpoint_sync_url(
                 .into(),
         );
     }
+    if conf.raw_conf.sync_state_starting_epoch.is_some() {
+        return Err(
+            "checkpoint_sync_url cannot be combined with sync_state_starting_epoch"
+                .into(),
+        );
+    }
     let normalized_url = normalize_checkpoint_bundle_url(raw_url)?;
     let display_url = redact_url_for_display(&normalized_url);
 
@@ -353,9 +374,11 @@ pub fn bootstrap_from_checkpoint_sync_url(
         allow_remote_http,
     ))?;
 
+    let pow_config = conf.pow_config();
     let applied = bundle.apply_to_fresh_db(
         data_man,
         conf.raw_conf.era_epoch_count,
+        &pow_config,
         trusted_hash,
     )?;
     if applied {
@@ -382,6 +405,7 @@ pub fn build_checkpoint_sync_router(
         era_epoch_count,
         latest_cache: Arc::new(std::sync::Mutex::new(LatestBundleCacheState {
             cached: None,
+            last_not_ready: None,
             in_flight: None,
         })),
         #[cfg(test)]
@@ -406,6 +430,7 @@ async fn get_or_build_latest_bundle(
             .unwrap_or_else(|e| e.into_inner());
         if target_era_pivot == true_genesis {
             guard.cached = None;
+            guard.last_not_ready = None;
             return LatestBundleOutcome::NotReady {
                 era_pivot_hash: true_genesis,
                 era_epoch: 0,
@@ -418,6 +443,14 @@ async fn get_or_build_latest_bundle(
             .filter(|c| c.era_pivot_hash == target_era_pivot)
         {
             return LatestBundleOutcome::Ready(entry.clone());
+        }
+        if let Some((_, _, outcome)) = guard.last_not_ready.as_ref().filter(
+            |(pivot, at, _)| {
+                *pivot == target_era_pivot
+                    && at.elapsed() < NOT_READY_CACHE_TTL
+            },
+        ) {
+            return outcome.clone();
         }
         if let Some((_, existing_rx)) = guard
             .in_flight
@@ -509,13 +542,26 @@ async fn get_or_build_latest_bundle(
                                     && entry.era_pivot_hash == current_era_pivot
                                 {
                                     guard.cached = Some(entry.clone());
+                                    guard.last_not_ready = None;
                                 }
                             }
-                            LatestBundleOutcome::NotReady { .. } => {
+                            LatestBundleOutcome::NotReady {
+                                era_pivot_hash,
+                                ..
+                            } => {
                                 if guard.cached.as_ref().is_some_and(|c| {
                                     c.era_pivot_hash == target_era_pivot
                                 }) {
                                     guard.cached = None;
+                                }
+                                if *era_pivot_hash == target_era_pivot
+                                    && target_era_pivot == current_era_pivot
+                                {
+                                    guard.last_not_ready = Some((
+                                        target_era_pivot,
+                                        Instant::now(),
+                                        outcome.clone(),
+                                    ));
                                 }
                             }
                             LatestBundleOutcome::TaskFailed(_) => {}
@@ -679,6 +725,8 @@ mod tests {
     }
 
     fn make_data_man(dir: &std::path::Path) -> Arc<BlockDataManager> {
+        primitives::block_header::CIP112_TRANSITION_HEIGHT
+            .get_or_init(|| u64::MAX);
         initialize_data_manager(
             dir.to_str().unwrap(),
             DbType::Rocksdb,
@@ -1402,6 +1450,7 @@ mod tests {
             latest_cache: Arc::new(std::sync::Mutex::new(
                 LatestBundleCacheState {
                     cached: None,
+                    last_not_ready: None,
                     in_flight: None,
                 },
             )),
@@ -1474,6 +1523,7 @@ mod tests {
             latest_cache: Arc::new(std::sync::Mutex::new(
                 LatestBundleCacheState {
                     cached: None,
+                    last_not_ready: None,
                     in_flight: None,
                 },
             )),
@@ -1530,6 +1580,100 @@ mod tests {
                 guard.in_flight.as_ref().map(|(p, _)| *p),
                 Some(era_b)
             );
+        });
+    }
+
+    #[test]
+    fn test_fetch_rejects_unpinned_remote_http_initial_url() {
+        let rt = TokioRuntime::new().unwrap();
+        let err = rt
+            .block_on(fetch_checkpoint_bundle(
+                "http://example.com/v1/checkpoint/latest",
+                Duration::from_secs(1),
+            ))
+            .expect_err("unpinned remote HTTP initial URL must fail");
+        assert!(
+            err.contains("refusing unpinned remote HTTP"),
+            "unexpected error: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_bootstrap_rejects_sync_state_starting_epoch() {
+        let dir = TempDir::new();
+        let data_man = make_data_man(dir.path());
+        let rt = TokioRuntime::new().unwrap();
+
+        let mut conf = Configuration::default();
+        conf.raw_conf.checkpoint_sync_url =
+            Some("https://example.com/v1/checkpoint/latest".into());
+        conf.raw_conf.sync_state_starting_epoch = Some(20_000);
+        let err = bootstrap_from_checkpoint_sync_url(
+            &rt,
+            &data_man,
+            &conf,
+            NodeType::Full,
+        )
+        .expect_err("sync_state_starting_epoch must be rejected");
+        assert!(
+            err.contains("sync_state_starting_epoch"),
+            "unexpected error: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_not_ready_outcome_is_cached_briefly_per_pivot() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let era_epoch_count = 20_000;
+        let src_dir = TempDir::new();
+        let src_dm = make_data_man(src_dir.path());
+        let fake_pivot_a = H256::from_low_u64_be(0xaaaa);
+        let fake_pivot_b = H256::from_low_u64_be(0xbbbb);
+        src_dm.set_cur_consensus_era_genesis_hash(&fake_pivot_a, &fake_pivot_a);
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_hook = calls.clone();
+        let state = CheckpointServerState {
+            data_man: src_dm.clone(),
+            era_epoch_count,
+            latest_cache: Arc::new(std::sync::Mutex::new(
+                LatestBundleCacheState {
+                    cached: None,
+                    last_not_ready: None,
+                    in_flight: None,
+                },
+            )),
+            on_export_start: Some(Arc::new(move || {
+                calls_hook.fetch_add(1, Ordering::SeqCst);
+            })),
+        };
+
+        let rt = TokioRuntime::new().unwrap();
+        rt.block_on(async {
+            assert!(matches!(
+                get_or_build_latest_bundle(&state).await,
+                LatestBundleOutcome::NotReady { .. }
+            ));
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+            // Second request for the same non-ready pivot hits TTL cache.
+            assert!(matches!(
+                get_or_build_latest_bundle(&state).await,
+                LatestBundleOutcome::NotReady { .. }
+            ));
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+            // Switching pivot bypasses the negative cache immediately.
+            src_dm
+                .set_cur_consensus_era_genesis_hash(&fake_pivot_b, &fake_pivot_b);
+            assert!(matches!(
+                get_or_build_latest_bundle(&state).await,
+                LatestBundleOutcome::NotReady { .. }
+            ));
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
         });
     }
 }
