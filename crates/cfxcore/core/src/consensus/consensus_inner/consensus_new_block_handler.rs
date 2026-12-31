@@ -527,18 +527,17 @@ impl ConsensusNewBlockHandler {
             }
             Some(AnticoneCacheEntry::Small(parent_anticone)) => {
                 // anticone = parent_anticone + non_legacy(parent_future \ {me}) - my_past
-                let parent_future = inner.compute_future_bitset(parent);
-                let mut anticone =
-                    BitSet::with_capacity(inner.arena.len() as u32);
-                for index in parent_anticone {
-                    anticone.add(*index as u32);
+                let mut anticone = inner.compute_future_bitset(parent);
+                anticone.remove(me as u32);
+                let legacy_future: Vec<u32> = (&anticone)
+                    .iter()
+                    .filter(|&index| inner.arena[index as usize].era_block == NULL)
+                    .collect();
+                for index in legacy_future {
+                    anticone.remove(index);
                 }
-                for index in parent_future.iter() {
-                    if index as usize != me
-                        && inner.arena[index as usize].era_block != NULL
-                    {
-                        anticone.add(index);
-                    }
+                for &index in parent_anticone {
+                    anticone.add(index as u32);
                 }
                 let mut my_past = Self::collect_my_past_in_anticone(
                     inner, me, parent, &anticone,
@@ -3236,10 +3235,12 @@ fn large_anticone_frontier_bitset_and_incremental_barrier_match_bruteforce() {
         Some(AnticoneCacheEntry::Large { .. })
     ));
 
-    // Add a new sibling in parent_future(m3) AFTER m3 is cached so m4 exercises
-    // `added_from_future` on the Large hit path as well.
-    let (_late_sibling, late_sibling_idx) =
-        insert_and_activate(&mut inner, h1, 2, 9999, 1, vec![]);
+    // Add a late sibling in parent_future(m3) AFTER m3 is cached so m4
+    // exercises `added_from_future` on the Large hit path as well.
+    let (late_sibling, late_sibling_idx) =
+        insert_and_activate(&mut inner, m3, 4, 9999, 1, vec![]);
+    let (_late_sibling_child, late_sibling_child_idx) =
+        insert_and_activate(&mut inner, late_sibling, 5, 1, 1, vec![]);
     // Also add a child of f_child_ref so removing f_child_ref promotes it.
     let (_f_grandchild, f_grandchild_idx) =
         insert_and_activate(&mut inner, f_child_ref, 4, 1, 1, vec![]);
@@ -3297,6 +3298,8 @@ fn large_anticone_frontier_bitset_and_incremental_barrier_match_bruteforce() {
     assert!(!anticone_m4.contains(f_child_ref_idx as u32));
     assert!(anticone_m4.contains(late_sibling_idx as u32));
     assert!(barrier_m4.contains(late_sibling_idx as u32));
+    assert!(anticone_m4.contains(late_sibling_child_idx as u32));
+    assert!(!barrier_m4.contains(late_sibling_child_idx as u32));
     assert!(barrier_m4.contains(f_child_keep_idx as u32));
     assert!(barrier_m4.contains(f_grandchild_idx as u32));
     assert!(matches!(

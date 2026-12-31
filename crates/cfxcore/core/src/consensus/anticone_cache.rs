@@ -52,19 +52,6 @@ impl<'a> AnticoneCacheEntry<'a> {
             }
         }
     }
-
-    pub fn to_bitset(&self) -> BitSet {
-        match self {
-            AnticoneCacheEntry::Small(s) => {
-                let mut bs = BitSet::new();
-                for &idx in *s {
-                    bs.add(idx as u32);
-                }
-                bs
-            }
-            AnticoneCacheEntry::Large { anticone, .. } => (*anticone).clone(),
-        }
-    }
 }
 
 /// AnticoneCache keeps only the anticone set of the recent CACHE_INDEX_STRIDE

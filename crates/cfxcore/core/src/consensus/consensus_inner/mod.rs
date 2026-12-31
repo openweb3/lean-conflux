@@ -17,7 +17,7 @@ use crate::{
         EpochExecutionContext,
     },
     consensus::{
-        anticone_cache::AnticoneCache,
+        anticone_cache::{AnticoneCache, AnticoneCacheEntry},
         consensus_inner::consensus_executor::ConsensusExecutor,
         debug_recompute::log_invalid_state_root, pastset_cache::PastSetCache,
         pos_handler::PosVerifier,
@@ -1249,8 +1249,19 @@ impl ConsensusGraphInner {
     ) -> bool {
         // We first compute anticone barrier for newly mined block
         let mut anticone = match self.anticone_cache.get(parent_arena_index) {
-            Some(entry) => {
-                let mut anticone = entry.to_bitset();
+            Some(AnticoneCacheEntry::Small(parent_anticone)) => {
+                let mut anticone =
+                    self.compute_future_bitset(parent_arena_index);
+                for &index in parent_anticone {
+                    anticone.add(index as u32);
+                }
+                anticone
+            }
+            Some(AnticoneCacheEntry::Large {
+                anticone: parent_anticone,
+                ..
+            }) => {
+                let mut anticone = parent_anticone.clone();
                 for i in self.compute_future_bitset(parent_arena_index) {
                     anticone.add(i);
                 }
@@ -3998,8 +4009,19 @@ impl ConsensusGraphInner {
     ) -> usize {
         // We first compute anticone barrier for newly mined block
         let mut anticone = match self.anticone_cache.get(parent_arena_index) {
-            Some(entry) => {
-                let mut anticone = entry.to_bitset();
+            Some(AnticoneCacheEntry::Small(parent_anticone)) => {
+                let mut anticone =
+                    self.compute_future_bitset(parent_arena_index);
+                for &index in parent_anticone {
+                    anticone.add(index as u32);
+                }
+                anticone
+            }
+            Some(AnticoneCacheEntry::Large {
+                anticone: parent_anticone,
+                ..
+            }) => {
+                let mut anticone = parent_anticone.clone();
                 for i in self.compute_future_bitset(parent_arena_index) {
                     anticone.add(i);
                 }
