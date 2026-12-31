@@ -6,7 +6,7 @@ use crate::{
     node_table::{NodeEndpoint, NodeEntry, NodeId},
     runtime::{
         nat::NAT_MAPPING_TIMEOUT, session_manager::PendingProgress,
-        swarm::SwarmEvent, TokioSharedState,
+        session_router::MeteredStream, swarm::SwarmEvent, TokioSharedState,
     },
     wire::{
         frame::{
@@ -139,7 +139,7 @@ async fn pending_outbound_inner(
     conn_id: usize, remote_id: NodeId, remote_addr: SocketAddr,
     shared: &TokioSharedState, progress: &PendingProgress,
 ) -> Result<PendingReadyInfo, (Error, Option<UpdateNodeOperation>)> {
-    let mut stream =
+    let stream =
         match tokio::time::timeout(HANDSHAKE_TIMEOUT, TcpStream::connect(remote_addr))
             .await
         {
@@ -155,6 +155,7 @@ async fn pending_outbound_inner(
             }
         };
     let _ = stream.set_nodelay(true);
+    let mut stream = MeteredStream::new(stream);
 
     let handshake_codec = ConfluxFrameCodec::new(
         DATA_LEN_BYTES,
@@ -200,20 +201,23 @@ async fn pending_outbound_inner(
 }
 
 async fn pending_inbound_inner(
-    conn_id: usize, mut stream: TcpStream, remote_addr: SocketAddr,
+    conn_id: usize, stream: TcpStream, remote_addr: SocketAddr,
     shared: &TokioSharedState, observed_id: &mut Option<NodeId>,
     progress: &PendingProgress,
 ) -> Result<PendingReadyInfo, (Error, Option<UpdateNodeOperation>)> {
     let _ = stream.set_nodelay(true);
+    let stream = MeteredStream::new(stream);
     let handshake_codec = ConfluxFrameCodec::new(
         DATA_LEN_BYTES,
         Some(DATA_LEN_BYTES + AUTH_PACKET_SIZE),
     );
     let mut read_buf = BytesMut::new();
+    let stream = stream.into_inner();
     let (allow_test_bypass, local_socket_addr) = match stream.local_addr() {
         Ok(addr) => (shared.config.test_mode, addr),
         Err(_) => (false, shared.local_address),
     };
+    let mut stream = MeteredStream::new(stream);
 
     let remote_id = tokio::time::timeout(
         HANDSHAKE_TIMEOUT,
@@ -266,9 +270,10 @@ async fn pending_inbound_inner(
 
 #[allow(clippy::too_many_arguments)]
 async fn complete_hello_exchange(
-    conn_id: usize, mut stream: TcpStream, mut read_buf: BytesMut,
-    codec: ConfluxFrameCodec, remote_id: NodeId, remote_addr: SocketAddr,
-    originated: bool, shared: &TokioSharedState, progress: &PendingProgress,
+    conn_id: usize, mut stream: MeteredStream<TcpStream>,
+    mut read_buf: BytesMut, codec: ConfluxFrameCodec, remote_id: NodeId,
+    remote_addr: SocketAddr, originated: bool, shared: &TokioSharedState,
+    progress: &PendingProgress,
 ) -> Result<PendingReadyInfo, (Error, Option<UpdateNodeOperation>)> {
     let mut nat_ready = shared.nat_ready.clone();
     if !*nat_ready.borrow() {
@@ -400,7 +405,7 @@ async fn complete_hello_exchange(
 
             Ok(PendingReadyInfo {
                 conn_id,
-                stream,
+                stream: stream.into_inner(),
                 read_buf,
                 remote_id,
                 remote_addr,
@@ -427,9 +432,9 @@ async fn complete_hello_exchange(
     }
 }
 
-pub async fn send_disconnect_best_effort(
-    stream: &mut TcpStream, codec: &ConfluxFrameCodec, reason: &DisconnectReason,
-) {
+pub async fn send_disconnect_best_effort<S>(
+    stream: &mut S, codec: &ConfluxFrameCodec, reason: &DisconnectReason,
+) where S: tokio::io::AsyncWrite + Unpin {
     let disc =
         SessionPacket::encode_disconnect(reason, PACKET_HEADER_VERSION);
     let _ = tokio::time::timeout(

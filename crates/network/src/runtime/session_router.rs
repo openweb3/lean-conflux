@@ -29,6 +29,102 @@ use std::{
 };
 use tokio::sync::{mpsc, watch};
 
+pub(crate) struct MeteredStream<S> {
+    inner: S,
+    read_meter: Arc<dyn Meter>,
+    write_meter: Arc<dyn Meter>,
+}
+
+impl<S> MeteredStream<S> {
+    pub(crate) fn new(inner: S) -> Self {
+        Self {
+            inner,
+            read_meter: READ_METER.clone(),
+            write_meter: WRITE_METER.clone(),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_meters(
+        inner: S, read_meter: Arc<dyn Meter>, write_meter: Arc<dyn Meter>,
+    ) -> Self {
+        Self {
+            inner,
+            read_meter,
+            write_meter,
+        }
+    }
+
+    pub(crate) fn into_inner(self) -> S { self.inner }
+}
+
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead
+    for MeteredStream<S>
+{
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let poll = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
+        if let std::task::Poll::Ready(Ok(())) = &poll {
+            let delta = buf.filled().len().saturating_sub(before);
+            if delta > 0 {
+                self.read_meter.mark(delta);
+            }
+        }
+        poll
+    }
+}
+
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite
+    for MeteredStream<S>
+{
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>, buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let poll = std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let std::task::Poll::Ready(Ok(n)) = &poll {
+            if *n > 0 {
+                self.write_meter.mark(*n);
+            }
+        }
+        poll
+    }
+
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>, bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let poll =
+            std::pin::Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+        if let std::task::Poll::Ready(Ok(n)) = &poll {
+            if *n > 0 {
+                self.write_meter.mark(*n);
+            }
+        }
+        poll
+    }
+
+    fn is_write_vectored(&self) -> bool { self.inner.is_write_vectored() }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
 pub const HIGH_QUEUE_CAPACITY: usize = 4096;
 pub const NORMAL_QUEUE_CAPACITY: usize = 8192;
 pub const LOW_QUEUE_CAPACITY: usize = 8192;
@@ -703,5 +799,32 @@ mod tests {
         handle.record_write(64);
         assert_eq!(handle.stats.sending_buf_bytes.load(Ordering::Relaxed), 64);
         assert!(handle.stats.last_write_ms.load(Ordering::Relaxed) > before);
+    }
+
+    #[tokio::test]
+    async fn metered_stream_counts_raw_socket_read_and_write_bytes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct TestMeter(AtomicUsize);
+        impl Meter for TestMeter {
+            fn count(&self) -> usize { self.0.load(Ordering::Acquire) }
+            fn mark(&self, n: usize) {
+                self.0.fetch_add(n, Ordering::AcqRel);
+            }
+        }
+
+        let rm = Arc::new(TestMeter(AtomicUsize::new(0)));
+        let wm = Arc::new(TestMeter(AtomicUsize::new(0)));
+        let (a, b) = tokio::io::duplex(64);
+        let mut writer = MeteredStream::with_meters(a, rm.clone(), wm.clone());
+        let mut reader = MeteredStream::with_meters(b, rm.clone(), wm.clone());
+
+        let payload = vec![0xABu8; 37];
+        writer.write_all(&payload).await.unwrap();
+        let mut buf = [0u8; 16];
+        let n = reader.read(&mut buf).await.unwrap();
+        assert_eq!(n, 16);
+        assert_eq!(wm.count(), 37);
+        assert_eq!(rm.count(), 16);
     }
 }

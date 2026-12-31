@@ -172,6 +172,8 @@ impl NetworkConfiguration {
     }
 }
 
+pub const MAX_DISCOVERY_EXPIRE_TIME: Duration = Duration::from_secs(300);
+
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct DiscoveryConfiguration {
     pub discover_node_count: u32,
@@ -185,8 +187,22 @@ pub struct DiscoveryConfiguration {
 }
 
 impl DiscoveryConfiguration {
+    pub fn validate(&self) -> Result<(), Error> {
+        if self.expire_time > MAX_DISCOVERY_EXPIRE_TIME {
+            return Err(Error::Msg(format!(
+                "discovery expire_time {:?} exceeds protocol maximum {:?}",
+                self.expire_time, MAX_DISCOVERY_EXPIRE_TIME
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn effective_expire_time(&self) -> Duration {
+        self.expire_time.min(MAX_DISCOVERY_EXPIRE_TIME)
+    }
+
     pub(crate) fn expire_timestamp(&self) -> u64 {
-        (SystemTime::now() + self.expire_time)
+        (SystemTime::now() + self.effective_expire_time())
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs()

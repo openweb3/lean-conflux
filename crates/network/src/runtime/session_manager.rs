@@ -128,7 +128,7 @@ pub struct ActiveRecord {
     pub handle: Arc<ActiveSessionHandle>,
     pub reputation_state: ReputationState,
     pub provisional_archive_since: Option<tokio::time::Instant>,
-    pub unconfirmed_archive_dial: bool,
+    pub unconfirmed_archive_since: Option<tokio::time::Instant>,
     pub drop_seq: u64,
 }
 
@@ -319,7 +319,7 @@ impl RuntimeSessionManager {
                 r.originated
                     && !r.handle.is_expired()
                     && (r.provisional_archive_since.is_some()
-                        || r.unconfirmed_archive_dial)
+                        || r.unconfirmed_archive_since.is_some())
             })
             .count()
     }
@@ -358,16 +358,18 @@ impl RuntimeSessionManager {
         }
     }
 
-    pub fn mark_unconfirmed_archive_dial(&mut self, peer_id: usize) {
+    pub fn mark_unconfirmed_archive_dial(
+        &mut self, peer_id: usize, now: tokio::time::Instant,
+    ) {
         if let Some(rec) = self.active_by_peer.get_mut(&peer_id) {
-            rec.unconfirmed_archive_dial = true;
+            rec.unconfirmed_archive_since = Some(now);
         }
     }
 
     pub fn clear_unconfirmed_archive_by_node(&mut self, node_id: &NodeId) {
         if let Some(&peer_id) = self.active_node_to_peer.get(node_id) {
             if let Some(rec) = self.active_by_peer.get_mut(&peer_id) {
-                rec.unconfirmed_archive_dial = false;
+                rec.unconfirmed_archive_since = None;
             }
         }
     }
@@ -381,20 +383,25 @@ impl RuntimeSessionManager {
         Some((peer_id, rec.handle.clone()))
     }
 
-    pub fn expired_provisional_archive_egress(
+    pub fn expired_unconfirmed_archive_egress(
         &mut self, cutoff: tokio::time::Instant,
-    ) -> Vec<(usize, Arc<ActiveSessionHandle>)> {
+    ) -> Vec<(usize, Arc<ActiveSessionHandle>, bool)> {
         let mut expired = Vec::new();
         for (&peer_id, rec) in self.active_by_peer.iter_mut() {
+            let prov_expired = rec
+                .provisional_archive_since
+                .is_some_and(|since| since <= cutoff);
+            let unconf_expired = rec
+                .unconfirmed_archive_since
+                .is_some_and(|since| since <= cutoff);
             if rec.originated
                 && !rec.handle.is_expired()
-                && rec
-                    .provisional_archive_since
-                    .is_some_and(|since| since <= cutoff)
+                && (prov_expired || unconf_expired)
             {
-                rec.provisional_archive_since = None;
-                rec.unconfirmed_archive_dial = false;
-                expired.push((peer_id, rec.handle.clone()));
+                let was_provisional =
+                    rec.provisional_archive_since.take().is_some();
+                rec.unconfirmed_archive_since = None;
+                expired.push((peer_id, rec.handle.clone(), was_provisional));
             }
         }
         expired
@@ -505,7 +512,7 @@ impl RuntimeSessionManager {
                     && !r.handle.is_expired()
                     && !reserved.contains(&r.node_id)
                     && r.provisional_archive_since.is_none()
-                    && !r.unconfirmed_archive_dial
+                    && r.unconfirmed_archive_since.is_none()
                     && archive_sessions.is_none_or(|s| !s.contains(pid))
             })
             .map(|(pid, r)| (pid, r.handle.clone()))
@@ -525,7 +532,7 @@ impl RuntimeSessionManager {
                     && !r.handle.is_expired()
                     && !reserved.contains(&r.node_id)
                     && r.provisional_archive_since.is_none()
-                    && !r.unconfirmed_archive_dial
+                    && r.unconfirmed_archive_since.is_none()
                     && archive_sessions.is_none_or(|s| !s.contains(pid))
             })
             .count()
@@ -787,7 +794,7 @@ impl RuntimeSessionManager {
                 handle,
                 reputation_state: ReputationState::Pending,
                 provisional_archive_since: None,
-                unconfirmed_archive_dial: false,
+                unconfirmed_archive_since: None,
                 drop_seq,
             },
         );

@@ -12,7 +12,7 @@ use log::warn;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     net::IpAddr,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 const MAX_DROPPED_PEER_GENERATIONS: usize = 4096;
@@ -249,8 +249,10 @@ impl NodeDatabase {
         }
 
         let mut node = Node::new(entry.id, entry.endpoint);
+        let now = SystemTime::now();
         node.last_contact = Some(NodeContact::success());
         node.last_connected = Some(NodeContact::success());
+        node.last_endpoint_update = Some(now);
         node.stream_token = Some(stream_token);
         if let Some(existing_tags) = self
             .trusted_nodes
@@ -326,6 +328,11 @@ impl NodeDatabase {
 
             if let Some(old_node) = self.promote_with_untrusted(&node.id, ip) {
                 node.last_connected = old_node.last_connected;
+                node.last_endpoint_update = if old_node.endpoint == node.endpoint {
+                    old_node.last_endpoint_update
+                } else {
+                    Some(SystemTime::now())
+                };
                 node.stream_token = old_node.stream_token;
                 node.tags = old_node.tags;
                 self.trusted_node_tag_index.add_node(&node);
@@ -341,6 +348,11 @@ impl NodeDatabase {
                     // new IP into a full subnet self-evicted the existing node
                     // record inside `insert_ip_limit`.
                     node.last_connected = old.last_connected;
+                    node.last_endpoint_update = if old.endpoint == node.endpoint {
+                        old.last_endpoint_update
+                    } else {
+                        Some(SystemTime::now())
+                    };
                     node.stream_token = old.stream_token;
                     node.tags = old.tags;
                 }
@@ -380,6 +392,11 @@ impl NodeDatabase {
             if let Some(old_node) = self.promote_with_untrusted(&node.id, ip) {
                 node.last_contact = old_node.last_contact;
                 node.last_connected = old_node.last_connected;
+                node.last_endpoint_update = if old_node.endpoint == node.endpoint {
+                    old_node.last_endpoint_update
+                } else {
+                    Some(SystemTime::now())
+                };
                 node.stream_token = old_node.stream_token;
                 node.tags = old_node.tags;
                 self.trusted_node_tag_index.add_node(&node);
@@ -1691,6 +1708,7 @@ mod tests {
         assert!(!tagged.contains(&active_entry.id));
         assert!(tagged.contains(&expired_entry.id));
 
+        drop((db, blacklisted, trusted));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

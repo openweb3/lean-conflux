@@ -80,7 +80,14 @@ async fn wait_shutdown(shutdown_rx: &mut watch::Receiver<bool>) {
     }
 }
 
-fn spawn_nat_cleanup(mapped: MappedExternalAddress, guard: NatCleanupGuard) {
+fn spawn_nat_cleanup(
+    mapped: MappedExternalAddress, guard: NatCleanupGuard,
+) -> Option<watch::Receiver<bool>> {
+    if !mapped.has_exclusive_cleanup_owner() {
+        drop(mapped);
+        return None;
+    }
+    let done_rx = mapped.cleanup_done_rx();
     if std::thread::Builder::new()
         .name("p2p-nat-unmap".into())
         .spawn(move || {
@@ -89,8 +96,40 @@ fn spawn_nat_cleanup(mapped: MappedExternalAddress, guard: NatCleanupGuard) {
         })
         .is_err()
     {
-        warn!("Failed to spawn p2p-nat-unmap thread; skipping NAT cleanup");
+        warn!("Failed to spawn p2p-nat-unmap thread; falling back to drop cleanup");
     }
+    done_rx
+}
+
+async fn wait_pending_before_remap(
+    pending_cleanups: &mut Vec<watch::Receiver<bool>>,
+    pending_workers: &mut Vec<oneshot::Receiver<()>>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> bool {
+    for mut worker_rx in pending_workers.drain(..) {
+        tokio::select! {
+            biased;
+            _ = wait_shutdown(shutdown_rx) => return false,
+            _ = &mut worker_rx => {}
+        }
+    }
+    for mut done_rx in pending_cleanups.drain(..) {
+        loop {
+            if *done_rx.borrow() {
+                break;
+            }
+            tokio::select! {
+                biased;
+                _ = wait_shutdown(shutdown_rx) => return false,
+                res = done_rx.changed() => {
+                    if res.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    true
 }
 
 fn attach_drop_guard(
@@ -191,17 +230,19 @@ where
     ));
     let control_for_thread = control.clone();
     let mapper_guard = tracker.acquire();
+    let initial_tracker = tracker.clone();
     let (ready_tx, ready_rx) = watch::channel(false);
     let (result_tx, mut result_rx) = oneshot::channel();
     if let Err(e) = std::thread::Builder::new()
         .name("p2p-nat-map".into())
         .spawn(move || {
             let _mapper_guard = mapper_guard;
-            if let Some(mapped) = initial_mapper(
+            if let Some(mut mapped) = initial_mapper(
                 initial_local,
                 NatRenewalTarget::Any,
                 control_for_thread.clone(),
             ) {
+                attach_drop_guard(&mut mapped, &initial_tracker);
                 if control_for_thread.is_cancelled() {
                     mapped.cleanup();
                 } else if let Err(dropped) = result_tx.send(mapped) {
@@ -249,8 +290,7 @@ where
                         spawn_nat_cleanup(mapped, task_tracker.acquire());
                     }
                     None
-                } else if let Ok(mut mapped) = res {
-                    attach_drop_guard(&mut mapped, &task_tracker);
+                } else if let Ok(mapped) = res {
                     info!("NAT mapped to external address {}", mapped.endpoint.address);
                     *public_endpoint.write() = mapped.endpoint.clone();
                     Some(mapped)
@@ -285,6 +325,8 @@ where
                 MappedExternalAddress,
                 tokio::time::Instant,
             )> = Some((mapped, now + initial_lifetime));
+            let mut pending_cleanups: Vec<watch::Receiver<bool>> = Vec::new();
+            let mut pending_workers: Vec<oneshot::Receiver<()>> = Vec::new();
 
             loop {
                 if current
@@ -293,7 +335,7 @@ where
                 {
                     wait_shutdown(&mut shutdown_rx).await;
                     if let Some((active, _)) = current.take() {
-                        spawn_nat_cleanup(active, task_tracker.acquire());
+                        let _ = spawn_nat_cleanup(active, task_tracker.acquire());
                     }
                     break;
                 }
@@ -306,7 +348,7 @@ where
                     biased;
                     _ = wait_shutdown(&mut shutdown_rx) => {
                         if let Some((active, _)) = current.take() {
-                            spawn_nat_cleanup(active, task_tracker.acquire());
+                            let _ = spawn_nat_cleanup(active, task_tracker.acquire());
                         }
                         break;
                     }
@@ -318,34 +360,64 @@ where
                     warn!("NAT lease expired before renewal succeeded; reverting public endpoint");
                     *public_endpoint.write() = fallback_endpoint.clone();
                     if let Some((expired, _)) = current.take() {
-                        spawn_nat_cleanup(expired, task_tracker.acquire());
+                        if let Some(done_rx) =
+                            spawn_nat_cleanup(expired, task_tracker.acquire())
+                        {
+                            pending_cleanups.push(done_rx);
+                        }
                     }
                 }
                 if now < next_attempt_at {
                     continue;
                 }
 
+                if !wait_pending_before_remap(
+                    &mut pending_cleanups,
+                    &mut pending_workers,
+                    &mut shutdown_rx,
+                )
+                .await
+                {
+                    if let Some((active, _)) = current.take() {
+                        let _ =
+                            spawn_nat_cleanup(active, task_tracker.acquire());
+                    }
+                    break;
+                }
+
                 let target = current
                     .as_ref()
                     .map_or(NatRenewalTarget::Any, |(m, _)| m.renewal_target());
+                let existing_owner = current
+                    .as_ref()
+                    .and_then(|(m, _)| m.weak_cleanup_owner());
                 let renew_ctrl = Arc::new(NatMappingControl::new(
                     std::time::Instant::now() + timeout,
                 ));
+                let _cancel_renew_on_drop = CancelOnDrop(renew_ctrl.clone());
                 let renew_deadline = tokio::time::Instant::now() + timeout;
                 let renew_ctrl_t = renew_ctrl.clone();
                 let renew_mapper = mapper.clone();
                 let renew_local = local_endpoint.clone();
                 let renew_guard = task_tracker.acquire();
+                let worker_tracker = task_tracker.clone();
+                let (worker_done_tx, worker_done_rx) = oneshot::channel();
                 let (renew_tx, mut renew_rx) = oneshot::channel();
                 if let Err(e) = std::thread::Builder::new()
                     .name("p2p-nat-renew".into())
                     .spawn(move || {
                         let _renew_guard = renew_guard;
-                        if let Some(new_mapped) = renew_mapper(
+                        let _worker_done_tx = worker_done_tx;
+                        if let Some(mut new_mapped) = renew_mapper(
                             renew_local,
                             target,
                             renew_ctrl_t.clone(),
                         ) {
+                            attach_drop_guard(&mut new_mapped, &worker_tracker);
+                            if let Some(ref existing) = existing_owner {
+                                new_mapped
+                                    .adopt_existing_owner_if_same_key(existing);
+                            }
                             if renew_ctrl_t.is_cancelled() {
                                 new_mapped.cleanup();
                             } else if let Err(dropped) =
@@ -364,7 +436,12 @@ where
                     if current.as_ref().is_some_and(|(_, exp)| now >= *exp) {
                         *public_endpoint.write() = fallback_endpoint.clone();
                         if let Some((expired, _)) = current.take() {
-                            spawn_nat_cleanup(expired, task_tracker.acquire());
+                            if let Some(done_rx) = spawn_nat_cleanup(
+                                expired,
+                                task_tracker.acquire(),
+                            ) {
+                                pending_cleanups.push(done_rx);
+                            }
                         }
                     }
                     next_attempt_at = now + retry_backoff;
@@ -372,45 +449,69 @@ where
                     continue;
                 }
 
-                let renew_outcome = tokio::select! {
-                    biased;
-                    _ = wait_shutdown(&mut shutdown_rx) => {
-                        renew_ctrl.cancel();
-                        renew_rx.close();
-                        if let Ok(late) = renew_rx.try_recv() {
-                            spawn_nat_cleanup(late, task_tracker.acquire());
-                        }
-                        if let Some((active, _)) = current.take() {
-                            spawn_nat_cleanup(active, task_tracker.acquire());
-                        }
-                        break;
-                    }
-                    res = &mut renew_rx => {
-                        if *shutdown_rx.borrow()
-                            || tokio::time::Instant::now() >= renew_deadline
-                        {
-                            renew_ctrl.cancel();
-                            if let Ok(late) = res {
-                                spawn_nat_cleanup(late, task_tracker.acquire());
-                            }
-                            None
-                        } else {
-                            res.ok()
-                        }
-                    }
-                    _ = tokio::time::sleep_until(renew_deadline) => {
-                        renew_ctrl.cancel();
-                        renew_rx.close();
-                        if let Ok(late) = renew_rx.try_recv() {
-                            spawn_nat_cleanup(late, task_tracker.acquire());
-                        }
+                let mut expired_published = false;
+                let mut shutdown_now = false;
+                let renew_outcome = loop {
+                    let expiry_deadline = if !expired_published {
+                        current.as_ref().map(|(_, exp)| *exp)
+                    } else {
                         None
+                    };
+                    let lease_expiry_fut = async {
+                        match expiry_deadline {
+                            Some(exp) => tokio::time::sleep_until(exp).await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    };
+                    tokio::select! {
+                        biased;
+                        _ = wait_shutdown(&mut shutdown_rx) => {
+                            renew_ctrl.cancel();
+                            renew_rx.close();
+                            if let Ok(late) = renew_rx.try_recv() {
+                                let _ = spawn_nat_cleanup(late, task_tracker.acquire());
+                            }
+                            if let Some((active, _)) = current.take() {
+                                let _ = spawn_nat_cleanup(active, task_tracker.acquire());
+                            }
+                            shutdown_now = true;
+                            break None;
+                        }
+                        res = &mut renew_rx => {
+                            if *shutdown_rx.borrow()
+                                || tokio::time::Instant::now() >= renew_deadline
+                            {
+                                renew_ctrl.cancel();
+                                if let Ok(late) = res {
+                                    let _ = spawn_nat_cleanup(late, task_tracker.acquire());
+                                }
+                                pending_workers.push(worker_done_rx);
+                                break None;
+                            }
+                            break res.ok();
+                        }
+                        _ = tokio::time::sleep_until(renew_deadline) => {
+                            renew_ctrl.cancel();
+                            renew_rx.close();
+                            if let Ok(late) = renew_rx.try_recv() {
+                                let _ = spawn_nat_cleanup(late, task_tracker.acquire());
+                            }
+                            pending_workers.push(worker_done_rx);
+                            break None;
+                        }
+                        _ = lease_expiry_fut => {
+                            warn!("NAT lease expired while renewal was in flight; publishing fallback");
+                            *public_endpoint.write() = fallback_endpoint.clone();
+                            expired_published = true;
+                        }
                     }
                 };
+                if shutdown_now {
+                    break;
+                }
 
                 let now = tokio::time::Instant::now();
-                if let Some(mut new_mapped) = renew_outcome {
-                    attach_drop_guard(&mut new_mapped, &task_tracker);
+                if let Some(new_mapped) = renew_outcome {
                     if new_mapped.endpoint != *public_endpoint.read() {
                         info!(
                             "NAT mapping renewed with updated external address {}",
@@ -418,13 +519,17 @@ where
                         );
                         *public_endpoint.write() = new_mapped.endpoint.clone();
                     }
-                    if let Some((mut old_mapped, _)) = current.take() {
+                    if let Some((old_mapped, _)) = current.take() {
                         let same_lease = old_mapped.lease_key().is_some()
                             && old_mapped.lease_key() == new_mapped.lease_key();
                         if same_lease {
-                            old_mapped.disarm_cleanup();
-                        } else {
-                            spawn_nat_cleanup(old_mapped, task_tracker.acquire());
+                            // Shared cleanup owner keeps refcount > 0 on `new_mapped`.
+                            drop(old_mapped);
+                        } else if let Some(done_rx) = spawn_nat_cleanup(
+                            old_mapped,
+                            task_tracker.acquire(),
+                        ) {
+                            pending_cleanups.push(done_rx);
                         }
                     }
                     if let Some(lt) = new_mapped.lease_lifetime {
@@ -438,11 +543,18 @@ where
                         current = Some((new_mapped, now));
                     }
                 } else {
-                    if current.as_ref().is_some_and(|(_, exp)| now >= *exp) {
+                    if expired_published
+                        || current.as_ref().is_some_and(|(_, exp)| now >= *exp)
+                    {
                         warn!("NAT lease renewal failed past expiry; reverting public endpoint and retrying");
                         *public_endpoint.write() = fallback_endpoint.clone();
                         if let Some((expired, _)) = current.take() {
-                            spawn_nat_cleanup(expired, task_tracker.acquire());
+                            if let Some(done_rx) = spawn_nat_cleanup(
+                                expired,
+                                task_tracker.acquire(),
+                            ) {
+                                pending_cleanups.push(done_rx);
+                            }
                         }
                     } else {
                         debug!(
@@ -969,8 +1081,9 @@ mod tests {
             .await
             .unwrap()
         );
-        assert_eq!(ep1_cleanups.load(Ordering::SeqCst), 0);
-        assert_eq!(ep2_cleanups.load(Ordering::SeqCst), 1);
+        // Same lease_id=42 shares the single cleanup owner adopted from `ep1`.
+        assert_eq!(ep1_cleanups.load(Ordering::SeqCst), 1);
+        assert_eq!(ep2_cleanups.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
@@ -1169,5 +1282,266 @@ mod tests {
             .unwrap()
         );
         assert_eq!(ep2_cleanups.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn nat_reacquisition_waits_for_expired_cleanup_completion() {
+        let cfg = test_nat_config();
+        let initial = NodeEndpoint {
+            address: "127.0.0.1:32323".parse().unwrap(),
+            udp_port: 32323,
+        };
+        let ep1 = NodeEndpoint {
+            address: "203.0.113.61:32323".parse().unwrap(),
+            udp_port: 32323,
+        };
+        let ep2 = NodeEndpoint {
+            address: "203.0.113.62:32323".parse().unwrap(),
+            udp_port: 32323,
+        };
+        let public_endpoint = Arc::new(RwLock::new(initial.clone()));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let cleanup_finished = Arc::new(AtomicBool::new(false));
+        let saw_cleanup_done_before_remap = Arc::new(AtomicBool::new(false));
+        let calls_t = calls.clone();
+        let cf_t = cleanup_finished.clone();
+        let saw_t = saw_cleanup_done_before_remap.clone();
+        let ep1_t = ep1.clone();
+        let ep2_t = ep2.clone();
+
+        let (mut ready_rx, tracker) = spawn_nat_mapping_with_mapper(
+            &Handle::current(),
+            &cfg,
+            initial,
+            public_endpoint.clone(),
+            shutdown_rx,
+            Duration::from_secs(5),
+            move |_, _, _| {
+                let n = calls_t.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    let cf = cf_t.clone();
+                    Some(MappedExternalAddress::with_cleanup_lifetime_and_key(
+                        ep1_t.clone(),
+                        Duration::from_millis(120),
+                        10,
+                        move || {
+                            std::thread::sleep(Duration::from_millis(180));
+                            cf.store(true, Ordering::Release);
+                        },
+                    ))
+                } else if n == 1 {
+                    std::thread::sleep(Duration::from_millis(120));
+                    None
+                } else {
+                    saw_t.store(cf_t.load(Ordering::Acquire), Ordering::Release);
+                    Some(MappedExternalAddress::with_cleanup_lifetime_and_key(
+                        ep2_t.clone(),
+                        Duration::from_secs(60),
+                        11,
+                        || {},
+                    ))
+                }
+            },
+        );
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !*ready_rx.borrow() {
+                ready_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while public_endpoint.read().address != ep2.address {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("reacquisition should complete after expiry cleanup");
+        assert!(
+            saw_cleanup_done_before_remap.load(Ordering::Acquire),
+            "reacquisition must wait until expired lease cleanup finishes"
+        );
+
+        let _ = shutdown_tx.send(true);
+        assert!(
+            tokio::task::spawn_blocking(move || {
+                tracker.wait_timeout(Duration::from_secs(2))
+            })
+            .await
+            .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn nat_slow_renewal_publishes_fallback_at_expiry_and_keeps_same_key_alive_on_timeout()
+    {
+        let cfg = test_nat_config();
+        let initial = NodeEndpoint {
+            address: "127.0.0.1:32323".parse().unwrap(),
+            udp_port: 32323,
+        };
+        let ep1 = NodeEndpoint {
+            address: "203.0.113.71:32323".parse().unwrap(),
+            udp_port: 32323,
+        };
+        let public_endpoint = Arc::new(RwLock::new(initial.clone()));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let cleanups = Arc::new(AtomicUsize::new(0));
+        let (fallback_seen_tx, fallback_seen_rx) = oneshot::channel();
+        let fallback_seen_tx =
+            Arc::new(parking_lot::Mutex::new(Some(fallback_seen_tx)));
+        let calls_t = calls.clone();
+        let cleanups_t = cleanups.clone();
+        let ep1_t = ep1.clone();
+        let initial_addr = initial.address;
+        let pub_t = public_endpoint.clone();
+
+        let (mut ready_rx, tracker) = spawn_nat_mapping_with_mapper(
+            &Handle::current(),
+            &cfg,
+            initial,
+            public_endpoint.clone(),
+            shutdown_rx,
+            Duration::from_millis(600),
+            move |_, _, _| {
+                let n = calls_t.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    let c = cleanups_t.clone();
+                    Some(MappedExternalAddress::with_cleanup_lifetime_and_key(
+                        ep1_t.clone(),
+                        Duration::from_millis(120),
+                        21,
+                        move || {
+                            c.fetch_add(1, Ordering::SeqCst);
+                        },
+                    ))
+                } else {
+                    std::thread::sleep(Duration::from_millis(260));
+                    if pub_t.read().address == initial_addr {
+                        if let Some(tx) = fallback_seen_tx.lock().take() {
+                            let _ = tx.send(());
+                        }
+                    }
+                    None
+                }
+            },
+        );
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !*ready_rx.borrow() {
+                ready_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(1), fallback_seen_rx)
+            .await
+            .expect("fallback must be published at lease expiry while renewal is in flight")
+            .unwrap();
+
+        let _ = shutdown_tx.send(true);
+        assert!(
+            tokio::task::spawn_blocking(move || {
+                tracker.wait_timeout(Duration::from_secs(2))
+            })
+            .await
+            .unwrap()
+        );
+        assert_eq!(cleanups.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn nat_task_drop_cancels_in_flight_renewal() {
+        let cfg = test_nat_config();
+        let initial = NodeEndpoint {
+            address: "127.0.0.1:32323".parse().unwrap(),
+            udp_port: 32323,
+        };
+        let ep1 = NodeEndpoint {
+            address: "203.0.113.81:32323".parse().unwrap(),
+            udp_port: 32323,
+        };
+        let public_endpoint = Arc::new(RwLock::new(initial.clone()));
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (in_renew_tx, in_renew_rx) = oneshot::channel();
+        let in_renew_tx = Arc::new(parking_lot::Mutex::new(Some(in_renew_tx)));
+        let (cancelled_tx, cancelled_rx) = oneshot::channel();
+        let cancelled_tx =
+            Arc::new(parking_lot::Mutex::new(Some(cancelled_tx)));
+        let calls_t = calls.clone();
+        let ep1_t = ep1.clone();
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (mut ready_rx, tracker) = spawn_nat_mapping_with_mapper(
+            rt.handle(),
+            &cfg,
+            initial,
+            public_endpoint,
+            shutdown_rx,
+            Duration::from_secs(5),
+            move |_, _, ctrl| {
+                let n = calls_t.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    Some(MappedExternalAddress::with_cleanup_lifetime_and_key(
+                        ep1_t.clone(),
+                        Duration::from_millis(80),
+                        31,
+                        || {},
+                    ))
+                } else {
+                    if let Some(tx) = in_renew_tx.lock().take() {
+                        let _ = tx.send(());
+                    }
+                    let deadline =
+                        std::time::Instant::now() + Duration::from_secs(2);
+                    while !ctrl.is_cancelled()
+                        && std::time::Instant::now() < deadline
+                    {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    if let Some(tx) = cancelled_tx.lock().take() {
+                        let _ = tx.send(ctrl.is_cancelled());
+                    }
+                    None
+                }
+            },
+        );
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !*ready_rx.borrow() {
+                ready_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), in_renew_rx)
+            .await
+            .unwrap()
+            .unwrap();
+
+        rt.shutdown_background();
+        let saw_cancelled =
+            tokio::time::timeout(Duration::from_secs(2), cancelled_rx)
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(saw_cancelled, "dropping task must cancel in-flight renewal");
+        assert!(
+            tokio::task::spawn_blocking(move || {
+                tracker.wait_timeout(Duration::from_secs(2))
+            })
+            .await
+            .unwrap()
+        );
     }
 }

@@ -95,7 +95,7 @@ impl Handleable for GetBlocksWithPublicResponse {
             req.hashes.iter().cloned().collect()
         };
 
-        ctx.manager.recover_public_queue.dispatch(
+        ctx.manager.enqueue_recover_public_task(
             ctx.io,
             RecoverPublicTask::new(
                 self.blocks,

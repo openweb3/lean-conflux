@@ -534,10 +534,14 @@ impl Configuration {
     }
 
     pub fn net_config(&self) -> Result<NetworkConfiguration, String> {
+        let discovery_config = self.discovery_protocol();
+        discovery_config
+            .validate()
+            .map_err(|e| format!("invalid discovery configuration: {}", e))?;
         let mut network_config = NetworkConfiguration::new_with_port(
             self.network_id(),
             self.raw_conf.tcp_port,
-            self.discovery_protocol(),
+            discovery_config,
         );
 
         network_config.is_consortium = self.raw_conf.is_consortium;

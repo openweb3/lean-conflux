@@ -35,7 +35,19 @@ const MAX_PENDING_PINGS: usize = 1024;
 const MAX_BLOCKED_RETRIES_PER_ROUND: u16 = 8;
 const MAX_CLOCK_SKEW_SECS: u64 = 60;
 
-fn has_active_or_newer_conn(
+fn has_active_or_newer_endpoint(
+    existing: &crate::node_table::Node, observed_at: SystemTime,
+) -> bool {
+    existing.stream_token.is_some()
+        || existing
+            .last_endpoint_update
+            .is_some_and(|t| t >= observed_at)
+        || existing.last_connected.is_some_and(|c| {
+            !matches!(c, NodeContact::Failure(_)) && c.time() >= observed_at
+        })
+}
+
+fn has_active_or_newer_success(
     existing: &crate::node_table::Node, sent_system_time: SystemTime,
 ) -> bool {
     existing.stream_token.is_some()
@@ -43,12 +55,6 @@ fn has_active_or_newer_conn(
             !matches!(c, NodeContact::Failure(_))
                 && c.time() >= sent_system_time
         })
-}
-
-fn has_active_or_newer_success(
-    existing: &crate::node_table::Node, sent_system_time: SystemTime,
-) -> bool {
-    has_active_or_newer_conn(existing, sent_system_time)
         || matches!(
             existing.last_contact,
             Some(NodeContact::Success(t)) if t >= sent_system_time
@@ -89,6 +95,22 @@ impl PendingPingQueue {
         if self.ids.remove(id) {
             self.queue.retain(|q| q.node.id != *id);
         }
+    }
+
+    fn replace_if_present(
+        &mut self, node: NodeEntry, observed_at: SystemTime,
+    ) -> bool {
+        if !self.ids.contains(&node.id) {
+            return false;
+        }
+        if let Some(existing) =
+            self.queue.iter_mut().find(|q| q.node.id == node.id)
+        {
+            existing.node = node;
+            existing.observed_at = observed_at;
+            return true;
+        }
+        false
     }
 }
 
@@ -223,6 +245,7 @@ pub struct DiscoveryService {
     in_flight_find_nodes: HashMap<NodeId, FindNodeRequest>,
     confirm_liveness_pings: PendingPingQueue,
     adding_nodes: PendingPingQueue,
+    pending_direct_probes: HashMap<NodeId, QueuedPing>,
     blocked_retries: u16,
     ip_filter: IpFilter,
     disc_general: bool,
@@ -242,7 +265,14 @@ impl DiscoveryService {
         net_config: &NetworkConfiguration,
         node_db: Arc<RwLock<NodeDatabase>>, udp_socket: UdpSocket,
     ) -> Self {
-        let cfg = net_config.discovery_config.clone();
+        let mut cfg = net_config.discovery_config.clone();
+        if let Err(e) = cfg.validate() {
+            warn!(
+                "Clamping invalid discovery configuration: {:?}",
+                e
+            );
+            cfg.expire_time = cfg.effective_expire_time();
+        }
         let pre_auth_interval = if cfg.throttling_interval.is_zero() {
             std::time::Duration::from_secs(1)
         } else {
@@ -267,6 +297,7 @@ impl DiscoveryService {
             in_flight_find_nodes: HashMap::new(),
             confirm_liveness_pings: PendingPingQueue::default(),
             adding_nodes: PendingPingQueue::default(),
+            pending_direct_probes: HashMap::new(),
             blocked_retries: 0,
             ip_filter: net_config.ip_filter.clone(),
             disc_general: true,
@@ -373,7 +404,7 @@ impl DiscoveryService {
             return Err(Error::Expired);
         }
         let max_timestamp = secs_since_epoch
-            .saturating_add(self.config.expire_time.as_secs())
+            .saturating_add(crate::MAX_DISCOVERY_EXPIRE_TIME.as_secs())
             .saturating_add(MAX_CLOCK_SKEW_SECS);
         if timestamp > max_timestamp {
             debug!(
@@ -390,6 +421,7 @@ impl DiscoveryService {
         self.in_flight_find_nodes.remove(node_id);
         self.confirm_liveness_pings.remove(node_id);
         self.adding_nodes.remove(node_id);
+        self.pending_direct_probes.remove(node_id);
         self.general_discovery_nodes.remove(node_id);
         self.archive_discovery_nodes.remove(node_id);
     }
@@ -499,7 +531,7 @@ impl DiscoveryService {
                         if probe_entry.endpoint.is_valid()
                             && self.is_allowed(&probe_entry)
                         {
-                            self.try_ping(probe_entry).await;
+                            self.try_ping_direct(probe_entry).await;
                         }
                     }
                 }
@@ -565,7 +597,7 @@ impl DiscoveryService {
                                     ) == canonical_socket_addr(
                                         node.endpoint.udp_address(),
                                     );
-                                    if has_active_or_newer_conn(
+                                    if has_active_or_newer_endpoint(
                                         &existing,
                                         observed_at,
                                     ) {
@@ -596,7 +628,7 @@ impl DiscoveryService {
                                     ) == canonical_socket_addr(
                                         node.endpoint.udp_address(),
                                     );
-                                    if has_active_or_newer_conn(
+                                    if has_active_or_newer_endpoint(
                                         &existing,
                                         observed_at,
                                     ) {
@@ -620,6 +652,15 @@ impl DiscoveryService {
                                 }
                             }
                         }
+                    }
+                    if let Some(follow_up) =
+                        self.pending_direct_probes.remove(&sender_id)
+                    {
+                        self.try_ping_observed(
+                            follow_up.node,
+                            follow_up.observed_at,
+                        )
+                        .await;
                     }
                     self.drain_pending_pings().await;
                 }
@@ -687,8 +728,21 @@ impl DiscoveryService {
                 if !inserted {
                     return Ok(());
                 }
-                if entry.get().is_completed() {
+                let completed_find = entry.get().is_completed();
+                if completed_find {
                     entry.remove();
+                }
+
+                if completed_find {
+                    if let Some(follow_up) =
+                        self.pending_direct_probes.remove(&sender_id)
+                    {
+                        self.try_ping_observed(
+                            follow_up.node,
+                            follow_up.observed_at,
+                        )
+                        .await;
+                    }
                 }
 
                 let observed_at = SystemTime::now();
@@ -717,8 +771,49 @@ impl DiscoveryService {
         }
     }
 
+    #[cfg(test)]
     async fn try_ping(&mut self, node: NodeEntry) {
         self.try_ping_observed(node, SystemTime::now()).await;
+    }
+
+    async fn try_ping_direct(&mut self, node: NodeEntry) {
+        if self.config.max_nodes_ping == 0 || !self.is_allowed(&node) {
+            return;
+        }
+        let observed_at = SystemTime::now();
+        if let Some(in_flight) = self.in_flight_pings.get(&node.id) {
+            if in_flight.node.endpoint != node.endpoint
+                && (self.pending_direct_probes.contains_key(&node.id)
+                    || self.pending_direct_probes.len() < MAX_PENDING_PINGS)
+            {
+                self.pending_direct_probes.insert(
+                    node.id,
+                    QueuedPing { node, observed_at },
+                );
+            }
+            return;
+        }
+        if self.in_flight_find_nodes.contains_key(&node.id)
+            || self.confirm_liveness_pings.contains(&node.id)
+        {
+            if self.pending_direct_probes.contains_key(&node.id)
+                || self.pending_direct_probes.len() < MAX_PENDING_PINGS
+            {
+                self.pending_direct_probes.insert(
+                    node.id,
+                    QueuedPing { node, observed_at },
+                );
+            }
+            return;
+        }
+        if self
+            .adding_nodes
+            .replace_if_present(node.clone(), observed_at)
+        {
+            self.drain_pending_pings().await;
+            return;
+        }
+        self.try_ping_observed(node, observed_at).await;
     }
 
     async fn try_ping_observed(
@@ -841,6 +936,7 @@ impl DiscoveryService {
     async fn round(&mut self) {
         let now = Instant::now();
         let mut expired: Vec<(NodeId, SocketAddr, SystemTime)> = Vec::new();
+        let mut follow_up_ids: Vec<NodeId> = Vec::new();
         let ping_timeout = self.config.ping_timeout;
         self.in_flight_pings.retain(|node_id, req| {
             if now.duration_since(req.sent_at) > ping_timeout {
@@ -849,6 +945,7 @@ impl DiscoveryService {
                     req.node.endpoint.udp_address(),
                     req.sent_system_time,
                 ));
+                follow_up_ids.push(*node_id);
                 false
             } else {
                 true
@@ -860,8 +957,11 @@ impl DiscoveryService {
             if now.duration_since(req.sent_at) > find_timeout {
                 if req.should_penalize_timeout() {
                     expired.push((*node_id, req.endpoint, req.sent_system_time));
+                    follow_up_ids.push(*node_id);
                 } else if !req.is_completed() {
                     confirm_liveness_ids.push(*node_id);
+                } else {
+                    follow_up_ids.push(*node_id);
                 }
                 false
             } else {
@@ -892,6 +992,12 @@ impl DiscoveryService {
             });
             if let Some(entry) = entry {
                 self.try_confirm_liveness_ping(entry).await;
+            }
+        }
+        for id in follow_up_ids {
+            if let Some(follow_up) = self.pending_direct_probes.remove(&id) {
+                self.try_ping_observed(follow_up.node, follow_up.observed_at)
+                    .await;
             }
         }
 
@@ -2469,5 +2575,277 @@ mod tests {
             db.read().get(&peer_id, true).unwrap().endpoint.address.port(),
             new_tcp_port
         );
+    }
+
+    #[tokio::test]
+    async fn check_timestamp_accepts_peer_ttl_within_protocol_max_and_validates_sender_config()
+    {
+        use cfxkey::{Generator, Random};
+
+        let local_keys = Random.generate().unwrap();
+        let mut disc_cfg = DiscoveryConfiguration::default();
+        disc_cfg.expire_time = Duration::from_secs(20);
+        let net_cfg = NetworkConfiguration::new(1, disc_cfg);
+        let db = Arc::new(RwLock::new(NodeDatabase::new(None, 2)));
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let local_ep = Arc::new(RwLock::new(NodeEndpoint {
+            address: udp.local_addr().unwrap(),
+            udp_port: udp.local_addr().unwrap().port(),
+        }));
+        let svc = DiscoveryService::new(&local_keys, local_ep, &net_cfg, db, udp);
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        // A 20s receiver accepts a fresh 120s packet from a peer within protocol max.
+        assert!(svc.check_timestamp(now.saturating_add(120)).is_ok());
+        assert!(matches!(
+            svc.check_timestamp(
+                now.saturating_add(
+                    crate::MAX_DISCOVERY_EXPIRE_TIME.as_secs()
+                        + MAX_CLOCK_SKEW_SECS
+                        + 5
+                )
+            ),
+            Err(Error::Expired)
+        ));
+
+        let mut bad_cfg = DiscoveryConfiguration::default();
+        bad_cfg.expire_time =
+            crate::MAX_DISCOVERY_EXPIRE_TIME + Duration::from_secs(1);
+        assert!(bad_cfg.validate().is_err());
+        assert_eq!(
+            bad_cfg.effective_expire_time(),
+            crate::MAX_DISCOVERY_EXPIRE_TIME
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_ping_with_changed_tcp_port_replaces_queued_and_follows_up_in_flight_ping()
+    {
+        use cfxkey::{Generator, Random};
+
+        let local_keys = Random.generate().unwrap();
+        let peer_keys = Random.generate().unwrap();
+        let peer_id = *peer_keys.public();
+        let peer_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = peer_sock.local_addr().unwrap();
+
+        let db = Arc::new(RwLock::new(NodeDatabase::new(None, 0)));
+        let mut net_cfg =
+            NetworkConfiguration::new(1, DiscoveryConfiguration::default());
+        net_cfg.discovery_config.max_nodes_ping = 1;
+        net_cfg.discovery_config.expire_time = Duration::from_secs(60);
+        net_cfg.discovery_config.throttling_limit_ping = 10;
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = udp.local_addr().unwrap();
+        let local_ep = Arc::new(RwLock::new(NodeEndpoint {
+            address: local_addr,
+            udp_port: local_addr.port(),
+        }));
+        let mut svc = DiscoveryService::new(
+            &local_keys,
+            local_ep,
+            &net_cfg,
+            db.clone(),
+            udp,
+        );
+
+        let old_ep = NodeEndpoint {
+            address: SocketAddr::new(peer_addr.ip(), 31001),
+            udp_port: peer_addr.port(),
+        };
+        let new_ep = NodeEndpoint {
+            address: SocketAddr::new(peer_addr.ip(), 31002),
+            udp_port: peer_addr.port(),
+        };
+        // Case 1: queued entry gets replaced in place with the latest direct endpoint.
+        svc.adding_nodes.push(
+            NodeEntry {
+                id: peer_id,
+                endpoint: old_ep.clone(),
+            },
+            SystemTime::now(),
+        );
+        // Occupy the single in-flight slot so drain doesn't pop yet.
+        let other_id = *Random.generate().unwrap().public();
+        svc.in_flight_pings.insert(
+            other_id,
+            PingRequest {
+                sent_at: Instant::now(),
+                sent_system_time: SystemTime::now(),
+                observed_at: SystemTime::now(),
+                ping_drop_seq: 0,
+                node: NodeEntry {
+                    id: other_id,
+                    endpoint: NodeEndpoint {
+                        address: "198.51.100.99:32323".parse().unwrap(),
+                        udp_port: 32323,
+                    },
+                },
+                echo_hash: H256::zero(),
+                confirm_liveness: false,
+            },
+        );
+        svc.try_ping_direct(NodeEntry {
+            id: peer_id,
+            endpoint: new_ep.clone(),
+        })
+        .await;
+        assert_eq!(svc.adding_nodes.queue[0].node.endpoint, new_ep);
+
+        // Case 2: in-flight ping gets a follow-up direct probe when Pong arrives.
+        svc.adding_nodes.remove(&peer_id);
+        svc.in_flight_pings.remove(&other_id);
+        let echo_hash = H256::from_low_u64_be(99);
+        svc.in_flight_pings.insert(
+            peer_id,
+            PingRequest {
+                sent_at: Instant::now(),
+                sent_system_time: SystemTime::now(),
+                observed_at: SystemTime::now(),
+                ping_drop_seq: 0,
+                node: NodeEntry {
+                    id: peer_id,
+                    endpoint: old_ep,
+                },
+                echo_hash,
+                confirm_liveness: false,
+            },
+        );
+        svc.try_ping_direct(NodeEntry {
+            id: peer_id,
+            endpoint: new_ep.clone(),
+        })
+        .await;
+        assert!(svc.pending_direct_probes.contains_key(&peer_id));
+
+        let pong = DiscoveryPacket::Pong {
+            to: NodeEndpoint {
+                address: local_addr,
+                udp_port: local_addr.port(),
+            },
+            echo_hash,
+            expire_timestamp: net_cfg.discovery_config.expire_timestamp(),
+        };
+        let (pong_raw, _) =
+            encode_discovery_packet(&pong, peer_keys.secret()).unwrap();
+        svc.on_datagram(&pong_raw, peer_addr).await.unwrap();
+        assert!(!svc.pending_direct_probes.contains_key(&peer_id));
+        assert_eq!(
+            svc.in_flight_pings.get(&peer_id).unwrap().node.endpoint,
+            new_ep
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_session_close_preserves_newer_hello_endpoint_against_stale_pong_without_blocking_timeout_penalty()
+    {
+        use cfxkey::{Generator, Random};
+
+        let local_keys = Random.generate().unwrap();
+        let peer_keys = Random.generate().unwrap();
+        let peer_id = *peer_keys.public();
+        let peer_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = peer_sock.local_addr().unwrap();
+
+        let observed_before_hello =
+            SystemTime::now() - Duration::from_secs(10);
+        let old_ep = NodeEndpoint {
+            address: SocketAddr::new(peer_addr.ip(), 32001),
+            udp_port: peer_addr.port(),
+        };
+        let hello_ep = NodeEndpoint {
+            address: SocketAddr::new(peer_addr.ip(), 32002),
+            udp_port: peer_addr.port(),
+        };
+
+        let db = Arc::new(RwLock::new(NodeDatabase::new(None, 0)));
+        db.write().insert_trusted(NodeEntry {
+            id: peer_id,
+            endpoint: old_ep.clone(),
+        });
+        db.write().insert_with_token(
+            NodeEntry {
+                id: peer_id,
+                endpoint: hello_ep.clone(),
+            },
+            1,
+        );
+        // Simulate failed session close: clear stream token and record Failure.
+        db.write().clear_stream_token(&peer_id, 1);
+        db.write().note_failure(&peer_id, true, false);
+
+        let mut net_cfg =
+            NetworkConfiguration::new(1, DiscoveryConfiguration::default());
+        net_cfg.discovery_config.max_nodes_ping = 4;
+        net_cfg.discovery_config.expire_time = Duration::from_secs(60);
+        net_cfg.discovery_config.ping_timeout = Duration::from_millis(50);
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = udp.local_addr().unwrap();
+        let local_ep = Arc::new(RwLock::new(NodeEndpoint {
+            address: local_addr,
+            udp_port: local_addr.port(),
+        }));
+        let mut svc = DiscoveryService::new(
+            &local_keys,
+            local_ep,
+            &net_cfg,
+            db.clone(),
+            udp,
+        );
+
+        let echo_hash = H256::from_low_u64_be(123);
+        svc.in_flight_pings.insert(
+            peer_id,
+            PingRequest {
+                sent_at: Instant::now(),
+                sent_system_time: observed_before_hello,
+                observed_at: observed_before_hello,
+                ping_drop_seq: 0,
+                node: NodeEntry {
+                    id: peer_id,
+                    endpoint: old_ep,
+                },
+                echo_hash,
+                confirm_liveness: false,
+            },
+        );
+        let pong = DiscoveryPacket::Pong {
+            to: NodeEndpoint {
+                address: local_addr,
+                udp_port: local_addr.port(),
+            },
+            echo_hash,
+            expire_timestamp: net_cfg.discovery_config.expire_timestamp(),
+        };
+        let (pong_raw, _) =
+            encode_discovery_packet(&pong, peer_keys.secret()).unwrap();
+        svc.on_datagram(&pong_raw, peer_addr).await.unwrap();
+        assert_eq!(db.read().get(&peer_id, true).unwrap().endpoint, hello_ep);
+
+        // Timed-out probe still applies failure penalty even with last_endpoint_update.
+        let before_fail_time = SystemTime::now();
+        svc.in_flight_pings.insert(
+            peer_id,
+            PingRequest {
+                sent_at: Instant::now() - Duration::from_secs(1),
+                sent_system_time: before_fail_time + Duration::from_secs(1),
+                observed_at: before_fail_time + Duration::from_secs(1),
+                ping_drop_seq: 0,
+                node: NodeEntry {
+                    id: peer_id,
+                    endpoint: hello_ep,
+                },
+                echo_hash: H256::from_low_u64_be(124),
+                confirm_liveness: false,
+            },
+        );
+        svc.round().await;
+        assert!(matches!(
+            db.read().get(&peer_id, true).unwrap().last_contact,
+            Some(NodeContact::Failure(_))
+        ));
     }
 }

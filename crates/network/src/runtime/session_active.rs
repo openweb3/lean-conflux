@@ -8,9 +8,9 @@ use crate::{
             SessionCallback, ShardHandle, DISPATCH_SHARD_BYTE_BUDGET,
         },
         session_router::{
-            ActiveSessionHandle, OutboundFrame,
+            ActiveSessionHandle, MeteredStream, OutboundFrame,
             HIGH_PACKET_SEND_TO_WRITE_ELAPSED_TIME,
-            LOW_PACKET_SEND_TO_WRITE_ELAPSED_TIME, READ_METER, WRITE_METER,
+            LOW_PACKET_SEND_TO_WRITE_ELAPSED_TIME,
         },
         swarm::SwarmEvent,
         TokioSharedState,
@@ -210,12 +210,13 @@ async fn run_active_session_with_timeouts(
         let codec = ConfluxFrameCodec::default();
         let disc =
             SessionPacket::encode_disconnect(&reason, peer_header_version);
+        let mut metered = MeteredStream::new(stream);
         let _ = tokio::time::timeout(
             Duration::from_millis(500),
-            write_frame(&mut stream, &codec, disc),
+            write_frame(&mut metered, &codec, disc),
         )
         .await;
-        let _ = stream.shutdown().await;
+        let _ = metered.into_inner().shutdown().await;
         drop(done_guard);
         let _ = swarm_tx.send(SwarmEvent::SessionClosed {
             peer_id,
@@ -337,12 +338,13 @@ async fn run_active_session_with_timeouts(
         let codec = ConfluxFrameCodec::default();
         let disc =
             SessionPacket::encode_disconnect(&reason, peer_header_version);
+        let mut metered = MeteredStream::new(stream);
         let _ = tokio::time::timeout(
             Duration::from_millis(500),
-            write_frame(&mut stream, &codec, disc),
+            write_frame(&mut metered, &codec, disc),
         )
         .await;
-        let _ = stream.shutdown().await;
+        let _ = metered.into_inner().shutdown().await;
         drop(done_guard);
         let _ = swarm_tx.send(SwarmEvent::SessionClosed {
             peer_id,
@@ -353,8 +355,10 @@ async fn run_active_session_with_timeouts(
         return;
     }
 
-    let (reader, mut writer) = stream.into_split();
-    let mut reader = tokio::io::BufReader::with_capacity(8 * 1024, reader);
+    let (reader, writer) = stream.into_split();
+    let mut reader =
+        tokio::io::BufReader::with_capacity(8 * 1024, MeteredStream::new(reader));
+    let mut writer = MeteredStream::new(writer);
     let codec = ConfluxFrameCodec::default();
     let mut writer_stop_rx = disconnect_rx;
     let writer_handle = handle.clone();
@@ -420,9 +424,6 @@ async fn run_active_session_with_timeouts(
             }
             drop(_guard); // release ThrottleGuard
             let write_ok = matches!(res, Ok(Ok(())));
-            if write_ok {
-                WRITE_METER.mark(len);
-            }
             writer_handle.set_sending_buf_bytes(0);
             if !write_ok {
                 trace!(
@@ -675,7 +676,6 @@ async fn run_active_session_with_timeouts(
                 read_buf_slab_cap =
                     read_buf_slab_cap.max(read_buf.capacity()).max(f.len());
                 handle.set_recv_buf_bytes(read_buf.len());
-                READ_METER.mark(f.len());
                 f
             }
             Ok(Ok(None)) => {

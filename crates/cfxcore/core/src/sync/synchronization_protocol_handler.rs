@@ -156,6 +156,27 @@ impl<T: TaskSize> AsyncTaskQueue<T> {
         }
     }
 
+    pub fn try_dispatch(&self, io: &dyn NetworkContext, task: T) -> Result<(), T> {
+        let mut inner = self.inner.write();
+        if !io.try_dispatch_work(self.work_type) {
+            return Err(task);
+        }
+        inner.size += task.size();
+        // Compute moving average.
+        if task.count() != 0 {
+            inner.moving_average = self.alpha
+                * (task.size() / task.count()) as f64
+                + (1.0 - self.alpha) * inner.moving_average;
+        }
+        inner.tasks.push_back(task);
+        trace!(
+            "AsyncTaskQueue try_dispatch: size={} average={}",
+            inner.size,
+            inner.moving_average,
+        );
+        Ok(())
+    }
+
     pub fn dispatch(&self, io: &dyn NetworkContext, task: T) {
         let mut inner = self.inner.write();
         inner.size += task.size();
@@ -173,6 +194,8 @@ impl<T: TaskSize> AsyncTaskQueue<T> {
             inner.moving_average,
         );
     }
+
+    pub fn is_empty(&self) -> bool { self.inner.read().tasks.is_empty() }
 
     fn pop(&self) -> Option<T> {
         let mut inner = self.inner.write();
@@ -245,11 +268,20 @@ impl TaskSize for RecoverPublicTask {
     fn count(&self) -> usize { self.blocks.len() }
 }
 
+const MAX_LOCAL_MESSAGE_QUEUE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_LOCAL_MESSAGE_OVERFLOW_TASKS: usize = 4096;
+
 pub struct LocalMessageTask {
     message: Vec<u8>,
 }
 
-impl TaskSize for LocalMessageTask {}
+impl TaskSize for LocalMessageTask {
+    fn size(&self) -> usize {
+        self.message.len() + std::mem::size_of::<Self>()
+    }
+
+    fn count(&self) -> usize { 1 }
+}
 
 struct FutureBlockContainerInner {
     capacity: usize,
@@ -389,6 +421,11 @@ pub struct SynchronizationProtocolHandler {
     #[ignore_malloc_size_of = "channels are not handled in MallocSizeOf"]
     local_message: AsyncTaskQueue<LocalMessageTask>,
 
+    // Bounded overflow buffer for local messages when the queue or dispatch
+    // work limit is saturated.
+    #[ignore_malloc_size_of = "bounded transient overflow queue"]
+    local_message_overflow: Mutex<(VecDeque<LocalMessageTask>, usize)>,
+
     // state sync for any checkpoint
     #[ignore_malloc_size_of = "not used on archive nodes"]
     pub state_sync: Arc<SnapshotChunkSync>,
@@ -516,8 +553,9 @@ impl SynchronizationProtocolHandler {
             recover_public_overflow: Mutex::new(VecDeque::new()),
             local_message: AsyncTaskQueue::new(
                 SyncHandlerWorkType::LocalMessage,
-                10000000000, // TODO: Set a better capacity.
+                MAX_LOCAL_MESSAGE_QUEUE_BYTES,
             ),
+            local_message_overflow: Mutex::new((VecDeque::new(), 0)),
             state_sync,
             synced_epoch_id: Default::default(),
             light_provider,
@@ -1219,25 +1257,55 @@ impl SynchronizationProtocolHandler {
     fn on_blocks_inner_task(
         &self, io: &dyn NetworkContext,
     ) -> Result<(), Error> {
-        let task = self.recover_public_queue.pop().unwrap();
+        let Some(task) = self.recover_public_queue.pop() else {
+            return Ok(());
+        };
         let received_blocks: Vec<H256> =
             task.blocks.iter().map(|block| block.hash()).collect();
         self.request_manager
             .remove_net_inflight_blocks(received_blocks.iter());
         self.request_manager
             .remove_net_inflight_blocks(task.requested.iter());
-        let res = self.on_blocks_inner(io, task);
-        if !self.is_block_queue_full() {
-            if let Some(buffered) = self.recover_public_overflow.lock().pop_front() {
-                self.recover_public_queue.dispatch(io, buffered);
-            }
-        }
-        res
+        self.on_blocks_inner(io, task)
     }
 
     fn on_local_message_task(&self, io: &dyn NetworkContext) {
-        let task = self.local_message.pop().unwrap();
+        let Some(task) = self.local_message.pop() else {
+            return;
+        };
         self.on_message(io, &io.self_node_id(), task.message.as_slice());
+    }
+
+    fn drain_recover_public_overflow(&self, io: &dyn NetworkContext) {
+        let mut overflow = self.recover_public_overflow.lock();
+        while !self.is_block_queue_full() {
+            let Some(buffered) = overflow.pop_front() else {
+                break;
+            };
+            if let Err(rejected) =
+                self.recover_public_queue.try_dispatch(io, buffered)
+            {
+                overflow.push_front(rejected);
+                break;
+            }
+        }
+    }
+
+    fn drain_local_message_overflow(&self, io: &dyn NetworkContext) {
+        let mut overflow = self.local_message_overflow.lock();
+        while !self.local_message.is_full() {
+            let Some(buffered) = overflow.0.pop_front() else {
+                break;
+            };
+            let size = buffered.size();
+            overflow.1 = overflow.1.saturating_sub(size);
+            if let Err(rejected) = self.local_message.try_dispatch(io, buffered)
+            {
+                overflow.1 = overflow.1.saturating_add(size);
+                overflow.0.push_front(rejected);
+                break;
+            }
+        }
     }
 
     pub fn on_mined_block(&self, mut block: Block) {
@@ -1962,15 +2030,19 @@ impl SynchronizationProtocolHandler {
     pub fn enqueue_recover_public_task(
         &self, io: &dyn NetworkContext, task: RecoverPublicTask,
     ) -> bool {
-        if !self.is_block_queue_full() {
-            self.recover_public_queue.dispatch(io, task);
-            return true;
-        }
         let mut overflow = self.recover_public_overflow.lock();
+        let rejected = if overflow.is_empty() && !self.is_block_queue_full() {
+            match self.recover_public_queue.try_dispatch(io, task) {
+                Ok(()) => return true,
+                Err(t) => t,
+            }
+        } else {
+            task
+        };
         if overflow.len() < MAX_RECOVER_PUBLIC_OVERFLOW_TASKS {
-            overflow.push_back(task);
+            overflow.push_back(rejected);
             debug!(
-                "recover_public_queue full; buffered task in overflow (len={})",
+                "recover_public_queue saturated; buffered task in overflow (len={})",
                 overflow.len()
             );
             true
@@ -2041,8 +2113,35 @@ impl NetworkProtocolHandler for SynchronizationProtocolHandler {
     }
 
     fn send_local_message(&self, io: &dyn NetworkContext, message: Vec<u8>) {
-        self.local_message
-            .dispatch(io, LocalMessageTask { message });
+        let task = LocalMessageTask { message };
+        let mut overflow = self.local_message_overflow.lock();
+        let rejected = if overflow.0.is_empty() && !self.local_message.is_full()
+        {
+            match self.local_message.try_dispatch(io, task) {
+                Ok(()) => return,
+                Err(t) => t,
+            }
+        } else {
+            task
+        };
+        let size = rejected.size();
+        if overflow.0.len() < MAX_LOCAL_MESSAGE_OVERFLOW_TASKS
+            && overflow.1.saturating_add(size) <= MAX_LOCAL_MESSAGE_QUEUE_BYTES
+        {
+            overflow.1 = overflow.1.saturating_add(size);
+            overflow.0.push_back(rejected);
+            debug!(
+                "local_message queue saturated; buffered task in overflow (len={}, bytes={})",
+                overflow.0.len(),
+                overflow.1
+            );
+        } else {
+            warn!(
+                "local_message queue and overflow buffer full (len={}, bytes={}); dropping task",
+                overflow.0.len(),
+                overflow.1
+            );
+        }
     }
 
     fn on_message(&self, io: &dyn NetworkContext, peer: &NodeId, raw: &[u8]) {
@@ -2082,6 +2181,10 @@ impl NetworkProtocolHandler for SynchronizationProtocolHandler {
         } else {
             warn!("Unknown SyncHandlerWorkType");
         }
+        // Drain both overflow buffers since both work types share the
+        // per-protocol dispatch work budget.
+        self.drain_recover_public_overflow(io);
+        self.drain_local_message_overflow(io);
     }
 
     fn on_peer_connected(
@@ -2214,5 +2317,88 @@ mod tests {
         for (until, best_epoch, expected) in cases {
             assert_eq!(peer_epoch_request_until(until, best_epoch), expected);
         }
+    }
+
+    #[test]
+    fn async_task_queue_try_dispatch_rejects_without_committing_and_local_size_nonzero()
+    {
+        use super::{
+            AsyncTaskQueue, LocalMessageTask, SyncHandlerWorkType, TaskSize,
+        };
+        use network::{
+            node_table::NodeId, Error, HandlerWorkType, NetworkContext,
+            ProtocolId, SessionId, UpdateNodeOperation,
+        };
+        use std::{
+            sync::atomic::{AtomicBool, Ordering},
+            time::Duration,
+        };
+
+        struct FakeCtx {
+            accept: AtomicBool,
+        }
+        impl NetworkContext for FakeCtx {
+            fn get_protocol(&self) -> ProtocolId { *b"cfx" }
+            fn is_current_session(&self, _: &NodeId) -> bool { false }
+            fn get_peer_connection_origin(&self, _: &NodeId) -> Option<bool> {
+                None
+            }
+            fn send(
+                &self, _: &NodeId, _: Option<&SessionId>, _: Vec<u8>,
+                _: network::service::ProtocolVersion,
+                _: network::service::ProtocolVersion,
+                _: priority_send_queue::SendQueuePriority,
+            ) -> Result<(), Error> {
+                unreachable!()
+            }
+            fn disconnect_peer(
+                &self, _: &NodeId, _: Option<UpdateNodeOperation>, _: &str,
+            ) {
+                unreachable!()
+            }
+            fn disconnect_session(
+                &self, _: &NodeId, _: &SessionId,
+                _: Option<UpdateNodeOperation>, _: &str,
+            ) {
+                unreachable!()
+            }
+            fn register_timer(&self, _: usize, _: Duration) -> Result<(), Error> {
+                Ok(())
+            }
+            fn dispatch_work(&self, _: HandlerWorkType) { unreachable!() }
+            fn try_dispatch_work(&self, _: HandlerWorkType) -> bool {
+                self.accept.load(Ordering::Acquire)
+            }
+            fn insert_peer_node_tag(&self, _: NodeId, _: &str, _: &str) {}
+            fn is_peer_self(&self, _: &NodeId) -> bool { false }
+            fn self_node_id(&self) -> NodeId { NodeId::default() }
+        }
+
+        let task = LocalMessageTask {
+            message: vec![7u8; 128],
+        };
+        assert!(task.size() >= 128);
+        assert_eq!(task.count(), 1);
+
+        let queue = AsyncTaskQueue::new(SyncHandlerWorkType::LocalMessage, 1024);
+        let ctx = FakeCtx {
+            accept: AtomicBool::new(false),
+        };
+        assert!(queue.try_dispatch(&ctx, task).is_err());
+        assert!(queue.is_empty());
+        assert_eq!(queue.size(), 0);
+
+        ctx.accept.store(true, Ordering::Release);
+        let task2 = LocalMessageTask {
+            message: vec![9u8; 64],
+        };
+        let expected_size = task2.size();
+        assert!(queue.try_dispatch(&ctx, task2).is_ok());
+        assert!(!queue.is_empty());
+        assert_eq!(queue.size(), expected_size);
+        let popped = queue.pop().unwrap();
+        assert_eq!(popped.message.len(), 64);
+        assert!(queue.is_empty());
+        assert_eq!(queue.size(), 0);
     }
 }

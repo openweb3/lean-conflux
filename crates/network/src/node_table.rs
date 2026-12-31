@@ -266,6 +266,10 @@ pub struct Node {
     // peers to trusted. This is a runtime information which
     // does not need to be made persistent.
     pub last_connected: Option<NodeContact>,
+    // Timestamp of the latest HELLO/connection endpoint update, tracked
+    // independently of connection failure outcomes.
+    #[serde(skip)]
+    pub last_endpoint_update: Option<SystemTime>,
     pub stream_token: Option<StreamToken>,
     // Generally, it is used by protocol handler layer to attach
     // some tags to node, so as to:
@@ -284,6 +288,7 @@ impl Node {
             endpoint,
             last_contact: None,
             last_connected: None,
+            last_endpoint_update: None,
             stream_token: None,
             tags: Default::default(),
         }
@@ -332,6 +337,7 @@ impl FromStr for Node {
             endpoint,
             last_contact: None,
             last_connected: None,
+            last_endpoint_update: None,
             stream_token: None,
             tags: Default::default(),
         })
@@ -1340,8 +1346,10 @@ fn write_snapshot_with_tmp(
         #[cfg(unix)]
         drop(existing_target);
         let dir_sync_err = sync_parent_dir(target);
-        if let Some(recovery_path) = recovery_path_for(target) {
-            remove_recovery_file(&recovery_path, target);
+        if dir_sync_err.is_none() {
+            if let Some(recovery_path) = recovery_path_for(target) {
+                remove_recovery_file(&recovery_path, target);
+            }
         }
         Ok(dir_sync_err)
     })();

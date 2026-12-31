@@ -89,7 +89,11 @@ pub(crate) enum NatLeaseKey {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NatRenewalTarget {
     Any,
-    NatPmp { gateway: Ipv4Addr },
+    NatPmp {
+        gateway: Ipv4Addr,
+        external_tcp_port: u16,
+        external_udp_port: u16,
+    },
     Upnp,
 }
 
@@ -140,11 +144,15 @@ impl NatMappingCleanup {
         }
     }
 
-    fn renewal_target(&self) -> NatRenewalTarget {
+    fn renewal_target(&self, endpoint: &NodeEndpoint) -> NatRenewalTarget {
         match self {
             NatMappingCleanup::Upnp { .. } => NatRenewalTarget::Upnp,
             NatMappingCleanup::NatPmp { gateway, .. } => {
-                NatRenewalTarget::NatPmp { gateway: *gateway }
+                NatRenewalTarget::NatPmp {
+                    gateway: *gateway,
+                    external_tcp_port: endpoint.address.port(),
+                    external_udp_port: endpoint.udp_port,
+                }
             }
             #[cfg(test)]
             NatMappingCleanup::Custom { .. } => NatRenewalTarget::Any,
@@ -186,27 +194,92 @@ impl NatMappingCleanup {
     }
 }
 
+struct LeaseCleanupInner {
+    lease_key: Option<NatLeaseKey>,
+    cleanup: parking_lot::Mutex<Option<NatMappingCleanup>>,
+    drop_guard_factory:
+        parking_lot::Mutex<Option<Box<dyn FnOnce() -> Box<dyn Send> + Send>>>,
+    cleaned_up: tokio::sync::watch::Sender<bool>,
+}
+
+impl LeaseCleanupInner {
+    fn new(cleanup: NatMappingCleanup) -> std::sync::Arc<Self> {
+        let lease_key = cleanup.lease_key();
+        let (cleaned_up, _) = tokio::sync::watch::channel(false);
+        std::sync::Arc::new(Self {
+            lease_key,
+            cleanup: parking_lot::Mutex::new(Some(cleanup)),
+            drop_guard_factory: parking_lot::Mutex::new(None),
+            cleaned_up,
+        })
+    }
+
+    fn disarm(&self) {
+        let _ = self.cleanup.lock().take();
+        let _ = self.drop_guard_factory.lock().take();
+        self.cleaned_up.send_replace(true);
+    }
+}
+
+impl Drop for LeaseCleanupInner {
+    fn drop(&mut self) {
+        let cleanup = self.cleanup.lock().take();
+        if let Some(cleanup) = cleanup {
+            let guard = self.drop_guard_factory.lock().take().map(|f| f());
+            let done_tx = self.cleaned_up.clone();
+            if let Err(e) = thread::Builder::new()
+                .name("p2p-nat-unmap".into())
+                .spawn(move || {
+                    let _guard = guard;
+                    cleanup.run();
+                    done_tx.send_replace(true);
+                })
+            {
+                warn!(
+                    "Failed to spawn p2p-nat-unmap thread on drop ({:?}); skipping NAT cleanup",
+                    e
+                );
+                self.cleaned_up.send_replace(true);
+            }
+        } else {
+            self.cleaned_up.send_replace(true);
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct WeakLeaseCleanup(std::sync::Weak<LeaseCleanupInner>);
+
 pub(crate) struct MappedExternalAddress {
     pub(crate) endpoint: NodeEndpoint,
     pub(crate) lease_lifetime: Option<Duration>,
-    cleanup: Option<NatMappingCleanup>,
-    drop_guard_factory: Option<Box<dyn FnOnce() -> Box<dyn Send> + Send>>,
+    cleanup_owner: Option<std::sync::Arc<LeaseCleanupInner>>,
 }
 
 impl MappedExternalAddress {
+    fn new(
+        endpoint: NodeEndpoint, lease_lifetime: Option<Duration>,
+        cleanup: NatMappingCleanup,
+    ) -> Self {
+        Self {
+            endpoint,
+            lease_lifetime,
+            cleanup_owner: Some(LeaseCleanupInner::new(cleanup)),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn with_cleanup(
         endpoint: NodeEndpoint, f: impl FnOnce() + Send + 'static,
     ) -> Self {
-        Self {
+        Self::new(
             endpoint,
-            lease_lifetime: None,
-            cleanup: Some(NatMappingCleanup::Custom {
+            None,
+            NatMappingCleanup::Custom {
                 lease_id: 1,
                 f: Box::new(f),
-            }),
-            drop_guard_factory: None,
-        }
+            },
+        )
     }
 
     #[cfg(test)]
@@ -214,67 +287,99 @@ impl MappedExternalAddress {
         endpoint: NodeEndpoint, lifetime: Duration, lease_id: u64,
         f: impl FnOnce() + Send + 'static,
     ) -> Self {
-        Self {
+        Self::new(
             endpoint,
-            lease_lifetime: Some(lifetime),
-            cleanup: Some(NatMappingCleanup::Custom {
+            Some(lifetime),
+            NatMappingCleanup::Custom {
                 lease_id,
                 f: Box::new(f),
-            }),
-            drop_guard_factory: None,
-        }
+            },
+        )
     }
 
     pub(crate) fn set_drop_guard_factory(
         &mut self, factory: impl FnOnce() -> Box<dyn Send> + Send + 'static,
     ) {
-        self.drop_guard_factory = Some(Box::new(factory));
+        if let Some(owner) = self.cleanup_owner.as_ref() {
+            *owner.drop_guard_factory.lock() = Some(Box::new(factory));
+        }
+    }
+
+    pub(crate) fn weak_cleanup_owner(&self) -> Option<WeakLeaseCleanup> {
+        self.cleanup_owner
+            .as_ref()
+            .map(|o| WeakLeaseCleanup(std::sync::Arc::downgrade(o)))
+    }
+
+    pub(crate) fn adopt_existing_owner_if_same_key(
+        &mut self, existing: &WeakLeaseCleanup,
+    ) {
+        let Some(owner) = existing.0.upgrade() else {
+            return;
+        };
+        let my_key = self.lease_key();
+        if owner.lease_key.is_some() && owner.lease_key == my_key {
+            if let Some(fresh) = self.cleanup_owner.take() {
+                fresh.disarm();
+            }
+            self.cleanup_owner = Some(owner);
+        }
+    }
+
+    pub(crate) fn has_exclusive_cleanup_owner(&self) -> bool {
+        self.cleanup_owner
+            .as_ref()
+            .is_some_and(|o| std::sync::Arc::strong_count(o) == 1)
+    }
+
+    pub(crate) fn cleanup_done_rx(
+        &self,
+    ) -> Option<tokio::sync::watch::Receiver<bool>> {
+        self.cleanup_owner
+            .as_ref()
+            .map(|o| o.cleaned_up.subscribe())
     }
 
     pub(crate) fn lease_key(&self) -> Option<NatLeaseKey> {
-        self.cleanup.as_ref().and_then(|c| c.lease_key())
+        self.cleanup_owner
+            .as_ref()
+            .and_then(|o| o.lease_key.clone())
     }
 
     pub(crate) fn renewal_target(&self) -> NatRenewalTarget {
-        self.cleanup
+        self.cleanup_owner
             .as_ref()
-            .map_or(NatRenewalTarget::Any, |c| c.renewal_target())
-    }
-
-    pub(crate) fn disarm_cleanup(&mut self) {
-        self.cleanup = None;
-        self.drop_guard_factory = None;
+            .and_then(|o| {
+                o.cleanup
+                    .lock()
+                    .as_ref()
+                    .map(|c| c.renewal_target(&self.endpoint))
+            })
+            .unwrap_or(NatRenewalTarget::Any)
     }
 
     pub(crate) fn into_endpoint_keep_mapping(mut self) -> NodeEndpoint {
-        self.cleanup = None;
-        self.drop_guard_factory = None;
+        if let Some(owner) = self.cleanup_owner.take() {
+            owner.disarm();
+        }
         self.endpoint.clone()
     }
 
     pub(crate) fn cleanup(mut self) {
-        self.drop_guard_factory = None;
-        if let Some(cleanup) = self.cleanup.take() {
-            cleanup.run();
-        }
-    }
-}
-
-impl Drop for MappedExternalAddress {
-    fn drop(&mut self) {
-        if let Some(cleanup) = self.cleanup.take() {
-            let guard = self.drop_guard_factory.take().map(|f| f());
-            if let Err(e) = thread::Builder::new()
-                .name("p2p-nat-unmap".into())
-                .spawn(move || {
-                    let _guard = guard;
+        let Some(owner) = self.cleanup_owner.take() else {
+            return;
+        };
+        match std::sync::Arc::try_unwrap(owner) {
+            Ok(inner) => {
+                let cleanup = inner.cleanup.lock().take();
+                let _ = inner.drop_guard_factory.lock().take();
+                if let Some(cleanup) = cleanup {
                     cleanup.run();
-                })
-            {
-                warn!(
-                    "Failed to spawn p2p-nat-unmap thread on drop ({:?}); skipping NAT cleanup",
-                    e
-                );
+                }
+                inner.cleaned_up.send_replace(true);
+            }
+            Err(_shared) => {
+                // Another live handle still owns this lease key; do not unmap.
             }
         }
     }
@@ -833,16 +938,15 @@ fn search_upnp_cancellable(
 
         let address =
             SocketAddr::V4(SocketAddrV4::new(external_addr, tcp_port));
-        Some(MappedExternalAddress {
-            endpoint: NodeEndpoint { address, udp_port },
-            lease_lifetime: None,
-            cleanup: Some(NatMappingCleanup::Upnp {
+        Some(MappedExternalAddress::new(
+            NodeEndpoint { address, udp_port },
+            None,
+            NatMappingCleanup::Upnp {
                 gateway,
                 tcp_port: Some(tcp_port),
                 udp_port: Some(udp_port),
-            }),
-            drop_guard_factory: None,
-        })
+            },
+        ))
     })
 }
 
@@ -888,19 +992,26 @@ where
 fn search_natpmp_cancellable(
     local: &NodeEndpoint, control: Option<&NatMappingControl>,
 ) -> Option<MappedExternalAddress> {
-    search_natpmp_inner(local, None, true, control)
+    search_natpmp_inner(local, None, None, true, control)
 }
 
 fn renew_natpmp_cancellable(
-    local: &NodeEndpoint, gateway: Ipv4Addr,
-    control: Option<&NatMappingControl>,
+    local: &NodeEndpoint, gateway: Ipv4Addr, external_tcp_port: u16,
+    external_udp_port: u16, control: Option<&NatMappingControl>,
 ) -> Option<MappedExternalAddress> {
-    search_natpmp_inner(local, Some(gateway), false, control)
+    search_natpmp_inner(
+        local,
+        Some(gateway),
+        Some((external_tcp_port, external_udp_port)),
+        false,
+        control,
+    )
 }
 
 fn search_natpmp_inner(
     local: &NodeEndpoint, target_gateway: Option<Ipv4Addr>,
-    rollback_on_failure: bool, control: Option<&NatMappingControl>,
+    suggested_external_ports: Option<(u16, u16)>, rollback_on_failure: bool,
+    control: Option<&NatMappingControl>,
 ) -> Option<MappedExternalAddress> {
     if control.is_some_and(|c| c.is_cancelled()) {
         return None;
@@ -908,6 +1019,8 @@ fn search_natpmp_inner(
     if let SocketAddr::V4(ref local_addr) = local.address {
         let local_port = local_addr.port();
         let local_udp_port = local.udp_port;
+        let (suggested_tcp_port, suggested_udp_port) =
+            suggested_external_ports.unwrap_or((local_port, local_udp_port));
         let retry_delay =
             Duration::from_millis(NAT_PMP_PORT_MAPPING_RETRY_WAITING_DURATION_MS);
         let run = || -> Result<Option<MappedExternalAddress>, natpmp::Error> {
@@ -962,7 +1075,7 @@ fn search_natpmp_inner(
             n.send_port_mapping_request(
                 Protocol::TCP,
                 local_port,
-                local_port,
+                suggested_tcp_port,
                 NAT_PMP_PORT_MAPPING_LIFETIME,
             )?;
             if !sleep_cancellable(
@@ -1003,7 +1116,7 @@ fn search_natpmp_inner(
             if let Err(e) = n.send_port_mapping_request(
                 Protocol::UDP,
                 local_udp_port,
-                local_udp_port,
+                suggested_udp_port,
                 NAT_PMP_PORT_MAPPING_LIFETIME,
             ) {
                 unmap(&mut n, true, false);
@@ -1048,22 +1161,21 @@ fn search_natpmp_inner(
                 return Ok(None);
             }
 
-            Ok(Some(MappedExternalAddress {
-                endpoint: NodeEndpoint {
+            Ok(Some(MappedExternalAddress::new(
+                NodeEndpoint {
                     address: SocketAddr::V4(SocketAddrV4::new(
                         *gw.public_address(),
                         tcp_r.public_port(),
                     )),
                     udp_port: udp_r.public_port(),
                 },
-                lease_lifetime: Some(lease_lifetime),
-                cleanup: Some(NatMappingCleanup::NatPmp {
+                Some(lease_lifetime),
+                NatMappingCleanup::NatPmp {
                     gateway,
                     local_tcp_port: Some(local_port),
                     local_udp_port: Some(local_udp_port),
-                }),
-                drop_guard_factory: None,
-            }))
+                },
+            )))
         };
 
         return match run() {
@@ -1101,9 +1213,17 @@ pub(crate) fn map_or_renew_external_address(
         NatRenewalTarget::Any => {
             map_external_address_cancellable(local, &NatType::Any, control)
         }
-        NatRenewalTarget::NatPmp { gateway } => {
-            renew_natpmp_cancellable(local, gateway, Some(control))
-        }
+        NatRenewalTarget::NatPmp {
+            gateway,
+            external_tcp_port,
+            external_udp_port,
+        } => renew_natpmp_cancellable(
+            local,
+            gateway,
+            external_tcp_port,
+            external_udp_port,
+            Some(control),
+        ),
         NatRenewalTarget::Upnp => search_upnp_cancellable(local, Some(control)),
     }
 }
@@ -1628,4 +1748,96 @@ fn read_natpmp_response_with_retry_succeeds_after_tryagain() {
     );
     assert!(matches!(cancelled, Ok(NatPmpReadOutcome::Cancelled)));
     assert_eq!(cancel_attempts, 2);
+}
+
+#[test]
+fn shared_cleanup_owner_prevents_discarded_renewal_from_unmapping_active_lease() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let ep = NodeEndpoint {
+        address: "203.0.113.55:41234".parse().unwrap(),
+        udp_port: 41235,
+    };
+    let active_cleanups = Arc::new(AtomicUsize::new(0));
+    let renewed_cleanups = Arc::new(AtomicUsize::new(0));
+    let ac = active_cleanups.clone();
+    let rc = renewed_cleanups.clone();
+
+    let active = MappedExternalAddress::with_cleanup_lifetime_and_key(
+        ep.clone(),
+        Duration::from_secs(60),
+        42,
+        move || {
+            ac.fetch_add(1, Ordering::SeqCst);
+        },
+    );
+    let done_rx = active.cleanup_done_rx().unwrap();
+    let weak = active.weak_cleanup_owner().unwrap();
+
+    let mut late_renewal = MappedExternalAddress::with_cleanup_lifetime_and_key(
+        ep.clone(),
+        Duration::from_secs(60),
+        42,
+        move || {
+            rc.fetch_add(1, Ordering::SeqCst);
+        },
+    );
+    late_renewal.adopt_existing_owner_if_same_key(&weak);
+    assert!(!late_renewal.has_exclusive_cleanup_owner());
+
+    // Discarding the late renewal must NOT run either cleanup.
+    late_renewal.cleanup();
+    assert_eq!(active_cleanups.load(Ordering::SeqCst), 0);
+    assert_eq!(renewed_cleanups.load(Ordering::SeqCst), 0);
+    assert!(!*done_rx.borrow());
+
+    // Accepting a second same-key renewal and dropping the old active handle
+    // also keeps the single cleanup armed until the final handle drops.
+    let rc2 = renewed_cleanups.clone();
+    let mut accepted = MappedExternalAddress::with_cleanup_lifetime_and_key(
+        ep,
+        Duration::from_secs(60),
+        42,
+        move || {
+            rc2.fetch_add(1, Ordering::SeqCst);
+        },
+    );
+    accepted.adopt_existing_owner_if_same_key(&weak);
+    drop(active);
+    assert_eq!(active_cleanups.load(Ordering::SeqCst), 0);
+    assert!(!*done_rx.borrow());
+
+    accepted.cleanup();
+    assert_eq!(active_cleanups.load(Ordering::SeqCst), 1);
+    assert_eq!(renewed_cleanups.load(Ordering::SeqCst), 0);
+    assert!(*done_rx.borrow());
+}
+
+#[test]
+fn natpmp_renewal_target_preserves_assigned_external_ports() {
+    let ep = NodeEndpoint {
+        address: "203.0.113.77:51001".parse().unwrap(),
+        udp_port: 51002,
+    };
+    let mapped = MappedExternalAddress::new(
+        ep,
+        Some(Duration::from_secs(3600)),
+        NatMappingCleanup::NatPmp {
+            gateway: Ipv4Addr::new(192, 168, 1, 1),
+            local_tcp_port: Some(32323),
+            local_udp_port: Some(32324),
+        },
+    );
+    assert_eq!(
+        mapped.renewal_target(),
+        NatRenewalTarget::NatPmp {
+            gateway: Ipv4Addr::new(192, 168, 1, 1),
+            external_tcp_port: 51001,
+            external_udp_port: 51002,
+        }
+    );
+    let _ = mapped.into_endpoint_keep_mapping();
 }
