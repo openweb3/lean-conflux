@@ -160,12 +160,61 @@ impl BlockStore {
         .await
     }
 
+    async fn flush_and_commit_staged_on_error(
+        &self, staged_blocks: &mut Vec<ExecutedBlock>,
+        staged_by_id: &mut HashMap<HashValue, usize>,
+        staged_qcs: &mut Vec<QuorumCert>, context: &str,
+    ) {
+        match self.persist_and_insert_staged(
+            staged_blocks,
+            staged_by_id,
+            staged_qcs,
+        ) {
+            Ok(()) => {
+                let highest_commit_qc = self.highest_commit_cert();
+                if highest_commit_qc.commit_info().round() > self.root().round()
+                {
+                    if let Err(commit_err) = self
+                        .commit(highest_commit_qc.ledger_info().clone())
+                        .await
+                    {
+                        diem_warn!(
+                            "fetch_quorum_cert: commit error after {}={:?}",
+                            context,
+                            commit_err
+                        );
+                    }
+                }
+            }
+            Err(flush_err) => {
+                diem_error!(
+                    error = ?flush_err,
+                    "fetch_quorum_cert: failed to flush staged tree after {}",
+                    context
+                );
+            }
+        }
+    }
+
     async fn insert_catch_up_blocks_and_qc_with_batch_size(
         &self, mut pending: Vec<Block>, qc: QuorumCert,
         commit_batch_size: usize,
     ) -> anyhow::Result<()> {
         if pending.is_empty() {
-            return self.insert_single_quorum_cert(qc);
+            let final_qc_commit_round = qc.commit_info().round();
+            self.insert_single_quorum_cert(qc)?;
+            let highest_commit_qc = self.highest_commit_cert();
+            let highest_commit_round = highest_commit_qc.commit_info().round();
+            if highest_commit_round > self.root().round()
+                && highest_commit_round > final_qc_commit_round
+            {
+                if let Err(e) =
+                    self.commit(highest_commit_qc.ledger_info().clone()).await
+                {
+                    diem_warn!("fetch_quorum_cert: commit error={:?}", e);
+                }
+            }
+            return Ok(());
         }
 
         // Use the `log` crate so PoS catch-up progress also appears in
@@ -201,16 +250,13 @@ impl BlockStore {
                 &staged_blocks,
                 &staged_by_id,
             ) {
-                if let Err(flush_err) = self.persist_and_insert_staged(
+                self.flush_and_commit_staged_on_error(
                     &mut staged_blocks,
                     &mut staged_by_id,
                     &mut staged_qcs,
-                ) {
-                    diem_error!(
-                        error = ?flush_err,
-                        "fetch_quorum_cert: failed to flush staged tree after QC error"
-                    );
-                }
+                    "QC error",
+                )
+                .await;
                 return Err(e);
             }
             staged_qcs.push(block.quorum_cert().clone());
@@ -222,16 +268,13 @@ impl BlockStore {
             ) {
                 Ok(executed_block) => executed_block,
                 Err(e) => {
-                    if let Err(flush_err) = self.persist_and_insert_staged(
+                    self.flush_and_commit_staged_on_error(
                         &mut staged_blocks,
                         &mut staged_by_id,
                         &mut staged_qcs,
-                    ) {
-                        diem_error!(
-                            error = ?flush_err,
-                            "fetch_quorum_cert: failed to flush staged tree after execution error"
-                        );
-                    }
+                        "execution error",
+                    )
+                    .await;
                     return Err(e);
                 }
             };
@@ -290,16 +333,13 @@ impl BlockStore {
             &staged_blocks,
             &staged_by_id,
         ) {
-            if let Err(flush_err) = self.persist_and_insert_staged(
+            self.flush_and_commit_staged_on_error(
                 &mut staged_blocks,
                 &mut staged_by_id,
                 &mut staged_qcs,
-            ) {
-                diem_error!(
-                    error = ?flush_err,
-                    "fetch_quorum_cert: failed to flush staged tree after final QC error"
-                );
-            }
+                "final QC error",
+            )
+            .await;
             return Err(e);
         }
         let final_qc_commit_round = qc.commit_info().round();
@@ -310,14 +350,15 @@ impl BlockStore {
             &mut staged_qcs,
         )?;
 
-        if let Some(commit_li) = pending_commit_li {
-            let pending_round = commit_li.ledger_info().round();
-            if pending_round > self.root().round()
-                && pending_round > final_qc_commit_round
+        let highest_commit_qc = self.highest_commit_cert();
+        let highest_commit_round = highest_commit_qc.commit_info().round();
+        if highest_commit_round > self.root().round()
+            && highest_commit_round > final_qc_commit_round
+        {
+            if let Err(e) =
+                self.commit(highest_commit_qc.ledger_info().clone()).await
             {
-                if let Err(e) = self.commit(commit_li).await {
-                    diem_warn!("fetch_quorum_cert: commit error={:?}", e);
-                }
+                diem_warn!("fetch_quorum_cert: commit error={:?}", e);
             }
         }
         Ok(())
@@ -627,6 +668,7 @@ mod tests {
     struct CountingStateComputer {
         executor: parking_lot::Mutex<Executor>,
         commit_calls: AtomicUsize,
+        fail_compute_once_block: parking_lot::Mutex<Option<HashValue>>,
     }
 
     impl CountingStateComputer {
@@ -634,7 +676,12 @@ mod tests {
             Self {
                 executor: parking_lot::Mutex::new(executor),
                 commit_calls: AtomicUsize::new(0),
+                fail_compute_once_block: parking_lot::Mutex::new(None),
             }
+        }
+
+        fn fail_compute_once_for(&self, block_id: HashValue) {
+            *self.fail_compute_once_block.lock() = Some(block_id);
         }
 
         fn commit_calls(&self) -> usize {
@@ -650,6 +697,18 @@ mod tests {
             &self, block: &Block, parent_block_id: HashValue,
             catch_up_mode: bool,
         ) -> Result<StateComputeResult, ExecutionError> {
+            {
+                let mut guard = self.fail_compute_once_block.lock();
+                if guard.as_ref() == Some(&block.id()) {
+                    *guard = None;
+                    return Err(ExecutionError::InternalError {
+                        error: format!(
+                            "injected compute failure for {}",
+                            block.id()
+                        ),
+                    });
+                }
+            }
             let mut transactions =
                 vec![Transaction::BlockMetadata(block.into())];
             transactions.extend(
@@ -867,6 +926,10 @@ mod tests {
             .commit(target_qc.ledger_info().clone())
             .await?;
         assert_eq!(batch_node.computer.commit_calls(), 1);
+        assert!(batch_node
+            .ledger
+            .get_pos_state(&target_qc.commit_info().id())
+            .is_ok());
         let mid_recovery = batch_node.storage.recover();
         assert_eq!(
             mid_recovery.root_block().id(),
@@ -906,6 +969,24 @@ mod tests {
             .ledger
             .get_block_ledger_info(&batch_node.genesis_id)
             .is_err());
+        // PosState retention matches per-block execution: Executor::commit_blocks
+        // deletes the previous root's PosState on every commit, so only the
+        // epoch tip retains its PosState entry.
+        for block in &blocks[..end - 1] {
+            let id = block.id();
+            assert!(batch_node.ledger.get_pos_state(&id).is_err());
+            assert!(ref_node.ledger.get_pos_state(&id).is_err());
+        }
+        let tip_id = blocks[end - 1].id();
+        assert_eq!(
+            bcs::to_bytes(&batch_node.ledger.get_pos_state(&tip_id)?)?,
+            bcs::to_bytes(&ref_node.ledger.get_pos_state(&tip_id)?)?
+        );
+        assert!(batch_node
+            .ledger
+            .get_pos_state(&batch_node.genesis_id)
+            .is_err());
+        assert!(ref_node.ledger.get_pos_state(&ref_node.genesis_id).is_err());
         assert_eq!(
             batch_node.ledger.get_reward_event(1)?,
             ref_node.ledger.get_reward_event(1)?
@@ -1239,6 +1320,15 @@ mod tests {
             .ledger
             .get_ledger_info_by_voted_block(&tip_id)
             .is_err());
+        for block in &blocks[..end - 1] {
+            let id = block.id();
+            assert!(batch_node.ledger.get_pos_state(&id).is_err());
+            assert!(ref_node.ledger.get_pos_state(&id).is_err());
+        }
+        assert_eq!(
+            bcs::to_bytes(&batch_node.ledger.get_pos_state(&tip_id)?)?,
+            bcs::to_bytes(&ref_node.ledger.get_pos_state(&tip_id)?)?
+        );
         assert_eq!(
             batch_node.ledger.get_reward_event(1)?,
             ref_node.ledger.get_reward_event(1)?
@@ -1255,6 +1345,115 @@ mod tests {
             batch_node.storage.recover().root_block().id(),
             ref_node.storage.recover().root_block().id()
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn catch_up_commits_prefix_across_transient_exec_error_and_round_gap(
+    ) -> anyhow::Result<()> {
+        let (nodes, committee, signers) = make_validators();
+        let builder = make_test_node(&nodes, &committee)?;
+        let (blocks, qcs) = build_epoch_chain(&signers, &builder)?;
+
+        let node = make_test_node(&nodes, &committee)?;
+        let verifier = node
+            .ledger
+            .get_latest_pos_state()
+            .epoch_state()
+            .verifier()
+            .clone();
+
+        // Build rounds 1..=6, gap over round 7, then rounds 8 and 9.
+        // block_r8 carries qcs[6] (commits round 4), while qc_r8 and qc_r9
+        // both have empty commit_info (round == 0).
+        let block_r8_raw = Block::new_proposal(
+            vec![],
+            8,
+            8,
+            qcs[6].clone(),
+            &signers[0],
+        );
+        let res_r8 = builder
+            .computer
+            .compute(&block_r8_raw, block_r8_raw.parent_id(), true)?;
+        let exec_r8 = ExecutedBlock::new(block_r8_raw, res_r8);
+        let data_r8 = VoteData::new(
+            exec_r8.block_info(),
+            qcs[6].certified_block().clone(),
+        );
+        let info_r8 =
+            SafetyRules::construct_ledger_info(exec_r8.block(), data_r8.hash())?;
+        let sigs_r8 = signers
+            .iter()
+            .map(|s| (s.author(), s.sign(&info_r8)))
+            .collect();
+        let qc_r8 = QuorumCert::new(
+            data_r8,
+            LedgerInfoWithSignatures::new(info_r8, sigs_r8),
+        );
+        qc_r8.verify(&verifier)?;
+
+        let block_r9_raw = Block::new_proposal(
+            vec![],
+            9,
+            9,
+            qc_r8.clone(),
+            &signers[0],
+        );
+        let res_r9 = builder
+            .computer
+            .compute(&block_r9_raw, block_r9_raw.parent_id(), true)?;
+        let exec_r9 = ExecutedBlock::new(block_r9_raw, res_r9);
+        let data_r9 = VoteData::new(
+            exec_r9.block_info(),
+            qc_r8.certified_block().clone(),
+        );
+        let info_r9 =
+            SafetyRules::construct_ledger_info(exec_r9.block(), data_r9.hash())?;
+        let sigs_r9 = signers
+            .iter()
+            .map(|s| (s.author(), s.sign(&info_r9)))
+            .collect();
+        let qc_r9 = QuorumCert::new(
+            data_r9,
+            LedgerInfoWithSignatures::new(info_r9, sigs_r9),
+        );
+        qc_r9.verify(&verifier)?;
+
+        assert_eq!(qcs[6].commit_info().round(), 4);
+        assert_eq!(qc_r8.commit_info().round(), 0);
+        assert_eq!(qc_r9.commit_info().round(), 0);
+
+        let block_r8 = exec_r8.block().clone();
+        let block_r9 = exec_r9.block().clone();
+        let mut pending: Vec<Block> =
+            blocks[..6].iter().rev().cloned().collect();
+        pending.insert(0, block_r8.clone());
+        pending.insert(0, block_r9.clone());
+
+        node.computer.fail_compute_once_for(block_r9.id());
+        let err = node
+            .block_store
+            .insert_catch_up_blocks_and_qc(pending.clone(), qc_r9.clone())
+            .await;
+        assert!(err.is_err());
+        assert!(node.block_store.block_exists(block_r8.id()));
+        assert!(!node.block_store.block_exists(block_r9.id()));
+        assert_eq!(node.block_store.root().round(), 4);
+
+        node.block_store
+            .insert_catch_up_blocks_and_qc(pending, qc_r9.clone())
+            .await?;
+        assert_eq!(node.block_store.root().round(), 4);
+        assert!(node.block_store.block_exists(block_r9.id()));
+        assert_eq!(
+            node.block_store.need_fetch_for_quorum_cert(&qc_r9),
+            NeedFetchResult::QCAlreadyExist
+        );
+        assert!(node
+            .ledger
+            .get_committed_block_by_hash(&blocks[3].id())
+            .is_ok());
         Ok(())
     }
 }
