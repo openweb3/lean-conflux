@@ -5,7 +5,7 @@
 // Conflux is free software and distributed under GNU General Public License.
 // See http://www.gnu.org/licenses/
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 extern crate rand_08 as rand;
 
@@ -20,6 +20,7 @@ pub mod contract_event;
 pub mod epoch_change;
 pub mod epoch_state;
 pub mod event;
+pub(crate) mod keccak_batch;
 pub mod ledger_info;
 pub mod mempool_status;
 pub mod on_chain_config;
