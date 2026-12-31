@@ -28,12 +28,29 @@ pub fn revm_u256_to_h256_be(v: RevmU256) -> H256 {
     H256::from(v.to_be_bytes::<32>())
 }
 
+/// Saturating `U256 -> u64` gas conversion.
+///
+/// Only use this for values that are already bounded by a `u64` gas limit
+/// (e.g. the `gas_left` reported by a sub-call/sub-create whose gas was
+/// forwarded from a REVM `u64` gas counter). Use [`gas_limit_to_u64`] for the
+/// frame's initial gas.
 #[inline]
 pub fn u256_to_gas_u64(v: U256) -> u64 {
     if v > U256::from(u64::MAX) {
         u64::MAX
     } else {
         v.as_u64()
+    }
+}
+
+/// Converts a frame gas limit to REVM's `u64` gas, or `None` if it does not
+/// fit (such limits are rejected rather than silently truncated).
+#[inline]
+pub fn gas_limit_to_u64(v: U256) -> Option<u64> {
+    if v > U256::from(u64::MAX) {
+        None
+    } else {
+        Some(v.as_u64())
     }
 }
 
@@ -73,6 +90,14 @@ mod tests {
         assert_eq!(revm.to_be_bytes::<32>(), be);
         assert_eq!(u256_from_revm(revm), cfx);
         assert_eq!(revm_u256_to_h256_be(revm), H256::from(be));
+    }
+
+    #[test]
+    fn gas_limit_to_u64_rejects_overflow() {
+        assert_eq!(gas_limit_to_u64(U256::from(42u64)), Some(42));
+        assert_eq!(gas_limit_to_u64(U256::from(u64::MAX)), Some(u64::MAX));
+        assert_eq!(gas_limit_to_u64(U256::from(u64::MAX) + 1), None);
+        assert_eq!(gas_limit_to_u64(U256::MAX), None);
     }
 
     #[test]
