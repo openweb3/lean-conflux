@@ -65,6 +65,8 @@ struct CheckpointServerState {
     data_man: Arc<BlockDataManager>,
     era_epoch_count: u64,
     latest_cache: Arc<std::sync::Mutex<LatestBundleCacheState>>,
+    #[cfg(test)]
+    on_export_start: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 fn redact_url_for_display(raw_url: &str) -> String {
@@ -78,16 +80,40 @@ fn redact_url_for_display(raw_url: &str) -> String {
         .unwrap_or_else(|| "<invalid-url>".into())
 }
 
-fn validate_redirect_scheme(
-    initial_is_https: bool, target_scheme: &str,
+fn is_loopback_url(parsed: &Url) -> bool {
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let trimmed = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    trimmed
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn validate_redirect_target(
+    initial_is_https: bool, initial_is_loopback: bool,
+    allow_remote_http: bool, target_url: &Url,
 ) -> Result<(), String> {
-    match target_scheme {
+    match target_url.scheme() {
         "https" => Ok(()),
-        "http" if !initial_is_https => Ok(()),
-        "http" => Err(
+        "http" if initial_is_https => Err(
             "refusing HTTPS-to-HTTP redirect downgrade for checkpoint sync URL"
                 .into(),
         ),
+        "http" if initial_is_loopback && !is_loopback_url(target_url) => Err(
+            "refusing checkpoint sync redirect from loopback HTTP to remote HTTP"
+                .into(),
+        ),
+        "http" if !allow_remote_http && !is_loopback_url(target_url) => Err(
+            "refusing unpinned checkpoint sync redirect to remote HTTP".into(),
+        ),
+        "http" => Ok(()),
         other => Err(format!(
             "refusing checkpoint sync redirect to unsupported scheme {:?}",
             other
@@ -96,18 +122,24 @@ fn validate_redirect_scheme(
 }
 
 fn build_checkpoint_http_client(
-    normalized_url: &str, timeout: Duration,
+    normalized_url: &str, timeout: Duration, allow_remote_http: bool,
 ) -> Result<reqwest::Client, String> {
-    let initial_is_https = Url::parse(normalized_url)
-        .map(|u| u.scheme() == "https")
-        .unwrap_or(false);
+    let parsed_initial = Url::parse(normalized_url).ok();
+    let initial_is_https = parsed_initial
+        .as_ref()
+        .is_some_and(|u| u.scheme() == "https");
+    let initial_is_loopback = parsed_initial
+        .as_ref()
+        .is_some_and(is_loopback_url);
     let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
         if attempt.previous().len() >= MAX_HTTP_REDIRECTS {
             return attempt.error("too many redirects");
         }
-        match validate_redirect_scheme(
+        match validate_redirect_target(
             initial_is_https,
-            attempt.url().scheme(),
+            initial_is_loopback,
+            allow_remote_http,
+            attempt.url(),
         ) {
             Ok(()) => attempt.follow(),
             Err(msg) => attempt.error(msg),
@@ -118,7 +150,7 @@ fn build_checkpoint_http_client(
         .https_only(initial_is_https)
         .referer(false)
         .redirect(redirect_policy);
-    if is_loopback_host(normalized_url) {
+    if initial_is_loopback {
         client_builder = client_builder.no_proxy();
     }
     client_builder
@@ -171,22 +203,7 @@ pub fn normalize_checkpoint_bundle_url(raw_url: &str) -> Result<String, String> 
 }
 
 fn is_loopback_host(url: &str) -> bool {
-    let Ok(parsed) = Url::parse(url) else {
-        return false;
-    };
-    let Some(host) = parsed.host_str() else {
-        return false;
-    };
-    if host.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
-    let trimmed = host
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(host);
-    trimmed
-        .parse::<std::net::IpAddr>()
-        .is_ok_and(|ip| ip.is_loopback())
+    Url::parse(url).is_ok_and(|parsed| is_loopback_url(&parsed))
 }
 
 async fn read_body_with_limit(
@@ -219,16 +236,25 @@ async fn read_body_with_limit(
 pub async fn fetch_checkpoint_bundle(
     url: &str, timeout: Duration,
 ) -> Result<EraCheckpointBundle, String> {
-    fetch_checkpoint_bundle_with_limit(url, timeout, MAX_BUNDLE_RESPONSE_BYTES)
-        .await
+    fetch_checkpoint_bundle_with_limit(
+        url,
+        timeout,
+        MAX_BUNDLE_RESPONSE_BYTES,
+        false,
+    )
+    .await
 }
 
 async fn fetch_checkpoint_bundle_with_limit(
-    url: &str, timeout: Duration, max_bytes: usize,
+    url: &str, timeout: Duration, max_bytes: usize, allow_remote_http: bool,
 ) -> Result<EraCheckpointBundle, String> {
     let normalized_url = normalize_checkpoint_bundle_url(url)?;
     let display_url = redact_url_for_display(&normalized_url);
-    let client = build_checkpoint_http_client(&normalized_url, timeout)?;
+    let client = build_checkpoint_http_client(
+        &normalized_url,
+        timeout,
+        allow_remote_http,
+    )?;
 
     let mut response = client.get(&normalized_url).send().await.map_err(|e| {
         format!(
@@ -292,20 +318,19 @@ pub fn bootstrap_from_checkpoint_sync_url(
                 .into(),
         );
     }
-    let trusted_hash = conf.checkpoint_sync_trusted_hash()?;
+    let trusted_hash = conf.checkpoint_sync_trusted_hash()?.ok_or_else(|| {
+        "checkpoint_sync_url requires --checkpoint-sync-trusted-hash to authenticate the checkpoint bundle"
+            .to_string()
+    })?;
     let normalized_url = normalize_checkpoint_bundle_url(raw_url)?;
     let display_url = redact_url_for_display(&normalized_url);
-    if Url::parse(&normalized_url)
-        .is_ok_and(|parsed| parsed.scheme() == "http")
-        && !is_loopback_host(&normalized_url)
-        && trusted_hash.is_none()
-    {
-        return Err(format!(
-            "refusing unpinned remote HTTP checkpoint_sync_url {}; use https:// or configure --checkpoint-sync-trusted-hash",
-            display_url
-        ));
-    }
 
+    if data_man.db_manager.has_incomplete_checkpoint_import() {
+        return Err(
+            "database contains an incomplete checkpoint import; wipe the data directory before retrying"
+                .into(),
+        );
+    }
     if !is_fresh_for_checkpoint_sync(data_man) {
         info!(
             "Skipping checkpoint sync from {}: database is already anchored or contains terminals",
@@ -318,9 +343,14 @@ pub fn bootstrap_from_checkpoint_sync_url(
         "Bootstrapping fresh database from checkpoint sync URL: {}",
         display_url
     );
-    let bundle = tokio_runtime.block_on(fetch_checkpoint_bundle(
+    let allow_remote_http = Url::parse(&normalized_url)
+        .is_ok_and(|parsed| parsed.scheme() == "http")
+        && !is_loopback_host(&normalized_url);
+    let bundle = tokio_runtime.block_on(fetch_checkpoint_bundle_with_limit(
         &normalized_url,
         DEFAULT_FETCH_TIMEOUT,
+        MAX_BUNDLE_RESPONSE_BYTES,
+        allow_remote_http,
     ))?;
 
     let applied = bundle.apply_to_fresh_db(
@@ -340,13 +370,6 @@ pub fn bootstrap_from_checkpoint_sync_url(
             bundle.boundary_headers.len(),
             bundle.executed_epoch_sets.len(),
         );
-        if trusted_hash.is_none() {
-            warn!(
-                "No checkpoint_sync_trusted_hash was configured; verify bundle_hash={:?} \
-                 (era_pivot_hash={:?} at era_epoch={}) against an independent source",
-                bundle_hash, bundle.era_pivot_hash, bundle.era_epoch
-            );
-        }
     }
     Ok(applied)
 }
@@ -361,6 +384,8 @@ pub fn build_checkpoint_sync_router(
             cached: None,
             in_flight: None,
         })),
+        #[cfg(test)]
+        on_export_start: None,
     };
     Router::new()
         .route(CHECKPOINT_LATEST_PATH, get(handle_latest))
@@ -408,11 +433,17 @@ async fn get_or_build_latest_bundle(
             let data_man = state.data_man.clone();
             let era_epoch_count = state.era_epoch_count;
             let cache = state.latest_cache.clone();
+            #[cfg(test)]
+            let on_export_start = state.on_export_start.clone();
             // Run the rebuild independently of the requesting client so
             // cancellation still completes and publishes the cached bundle.
             tokio::spawn(async move {
                 let blocking_data_man = data_man.clone();
                 let res = tokio::task::spawn_blocking(move || {
+                    #[cfg(test)]
+                    if let Some(hook) = &on_export_start {
+                        hook();
+                    }
                     match EraCheckpointBundle::extract_from_data_manager(
                         &blocking_data_man,
                         era_epoch_count,
@@ -465,26 +496,30 @@ async fn get_or_build_latest_bundle(
                 {
                     let mut guard =
                         cache.lock().unwrap_or_else(|e| e.into_inner());
-                    match &outcome {
-                        LatestBundleOutcome::Ready(entry) => {
-                            guard.cached = Some(entry.clone());
-                        }
-                        LatestBundleOutcome::NotReady { .. } => {
-                            if guard
-                                .cached
-                                .as_ref()
-                                .is_some_and(|c| c.era_pivot_hash == target_era_pivot)
-                            {
-                                guard.cached = None;
-                            }
-                        }
-                        LatestBundleOutcome::TaskFailed(_) => {}
-                    }
-                    if guard
+                    let is_current_in_flight = guard
                         .in_flight
                         .as_ref()
-                        .is_some_and(|(pivot, _)| *pivot == target_era_pivot)
-                    {
+                        .is_some_and(|(pivot, _)| *pivot == target_era_pivot);
+                    if is_current_in_flight {
+                        let current_era_pivot =
+                            data_man.get_cur_consensus_era_genesis_hash();
+                        match &outcome {
+                            LatestBundleOutcome::Ready(entry) => {
+                                if entry.era_pivot_hash == target_era_pivot
+                                    && entry.era_pivot_hash == current_era_pivot
+                                {
+                                    guard.cached = Some(entry.clone());
+                                }
+                            }
+                            LatestBundleOutcome::NotReady { .. } => {
+                                if guard.cached.as_ref().is_some_and(|c| {
+                                    c.era_pivot_hash == target_era_pivot
+                                }) {
+                                    guard.cached = None;
+                                }
+                            }
+                            LatestBundleOutcome::TaskFailed(_) => {}
+                        }
                         guard.in_flight = None;
                     }
                 }
@@ -893,6 +928,7 @@ mod tests {
                 &url,
                 Duration::from_secs(5),
                 1024,
+                false,
             ))
             .expect_err("oversized body must be rejected");
         assert!(err.contains("exceeds limit"), "unexpected error: {}", err);
@@ -1060,23 +1096,114 @@ mod tests {
 
     #[test]
     fn test_redirect_scheme_and_https_only_client() {
-        assert!(validate_redirect_scheme(true, "https").is_ok());
-        assert!(validate_redirect_scheme(true, "http").is_err());
-        assert!(validate_redirect_scheme(true, "ftp").is_err());
-        assert!(validate_redirect_scheme(false, "http").is_ok());
-        assert!(validate_redirect_scheme(false, "https").is_ok());
-        assert!(validate_redirect_scheme(false, "file").is_err());
+        let https_url =
+            Url::parse("https://example.com/v1/checkpoint/latest").unwrap();
+        let remote_http_url =
+            Url::parse("http://example.com/v1/checkpoint/latest").unwrap();
+        let loopback_http_url =
+            Url::parse("http://127.0.0.1:12540/v1/checkpoint/latest").unwrap();
+        let ftp_url = Url::parse("ftp://example.com/x").unwrap();
+        let file_url = Url::parse("file:///etc/passwd").unwrap();
+
+        assert!(
+            validate_redirect_target(true, false, false, &https_url).is_ok()
+        );
+        assert!(
+            validate_redirect_target(true, false, true, &remote_http_url)
+                .is_err()
+        );
+        assert!(
+            validate_redirect_target(true, false, false, &ftp_url).is_err()
+        );
+        // Loopback HTTP must never redirect to remote HTTP even when
+        // allow_remote_http is true.
+        assert!(validate_redirect_target(
+            false,
+            true,
+            true,
+            &remote_http_url
+        )
+        .is_err());
+        assert!(validate_redirect_target(
+            false,
+            true,
+            false,
+            &loopback_http_url
+        )
+        .is_ok());
+        assert!(
+            validate_redirect_target(false, true, false, &https_url).is_ok()
+        );
+        assert!(validate_redirect_target(
+            false,
+            false,
+            false,
+            &remote_http_url
+        )
+        .is_err());
+        assert!(
+            validate_redirect_target(false, false, true, &remote_http_url)
+                .is_ok()
+        );
+        assert!(
+            validate_redirect_target(false, false, true, &file_url).is_err()
+        );
 
         let rt = TokioRuntime::new().unwrap();
         let client = build_checkpoint_http_client(
             "https://example.com/v1/checkpoint/latest",
             Duration::from_secs(5),
+            false,
         )
         .expect("build https-only client");
         let err = rt
             .block_on(client.get("http://127.0.0.1:1/").send())
             .expect_err("https-only client must reject plain http");
         assert!(!err.is_timeout());
+
+        // End-to-end: loopback HTTP redirecting to remote HTTP must be rejected.
+        let (addr, shutdown_tx, handle) = rt.block_on(async {
+            let router = Router::new().route(
+                CHECKPOINT_LATEST_PATH,
+                get(|| async {
+                    (
+                        StatusCode::FOUND,
+                        [(
+                            header::LOCATION,
+                            "http://example.com/v1/checkpoint/latest",
+                        )],
+                    )
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+            let handle = tokio::spawn(async move {
+                let _ = axum::serve(listener, router)
+                    .with_graceful_shutdown(async move {
+                        let _ = rx.await;
+                    })
+                    .await;
+            });
+            (addr, tx, handle)
+        });
+        let err = rt
+            .block_on(fetch_checkpoint_bundle_with_limit(
+                &format!("http://{}", addr),
+                Duration::from_secs(5),
+                MAX_BUNDLE_RESPONSE_BYTES,
+                true,
+            ))
+            .expect_err("loopback-to-remote HTTP redirect must be rejected");
+        assert!(
+            err.contains("loopback") || err.contains("redirect"),
+            "unexpected error: {}",
+            err
+        );
+        let _ = shutdown_tx.send(());
+        let _ = rt.block_on(handle);
     }
 
     #[test]
@@ -1123,26 +1250,32 @@ mod tests {
     }
 
     #[test]
-    fn test_bootstrap_rejects_unpinned_remote_http() {
+    fn test_bootstrap_requires_trusted_hash() {
         let dir = TempDir::new();
         let data_man = make_data_man(dir.path());
         let rt = TokioRuntime::new().unwrap();
 
-        let mut conf = Configuration::default();
-        conf.raw_conf.checkpoint_sync_url =
-            Some("http://example.com/v1/checkpoint/latest".into());
-        let err = bootstrap_from_checkpoint_sync_url(
-            &rt,
-            &data_man,
-            &conf,
-            NodeType::Full,
-        )
-        .expect_err("unpinned remote HTTP must be rejected");
-        assert!(
-            err.contains("https://") && err.contains("trusted-hash"),
-            "unexpected error: {}",
-            err
-        );
+        for url in [
+            "http://example.com/v1/checkpoint/latest",
+            "https://example.com/v1/checkpoint/latest",
+            "http://127.0.0.1:12540/v1/checkpoint/latest",
+        ] {
+            let mut conf = Configuration::default();
+            conf.raw_conf.checkpoint_sync_url = Some(url.into());
+            let err = bootstrap_from_checkpoint_sync_url(
+                &rt,
+                &data_man,
+                &conf,
+                NodeType::Full,
+            )
+            .expect_err("missing trusted hash must be rejected");
+            assert!(
+                err.contains("checkpoint-sync-trusted-hash"),
+                "unexpected error for {}: {}",
+                url,
+                err
+            );
+        }
         assert!(is_fresh_for_checkpoint_sync(&data_man));
     }
 
@@ -1221,6 +1354,12 @@ mod tests {
         let src_dir = TempDir::new();
         let src_dm = make_data_man(src_dir.path());
         let (era_hash, _) = anchor_sample_source(&src_dm, era_epoch_count);
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let started_tx = std::sync::Mutex::new(Some(started_tx));
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = std::sync::Mutex::new(release_rx);
+
         let state = CheckpointServerState {
             data_man: src_dm,
             era_epoch_count,
@@ -1230,6 +1369,12 @@ mod tests {
                     in_flight: None,
                 },
             )),
+            on_export_start: Some(Arc::new(move || {
+                if let Some(tx) = started_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let _ = release_rx.lock().unwrap().recv();
+            })),
         };
 
         let rt = TokioRuntime::new().unwrap();
@@ -1238,10 +1383,15 @@ mod tests {
             let req = tokio::spawn(async move {
                 get_or_build_latest_bundle(&state_clone).await
             });
-            // Immediately abort the caller; the detached rebuild task should
-            // still finish and populate the cache.
+            // Wait deterministically until the detached rebuild has started.
+            tokio::time::timeout(Duration::from_secs(5), started_rx)
+                .await
+                .expect("rebuild should start")
+                .expect("started channel");
             req.abort();
             let _ = req.await;
+            // Release the detached rebuild so it finishes and populates cache.
+            let _ = release_tx.send(());
 
             tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
@@ -1267,6 +1417,83 @@ mod tests {
                 }
                 _ => panic!("expected cache hit"),
             }
+        });
+    }
+
+    #[test]
+    fn test_stale_pivot_export_does_not_evict_newer_cached_pivot() {
+        let era_epoch_count = 20_000;
+        let src_dir = TempDir::new();
+        let src_dm = make_data_man(src_dir.path());
+        let (era_a, _) = anchor_sample_source(&src_dm, era_epoch_count);
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let started_tx = std::sync::Mutex::new(Some(started_tx));
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = std::sync::Mutex::new(release_rx);
+
+        let state = CheckpointServerState {
+            data_man: src_dm.clone(),
+            era_epoch_count,
+            latest_cache: Arc::new(std::sync::Mutex::new(
+                LatestBundleCacheState {
+                    cached: None,
+                    in_flight: None,
+                },
+            )),
+            on_export_start: Some(Arc::new(move || {
+                if let Some(tx) = started_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let _ = release_rx.lock().unwrap().recv();
+            })),
+        };
+
+        let rt = TokioRuntime::new().unwrap();
+        rt.block_on(async {
+            let state_clone = state.clone();
+            let stale_req = tokio::spawn(async move {
+                get_or_build_latest_bundle(&state_clone).await
+            });
+            tokio::time::timeout(Duration::from_secs(5), started_rx)
+                .await
+                .expect("stale rebuild should start")
+                .expect("started channel");
+
+            // Advance to pivot B and simulate B already being cached and owning
+            // `in_flight` while pivot A's export is still paused.
+            let era_b = H256::from_low_u64_be(0xbbbb);
+            let cached_b = CachedLatestBundle {
+                era_pivot_hash: era_b,
+                era_epoch: era_epoch_count * 2,
+                bundle_hash: H256::from_low_u64_be(0xcccc),
+                json_bytes: Bytes::from_static(b"{}"),
+            };
+            {
+                let mut guard = state.latest_cache.lock().unwrap();
+                guard.cached = Some(cached_b.clone());
+                let (_tx, rx) = tokio::sync::watch::channel(None);
+                guard.in_flight = Some((era_b, rx));
+            }
+            let _ = release_tx.send(());
+
+            // Original waiter still receives its outcome for pivot A.
+            match stale_req.await.unwrap() {
+                LatestBundleOutcome::Ready(entry) => {
+                    assert_eq!(entry.era_pivot_hash, era_a);
+                }
+                _ => panic!("expected original waiter to receive pivot A"),
+            }
+            // Pivot B must remain cached.
+            let guard = state.latest_cache.lock().unwrap();
+            assert_eq!(
+                guard.cached.as_ref().map(|c| c.era_pivot_hash),
+                Some(era_b)
+            );
+            assert_eq!(
+                guard.in_flight.as_ref().map(|(p, _)| *p),
+                Some(era_b)
+            );
         });
     }
 }

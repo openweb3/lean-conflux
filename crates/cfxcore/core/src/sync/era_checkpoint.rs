@@ -5,6 +5,7 @@
 use crate::block_data_manager::{
     BlockDataManager, BlockStatus, EpochExecutionContext, LocalBlockInfo,
 };
+#[cfg(test)]
 use cfx_parameters::consensus_internal::REWARD_EPOCH_COUNT;
 use cfx_types::{H256, U256};
 use malloc_size_of_derive::MallocSizeOf as DeriveMallocSizeOf;
@@ -36,6 +37,7 @@ fn read_atomic_checkpoint_hashes(data_man: &BlockDataManager) -> (H256, H256) {
         })
 }
 
+#[cfg(test)]
 fn required_era_reward_epochs(era_epoch: u64) -> std::ops::RangeInclusive<u64> {
     let start = if era_epoch >= REWARD_EPOCH_COUNT {
         era_epoch - REWARD_EPOCH_COUNT + 1
@@ -144,9 +146,11 @@ impl EraCheckpointConfig {
 }
 
 /// Returns `true` if `data_man` represents a fresh database that has not yet
-/// been anchored to an era checkpoint and has no persisted terminals.
+/// been anchored to an era checkpoint, has no incomplete checkpoint import
+/// marker, and has no persisted terminals.
 pub fn is_fresh_for_checkpoint_sync(data_man: &BlockDataManager) -> bool {
-    data_man.db_manager.checkpoint_hashes_from_db().is_none()
+    !data_man.db_manager.has_incomplete_checkpoint_import()
+        && data_man.db_manager.checkpoint_hashes_from_db().is_none()
         && data_man.get_cur_consensus_era_genesis_hash()
             == data_man.true_genesis.hash()
         && data_man.terminals_from_db().is_none()
@@ -419,10 +423,11 @@ impl EraCheckpointBundle {
             return Err("era_genesis_next_difficulty must be non-zero".into());
         }
 
-        // Collect the complete reward window ending at era_epoch so
-        // `ConsensusGraph::get_blocks_needing_bodies()` and
-        // `all_epoch_set_hashes_from_db()` work for every imported epoch.
-        let required_epochs = required_era_reward_epochs(era_epoch);
+        // Collect the complete boundary header window (which strictly contains
+        // the reward window ending at era_epoch) so imported nodes can both
+        // serve rewards/GC and immediately re-export an identical checkpoint
+        // bundle.
+        let required_epochs = required_boundary_header_epochs(era_epoch);
         let mut epoch_sets_map: BTreeMap<u64, Vec<H256>> = BTreeMap::new();
         let mut skipped_epoch_sets_map: BTreeMap<u64, Vec<H256>> =
             BTreeMap::new();
@@ -454,7 +459,7 @@ impl EraCheckpointBundle {
             for h in &hashes {
                 if !seen_in_window.insert(*h) {
                     return Err(format!(
-                        "duplicate hash {:?} in reward window at executed epoch {}",
+                        "duplicate hash {:?} in boundary window at executed epoch {}",
                         h, epoch
                     ));
                 }
@@ -508,7 +513,7 @@ impl EraCheckpointBundle {
                 }
                 if !seen_in_window.insert(*h) {
                     return Err(format!(
-                        "duplicate hash {:?} in reward window at skipped epoch {}",
+                        "duplicate hash {:?} in boundary window at skipped epoch {}",
                         h, epoch
                     ));
                 }
@@ -525,11 +530,9 @@ impl EraCheckpointBundle {
 
         // Collect the complete pre-checkpoint boundary header window so
         // references across the era boundary resolve as graph-ready from DB.
-        // Fail closed instead of silently skipping required headers or
-        // truncating the window.
-        let mut seen_hashes = HashSet::new();
-        seen_hashes.insert(true_genesis_hash);
-        seen_hashes.insert(era_pivot_hash);
+        // Only record a hash as collected after it passes eligibility checks so
+        // a later required call (e.g. era genesis parent/referee) still
+        // enforces the requirement instead of silently returning early.
         let era_seq_num = era_genesis_local_info.get_seq_num();
         let mut boundary_headers = Vec::new();
         let mut collected_headers: HashMap<H256, Arc<BlockHeader>> =
@@ -537,7 +540,10 @@ impl EraCheckpointBundle {
 
         let mut push_boundary =
             |hash: H256, is_required: bool| -> Result<(), String> {
-                if !seen_hashes.insert(hash) {
+                if hash == true_genesis_hash
+                    || hash == era_pivot_hash
+                    || collected_headers.contains_key(&hash)
+                {
                     return Ok(());
                 }
                 let header =
@@ -550,7 +556,6 @@ impl EraCheckpointBundle {
                     })?;
                 if local_info.get_status() == BlockStatus::Invalid
                     || local_info.get_seq_num() >= era_seq_num
-                    || header.height() > era_epoch
                 {
                     if is_required {
                         return Err(format!(
@@ -589,19 +594,13 @@ impl EraCheckpointBundle {
                 Ok(())
             };
 
-        for epoch in required_boundary_header_epochs(era_epoch) {
-            let hashes = data_man
-                .all_epoch_set_hashes_from_db(epoch)
-                .or_else(|| data_man.executed_epoch_set_hashes_from_db(epoch))
-                .ok_or_else(|| {
-                    format!(
-                        "missing epoch set for required boundary epoch {}",
-                        epoch
-                    )
-                })?;
-            for hash in hashes {
-                let is_required = executed_hashes.contains(&hash);
-                push_boundary(hash, is_required)?;
+        for epoch in required_epochs.clone() {
+            for hash in epoch_sets_map[&epoch]
+                .iter()
+                .chain(skipped_epoch_sets_map[&epoch].iter())
+            {
+                let is_required = executed_hashes.contains(hash);
+                push_boundary(*hash, is_required)?;
             }
         }
 
@@ -611,28 +610,18 @@ impl EraCheckpointBundle {
             push_boundary(*referee_hash, true)?;
         }
 
-        // Verify every executed reward-window block is present and that the
-        // reward-window pivot chain links consistently.
+        // Verify every executed boundary-window block is present and that the
+        // pivot chain links consistently. Non-pivot blocks reached through
+        // referees may have height > epoch.
         let mut prev_pivot: Option<H256> = None;
         for epoch in required_epochs {
             let hashes = &epoch_sets_map[&epoch];
             for hash in hashes {
-                let hdr = if *hash == era_pivot_hash {
-                    &era_genesis_header
-                } else {
-                    collected_headers.get(hash).ok_or_else(|| {
-                        format!(
-                            "missing boundary header {:?} referenced by executed epoch {}",
-                            hash, epoch
-                        )
-                    })?
-                };
-                if hdr.height() > epoch {
+                if *hash != era_pivot_hash && !collected_headers.contains_key(hash)
+                {
                     return Err(format!(
-                        "header {:?} height {} exceeds executed epoch {}",
-                        hash,
-                        hdr.height(),
-                        epoch
+                        "missing boundary header {:?} referenced by executed epoch {}",
+                        hash, epoch
                     ));
                 }
             }
@@ -678,6 +667,20 @@ impl EraCheckpointBundle {
             prev_pivot = Some(pivot_hash);
         }
 
+        // Normalize boundary and era genesis sequence numbers deterministically
+        // by hash order so independent nodes with different graph insertion
+        // orders produce the exact same bundle and `bundle_hash()`.
+        boundary_headers.sort_by_key(|entry| entry.hash);
+        for (idx, entry) in boundary_headers.iter_mut().enumerate() {
+            entry.local_info.seq_num = idx as u64;
+            entry.local_info.instance_id = 0;
+        }
+        let canonical_era_local_info = CheckpointLocalBlockInfo {
+            status: era_genesis_local_info.get_status().to_db_status(),
+            seq_num: boundary_headers.len() as u64,
+            instance_id: 0,
+        };
+
         let executed_epoch_sets: Vec<(u64, Vec<H256>)> =
             epoch_sets_map.into_iter().collect();
         let skipped_epoch_sets: Vec<(u64, Vec<H256>)> =
@@ -691,9 +694,7 @@ impl EraCheckpointBundle {
             era_pivot_hash,
             era_genesis_header_rlp: rlp::encode(era_genesis_header.as_ref())
                 .to_vec(),
-            era_genesis_local_info: CheckpointLocalBlockInfo::from(
-                era_genesis_local_info,
-            ),
+            era_genesis_local_info: canonical_era_local_info,
             era_genesis_start_block_number,
             era_genesis_next_difficulty,
             executed_epoch_sets,
@@ -703,10 +704,10 @@ impl EraCheckpointBundle {
     }
 
     /// Validate metadata, bounds, headers, hashes, epoch sets, chain linkage,
-    /// and optional trusted bundle digest before touching the database.
+    /// and required trusted bundle digest before touching the database.
     pub fn validate_and_verify(
         &self, expected_true_genesis: H256, expected_era_epoch_count: u64,
-        expected_trusted_hash: Option<H256>,
+        expected_trusted_hash: H256,
     ) -> Result<VerifiedCheckpointBundle, String> {
         if self.version != CHECKPOINT_BUNDLE_VERSION {
             return Err(format!(
@@ -744,14 +745,15 @@ impl EraCheckpointBundle {
                 "era_pivot_hash must not equal true_genesis_hash".into(),
             );
         }
-        if let Some(trusted) = expected_trusted_hash {
-            let actual = self.bundle_hash();
-            if trusted != actual {
-                return Err(format!(
-                    "checkpoint trusted bundle_hash mismatch: expected {:?}, got {:?}",
-                    trusted, actual
-                ));
-            }
+        if expected_trusted_hash.is_zero() {
+            return Err("expected_trusted_hash must be non-zero".into());
+        }
+        let actual = self.bundle_hash();
+        if expected_trusted_hash != actual {
+            return Err(format!(
+                "checkpoint trusted bundle_hash mismatch: expected {:?}, got {:?}",
+                expected_trusted_hash, actual
+            ));
         }
 
         if self.era_genesis_header_rlp.len() > MAX_HEADER_RLP_BYTES {
@@ -849,14 +851,6 @@ impl EraCheckpointBundle {
                     header.hash()
                 ));
             }
-            if header.height() > self.era_epoch {
-                return Err(format!(
-                    "boundary header {:?} height {} exceeds era_epoch {}",
-                    entry.hash,
-                    header.height(),
-                    self.era_epoch
-                ));
-            }
             let local_info =
                 entry.local_info.try_into_local_block_info(Some(0))?;
             if local_info.get_status() == BlockStatus::Invalid {
@@ -913,7 +907,7 @@ impl EraCheckpointBundle {
                 MAX_EXECUTED_EPOCH_SETS
             ));
         }
-        let required_epochs = required_era_reward_epochs(self.era_epoch);
+        let required_epochs = required_boundary_header_epochs(self.era_epoch);
         let mut epoch_sets_by_epoch: BTreeMap<u64, &Vec<H256>> =
             BTreeMap::new();
         let mut skipped_sets_by_epoch: BTreeMap<u64, &Vec<H256>> =
@@ -1029,25 +1023,12 @@ impl EraCheckpointBundle {
                 ));
             }
             for hash in *hashes {
-                let hdr = if *hash == self.era_pivot_hash {
-                    &era_genesis_header
-                } else {
-                    boundary_header_indices
-                        .get(hash)
-                        .map(|&idx| &boundary_headers[idx].1)
-                        .ok_or_else(|| {
-                            format!(
-                                "executed_epoch_sets for epoch {} references missing boundary header {:?}",
-                                epoch, hash
-                            )
-                        })?
-                };
-                if hdr.height() > epoch {
+                if *hash != self.era_pivot_hash
+                    && !boundary_header_indices.contains_key(hash)
+                {
                     return Err(format!(
-                        "executed_epoch_sets for epoch {} contains header {:?} with height {}",
-                        epoch,
-                        hash,
-                        hdr.height()
+                        "executed_epoch_sets for epoch {} references missing boundary header {:?}",
+                        epoch, hash
                     ));
                 }
             }
@@ -1104,17 +1085,24 @@ impl EraCheckpointBundle {
         })
     }
 
-    /// Verify and apply this bundle to a fresh database, committing checkpoint
-    /// hashes last. Returns `Ok(true)` if applied, or `Ok(false)` if the DB is
-    /// already anchored or contains terminals (idempotent restart).
+    /// Verify and apply this bundle atomically to a fresh database.
+    /// Returns `Ok(true)` if applied, `Ok(false)` if the DB is already anchored
+    /// or contains terminals (idempotent restart), or `Err` if verification
+    /// fails or a previous SQLite import left an incomplete-import marker.
     ///
     /// NOTE: Intentionally does NOT write an `EpochExecutionCommitment` for
     /// `stable_hash` so `CatchUpCheckpointPhase` still fetches the state
     /// snapshot from peers.
     pub fn apply_to_fresh_db(
         &self, data_man: &BlockDataManager, era_epoch_count: u64,
-        expected_trusted_hash: Option<H256>,
+        expected_trusted_hash: H256,
     ) -> Result<bool, String> {
+        if data_man.db_manager.has_incomplete_checkpoint_import() {
+            return Err(
+                "database contains an incomplete checkpoint import; wipe the data directory before retrying"
+                    .into(),
+            );
+        }
         if !is_fresh_for_checkpoint_sync(data_man) {
             return Ok(false);
         }
@@ -1127,18 +1115,23 @@ impl EraCheckpointBundle {
 
         let current_instance_id = data_man.get_instance_id();
         let foreign_id = foreign_instance_id(current_instance_id);
+        let mut batch = crate::block_data_manager::db_manager::EpochDbBatch::new();
 
         // 1. Pre-checkpoint boundary headers (stamped with a foreign
         //    instance_id distinct from this node's instance so fresh DBs with
         //    instance_id == 0 do not treat them as locally inserted).
-        for (hash, header, local_info) in verified.boundary_headers {
+        for (hash, header, local_info) in &verified.boundary_headers {
             let boundary_local_info = LocalBlockInfo::new(
                 local_info.get_status(),
                 local_info.get_seq_num(),
                 foreign_id,
             );
-            data_man.insert_block_header(hash, Arc::new(header), true);
-            data_man.insert_local_block_info(&hash, boundary_local_info);
+            data_man.db_manager.batch_insert_block_header(&mut batch, header);
+            data_man.db_manager.batch_insert_local_block_info(
+                &mut batch,
+                hash,
+                &boundary_local_info,
+            );
         }
 
         // 2. Era genesis header and local info (stamped with current instance).
@@ -1147,49 +1140,82 @@ impl EraCheckpointBundle {
             verified.era_genesis_local_info.get_seq_num(),
             current_instance_id,
         );
-        data_man.insert_block_header(
-            self.era_pivot_hash,
-            Arc::new(verified.era_genesis_header),
-            true,
-        );
-        data_man.insert_local_block_info(&self.era_pivot_hash, era_local_info);
-
-        // 3. Era genesis execution context.
-        data_man.insert_epoch_execution_context(
-            self.era_pivot_hash,
-            EpochExecutionContext {
-                start_block_number: self.era_genesis_start_block_number,
-            },
-            true,
-        );
-
-        // 4. Executed and skipped epoch sets (complete reward window ending at
-        //    era_epoch) so `all_epoch_set_hashes_from_db()` works for GC and
-        //    skipped-block queries.
-        for (epoch, hashes) in &self.executed_epoch_sets {
-            data_man.insert_executed_epoch_set_hashes_to_db(*epoch, hashes);
-        }
-        for (epoch, hashes) in &self.skipped_epoch_sets {
-            data_man.insert_skipped_epoch_set_hashes_to_db(*epoch, hashes);
-        }
-
-        // 5. Persist and cache target difficulty for the next period so the
-        //    first child of era_pivot_hash validates without parent arena
-        //    entries.
         data_man
             .db_manager
-            .insert_checkpoint_target_difficulty_to_db(
+            .batch_insert_block_header(&mut batch, &verified.era_genesis_header);
+        data_man.db_manager.batch_insert_local_block_info(
+            &mut batch,
+            &self.era_pivot_hash,
+            &era_local_info,
+        );
+
+        // 3. Era genesis execution context.
+        let era_exec_ctx = EpochExecutionContext {
+            start_block_number: self.era_genesis_start_block_number,
+        };
+        data_man.db_manager.batch_insert_execution_context(
+            &mut batch,
+            &self.era_pivot_hash,
+            &era_exec_ctx,
+        );
+
+        // 4. Executed and skipped epoch sets (complete boundary header window
+        //    ending at era_epoch) so `all_epoch_set_hashes_from_db()` works for
+        //    GC, skipped-block queries, and checkpoint re-export.
+        for (epoch, hashes) in &self.executed_epoch_sets {
+            data_man.db_manager.batch_insert_executed_epoch_set_hashes(
+                &mut batch,
+                *epoch,
+                hashes,
+            );
+        }
+        for (epoch, hashes) in &self.skipped_epoch_sets {
+            data_man.db_manager.batch_insert_skipped_epoch_set_hashes(
+                &mut batch,
+                *epoch,
+                hashes,
+            );
+        }
+
+        // 5. Persist target difficulty for the next period so the first child
+        //    of era_pivot_hash validates without parent arena entries.
+        data_man
+            .db_manager
+            .batch_insert_checkpoint_target_difficulty(
+                &mut batch,
                 &self.era_pivot_hash,
                 &self.era_genesis_next_difficulty,
             );
+
+        // 6. Include checkpoint hashes in the same atomic batch, anchoring both
+        //    era genesis and stable hash to the pinned era_pivot_hash so any
+        //    distinct unverified stable_hash is deferred until header sync
+        //    establishes the verified chain.
+        data_man.db_manager.batch_insert_checkpoint_hashes(
+            &mut batch,
+            &self.era_pivot_hash,
+            &self.era_pivot_hash,
+        );
+
+        data_man.db_manager.try_flush_epoch_batch(batch)?;
+
+        // Update in-memory caches only after the atomic DB commit succeeds.
+        for (hash, header, _) in verified.boundary_headers {
+            data_man.insert_block_header(hash, Arc::new(header), false);
+        }
+        data_man.insert_block_header(
+            self.era_pivot_hash,
+            Arc::new(verified.era_genesis_header),
+            false,
+        );
+        data_man.insert_epoch_execution_context(
+            self.era_pivot_hash,
+            era_exec_ctx,
+            false,
+        );
         data_man
             .target_difficulty_manager
             .set(self.era_pivot_hash, self.era_genesis_next_difficulty);
-
-        // 6. Commit checkpoint hashes last, anchoring both era genesis and
-        //    stable hash to the pinned era_pivot_hash so any distinct
-        //    unverified stable_hash is deferred until header sync establishes
-        //    the verified chain.
         data_man.set_cur_consensus_era_genesis_hash(
             &self.era_pivot_hash,
             &self.era_pivot_hash,
@@ -1526,7 +1552,7 @@ mod tests {
             .apply_to_fresh_db(
                 &target_dm,
                 era_epoch_count,
-                Some(bundle.bundle_hash()),
+                bundle.bundle_hash(),
             )
             .expect("apply bundle");
         assert!(applied);
@@ -1563,7 +1589,7 @@ mod tests {
             VmFactory::new(1024 * 32),
         );
         assert_eq!(bundle.era_genesis_next_difficulty, U256::from(12));
-        for epoch in required_era_reward_epochs(era_epoch_count) {
+        for epoch in required_boundary_header_epochs(era_epoch_count) {
             let all_hashes = reopened_dm
                 .all_epoch_set_hashes_from_db(epoch)
                 .expect("all_epoch_set_hashes_from_db must return Some");
@@ -1582,6 +1608,15 @@ mod tests {
                 assert!(all_hashes.contains(h));
             }
         }
+        // Re-exporting from the reopened imported node must succeed and yield
+        // the exact same bundle digest.
+        let reexported = EraCheckpointBundle::extract_from_data_manager(
+            &reopened_dm,
+            era_epoch_count,
+        )
+        .expect("re-export after import must succeed");
+        assert_eq!(reexported.bundle_hash(), bundle.bundle_hash());
+        assert_eq!(reexported, bundle);
         assert!(bundle
             .skipped_epoch_sets
             .iter()
@@ -1615,8 +1650,12 @@ mod tests {
             bundle.era_genesis_next_difficulty
         );
         let needing_bodies = consensus.get_blocks_needing_bodies();
+        let reward_epochs = required_era_reward_epochs(era_epoch_count);
         assert!(needing_bodies.contains(&bundle.era_pivot_hash));
-        for (_epoch, hashes) in &bundle.executed_epoch_sets {
+        for (epoch, hashes) in &bundle.executed_epoch_sets {
+            if !reward_epochs.contains(epoch) {
+                continue;
+            }
             for hash in hashes {
                 assert!(needing_bodies.contains(hash));
             }
@@ -1666,21 +1705,30 @@ mod tests {
             .validate_and_verify(
                 genesis,
                 era_epoch_count,
-                Some(valid_bundle_hash)
+                valid_bundle_hash
             )
             .is_ok());
+
+        // Zero trusted hash must be rejected.
+        assert!(valid
+            .validate_and_verify(genesis, era_epoch_count, H256::zero())
+            .is_err());
 
         let mut bad_version = valid.clone();
         bad_version.version = CHECKPOINT_BUNDLE_VERSION + 1;
         assert!(bad_version
-            .validate_and_verify(genesis, era_epoch_count, None)
+            .validate_and_verify(
+                genesis,
+                era_epoch_count,
+                bad_version.bundle_hash()
+            )
             .is_err());
 
         assert!(valid
             .validate_and_verify(
                 H256::from_low_u64_be(999),
                 era_epoch_count,
-                None
+                valid_bundle_hash
             )
             .is_err());
 
@@ -1688,7 +1736,7 @@ mod tests {
             .validate_and_verify(
                 genesis,
                 era_epoch_count,
-                Some(H256::from_low_u64_be(888))
+                H256::from_low_u64_be(888)
             )
             .is_err());
 
@@ -1700,7 +1748,7 @@ mod tests {
             .validate_and_verify(
                 genesis,
                 era_epoch_count,
-                Some(valid_bundle_hash)
+                valid_bundle_hash
             )
             .is_err());
 
@@ -1712,7 +1760,7 @@ mod tests {
             .validate_and_verify(
                 genesis,
                 era_epoch_count,
-                Some(valid_bundle_hash)
+                valid_bundle_hash
             )
             .is_err());
 
@@ -1722,21 +1770,29 @@ mod tests {
             .validate_and_verify(
                 genesis,
                 era_epoch_count,
-                Some(valid_bundle_hash)
+                valid_bundle_hash
             )
             .is_err());
 
         let mut tampered_rlp = valid.clone();
         tampered_rlp.era_genesis_header_rlp.push(0x01);
         assert!(tampered_rlp
-            .validate_and_verify(genesis, era_epoch_count, None)
+            .validate_and_verify(
+                genesis,
+                era_epoch_count,
+                tampered_rlp.bundle_hash()
+            )
             .is_err());
 
         let mut invalid_status = valid.clone();
         invalid_status.era_genesis_local_info.status =
             BlockStatus::Invalid.to_db_status();
         assert!(invalid_status
-            .validate_and_verify(genesis, era_epoch_count, None)
+            .validate_and_verify(
+                genesis,
+                era_epoch_count,
+                invalid_status.bundle_hash()
+            )
             .is_err());
 
         let mut dup_epoch = valid.clone();
@@ -1744,27 +1800,43 @@ mod tests {
             .executed_epoch_sets
             .push((era_epoch_count, vec![valid.era_pivot_hash]));
         assert!(dup_epoch
-            .validate_and_verify(genesis, era_epoch_count, None)
+            .validate_and_verify(
+                genesis,
+                era_epoch_count,
+                dup_epoch.bundle_hash()
+            )
             .is_err());
 
         let mut dup_boundary = valid.clone();
         let first = dup_boundary.boundary_headers[0].clone();
         dup_boundary.boundary_headers.push(first);
         assert!(dup_boundary
-            .validate_and_verify(genesis, era_epoch_count, None)
+            .validate_and_verify(
+                genesis,
+                era_epoch_count,
+                dup_boundary.bundle_hash()
+            )
             .is_err());
 
         let mut zero_pivot = valid.clone();
         zero_pivot.era_pivot_hash = H256::zero();
         assert!(zero_pivot
-            .validate_and_verify(genesis, era_epoch_count, None)
+            .validate_and_verify(
+                genesis,
+                era_epoch_count,
+                zero_pivot.bundle_hash()
+            )
             .is_err());
 
         let mut bad_boundary_seq = valid.clone();
         bad_boundary_seq.boundary_headers[0].local_info.seq_num =
             bad_boundary_seq.era_genesis_local_info.seq_num;
         assert!(bad_boundary_seq
-            .validate_and_verify(genesis, era_epoch_count, None)
+            .validate_and_verify(
+                genesis,
+                era_epoch_count,
+                bad_boundary_seq.bundle_hash()
+            )
             .is_err());
 
         let mut pivot_not_last = valid.clone();
@@ -1776,13 +1848,21 @@ mod tests {
             hashes.push(H256::from_low_u64_be(0xabc));
         }
         assert!(pivot_not_last
-            .validate_and_verify(genesis, era_epoch_count, None)
+            .validate_and_verify(
+                genesis,
+                era_epoch_count,
+                pivot_not_last.bundle_hash()
+            )
             .is_err());
 
-        let mut missing_reward_epoch = valid.clone();
-        missing_reward_epoch.executed_epoch_sets.remove(0);
-        assert!(missing_reward_epoch
-            .validate_and_verify(genesis, era_epoch_count, None)
+        let mut missing_boundary_epoch = valid.clone();
+        missing_boundary_epoch.executed_epoch_sets.remove(0);
+        assert!(missing_boundary_epoch
+            .validate_and_verify(
+                genesis,
+                era_epoch_count,
+                missing_boundary_epoch.bundle_hash()
+            )
             .is_err());
 
         let mut extra_epoch = valid.clone();
@@ -1790,7 +1870,11 @@ mod tests {
             .executed_epoch_sets
             .push((era_epoch_count + 1, vec![H256::from_low_u64_be(0xdef)]));
         assert!(extra_epoch
-            .validate_and_verify(genesis, era_epoch_count, None)
+            .validate_and_verify(
+                genesis,
+                era_epoch_count,
+                extra_epoch.bundle_hash()
+            )
             .is_err());
 
         let mut start_block_overflow = valid.clone();
@@ -1803,14 +1887,22 @@ mod tests {
             hashes.insert(0, H256::from_low_u64_be(0x1234));
         }
         assert!(start_block_overflow
-            .validate_and_verify(genesis, era_epoch_count, None)
+            .validate_and_verify(
+                genesis,
+                era_epoch_count,
+                start_block_overflow.bundle_hash()
+            )
             .is_err());
 
         let mut era_seq_overflow = valid.clone();
         era_seq_overflow.era_genesis_local_info.seq_num =
             MAX_IMPORTED_SEQ_NUM + 1;
         assert!(era_seq_overflow
-            .validate_and_verify(genesis, era_epoch_count, None)
+            .validate_and_verify(
+                genesis,
+                era_epoch_count,
+                era_seq_overflow.bundle_hash()
+            )
             .is_err());
 
         // Removing a boundary header referenced by executed_epoch_sets fails.
@@ -1820,7 +1912,11 @@ mod tests {
             .boundary_headers
             .retain(|entry| entry.hash != reward_hash);
         assert!(missing_exec_header
-            .validate_and_verify(genesis, era_epoch_count, None)
+            .validate_and_verify(
+                genesis,
+                era_epoch_count,
+                missing_exec_header.bundle_hash()
+            )
             .is_err());
 
         // Breaking pivot parent_hash linkage in executed_epoch_sets fails.
@@ -1828,11 +1924,15 @@ mod tests {
         let replacement_hash = broken_pivot_chain.boundary_headers[0].hash;
         broken_pivot_chain.executed_epoch_sets[0].1 = vec![replacement_hash];
         assert!(broken_pivot_chain
-            .validate_and_verify(genesis, era_epoch_count, None)
+            .validate_and_verify(
+                genesis,
+                era_epoch_count,
+                broken_pivot_chain.bundle_hash()
+            )
             .is_err());
 
-        // Prepending the preceding epoch's pivot to era_epoch fails even
-        // without a pinned bundle digest (cross-epoch uniqueness).
+        // Prepending the preceding epoch's pivot to era_epoch fails even when
+        // the digest matches (cross-epoch uniqueness).
         let mut dup_across_epochs = valid.clone();
         let prev_pivot = dup_across_epochs
             .executed_epoch_sets
@@ -1848,30 +1948,46 @@ mod tests {
             hashes.insert(0, prev_pivot);
         }
         assert!(dup_across_epochs
-            .validate_and_verify(genesis, era_epoch_count, None)
+            .validate_and_verify(
+                genesis,
+                era_epoch_count,
+                dup_across_epochs.bundle_hash()
+            )
             .is_err());
 
         // Zero next difficulty must be rejected.
         let mut zero_next_diff = valid.clone();
         zero_next_diff.era_genesis_next_difficulty = U256::zero();
         assert!(zero_next_diff
-            .validate_and_verify(genesis, era_epoch_count, None)
+            .validate_and_verify(
+                genesis,
+                era_epoch_count,
+                zero_next_diff.bundle_hash()
+            )
             .is_err());
 
         // Missing skipped epoch set must be rejected.
         let mut missing_skipped = valid.clone();
         missing_skipped.skipped_epoch_sets.remove(0);
         assert!(missing_skipped
-            .validate_and_verify(genesis, era_epoch_count, None)
+            .validate_and_verify(
+                genesis,
+                era_epoch_count,
+                missing_skipped.bundle_hash()
+            )
             .is_err());
 
-        // Extra skipped epoch outside reward window must be rejected.
+        // Extra skipped epoch outside boundary window must be rejected.
         let mut extra_skipped = valid.clone();
         extra_skipped
             .skipped_epoch_sets
             .push((era_epoch_count + 1, vec![]));
         assert!(extra_skipped
-            .validate_and_verify(genesis, era_epoch_count, None)
+            .validate_and_verify(
+                genesis,
+                era_epoch_count,
+                extra_skipped.bundle_hash()
+            )
             .is_err());
 
         // Duplicate hash between executed_epoch_sets and skipped_epoch_sets
@@ -1880,7 +1996,11 @@ mod tests {
         let exec_hash = dup_exec_skipped.executed_epoch_sets[0].1[0];
         dup_exec_skipped.skipped_epoch_sets[0].1.push(exec_hash);
         assert!(dup_exec_skipped
-            .validate_and_verify(genesis, era_epoch_count, None)
+            .validate_and_verify(
+                genesis,
+                era_epoch_count,
+                dup_exec_skipped.bundle_hash()
+            )
             .is_err());
     }
 
@@ -1928,11 +2048,208 @@ mod tests {
         dm.insert_terminals_to_db(vec![H256::from_low_u64_be(0x777)]);
         assert!(!is_fresh_for_checkpoint_sync(&dm));
         assert!(!bundle
-            .apply_to_fresh_db(&dm, era_epoch_count, None)
+            .apply_to_fresh_db(&dm, era_epoch_count, bundle.bundle_hash())
             .expect("idempotent skip"));
         assert_eq!(
             dm.get_cur_consensus_era_genesis_hash(),
             dm.true_genesis.hash()
+        );
+
+        // Incomplete checkpoint import marker fails closed.
+        let dir2 = TempDir::new();
+        let dm2 = make_data_man(dir2.path());
+        dm2.db_manager.insert_incomplete_checkpoint_import_marker();
+        assert!(!is_fresh_for_checkpoint_sync(&dm2));
+        let err = bundle
+            .apply_to_fresh_db(&dm2, era_epoch_count, bundle.bundle_hash())
+            .expect_err("incomplete import marker must fail closed");
+        assert!(err.contains("incomplete"), "unexpected error: {}", err);
+    }
+
+    #[test]
+    fn test_bundle_hash_is_deterministic_across_local_seq_orders() {
+        primitives::block_header::CIP112_TRANSITION_HEIGHT
+            .get_or_init(|| u64::MAX);
+        let era_epoch_count = 20_000;
+
+        let dir1 = TempDir::new();
+        let dm1 = make_data_man(dir1.path());
+        let (_g1, era1, _s1) = populate_source_db(&dm1, era_epoch_count);
+
+        let dir2 = TempDir::new();
+        let dm2 = make_data_man(dir2.path());
+        let (_g2, era2, _s2) = populate_source_db(&dm2, era_epoch_count);
+        assert_eq!(era1, era2);
+
+        // Rewrite local sequence numbers with a different insertion order and
+        // larger offset on dm2.
+        let era_info = dm2.local_block_info_by_hash(&era2).unwrap();
+        dm2.insert_local_block_info(
+            &era2,
+            LocalBlockInfo::new(era_info.get_status(), 5_000, 9),
+        );
+        for epoch in required_boundary_header_epochs(era_epoch_count) {
+            if epoch == era_epoch_count {
+                continue;
+            }
+            for h in dm2.all_epoch_set_hashes_from_db(epoch).unwrap() {
+                let info = dm2.local_block_info_by_hash(&h).unwrap();
+                dm2.insert_local_block_info(
+                    &h,
+                    LocalBlockInfo::new(
+                        info.get_status(),
+                        4_000 - (epoch - 19_900),
+                        9,
+                    ),
+                );
+            }
+        }
+
+        let b1 = EraCheckpointBundle::extract_from_data_manager(
+            &dm1,
+            era_epoch_count,
+        )
+        .expect("extract b1");
+        let b2 = EraCheckpointBundle::extract_from_data_manager(
+            &dm2,
+            era_epoch_count,
+        )
+        .expect("extract b2");
+        assert_eq!(b1.bundle_hash(), b2.bundle_hash());
+        assert_eq!(b1, b2);
+    }
+
+    #[test]
+    fn test_taller_non_pivot_block_in_epoch_is_accepted() {
+        primitives::block_header::CIP112_TRANSITION_HEIGHT
+            .get_or_init(|| u64::MAX);
+        let era_epoch_count = 20_000;
+        let dir = TempDir::new();
+        let dm = make_data_man(dir.path());
+        let (genesis, era_hash, _) = populate_source_db(&dm, era_epoch_count);
+
+        let target_epoch = era_epoch_count - 2;
+        let mut exec_set = dm
+            .executed_epoch_set_hashes_from_db(target_epoch)
+            .expect("exec set exists");
+        let pivot_hash = *exec_set.last().unwrap();
+        let pivot_parent = *dm.block_header_by_hash(&pivot_hash).unwrap().parent_hash();
+
+        // A competing branch block referenced in target_epoch can have height >
+        // target_epoch (and even > era_epoch_count).
+        let (tall_hash, tall_block) = create_simple_block_impl(
+            pivot_parent,
+            vec![],
+            era_epoch_count + 1,
+            U256::from(5),
+            U256::from(10),
+            1,
+            false,
+        );
+        dm.insert_block_header(
+            tall_hash,
+            Arc::new(tall_block.block_header.clone()),
+            true,
+        );
+        dm.insert_local_block_info(
+            &tall_hash,
+            LocalBlockInfo::new(
+                BlockStatus::Valid,
+                80,
+                dm.get_instance_id(),
+            ),
+        );
+        exec_set.insert(0, tall_hash);
+        dm.insert_executed_epoch_set_hashes_to_db(target_epoch, &exec_set);
+
+        let bundle = EraCheckpointBundle::extract_from_data_manager(
+            &dm,
+            era_epoch_count,
+        )
+        .expect("taller non-pivot block must be accepted");
+        assert!(bundle
+            .validate_and_verify(
+                genesis,
+                era_epoch_count,
+                bundle.bundle_hash()
+            )
+            .is_ok());
+        assert_eq!(bundle.era_pivot_hash, era_hash);
+    }
+
+    #[test]
+    fn test_skipped_then_required_invalid_referee_is_rejected() {
+        primitives::block_header::CIP112_TRANSITION_HEIGHT
+            .get_or_init(|| u64::MAX);
+        let era_epoch_count = 20_000;
+        let dir = TempDir::new();
+        let dm = make_data_man(dir.path());
+        let (_genesis, era_hash, _) = populate_source_db(&dm, era_epoch_count);
+
+        let skipped_epoch = era_epoch_count - 1;
+        let skipped_hash = dm
+            .skipped_epoch_set_hashes_from_db(skipped_epoch)
+            .expect("skipped set exists")[0];
+        // Mark the skipped block Invalid so it is discarded during the optional
+        // skipped-epoch scan.
+        dm.insert_local_block_info(
+            &skipped_hash,
+            LocalBlockInfo::new(
+                BlockStatus::Invalid,
+                50,
+                dm.get_instance_id(),
+            ),
+        );
+
+        // Rebuild era_pivot_hash referencing that Invalid skipped block as a
+        // direct referee.
+        let era_hdr = dm.block_header_by_hash(&era_hash).unwrap();
+        let (new_era_hash, new_era_block) = create_simple_block_impl(
+            *era_hdr.parent_hash(),
+            vec![skipped_hash],
+            era_epoch_count,
+            U256::from(2),
+            U256::from(10),
+            (DEFAULT_BOUNDARY_HEADER_WINDOW + 2) as u32,
+            false,
+        );
+        dm.insert_block_header(
+            new_era_hash,
+            Arc::new(new_era_block.block_header.clone()),
+            true,
+        );
+        dm.insert_local_block_info(
+            &new_era_hash,
+            LocalBlockInfo::new(
+                BlockStatus::Valid,
+                100,
+                dm.get_instance_id(),
+            ),
+        );
+        dm.insert_epoch_execution_context(
+            new_era_hash,
+            EpochExecutionContext {
+                start_block_number: 42,
+            },
+            true,
+        );
+        dm.insert_executed_epoch_set_hashes_to_db(
+            era_epoch_count,
+            &vec![new_era_hash],
+        );
+        dm.target_difficulty_manager
+            .set(new_era_hash, U256::from(12));
+        dm.set_cur_consensus_era_genesis_hash(&new_era_hash, &new_era_hash);
+
+        let err = EraCheckpointBundle::extract_from_data_manager(
+            &dm,
+            era_epoch_count,
+        )
+        .expect_err("invalid direct referee must fail extraction");
+        assert!(
+            err.contains("required boundary header"),
+            "unexpected error: {}",
+            err
         );
     }
 }

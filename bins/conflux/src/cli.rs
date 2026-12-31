@@ -241,9 +241,10 @@ pub struct Cli {
     )]
     pub checkpoint_sync_url: Option<String>,
 
-    /// Optional expected checkpoint bundle hash (`bundle_hash`, 64 hex chars,
-    /// optional 0x prefix) authenticating the pivot header, execution metadata,
-    /// reward epoch sets, and boundary headers of the fetched bundle.
+    /// Expected checkpoint bundle hash (`bundle_hash`, 64 hex chars, optional
+    /// 0x prefix); required when `--checkpoint-sync-url` is set to authenticate
+    /// the pivot header, execution metadata, reward/boundary epoch sets, and
+    /// boundary headers of the fetched bundle.
     #[arg(
         id = "checkpoint-sync-trusted-hash",
         long = "checkpoint-sync-trusted-hash",

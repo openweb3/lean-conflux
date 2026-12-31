@@ -40,6 +40,7 @@ const EPOCH_SKIPPED_BLOCK_SET_SUFFIX_BYTE: u8 = 7;
 const BLOCK_REWARD_RESULT_SUFFIX_BYTE: u8 = 8;
 const BLOCK_TERMINAL_KEY: &[u8] = b"block_terminals";
 const GC_PROGRESS_KEY: &[u8] = b"gc_progress";
+const CHECKPOINT_IMPORT_INCOMPLETE_KEY: &[u8] = b"checkpoint_import_incomplete";
 
 #[derive(Clone, Copy, Hash, Ord, PartialOrd, Eq, PartialEq, EnumIter)]
 enum DBTable {
@@ -525,6 +526,19 @@ impl DBManager {
         Some((era_hash, target_difficulty))
     }
 
+    pub fn has_incomplete_checkpoint_import(&self) -> bool {
+        self.load_from_db(DBTable::Misc, CHECKPOINT_IMPORT_INCOMPLETE_KEY)
+            .is_some()
+    }
+
+    pub fn insert_incomplete_checkpoint_import_marker(&self) {
+        self.insert_to_db(
+            DBTable::Misc,
+            CHECKPOINT_IMPORT_INCOMPLETE_KEY,
+            vec![1],
+        );
+    }
+
     pub fn insert_executed_epoch_set_hashes_to_db(
         &self, epoch: u64, executed_hashes: &Vec<H256>,
     ) {
@@ -747,6 +761,122 @@ impl DBManager {
             epoch_consensus_epoch_execution_commitment_key(hash),
             ctx,
         );
+    }
+
+    pub fn batch_insert_block_header(
+        &self, batch: &mut EpochDbBatch, header: &BlockHeader,
+    ) {
+        batch.push_encodable(
+            DBTable::Blocks,
+            header.hash().as_bytes().to_vec(),
+            header,
+        );
+    }
+
+    pub fn batch_insert_local_block_info(
+        &self, batch: &mut EpochDbBatch, block_hash: &H256,
+        info: &LocalBlockInfo,
+    ) {
+        batch.push_encodable(
+            DBTable::Blocks,
+            local_block_info_key(block_hash),
+            info,
+        );
+    }
+
+    pub fn batch_insert_execution_context(
+        &self, batch: &mut EpochDbBatch, hash: &H256,
+        ctx: &EpochExecutionContext,
+    ) {
+        batch.push_encodable(
+            DBTable::Blocks,
+            epoch_execution_context_key(hash),
+            ctx,
+        );
+    }
+
+    pub fn batch_insert_executed_epoch_set_hashes(
+        &self, batch: &mut EpochDbBatch, epoch: u64,
+        executed_hashes: &Vec<H256>,
+    ) {
+        batch.push_raw(
+            DBTable::EpochNumbers,
+            executed_epoch_set_key(epoch)[0..9].to_vec(),
+            db_encode_list(executed_hashes),
+        );
+    }
+
+    pub fn batch_insert_skipped_epoch_set_hashes(
+        &self, batch: &mut EpochDbBatch, epoch: u64,
+        skipped_hashes: &Vec<H256>,
+    ) {
+        batch.push_raw(
+            DBTable::EpochNumbers,
+            skipped_epoch_set_key(epoch)[0..9].to_vec(),
+            db_encode_list(skipped_hashes),
+        );
+    }
+
+    pub fn batch_insert_checkpoint_target_difficulty(
+        &self, batch: &mut EpochDbBatch, era_hash: &H256,
+        target_difficulty: &U256,
+    ) {
+        let mut buf = Vec::with_capacity(64);
+        buf.extend_from_slice(era_hash.as_bytes());
+        buf.extend_from_slice(&target_difficulty.to_big_endian());
+        batch.push_raw(
+            DBTable::Misc,
+            b"checkpoint_target_difficulty".to_vec(),
+            buf,
+        );
+    }
+
+    pub fn batch_insert_checkpoint_hashes(
+        &self, batch: &mut EpochDbBatch, checkpoint_prev: &H256,
+        checkpoint_cur: &H256,
+    ) {
+        batch.push_encodable(
+            DBTable::Misc,
+            b"checkpoint".to_vec(),
+            &CheckpointHashes::new(*checkpoint_prev, *checkpoint_cur),
+        );
+    }
+
+    pub fn try_flush_epoch_batch(
+        &self, batch: EpochDbBatch,
+    ) -> Result<(), String> {
+        if batch.ops.is_empty() {
+            return Ok(());
+        }
+        if let Some(ref db) = self.system_db {
+            let col_ops = batch
+                .ops
+                .into_iter()
+                .map(|(table, key, value)| (rocks_db_col(table), key, value))
+                .collect();
+            db.write_puts(col_ops)
+                .map_err(|e| format!("db batch insertion failure: {:?}", e))
+        } else {
+            let misc_db = self
+                .table_db
+                .get(&DBTable::Misc)
+                .ok_or_else(|| "missing Misc DB table".to_string())?;
+            misc_db
+                .put(CHECKPOINT_IMPORT_INCOMPLETE_KEY, &[1])
+                .map_err(|e| format!("db insertion failure: {:?}", e))?;
+            for (table, key, value) in batch.ops {
+                let db = self
+                    .table_db
+                    .get(&table)
+                    .ok_or_else(|| "missing DB table".to_string())?;
+                db.put(&key, &value)
+                    .map_err(|e| format!("db insertion failure: {:?}", e))?;
+            }
+            misc_db
+                .delete(CHECKPOINT_IMPORT_INCOMPLETE_KEY)
+                .map_err(|e| format!("db removal failure: {:?}", e))?;
+            Ok(())
+        }
     }
 
     pub fn flush_epoch_batch(&self, batch: EpochDbBatch) {
