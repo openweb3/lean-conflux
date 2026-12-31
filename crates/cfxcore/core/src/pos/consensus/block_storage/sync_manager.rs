@@ -113,19 +113,23 @@ impl PeerInFlightTracker {
         candidates: &mut Vec<AccountAddress>,
     ) -> Option<(AccountAddress, PeerLeaseGuard)> {
         let total_peers = candidates.len();
-        self.acquire_for_epoch(preferred, candidates, total_peers, None).await
+        self.acquire_for_epoch(preferred, candidates, total_peers, None, None)
+            .await
     }
 
     async fn acquire_for_epoch(
         &self, preferred: Option<AccountAddress>,
         candidates: &mut Vec<AccountAddress>, total_peers: usize,
-        request_epoch: Option<u64>,
+        request_epoch: Option<u64>, deadline: Option<tokio::time::Instant>,
     ) -> Option<(AccountAddress, PeerLeaseGuard)> {
         if candidates.is_empty() {
             return None;
         }
         let mut priority_guard: Option<PriorityWaiterGuard> = None;
         loop {
+            if deadline.is_some_and(|d| d <= tokio::time::Instant::now()) {
+                return None;
+            }
             let notified = self.notify.notified();
             tokio::pin!(notified);
             let acquired = {
@@ -252,8 +256,18 @@ impl PeerInFlightTracker {
             if let Some(result) = acquired {
                 return Some(result);
             }
-            let _ = tokio::time::timeout(Duration::from_millis(50), notified)
-                .await;
+            let wait_dur = match deadline {
+                Some(d) => {
+                    let remaining =
+                        d.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() {
+                        return None;
+                    }
+                    remaining.min(Duration::from_millis(50))
+                }
+                None => Duration::from_millis(50),
+            };
+            let _ = tokio::time::timeout(wait_dur, notified).await;
         }
     }
 
@@ -753,7 +767,20 @@ impl BlockRetriever {
                 .min(BLOCK_FETCH_BATCH_MAX_SIZE)
                 .min(remaining)
                 .max(1);
-            let mut batch = self.request_block(num_blocks, next_block_id).await?;
+            let mut batch =
+                match self.request_block(num_blocks, next_block_id).await {
+                    Ok(batch) => batch,
+                    Err(e) if !blocks.is_empty() => {
+                        diem_debug!(
+                            error = ?e,
+                            next_block_id = next_block_id,
+                            accumulated_blocks = blocks.len(),
+                            "Follow-up batch fetch failed; returning verified prefix",
+                        );
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                };
             let last = match batch.last() {
                 Some(block) => block,
                 None => bail!(
@@ -805,17 +832,14 @@ impl BlockRetriever {
             num_blocks,
             block_id,
             RETRIEVAL_MAX_TOTAL_WAIT,
-            |peer, batch_size, timeout| {
-                let mut network = network.clone();
-                async move {
-                    network
-                        .request_block(
-                            BlockRetrievalRequest::new(block_id, batch_size),
-                            peer,
-                            timeout,
-                        )
-                        .await
-                }
+            |peer, batch_size, timeout| async move {
+                network
+                    .request_block(
+                        BlockRetrievalRequest::new(block_id, batch_size),
+                        peer,
+                        timeout,
+                    )
+                    .await
             },
         )
         .await
@@ -836,7 +860,7 @@ where
     F: FnMut(AccountAddress, u64, Duration) -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<BlockRetrievalResponse>>,
 {
-    let started = std::time::Instant::now();
+    let mut rpc_deadline: Option<tokio::time::Instant> = None;
     let mut current_batch_size = num_blocks.max(1);
     let mut id_not_found_peers: HashSet<AccountAddress> = HashSet::new();
     let mut total_attempts = 0_u32;
@@ -856,10 +880,9 @@ where
         }
 
         let mut round_attempt = 0_u32;
+        let mut size_failures = 0_u32;
         while !peers.is_empty() {
-            if total_attempts > 0
-                && max_total_wait.saturating_sub(started.elapsed()).is_zero()
-            {
+            if rpc_deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
                 bail!(
                     "Failed to fetch block {} in {} attempts: retry budget {:?} exceeded",
                     block_id,
@@ -877,11 +900,18 @@ where
                             &mut peers,
                             all_peers.len(),
                             request_epoch,
+                            rpc_deadline,
                         )
                         .await
                     {
                         Some((p, g)) => (p, Some(g)),
-                        None => continue,
+                        None if peers.is_empty() => break,
+                        None => bail!(
+                            "Failed to fetch block {} in {} attempts: retry budget {:?} exceeded",
+                            block_id,
+                            total_attempts,
+                            max_total_wait
+                        ),
                     }
                 }
                 None => (
@@ -893,22 +923,20 @@ where
                     None,
                 ),
             };
-            let timeout = if total_attempts == 0 {
-                retrieval_timeout(1)
-                    .min(max_total_wait.max(Duration::from_millis(1)))
-            } else {
-                let remaining =
-                    max_total_wait.saturating_sub(started.elapsed());
-                if remaining.is_zero() {
-                    bail!(
-                        "Failed to fetch block {} in {} attempts: retry budget {:?} exceeded",
-                        block_id,
-                        total_attempts,
-                        max_total_wait
-                    );
-                }
-                retrieval_timeout(round_attempt + 1).min(remaining)
-            };
+            let deadline = *rpc_deadline.get_or_insert_with(|| {
+                tokio::time::Instant::now() + max_total_wait
+            });
+            let remaining =
+                deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                bail!(
+                    "Failed to fetch block {} in {} attempts: retry budget {:?} exceeded",
+                    block_id,
+                    total_attempts,
+                    max_total_wait
+                );
+            }
+            let timeout = retrieval_timeout(size_failures + 1).min(remaining);
             round_attempt += 1;
             total_attempts += 1;
 
@@ -938,24 +966,40 @@ where
                         "Peer reported IdNotFound for block, skipping on smaller retries",
                     );
                 }
-                Ok(result) => diem_warn!(
-                    remote_peer = peer,
-                    block_id = block_id,
-                    batch_size = current_batch_size,
-                    error = ?result.status(),
-                    "Failed to fetch block, trying another peer",
-                ),
-                Err(e) => diem_warn!(
-                    remote_peer = peer,
-                    block_id = block_id,
-                    batch_size = current_batch_size,
-                    error = ?e,
-                    "Failed to fetch block, trying another peer",
-                ),
+                Ok(result) => {
+                    size_failures += 1;
+                    diem_warn!(
+                        remote_peer = peer,
+                        block_id = block_id,
+                        batch_size = current_batch_size,
+                        error = ?result.status(),
+                        "Failed to fetch block, trying another peer",
+                    );
+                    if next_smaller_batch_size(current_batch_size).is_some()
+                        && size_failures >= MAX_FAILURES_BEFORE_SHRINK
+                    {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    size_failures += 1;
+                    diem_warn!(
+                        remote_peer = peer,
+                        block_id = block_id,
+                        batch_size = current_batch_size,
+                        error = ?e,
+                        "Failed to fetch block, trying another peer",
+                    );
+                    if next_smaller_batch_size(current_batch_size).is_some()
+                        && size_failures >= MAX_FAILURES_BEFORE_SHRINK
+                    {
+                        break;
+                    }
+                }
             }
         }
 
-        if started.elapsed() < max_total_wait
+        if rpc_deadline.map_or(true, |d| tokio::time::Instant::now() < d)
             && all_peers.iter().any(|p| !id_not_found_peers.contains(p))
         {
             if let Some(smaller) = next_smaller_batch_size(current_batch_size) {
@@ -968,6 +1012,14 @@ where
                 current_batch_size = smaller;
                 continue;
             }
+        }
+        if rpc_deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+            bail!(
+                "Failed to fetch block {} in {} attempts: retry budget {:?} exceeded",
+                block_id,
+                total_attempts,
+                max_total_wait
+            );
         }
         bail!(
             "Failed to fetch block {} in {} attempts: no more peers available",
@@ -996,6 +1048,7 @@ fn pick_peer_from_list(
 const RETRIEVAL_INITIAL_TIMEOUT: Duration = Duration::from_millis(1000);
 const RETRIEVAL_MAX_EXP: u32 = 4;
 const RETRIEVAL_MAX_TOTAL_WAIT: Duration = Duration::from_secs(32);
+const MAX_FAILURES_BEFORE_SHRINK: u32 = 2;
 
 /// Returns exponentially increasing timeout with
 /// limit of RETRIEVAL_INITIAL_TIMEOUT*(2^RETRIEVAL_MAX_EXP)
@@ -2093,14 +2146,16 @@ mod tests {
         let t_spec11 = tracker.clone();
         let spec11 = tokio::spawn(async move {
             let mut c = vec![p1];
-            t_spec11.acquire_for_epoch(Some(p1), &mut c, 1, Some(11)).await
+            t_spec11
+                .acquire_for_epoch(Some(p1), &mut c, 1, Some(11), None)
+                .await
         });
         tokio::time::sleep(Duration::from_millis(15)).await;
         assert!(!spec11.is_finished());
 
         let mut c10 = vec![p1];
         let (peer10, guard10) = tracker
-            .acquire_for_epoch(Some(p1), &mut c10, 1, Some(10))
+            .acquire_for_epoch(Some(p1), &mut c10, 1, Some(10), None)
             .await
             .expect("current epoch gets single peer");
         assert_eq!(peer10, p1);
@@ -2115,7 +2170,9 @@ mod tests {
         let t_spec12 = tracker.clone();
         let spec12 = tokio::spawn(async move {
             let mut c = vec![p1];
-            t_spec12.acquire_for_epoch(Some(p1), &mut c, 1, Some(12)).await
+            t_spec12
+                .acquire_for_epoch(Some(p1), &mut c, 1, Some(12), None)
+                .await
         });
         tokio::time::sleep(Duration::from_millis(15)).await;
         assert!(!spec12.is_finished());
@@ -2124,7 +2181,7 @@ mod tests {
         let t_prio = tracker.clone();
         let prio_waiter = tokio::spawn(async move {
             let mut c = vec![p1];
-            t_prio.acquire_for_epoch(Some(p1), &mut c, 1, None).await
+            t_prio.acquire_for_epoch(Some(p1), &mut c, 1, None, None).await
         });
         tokio::time::sleep(Duration::from_millis(15)).await;
         assert!(!prio_waiter.is_finished());
@@ -2134,7 +2191,7 @@ mod tests {
         let spec11_retry = tokio::spawn(async move {
             let mut c = vec![p1];
             t_spec11_retry
-                .acquire_for_epoch(Some(p1), &mut c, 1, Some(11))
+                .acquire_for_epoch(Some(p1), &mut c, 1, Some(11), None)
                 .await
         });
         let (prio_peer, prio_guard) =
@@ -2161,7 +2218,7 @@ mod tests {
         let tracker = PeerInFlightTracker::with_preferred_peer(10, p1);
         let mut c11 = vec![p1, p2];
         let (spec_peer, spec_guard) = tracker
-            .acquire_for_epoch(Some(p1), &mut c11, 2, Some(11))
+            .acquire_for_epoch(Some(p1), &mut c11, 2, Some(11), None)
             .await
             .expect("speculative acquires spare peer");
         assert_eq!(spec_peer, p2);
@@ -2169,14 +2226,16 @@ mod tests {
         let t_spec12 = tracker.clone();
         let spec12 = tokio::spawn(async move {
             let mut c = vec![p1, p2];
-            t_spec12.acquire_for_epoch(Some(p1), &mut c, 2, Some(12)).await
+            t_spec12
+                .acquire_for_epoch(Some(p1), &mut c, 2, Some(12), None)
+                .await
         });
         tokio::time::sleep(Duration::from_millis(15)).await;
         assert!(!spec12.is_finished());
 
         let mut c10 = vec![p1, p2];
         let (cur_peer, cur_guard) = tracker
-            .acquire_for_epoch(Some(p1), &mut c10, 2, Some(10))
+            .acquire_for_epoch(Some(p1), &mut c10, 2, Some(10), None)
             .await
             .expect("current epoch gets preferred peer");
         assert_eq!(cur_peer, p1);
@@ -2190,7 +2249,7 @@ mod tests {
         let mut shrunk = vec![p2];
         let (shrunk_peer, shrunk_guard) = tokio::time::timeout(
             Duration::from_secs(1),
-            tracker.acquire_for_epoch(Some(p1), &mut shrunk, 2, Some(12)),
+            tracker.acquire_for_epoch(Some(p1), &mut shrunk, 2, Some(12), None),
         )
         .await?
         .expect("epoch+2 with shrunk candidates keeps spare slot from total_peers");
@@ -2329,6 +2388,144 @@ mod tests {
         .await;
         assert!(res.is_err());
         assert!(calls.lock().len() <= 3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn request_block_fallback_with_timeouts_and_scheduling_wait(
+    ) -> anyhow::Result<()> {
+        let peers: Vec<AccountAddress> =
+            (1u8..=6).map(|i| AccountAddress::new([i; 32])).collect();
+        let p1 = peers[0];
+        let block_id = HashValue::zero();
+
+        // 1. Six peers failing on batch_size > 60 shrink after 2 failures per
+        // size and reset per-size timeout backoff, succeeding at 32.
+        let calls = Arc::new(Mutex::new(Vec::<(u64, Duration)>::new()));
+        let calls_ref = Arc::clone(&calls);
+        let res = request_block_with_fallback(
+            &peers,
+            p1,
+            None,
+            None,
+            128,
+            block_id,
+            RETRIEVAL_MAX_TOTAL_WAIT,
+            move |_peer, batch_size, timeout| {
+                let calls = Arc::clone(&calls_ref);
+                async move {
+                    calls.lock().push((batch_size, timeout));
+                    if batch_size > 60 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        Err(format_err!("timeout"))
+                    } else {
+                        Ok(BlockRetrievalResponse::new(
+                            BlockRetrievalStatus::Succeeded,
+                            vec![],
+                        ))
+                    }
+                }
+            },
+        )
+        .await;
+        assert!(res.is_ok());
+        assert_eq!(
+            *calls.lock(),
+            vec![
+                (128, retrieval_timeout(1)),
+                (128, retrieval_timeout(2)),
+                (64, retrieval_timeout(1)),
+                (64, retrieval_timeout(2)),
+                (32, retrieval_timeout(1)),
+            ]
+        );
+
+        // 2. All 6 peers timing out for the full supplied timeout stop within
+        // the total retry budget.
+        let budget = Duration::from_millis(80);
+        let started = tokio::time::Instant::now();
+        let res = request_block_with_fallback(
+            &peers,
+            p1,
+            None,
+            None,
+            128,
+            block_id,
+            budget,
+            move |_peer, _batch_size, timeout| async move {
+                assert!(timeout <= budget);
+                tokio::time::sleep(timeout).await;
+                Err(format_err!("timeout"))
+            },
+        )
+        .await;
+        assert!(res.is_err());
+        assert!(started.elapsed() < Duration::from_millis(250));
+
+        // 3. Speculative scheduling wait longer than max_total_wait does not
+        // consume the RPC retry budget.
+        let tracker = PeerInFlightTracker::with_preferred_peer(10, p1);
+        let mut c10 = vec![p1];
+        let (_peer10, guard10) = tracker
+            .acquire_for_epoch(Some(p1), &mut c10, 1, Some(10), None)
+            .await
+            .expect("epoch 10 acquires p1");
+        let tracker_spec = tracker.clone();
+        let calls = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let calls_ref = Arc::clone(&calls);
+        let spec_task = tokio::spawn(async move {
+            request_block_with_fallback(
+                &[p1],
+                p1,
+                Some(&tracker_spec),
+                Some(11),
+                128,
+                block_id,
+                Duration::from_millis(60),
+                move |_peer, batch_size, _timeout| {
+                    let calls = Arc::clone(&calls_ref);
+                    async move {
+                        calls.lock().push(batch_size);
+                        if batch_size > 64 {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                            Err(format_err!("timeout"))
+                        } else {
+                            Ok(BlockRetrievalResponse::new(
+                                BlockRetrievalStatus::Succeeded,
+                                vec![],
+                            ))
+                        }
+                    }
+                },
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(!spec_task.is_finished());
+        drop(guard10);
+        tracker.set_current_epoch_fetched(true);
+        let res = tokio::time::timeout(Duration::from_secs(1), spec_task)
+            .await???;
+        assert!(res.is_empty());
+        assert_eq!(*calls.lock(), vec![128, 64]);
+
+        // 4. In-retry peer acquisition respects Some(deadline) promptly.
+        let tracker = PeerInFlightTracker::with_preferred_peer(10, p1);
+        let mut c10 = vec![p1];
+        let (_peer10, _guard10) = tracker
+            .acquire_for_epoch(Some(p1), &mut c10, 1, Some(10), None)
+            .await
+            .expect("epoch 10 holds p1");
+        let started = tokio::time::Instant::now();
+        let deadline = started + Duration::from_millis(80);
+        let mut c11 = vec![p1];
+        let acquired = tracker
+            .acquire_for_epoch(Some(p1), &mut c11, 1, Some(11), Some(deadline))
+            .await;
+        assert!(acquired.is_none());
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_millis(70));
+        assert!(elapsed < Duration::from_millis(250));
         Ok(())
     }
 
