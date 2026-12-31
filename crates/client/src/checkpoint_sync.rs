@@ -31,8 +31,6 @@ pub const CHECKPOINT_STATUS_PATH: &str = "/v1/checkpoint/status";
 
 const DEFAULT_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_BUNDLE_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
-const MAX_ERROR_BODY_BYTES: usize = 4 * 1024;
-const ERROR_BODY_SNIPPET_LEN: usize = 256;
 const MAX_HTTP_REDIRECTS: usize = 5;
 
 #[derive(Clone)]
@@ -43,6 +41,7 @@ struct CachedLatestBundle {
     json_bytes: Bytes,
 }
 
+#[derive(Clone)]
 enum LatestBundleOutcome {
     Ready(CachedLatestBundle),
     NotReady {
@@ -50,13 +49,22 @@ enum LatestBundleOutcome {
         era_epoch: u64,
         error: String,
     },
+    TaskFailed(String),
+}
+
+struct LatestBundleCacheState {
+    cached: Option<CachedLatestBundle>,
+    in_flight: Option<(
+        H256,
+        tokio::sync::watch::Receiver<Option<LatestBundleOutcome>>,
+    )>,
 }
 
 #[derive(Clone)]
 struct CheckpointServerState {
     data_man: Arc<BlockDataManager>,
     era_epoch_count: u64,
-    latest_cache: Arc<tokio::sync::Mutex<Option<CachedLatestBundle>>>,
+    latest_cache: Arc<std::sync::Mutex<LatestBundleCacheState>>,
 }
 
 fn redact_url_for_display(raw_url: &str) -> String {
@@ -108,6 +116,7 @@ fn build_checkpoint_http_client(
     let mut client_builder = reqwest::Client::builder()
         .timeout(timeout)
         .https_only(initial_is_https)
+        .referer(false)
         .redirect(redirect_policy);
     if is_loopback_host(normalized_url) {
         client_builder = client_builder.no_proxy();
@@ -231,23 +240,9 @@ async fn fetch_checkpoint_bundle_with_limit(
 
     let status = response.status();
     if !status.is_success() {
-        let mut snippet_bytes = Vec::new();
-        while let Ok(Some(chunk)) = response.chunk().await {
-            let remaining = MAX_ERROR_BODY_BYTES.saturating_sub(snippet_bytes.len());
-            if remaining == 0 {
-                break;
-            }
-            let take = remaining.min(chunk.len());
-            snippet_bytes.extend_from_slice(&chunk[..take]);
-            if snippet_bytes.len() >= MAX_ERROR_BODY_BYTES {
-                break;
-            }
-        }
-        let body = String::from_utf8_lossy(&snippet_bytes);
-        let snippet: String = body.chars().take(ERROR_BODY_SNIPPET_LEN).collect();
         return Err(format!(
-            "checkpoint sync server {} returned HTTP {}: {}",
-            display_url, status, snippet
+            "checkpoint sync server {} returned HTTP {}",
+            display_url, status
         ));
     }
 
@@ -300,6 +295,16 @@ pub fn bootstrap_from_checkpoint_sync_url(
     let trusted_hash = conf.checkpoint_sync_trusted_hash()?;
     let normalized_url = normalize_checkpoint_bundle_url(raw_url)?;
     let display_url = redact_url_for_display(&normalized_url);
+    if Url::parse(&normalized_url)
+        .is_ok_and(|parsed| parsed.scheme() == "http")
+        && !is_loopback_host(&normalized_url)
+        && trusted_hash.is_none()
+    {
+        return Err(format!(
+            "refusing unpinned remote HTTP checkpoint_sync_url {}; use https:// or configure --checkpoint-sync-trusted-hash",
+            display_url
+        ));
+    }
 
     if !is_fresh_for_checkpoint_sync(data_man) {
         info!(
@@ -352,7 +357,10 @@ pub fn build_checkpoint_sync_router(
     let state = CheckpointServerState {
         data_man,
         era_epoch_count,
-        latest_cache: Arc::new(tokio::sync::Mutex::new(None)),
+        latest_cache: Arc::new(std::sync::Mutex::new(LatestBundleCacheState {
+            cached: None,
+            in_flight: None,
+        })),
     };
     Router::new()
         .route(CHECKPOINT_LATEST_PATH, get(handle_latest))
@@ -362,108 +370,162 @@ pub fn build_checkpoint_sync_router(
 
 async fn get_or_build_latest_bundle(
     state: &CheckpointServerState,
-) -> Result<LatestBundleOutcome, tokio::task::JoinError> {
-    let mut cache = state.latest_cache.lock().await;
-    let cached_era_pivot = cache.as_ref().map(|entry| entry.era_pivot_hash);
-    let data_man = state.data_man.clone();
-    let era_epoch_count = state.era_epoch_count;
-    let res = tokio::task::spawn_blocking(move || {
-        let current_era_pivot = data_man
-            .db_manager
-            .checkpoint_hashes_from_db()
-            .map(|(era, _)| era);
-        if let (Some(current), Some(cached)) =
-            (current_era_pivot, cached_era_pivot)
-        {
-            if current == cached {
-                return None;
-            }
-        }
-        match EraCheckpointBundle::extract_from_data_manager(
-            &data_man,
-            era_epoch_count,
-        ) {
-            Ok(bundle) => {
-                let bundle_hash = bundle.bundle_hash();
-                match serde_json::to_vec(&bundle) {
-                    Ok(json_bytes) => {
-                        Some(LatestBundleOutcome::Ready(CachedLatestBundle {
-                            era_pivot_hash: bundle.era_pivot_hash,
-                            era_epoch: bundle.era_epoch,
-                            bundle_hash,
-                            json_bytes: Bytes::from(json_bytes),
-                        }))
-                    }
-                    Err(e) => Some(LatestBundleOutcome::NotReady {
-                        era_pivot_hash: bundle.era_pivot_hash,
-                        era_epoch: bundle.era_epoch,
-                        error: format!(
-                            "failed to serialize checkpoint bundle: {}",
-                            e
-                        ),
-                    }),
-                }
-            }
-            Err(error) => {
-                let era_pivot_hash = current_era_pivot
-                    .unwrap_or_else(|| data_man.true_genesis.hash());
-                let era_epoch = data_man
-                    .block_header_by_hash(&era_pivot_hash)
-                    .map(|h| h.height())
-                    .unwrap_or(0);
-                Some(LatestBundleOutcome::NotReady {
-                    era_pivot_hash,
-                    era_epoch,
-                    error,
-                })
-            }
-        }
-    })
-    .await?;
+) -> LatestBundleOutcome {
+    let target_era_pivot = state.data_man.get_cur_consensus_era_genesis_hash();
+    let true_genesis = state.data_man.true_genesis.hash();
 
-    match res {
-        None => {
-            if let Some(entry) = cache.clone() {
-                Ok(LatestBundleOutcome::Ready(entry))
-            } else {
-                Ok(LatestBundleOutcome::NotReady {
-                    era_pivot_hash: state.data_man.true_genesis.hash(),
-                    era_epoch: 0,
-                    error: "checkpoint cache unexpectedly empty".into(),
+    let mut rx = {
+        let mut guard = state
+            .latest_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if target_era_pivot == true_genesis {
+            guard.cached = None;
+            return LatestBundleOutcome::NotReady {
+                era_pivot_hash: true_genesis,
+                era_epoch: 0,
+                error: "No non-zero era checkpoint is available yet".into(),
+            };
+        }
+        if let Some(entry) = guard
+            .cached
+            .as_ref()
+            .filter(|c| c.era_pivot_hash == target_era_pivot)
+        {
+            return LatestBundleOutcome::Ready(entry.clone());
+        }
+        if let Some((_, existing_rx)) = guard
+            .in_flight
+            .as_ref()
+            .filter(|(pivot, _)| *pivot == target_era_pivot)
+        {
+            existing_rx.clone()
+        } else {
+            let (tx, rx) = tokio::sync::watch::channel(None);
+            guard.in_flight = Some((target_era_pivot, rx.clone()));
+            drop(guard);
+
+            let data_man = state.data_man.clone();
+            let era_epoch_count = state.era_epoch_count;
+            let cache = state.latest_cache.clone();
+            // Run the rebuild independently of the requesting client so
+            // cancellation still completes and publishes the cached bundle.
+            tokio::spawn(async move {
+                let blocking_data_man = data_man.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    match EraCheckpointBundle::extract_from_data_manager(
+                        &blocking_data_man,
+                        era_epoch_count,
+                    ) {
+                        Ok(bundle) => {
+                            let bundle_hash = bundle.bundle_hash();
+                            match serde_json::to_vec(&bundle) {
+                                Ok(json_bytes) => LatestBundleOutcome::Ready(
+                                    CachedLatestBundle {
+                                        era_pivot_hash: bundle.era_pivot_hash,
+                                        era_epoch: bundle.era_epoch,
+                                        bundle_hash,
+                                        json_bytes: Bytes::from(json_bytes),
+                                    },
+                                ),
+                                Err(e) => LatestBundleOutcome::NotReady {
+                                    era_pivot_hash: bundle.era_pivot_hash,
+                                    era_epoch: bundle.era_epoch,
+                                    error: format!(
+                                        "failed to serialize checkpoint bundle: {}",
+                                        e
+                                    ),
+                                },
+                            }
+                        }
+                        Err(error) => {
+                            let era_pivot_hash = blocking_data_man
+                                .get_cur_consensus_era_genesis_hash();
+                            let era_epoch = blocking_data_man
+                                .block_header_by_hash(&era_pivot_hash)
+                                .map(|h| h.height())
+                                .unwrap_or(0);
+                            LatestBundleOutcome::NotReady {
+                                era_pivot_hash,
+                                era_epoch,
+                                error,
+                            }
+                        }
+                    }
                 })
-            }
+                .await;
+
+                let outcome = match res {
+                    Ok(outcome) => outcome,
+                    Err(join_err) => LatestBundleOutcome::TaskFailed(format!(
+                        "checkpoint export task failed: {}",
+                        join_err
+                    )),
+                };
+                {
+                    let mut guard =
+                        cache.lock().unwrap_or_else(|e| e.into_inner());
+                    match &outcome {
+                        LatestBundleOutcome::Ready(entry) => {
+                            guard.cached = Some(entry.clone());
+                        }
+                        LatestBundleOutcome::NotReady { .. } => {
+                            if guard
+                                .cached
+                                .as_ref()
+                                .is_some_and(|c| c.era_pivot_hash == target_era_pivot)
+                            {
+                                guard.cached = None;
+                            }
+                        }
+                        LatestBundleOutcome::TaskFailed(_) => {}
+                    }
+                    if guard
+                        .in_flight
+                        .as_ref()
+                        .is_some_and(|(pivot, _)| *pivot == target_era_pivot)
+                    {
+                        guard.in_flight = None;
+                    }
+                }
+                let _ = tx.send(Some(outcome));
+            });
+
+            rx
         }
-        Some(LatestBundleOutcome::Ready(entry)) => {
-            *cache = Some(entry.clone());
-            Ok(LatestBundleOutcome::Ready(entry))
-        }
-        Some(not_ready @ LatestBundleOutcome::NotReady { .. }) => {
-            *cache = None;
-            Ok(not_ready)
-        }
-    }
+    };
+
+    let outcome = match rx.wait_for(|v| v.is_some()).await {
+        Ok(guard) => guard.clone().unwrap_or_else(|| {
+            LatestBundleOutcome::TaskFailed(
+                "checkpoint export channel unexpectedly empty".into(),
+            )
+        }),
+        Err(_) => LatestBundleOutcome::TaskFailed(
+            "checkpoint export task terminated before publishing result".into(),
+        ),
+    };
+    outcome
 }
 
 async fn handle_latest(
     State(state): State<CheckpointServerState>,
 ) -> impl IntoResponse {
     match get_or_build_latest_bundle(&state).await {
-        Ok(LatestBundleOutcome::Ready(entry)) => (
+        LatestBundleOutcome::Ready(entry) => (
             StatusCode::OK,
             [(header::CONTENT_TYPE, "application/json")],
             entry.json_bytes,
         )
             .into_response(),
-        Ok(LatestBundleOutcome::NotReady { error, .. }) => (
+        LatestBundleOutcome::NotReady { error, .. } => (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": error })),
         )
             .into_response(),
-        Err(join_err) => (
+        LatestBundleOutcome::TaskFailed(error) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({
-                "error": format!("checkpoint export task failed: {}", join_err)
-            })),
+            Json(serde_json::json!({ "error": error })),
         )
             .into_response(),
     }
@@ -475,7 +537,7 @@ async fn handle_status(
     let true_genesis_hash = state.data_man.true_genesis.hash();
     let era_epoch_count = state.era_epoch_count;
     match get_or_build_latest_bundle(&state).await {
-        Ok(LatestBundleOutcome::Ready(entry)) => (
+        LatestBundleOutcome::Ready(entry) => (
             StatusCode::OK,
             Json(CheckpointStatus {
                 version: CHECKPOINT_BUNDLE_VERSION,
@@ -488,11 +550,11 @@ async fn handle_status(
             }),
         )
             .into_response(),
-        Ok(LatestBundleOutcome::NotReady {
+        LatestBundleOutcome::NotReady {
             era_pivot_hash,
             era_epoch,
             ..
-        }) => (
+        } => (
             StatusCode::OK,
             Json(CheckpointStatus {
                 version: CHECKPOINT_BUNDLE_VERSION,
@@ -505,11 +567,9 @@ async fn handle_status(
             }),
         )
             .into_response(),
-        Err(join_err) => (
+        LatestBundleOutcome::TaskFailed(error) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({
-                "error": format!("checkpoint status task failed: {}", join_err)
-            })),
+            Json(serde_json::json!({ "error": error })),
         )
             .into_response(),
     }
@@ -649,6 +709,7 @@ mod tests {
                 ),
             );
             data_man.insert_executed_epoch_set_hashes_to_db(epoch, &vec![hash]);
+            data_man.insert_skipped_epoch_set_hashes_to_db(epoch, &vec![]);
             parent = hash;
         }
 
@@ -685,14 +746,45 @@ mod tests {
             era_epoch_count,
             &vec![era_hash],
         );
+        data_man
+            .insert_skipped_epoch_set_hashes_to_db(era_epoch_count, &vec![]);
 
-        let (stable_hash, stable_block) = create_simple_block_impl(
+        let (child_hash, child_block) = create_simple_block_impl(
             era_hash,
             vec![],
-            era_epoch_count + 4,
+            era_epoch_count + 1,
             U256::from(3),
             U256::from(10),
             (DEFAULT_BOUNDARY_HEADER_WINDOW + 3) as u32,
+            false,
+        );
+        data_man.insert_block_header(
+            child_hash,
+            Arc::new(child_block.block_header.clone()),
+            true,
+        );
+        data_man.insert_local_block_info(
+            &child_hash,
+            LocalBlockInfo::new(
+                BlockStatus::Valid,
+                101,
+                data_man.get_instance_id(),
+            ),
+        );
+        data_man.insert_executed_epoch_set_hashes_to_db(
+            era_epoch_count + 1,
+            &vec![child_hash],
+        );
+        data_man
+            .insert_skipped_epoch_set_hashes_to_db(era_epoch_count + 1, &vec![]);
+
+        let (stable_hash, stable_block) = create_simple_block_impl(
+            child_hash,
+            vec![],
+            era_epoch_count + 4,
+            U256::from(4),
+            U256::from(10),
+            (DEFAULT_BOUNDARY_HEADER_WINDOW + 4) as u32,
             false,
         );
         data_man.insert_block_header(
@@ -1028,5 +1120,153 @@ mod tests {
 
         let _ = shutdown_tx.send(());
         let _ = rt.block_on(server_handle);
+    }
+
+    #[test]
+    fn test_bootstrap_rejects_unpinned_remote_http() {
+        let dir = TempDir::new();
+        let data_man = make_data_man(dir.path());
+        let rt = TokioRuntime::new().unwrap();
+
+        let mut conf = Configuration::default();
+        conf.raw_conf.checkpoint_sync_url =
+            Some("http://example.com/v1/checkpoint/latest".into());
+        let err = bootstrap_from_checkpoint_sync_url(
+            &rt,
+            &data_man,
+            &conf,
+            NodeType::Full,
+        )
+        .expect_err("unpinned remote HTTP must be rejected");
+        assert!(
+            err.contains("https://") && err.contains("trusted-hash"),
+            "unexpected error: {}",
+            err
+        );
+        assert!(is_fresh_for_checkpoint_sync(&data_man));
+    }
+
+    #[test]
+    fn test_fetch_disables_referer_on_redirect_and_omits_error_body() {
+        let rt = TokioRuntime::new().unwrap();
+        let saw_referer = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_referer_clone = saw_referer.clone();
+
+        let (addr, shutdown_tx, handle) = rt.block_on(async {
+            let router = Router::new()
+                .route(
+                    "/start",
+                    get(|| async {
+                        (
+                            StatusCode::FOUND,
+                            [(header::LOCATION, "/final")],
+                        )
+                    }),
+                )
+                .route(
+                    "/final",
+                    get(move |headers: axum::http::HeaderMap| {
+                        let flag = saw_referer_clone.clone();
+                        async move {
+                            if headers.contains_key(header::REFERER) {
+                                flag.store(
+                                    true,
+                                    std::sync::atomic::Ordering::SeqCst,
+                                );
+                            }
+                            (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "echoed ?token=supersecret",
+                            )
+                        }
+                    }),
+                );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+            let handle = tokio::spawn(async move {
+                let _ = axum::serve(listener, router)
+                    .with_graceful_shutdown(async move {
+                        let _ = rx.await;
+                    })
+                    .await;
+            });
+            (addr, tx, handle)
+        });
+
+        let url = format!("http://{}/start?token=secret", addr);
+        let err = rt
+            .block_on(fetch_checkpoint_bundle(&url, Duration::from_secs(5)))
+            .expect_err("500 response must fail");
+        assert!(
+            !saw_referer.load(std::sync::atomic::Ordering::SeqCst),
+            "Referer header must not be sent on redirect"
+        );
+        assert!(err.contains("500"), "expected status code in error: {}", err);
+        assert!(
+            !err.contains("supersecret") && !err.contains("echoed"),
+            "error must omit response body: {}",
+            err
+        );
+
+        let _ = shutdown_tx.send(());
+        let _ = rt.block_on(handle);
+    }
+
+    #[test]
+    fn test_cancelled_latest_request_still_populates_cache() {
+        let era_epoch_count = 20_000;
+        let src_dir = TempDir::new();
+        let src_dm = make_data_man(src_dir.path());
+        let (era_hash, _) = anchor_sample_source(&src_dm, era_epoch_count);
+        let state = CheckpointServerState {
+            data_man: src_dm,
+            era_epoch_count,
+            latest_cache: Arc::new(std::sync::Mutex::new(
+                LatestBundleCacheState {
+                    cached: None,
+                    in_flight: None,
+                },
+            )),
+        };
+
+        let rt = TokioRuntime::new().unwrap();
+        rt.block_on(async {
+            let state_clone = state.clone();
+            let req = tokio::spawn(async move {
+                get_or_build_latest_bundle(&state_clone).await
+            });
+            // Immediately abort the caller; the detached rebuild task should
+            // still finish and populate the cache.
+            req.abort();
+            let _ = req.await;
+
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let populated = state
+                        .latest_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .cached
+                        .as_ref()
+                        .is_some_and(|c| c.era_pivot_hash == era_hash);
+                    if populated {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("detached rebuild must populate cache after cancel");
+
+            match get_or_build_latest_bundle(&state).await {
+                LatestBundleOutcome::Ready(entry) => {
+                    assert_eq!(entry.era_pivot_hash, era_hash);
+                }
+                _ => panic!("expected cache hit"),
+            }
+        });
     }
 }

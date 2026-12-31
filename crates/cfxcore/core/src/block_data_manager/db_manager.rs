@@ -21,7 +21,7 @@ use cfx_internal_common::{
 use cfx_storage::{
     storage_db::KeyValueDbTrait, KvdbRocksdb, KvdbSqlite, KvdbSqliteStatements,
 };
-use cfx_types::H256;
+use cfx_types::{H256, U256};
 use db::SystemDB;
 use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
 use primitives::{Block, BlockHeader, SignedTransaction, TransactionIndex};
@@ -503,6 +503,26 @@ impl DBManager {
         let checkpoints: CheckpointHashes =
             self.load_decodable_val(DBTable::Misc, b"checkpoint")?;
         Some((checkpoints.prev_hash, checkpoints.cur_hash))
+    }
+
+    pub fn insert_checkpoint_target_difficulty_to_db(
+        &self, era_hash: &H256, target_difficulty: &U256,
+    ) {
+        let mut buf = Vec::with_capacity(64);
+        buf.extend_from_slice(era_hash.as_bytes());
+        buf.extend_from_slice(&target_difficulty.to_big_endian());
+        self.insert_to_db(DBTable::Misc, b"checkpoint_target_difficulty", buf);
+    }
+
+    pub fn checkpoint_target_difficulty_from_db(&self) -> Option<(H256, U256)> {
+        let bytes = self
+            .load_from_db(DBTable::Misc, b"checkpoint_target_difficulty")?;
+        if bytes.len() != 64 {
+            return None;
+        }
+        let era_hash = H256::from_slice(&bytes[..32]);
+        let target_difficulty = U256::from_big_endian(&bytes[32..64]);
+        Some((era_hash, target_difficulty))
     }
 
     pub fn insert_executed_epoch_set_hashes_to_db(

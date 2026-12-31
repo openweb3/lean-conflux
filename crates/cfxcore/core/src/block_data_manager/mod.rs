@@ -281,6 +281,16 @@ impl BlockDataManager {
                 }
             };
 
+        if let Some((diff_era_hash, target_diff)) =
+            data_man.db_manager.checkpoint_target_difficulty_from_db()
+        {
+            if diff_era_hash == cur_era_genesis_hash && !target_diff.is_zero() {
+                data_man
+                    .target_difficulty_manager
+                    .set(diff_era_hash, target_diff);
+            }
+        }
+
         debug!(
             "BlockDataManager::new() cur_era_genesis_hash: {:?}",
             &cur_era_genesis_hash
