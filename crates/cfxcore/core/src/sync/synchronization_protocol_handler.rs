@@ -369,6 +369,8 @@ pub struct SynchronizationProtocolHandler {
     /// The latest `(requested_epoch_number, request_time, old_best_epoch,
     /// retry_count)`
     pub latest_epoch_requested: Mutex<(u64, Instant, u64, u64)>,
+    #[ignore_malloc_size_of = "transient catch-up replay buffer"]
+    pub pending_catchup_replay_headers: Mutex<Vec<BlockHeader>>,
     #[ignore_malloc_size_of = "only stores reference to others"]
     pub phase_manager: SynchronizationPhaseManager,
     pub phase_manager_lock: Mutex<u32>,
@@ -480,6 +482,7 @@ impl SynchronizationProtocolHandler {
             syn: sync_state.clone(),
             request_manager,
             latest_epoch_requested: Mutex::new((0, Instant::now(), 0, 0)),
+            pending_catchup_replay_headers: Mutex::new(Vec::new()),
             phase_manager: SynchronizationPhaseManager::new(
                 initial_sync_phase,
                 sync_state.clone(),
@@ -2028,12 +2031,6 @@ impl SynchronizationProtocolHandler {
             "recover_public_queue and overflow buffer ({}) both full; releasing inflight blocks for retry",
             MAX_RECOVER_PUBLIC_OVERFLOW_TASKS
         );
-        let received_blocks: Vec<H256> =
-            task.blocks.iter().map(|block| block.hash()).collect();
-        self.request_manager
-            .remove_net_inflight_blocks(received_blocks.iter());
-        self.request_manager
-            .remove_net_inflight_blocks(task.requested.iter());
         self.blocks_received(
             io,
             task.requested,

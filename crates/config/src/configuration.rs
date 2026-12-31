@@ -1305,33 +1305,42 @@ impl Configuration {
 
         // By default, we do not keep the block data for additional period,
         // but `node_type = "archive"` (or `storage_profile = "archive"`) is a
-        // shortcut for keeping all them.
+        // shortcut for keeping all them. When static files are enabled on a
+        // non-archive node, default omitted retention windows to one era so
+        // cold archival completes before hot DB GC runs.
         if !matches!(self.raw_conf.node_type, Some(NodeType::Archive))
             && profile != Some("archive")
-            && !conf.enable_static_files
         {
+            let default_retention = if conf.enable_static_files {
+                Some(conf.static_files_era_epoch_count as usize)
+            } else {
+                Some(0)
+            };
             if conf.additional_maintained_block_body_epoch_count.is_none() {
-                conf.additional_maintained_block_body_epoch_count = Some(0);
+                conf.additional_maintained_block_body_epoch_count =
+                    default_retention;
             }
             if conf
                 .additional_maintained_execution_result_epoch_count
                 .is_none()
             {
                 conf.additional_maintained_execution_result_epoch_count =
-                    Some(0);
+                    default_retention;
             }
             if conf
                 .additional_maintained_transaction_index_epoch_count
                 .is_none()
             {
                 conf.additional_maintained_transaction_index_epoch_count =
-                    Some(0);
+                    default_retention;
             }
             if conf.additional_maintained_reward_epoch_count.is_none() {
-                conf.additional_maintained_reward_epoch_count = Some(0);
+                conf.additional_maintained_reward_epoch_count =
+                    default_retention;
             }
             if conf.additional_maintained_trace_epoch_count.is_none() {
-                conf.additional_maintained_trace_epoch_count = Some(0);
+                conf.additional_maintained_trace_epoch_count =
+                    default_retention;
             }
         }
         if profile == Some("minimal") {
@@ -2086,6 +2095,28 @@ mod tests {
         conf.raw_conf.enable_static_files = true;
         conf.raw_conf.additional_maintained_block_body_epoch_count = Some(0);
         assert!(conf.validate().is_err());
+
+        // Non-archive profiles with static files enabled default omitted
+        // retention counts to one era.
+        for profile in ["minimal", "full"] {
+            let mut conf = super::Configuration::default();
+            conf.raw_conf.storage_profile = Some(profile.to_string());
+            conf.raw_conf.enable_static_files = true;
+            conf.raw_conf.era_epoch_count = 1000;
+            assert!(conf.validate().is_ok());
+            let dm = conf.data_mananger_config();
+            assert_eq!(dm.additional_maintained_block_body_epoch_count, Some(1000));
+            assert_eq!(
+                dm.additional_maintained_execution_result_epoch_count,
+                Some(1000)
+            );
+            assert_eq!(
+                dm.additional_maintained_transaction_index_epoch_count,
+                Some(1000)
+            );
+            assert_eq!(dm.additional_maintained_reward_epoch_count, Some(1000));
+            assert_eq!(dm.additional_maintained_trace_epoch_count, Some(1000));
+        }
     }
 
     #[test]

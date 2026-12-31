@@ -304,6 +304,11 @@ fn main() {
     let base_db_dir = args.db_dir.clone().unwrap_or_else(|| {
         format!("/tmp/cfx_sync_bench_{}_{}", std::process::id(), ts)
     });
+    prepare_clean_db_dir(&base_db_dir, args.force_clean_db_dir);
+    let _base_dir_guard = CleanupDirGuard {
+        path: Path::new(&base_db_dir).to_path_buf(),
+        enabled: !args.keep_db,
+    };
     let era_epoch_count = args.snapshot_epoch_count as u64 * 10;
 
     let mut params = CommonParams::default();
@@ -335,10 +340,11 @@ fn main() {
     // so v1 and v2 share the exact same pre-generated blocks.
     let gen_pow = Arc::new(PowComputer::new(false));
     let genesis_hash = {
-        let tmp_dir = format!("{}_genhdr", base_db_dir);
-        prepare_clean_db_dir(&tmp_dir, args.force_clean_db_dir);
+        let tmp_path = Path::new(&base_db_dir).join("genhdr");
+        let tmp_dir = tmp_path.to_string_lossy().into_owned();
+        prepare_clean_db_dir(&tmp_dir, true);
         let _tmp_guard = CleanupDirGuard {
-            path: Path::new(&tmp_dir).to_path_buf(),
+            path: tmp_path,
             enabled: true,
         };
         let tmp_vm = VmFactory::new(1024 * 32);
@@ -475,11 +481,19 @@ fn main() {
     );
 
     if args.verify_parity {
+        let v1_dir = Path::new(&base_db_dir)
+            .join("v1")
+            .to_string_lossy()
+            .into_owned();
+        let v2_dir = Path::new(&base_db_dir)
+            .join("v2")
+            .to_string_lossy()
+            .into_owned();
         let r_v1 = run_replay(
             &args,
             StorageEngine::V1,
             false,
-            &format!("{}_v1", base_db_dir),
+            &v1_dir,
             era_epoch_count,
             &params,
             &senders,
@@ -491,7 +505,7 @@ fn main() {
             &args,
             StorageEngine::V2,
             false,
-            &format!("{}_v2", base_db_dir),
+            &v2_dir,
             era_epoch_count,
             &params,
             &senders,
@@ -543,11 +557,15 @@ fn main() {
             .storage_engine
             .parse()
             .expect("invalid --storage-engine");
+        let run_dir = Path::new(&base_db_dir)
+            .join("run")
+            .to_string_lossy()
+            .into_owned();
         let _ = run_replay(
             &args,
             engine,
             args.staged_sync,
-            &base_db_dir,
+            &run_dir,
             era_epoch_count,
             &params,
             &senders,

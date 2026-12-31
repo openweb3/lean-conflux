@@ -5,7 +5,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     fs::{self, File, OpenOptions},
-    io::{self, BufWriter, Read, Write},
+    io::{self, BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -22,7 +22,7 @@ const SEG_MAGIC_V1: &[u8; 8] = b"CFXSF001";
 const IDX_MAGIC_V1: &[u8; 8] = b"CFXSI001";
 const SEG_MAGIC_V2: &[u8; 8] = b"CFXSF002";
 const IDX_MAGIC_V2: &[u8; 8] = b"CFXSI002";
-const FLT_MAGIC_V1: &[u8; 8] = b"CFXSB001";
+const FLT_MAGIC_V2: &[u8; 8] = b"CFXSB002";
 const IDX_HEADER_SIZE: u64 = 16; // magic (8) + entry_count (8)
 const IDX_ENTRY_SIZE_V1: u64 = 44; // key (32) + offset (8) + len (4)
 const IDX_ENTRY_SIZE_V2: u64 = 48; // key (32) + frame_offset (8) + in_frame_offset (4) + raw_len (4)
@@ -145,15 +145,27 @@ impl StaticBloom {
         true
     }
 
-    fn write_atomic(&self, path: &Path) -> io::Result<()> {
+    fn checksum(idx_len: u64, num_bits: u64, bits: &[u8]) -> [u8; 32] {
+        let mut buf = Vec::with_capacity(16 + bits.len());
+        buf.extend_from_slice(&idx_len.to_le_bytes());
+        buf.extend_from_slice(&num_bits.to_le_bytes());
+        buf.extend_from_slice(bits);
+        keccak_hash::keccak(&buf).0
+    }
+
+    fn write_atomic(&self, path: &Path, idx_len: u64) -> io::Result<()> {
         let tmp = path.with_extension("flt.tmp");
         let mut f = OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(true)
             .open(&tmp)?;
-        f.write_all(FLT_MAGIC_V1)?;
-        f.write_all(&(self.num_bits as u64).to_le_bytes())?;
+        let num_bits = self.num_bits as u64;
+        let digest = Self::checksum(idx_len, num_bits, &self.bits);
+        f.write_all(FLT_MAGIC_V2)?;
+        f.write_all(&idx_len.to_le_bytes())?;
+        f.write_all(&digest)?;
+        f.write_all(&num_bits.to_le_bytes())?;
         f.write_all(&self.bits)?;
         f.sync_all()?;
         drop(f);
@@ -161,25 +173,36 @@ impl StaticBloom {
         Ok(())
     }
 
-    fn read_if_exists(path: &Path) -> io::Result<Option<Self>> {
+    fn read_if_exists(path: &Path, expected_idx_len: u64) -> io::Result<Option<Self>> {
         if !path.exists() {
             return Ok(None);
         }
         let data = fs::read(path)?;
-        if data.len() < 16 || &data[..8] != FLT_MAGIC_V1 {
+        // Header: magic (8) + idx_len (8) + checksum (32) + num_bits (8) = 56 bytes.
+        if data.len() < 56 || &data[..8] != FLT_MAGIC_V2 {
             return Ok(None);
         }
-        let num_bits = u64::from_le_bytes(data[8..16].try_into().unwrap()) as usize;
+        let idx_len = u64::from_le_bytes(data[8..16].try_into().unwrap());
+        if idx_len != expected_idx_len {
+            return Ok(None);
+        }
+        let stored_digest: [u8; 32] = data[16..48].try_into().unwrap();
+        let num_bits_u64 = u64::from_le_bytes(data[48..56].try_into().unwrap());
+        let num_bits = num_bits_u64 as usize;
         if num_bits == 0 {
             return Ok(None);
         }
         let expected_bytes = (num_bits + 7) / 8;
-        if data.len() != 16 + expected_bytes {
+        if data.len() != 56 + expected_bytes {
+            return Ok(None);
+        }
+        let bits = &data[56..];
+        if Self::checksum(idx_len, num_bits_u64, bits) != stored_digest {
             return Ok(None);
         }
         Ok(Some(Self {
             num_bits,
-            bits: data[16..].to_vec(),
+            bits: bits.to_vec(),
         }))
     }
 }
@@ -339,7 +362,7 @@ impl SegmentMeta {
             ([0u8; 32], [0u8; 32])
         };
 
-        let bloom = StaticBloom::read_if_exists(flt_path)?.map(Arc::new);
+        let bloom = StaticBloom::read_if_exists(flt_path, actual_idx_len)?.map(Arc::new);
 
         Ok(Self {
             kind,
@@ -710,19 +733,19 @@ impl StaticFileStore {
         self.write_era_segment_streaming(kind, era_id, entries)
     }
 
-    /// Write an already-sorted, deduplicated era segment from any iterator.
-    pub fn write_era_segment_streaming<I>(
-        &self, kind: StaticFileKind, era_id: u64, entries: I,
+    /// Write an era segment lazily by sorting/deduplicating only the 32-byte
+    /// keys in memory and fetching each payload on demand inside the frame
+    /// streaming loop (O(frame_size) payload RAM).
+    pub fn write_era_segment_lazy<F>(
+        &self, kind: StaticFileKind, era_id: u64, mut keys: Vec<[u8; 32]>,
+        mut load_payload: F,
     ) -> io::Result<usize>
-    where I: IntoIterator<Item = ([u8; 32], Vec<u8>)> {
-        let mut collected: Vec<([u8; 32], Vec<u8>)> = entries.into_iter().collect();
-        if collected.is_empty() {
+    where F: FnMut(&[u8; 32]) -> Option<Vec<u8>> {
+        if keys.is_empty() {
             return Ok(0);
         }
-        if collected.windows(2).any(|w| w[0].0 >= w[1].0) {
-            collected.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-            collected.dedup_by(|a, b| a.0 == b.0);
-        }
+        keys.sort_unstable();
+        keys.dedup();
 
         let (seg_path, idx_path, flt_path) = segment_paths(&self.dir, kind, era_id);
         let seg_tmp = seg_path.with_extension("seg.tmp");
@@ -746,11 +769,13 @@ impl StaticFileStore {
                 .open(&idx_tmp)?,
         );
         idx_writer.write_all(IDX_MAGIC_V2)?;
-        idx_writer.write_all(&(collected.len() as u64).to_le_bytes())?;
+        // Placeholder entry count; backpatched after all payloads are streamed.
+        idx_writer.write_all(&0u64.to_le_bytes())?;
 
-        let mut bloom = StaticBloom::new(collected.len());
+        let mut bloom = StaticBloom::new(keys.len());
         let mut frame_raw: Vec<u8> = Vec::with_capacity(FRAME_TARGET_RAW_BYTES);
         let mut pending_idx: Vec<([u8; 32], u32, u32)> = Vec::new();
+        let mut written_count = 0usize;
 
         let flush_frame =
             |frame_raw: &mut Vec<u8>,
@@ -797,7 +822,10 @@ impl StaticFileStore {
                 Ok(())
             };
 
-        for (key, payload) in &collected {
+        for key in &keys {
+            let Some(payload) = load_payload(key) else {
+                continue;
+            };
             if payload.len() > MAX_STATIC_RECORD_BYTES {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -828,9 +856,19 @@ impl StaticFileStore {
                     "static file in-frame offset exceeds u32::MAX",
                 )
             })?;
-            frame_raw.extend_from_slice(payload);
+            frame_raw.extend_from_slice(&payload);
             pending_idx.push((*key, in_frame_off, len));
+            written_count += 1;
         }
+
+        if written_count == 0 {
+            drop(seg_writer);
+            drop(idx_writer);
+            let _ = fs::remove_file(&seg_tmp);
+            let _ = fs::remove_file(&idx_tmp);
+            return Ok(0);
+        }
+
         flush_frame(
             &mut frame_raw,
             &mut pending_idx,
@@ -843,11 +881,14 @@ impl StaticFileStore {
         seg_file.sync_all()?;
         drop(seg_file);
 
-        let idx_file = idx_writer.into_inner()?;
+        let mut idx_file = idx_writer.into_inner()?;
+        idx_file.seek(SeekFrom::Start(IDX_MAGIC_V2.len() as u64))?;
+        idx_file.write_all(&(written_count as u64).to_le_bytes())?;
         idx_file.sync_all()?;
+        let idx_len = idx_file.metadata()?.len();
         drop(idx_file);
 
-        bloom.write_atomic(&flt_path)?;
+        bloom.write_atomic(&flt_path, idx_len)?;
         fs::rename(&seg_tmp, &seg_path)?;
         fs::rename(&idx_tmp, &idx_path)?;
         sync_dir(&self.dir)?;
@@ -862,7 +903,20 @@ impl StaticFileStore {
         list.push(meta);
         list.sort_unstable_by(|a, b| b.era_id.cmp(&a.era_id));
 
-        Ok(collected.len())
+        Ok(written_count)
+    }
+
+    /// Write an already-sorted, deduplicated era segment from any iterator.
+    pub fn write_era_segment_streaming<I>(
+        &self, kind: StaticFileKind, era_id: u64, entries: I,
+    ) -> io::Result<usize>
+    where I: IntoIterator<Item = ([u8; 32], Vec<u8>)> {
+        let mut map: HashMap<[u8; 32], Vec<u8>> = HashMap::new();
+        for (k, v) in entries {
+            map.entry(k).or_insert(v);
+        }
+        let keys: Vec<[u8; 32]> = map.keys().copied().collect();
+        self.write_era_segment_lazy(kind, era_id, keys, |k| map.remove(k))
     }
 
     pub fn get(&self, kind: StaticFileKind, key: &H256) -> io::Result<Option<Vec<u8>>> {
@@ -1208,5 +1262,23 @@ mod tests {
                 Some(expected)
             );
         }
+        drop(reopened);
+
+        // Corrupt a byte inside the `.flt` bitset while preserving file length;
+        // reopen must detect the checksum mismatch and fall back to `.idx` lookup.
+        let (_, _, flt_path) = segment_paths(dir.path(), StaticFileKind::Receipts, 1);
+        let mut flt_bytes = fs::read(&flt_path).unwrap();
+        let last = flt_bytes.len() - 1;
+        flt_bytes[last] ^= 0xFF;
+        fs::write(&flt_path, flt_bytes).unwrap();
+
+        let reopened_bad_flt = StaticFileStore::open(dir.path()).unwrap();
+        assert_eq!(
+            reopened_bad_flt
+                .get(StaticFileKind::Receipts, &H256(entries[0].0))
+                .unwrap()
+                .as_ref(),
+            Some(&entries[0].1)
+        );
     }
 }

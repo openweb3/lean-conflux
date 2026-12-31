@@ -18,6 +18,7 @@ use super::{
     rocksdb_store::{
         V2RocksDb, CF_CHANGE_SETS, CF_HISTORY_INDEX, CF_META,
         META_ARCHIVE_EP_HEIGHT_PREFIX, META_ARCHIVE_MAX_HEIGHT,
+        META_ARCHIVE_MIN_HEIGHT,
     },
     state_manager::V2StateManager,
 };
@@ -203,6 +204,7 @@ pub struct V2ArchiveStore {
     pending_epoch_heights: HashMap<EpochId, u64>,
     rewound_epoch_ids: HashSet<EpochId>,
     max_height: u64,
+    min_height: Option<u64>,
 }
 
 impl V2ArchiveStore {
@@ -212,6 +214,10 @@ impl V2ArchiveStore {
             .filter(|b| b.len() == 8)
             .map(|b| u64::from_be_bytes(b[..8].try_into().unwrap()))
             .unwrap_or(0);
+        let min_height = db
+            .get_meta(META_ARCHIVE_MIN_HEIGHT)?
+            .filter(|b| b.len() == 8)
+            .map(|b| u64::from_be_bytes(b[..8].try_into().unwrap()));
         Ok(Self {
             db,
             pending_changesets: BTreeMap::new(),
@@ -219,7 +225,21 @@ impl V2ArchiveStore {
             pending_epoch_heights: HashMap::new(),
             rewound_epoch_ids: HashSet::new(),
             max_height,
+            min_height,
         })
+    }
+
+    pub fn min_height(&self) -> Option<u64> { self.min_height }
+
+    /// Clear all in-memory archive state after the underlying DB tables and
+    /// archive metadata have been wiped (e.g. during a snapshot restore).
+    pub fn reset_empty(&mut self) {
+        self.pending_changesets.clear();
+        self.pending_index.clear();
+        self.pending_epoch_heights.clear();
+        self.rewound_epoch_ids.clear();
+        self.max_height = 0;
+        self.min_height = None;
     }
 
     /// Record pre-modification values from a `FlatStateManager::commit_epoch`
@@ -235,6 +255,7 @@ impl V2ArchiveStore {
             if h > self.max_height {
                 self.max_height = h;
             }
+            self.min_height = Some(self.min_height.map_or(h, |cur| cur.min(h)));
             for (key, old_val) in pre_values {
                 self.pending_changesets.insert((h, key.clone()), old_val);
                 let list = self.pending_index.entry(key).or_default();
@@ -375,6 +396,12 @@ impl V2ArchiveStore {
             META_ARCHIVE_MAX_HEIGHT.to_vec(),
             Some(self.max_height.to_be_bytes().to_vec()),
         ));
+        if let Some(min_h) = self.min_height {
+            meta_ops.push((
+                META_ARCHIVE_MIN_HEIGHT.to_vec(),
+                Some(min_h.to_be_bytes().to_vec()),
+            ));
+        }
 
         self.db.write_archive_batch(&cs_ops, &idx_ops, &meta_ops)?;
 

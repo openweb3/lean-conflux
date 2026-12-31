@@ -118,12 +118,19 @@ impl SnapshotChunkManager {
 
         self.num_downloaded += 1;
 
-        if !self.restorer.append(chunk_key.clone(), chunk)? {
-            warn!("Receive invalid chunk during appending {:?}", chunk_key);
-            self.pending_chunks.push_back(chunk_key);
-            self.note_failure(&ctx.node_id);
-        } else {
-            self.on_aimd_success();
+        match self.restorer.append(chunk_key.clone(), chunk) {
+            Ok(true) => {
+                self.on_aimd_success();
+            }
+            Ok(false) => {
+                warn!("Receive invalid chunk during appending {:?}", chunk_key);
+                self.pending_chunks.push_back(chunk_key);
+                self.note_failure(&ctx.node_id);
+            }
+            Err(e) => {
+                self.pending_chunks.push_back(chunk_key);
+                return Err(e);
+            }
         }
 
         // begin to restore if all chunks downloaded

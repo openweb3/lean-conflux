@@ -10,8 +10,7 @@ use cfx_internal_common::StateRootWithAuxInfo;
 use cfx_parameters::consensus::DEFERRED_STATE_EPOCH_COUNT;
 
 use cfx_storage::{
-    state::{StateDbGetOriginalMethods, StateTrait},
-    AnyState, StateProof, StorageRootProof,
+    state::StateDbGetOriginalMethods, AnyState, StateProof, StorageRootProof,
 };
 use cfx_types::{Address, AddressSpaceUtil, Bloom, H256};
 use primitives::{
@@ -202,15 +201,18 @@ impl LedgerInfo {
     pub fn state_root_of(
         &self, epoch: u64,
     ) -> Result<StateRootWithAuxInfo, Error> {
-        match self.state_of(epoch)?.get_state_root() {
-            Ok(root) => Ok(root),
-            Err(e) => {
-                bail!(Error::InternalError(format!(
-                    "State root of epoch {} not found: {:?}",
-                    epoch, e
-                )));
-            }
-        }
+        let pivot = self.pivot_hash_of(epoch)?;
+        let commitments = self
+            .consensus
+            .data_manager()
+            .get_epoch_execution_commitment_with_db(&pivot)
+            .ok_or_else(|| {
+                Error::from(Error::InternalError(format!(
+                    "Execution commitments for {:?} not found",
+                    pivot
+                )))
+            })?;
+        Ok(commitments.state_root_with_aux_info)
     }
 
     /// Get the state trie entry under `key` at `epoch`.

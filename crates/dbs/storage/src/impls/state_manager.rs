@@ -912,6 +912,24 @@ impl StateManager {
         }
     }
 
+    pub fn full_state_start_height(&self) -> Option<u64> {
+        if let Some(v2) = &self.v2_manager {
+            return v2.full_state_start_height();
+        }
+        self.config().full_state_start_height()
+    }
+
+    pub fn has_live_state(
+        self: &Arc<Self>, state_index: StateIndex,
+    ) -> Result<bool> {
+        if let Some(v2) = &self.v2_manager {
+            return Ok(v2.has_live_state(&state_index));
+        }
+        Ok(self
+            .get_state_no_commit_inner(state_index, false, false)?
+            .is_some())
+    }
+
     pub fn config(&self) -> &StorageConfiguration {
         &self.storage_manager.storage_conf
     }

@@ -50,6 +50,12 @@ impl EraCheckpointConfig {
         Ok(())
     }
 
+    fn is_db_already_anchored(data_man: &BlockDataManager) -> bool {
+        data_man.db_manager.checkpoint_hashes_from_db().is_some()
+            || data_man.get_cur_consensus_era_genesis_hash()
+                != data_man.true_genesis.hash()
+    }
+
     /// Persist the minimum prerequisite records required by
     /// `ConsensusGraphInner::with_era_genesis` before anchoring a fresh DB.
     pub fn bootstrap_fresh_db(
@@ -59,6 +65,9 @@ impl EraCheckpointConfig {
         stable_seq_num: u64,
     ) -> Result<bool, String> {
         self.validate(era_epoch_count)?;
+        if Self::is_db_already_anchored(data_man) {
+            return Ok(false);
+        }
         if pivot_header.hash() != self.era_pivot_hash
             || pivot_header.height() != self.era_epoch
         {
@@ -75,6 +84,13 @@ impl EraCheckpointConfig {
                 "stable header mismatch: got hash={:?}, expected hash={:?}",
                 stable_header.hash(),
                 self.stable_hash
+            ));
+        }
+        if stable_header.height() < self.era_epoch {
+            return Err(format!(
+                "stable header height {} must be >= era_epoch {}",
+                stable_header.height(),
+                self.era_epoch
             ));
         }
         let instance_id = data_man.get_instance_id();
@@ -120,10 +136,7 @@ impl EraCheckpointConfig {
     ) -> Result<bool, String> {
         self.validate(era_epoch_count)?;
 
-        if data_man.db_manager.checkpoint_hashes_from_db().is_some()
-            || data_man.get_cur_consensus_era_genesis_hash()
-                != data_man.true_genesis.hash()
-        {
+        if Self::is_db_already_anchored(data_man) {
             return Ok(false);
         }
 
@@ -144,11 +157,22 @@ impl EraCheckpointConfig {
                 ));
             }
         }
-        if data_man.block_header_by_hash(&self.stable_hash).is_none() {
-            return Err(format!(
-                "missing checkpoint stable header {:?} in DB",
-                self.stable_hash
-            ));
+        match data_man.block_header_by_hash(&self.stable_hash) {
+            Some(header) if header.height() >= self.era_epoch => {}
+            Some(header) => {
+                return Err(format!(
+                    "checkpoint stable header {:?} has height {}, must be >= era_epoch {}",
+                    self.stable_hash,
+                    header.height(),
+                    self.era_epoch
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "missing checkpoint stable header {:?} in DB",
+                    self.stable_hash
+                ));
+            }
         }
         if data_man
             .get_epoch_execution_context(&self.era_pivot_hash)
@@ -280,7 +304,29 @@ mod tests {
         let dir = TempDir::new();
         let data_man = make_data_man(dir.path());
         let pivot_header = build_header(40_000, 1);
-        let stable_header = build_header(30_000, 2);
+        let invalid_stable_header = build_header(30_000, 2);
+        let invalid_ckpt = EraCheckpointConfig {
+            era_epoch: 40_000,
+            era_pivot_hash: pivot_header.hash(),
+            stable_hash: invalid_stable_header.hash(),
+            trusted_blame_block: None,
+        };
+        assert!(invalid_ckpt
+            .bootstrap_fresh_db(
+                &data_man,
+                20_000,
+                pivot_header.clone(),
+                invalid_stable_header,
+                EpochExecutionContext {
+                    start_block_number: 100
+                },
+                100,
+                80,
+            )
+            .is_err());
+        assert!(data_man.db_manager.checkpoint_hashes_from_db().is_none());
+
+        let stable_header = build_header(45_000, 2);
         let ckpt1 = EraCheckpointConfig {
             era_epoch: 40_000,
             era_pivot_hash: pivot_header.hash(),
@@ -314,14 +360,32 @@ mod tests {
             ckpt1.stable_hash
         );
 
-        // Must not overwrite an already anchored database.
+        // Must not overwrite an already anchored database via apply or bootstrap.
+        let ckpt2_pivot = build_header(60_000, 3);
+        let ckpt2_stable = build_header(65_000, 4);
         let ckpt2 = EraCheckpointConfig {
             era_epoch: 60_000,
-            era_pivot_hash: H256::from_low_u64_be(0x3333),
-            stable_hash: H256::from_low_u64_be(0x4444),
+            era_pivot_hash: ckpt2_pivot.hash(),
+            stable_hash: ckpt2_stable.hash(),
             trusted_blame_block: None,
         };
         assert!(!ckpt2.apply_to_fresh_db(&data_man, 20_000).unwrap());
+        assert!(!ckpt2
+            .bootstrap_fresh_db(
+                &data_man,
+                20_000,
+                ckpt2_pivot.clone(),
+                ckpt2_stable,
+                EpochExecutionContext {
+                    start_block_number: 200
+                },
+                200,
+                180,
+            )
+            .unwrap());
+        assert!(data_man
+            .block_header_by_hash(&ckpt2_pivot.hash())
+            .is_none());
         assert_eq!(
             data_man.get_cur_consensus_era_genesis_hash(),
             ckpt1.era_pivot_hash

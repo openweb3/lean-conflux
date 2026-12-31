@@ -250,15 +250,31 @@ impl DBManager {
     ) -> Option<BlockTracesWithEpoch> {
         self.load_decodable_val(DBTable::BlockTraces, block_hash.as_bytes())
             .or_else(|| {
-                let raw = self
+                let raw = match self
                     .static_files
                     .as_ref()?
                     .get(StaticFileKind::Traces, block_hash)
-                    .expect("static_files read error for block trace")?;
-                Some(
-                    BlockTracesWithEpoch::db_decode(&raw)
-                        .expect("corrupt static_files block trace"),
-                )
+                {
+                    Ok(Some(raw)) => raw,
+                    Ok(None) => return None,
+                    Err(e) => {
+                        error!(
+                            "static_files read error for block trace {:?}: {:?}",
+                            block_hash, e
+                        );
+                        return None;
+                    }
+                };
+                match BlockTracesWithEpoch::db_decode(&raw) {
+                    Ok(val) => Some(val),
+                    Err(e) => {
+                        error!(
+                            "corrupt static_files block trace {:?}: {:?}",
+                            block_hash, e
+                        );
+                        None
+                    }
+                }
             })
     }
 
@@ -306,15 +322,31 @@ impl DBManager {
         let mut block_header = self
             .load_decodable_val(DBTable::Blocks, hash.as_bytes())
             .or_else(|| {
-                let raw = self
+                let raw = match self
                     .static_files
                     .as_ref()?
                     .get(StaticFileKind::Headers, hash)
-                    .expect("static_files read error for block header")?;
-                Some(
-                    BlockHeader::db_decode(&raw)
-                        .expect("corrupt static_files block header"),
-                )
+                {
+                    Ok(Some(raw)) => raw,
+                    Ok(None) => return None,
+                    Err(e) => {
+                        error!(
+                            "static_files read error for block header {:?}: {:?}",
+                            hash, e
+                        );
+                        return None;
+                    }
+                };
+                match BlockHeader::db_decode(&raw) {
+                    Ok(val) => Some(val),
+                    Err(e) => {
+                        error!(
+                            "corrupt static_files block header {:?}: {:?}",
+                            hash, e
+                        );
+                        None
+                    }
+                }
             })?;
         VerificationConfig::get_or_fill_header_pow_quality(
             &self.pow,
@@ -338,15 +370,31 @@ impl DBManager {
     ) -> Option<TransactionIndex> {
         self.load_decodable_val(DBTable::Transactions, hash.as_bytes())
             .or_else(|| {
-                let raw = self
+                let raw = match self
                     .static_files
                     .as_ref()?
                     .get(StaticFileKind::TxIndices, hash)
-                    .expect("static_files read error for tx index")?;
-                Some(
-                    TransactionIndex::db_decode(&raw)
-                        .expect("corrupt static_files tx index"),
-                )
+                {
+                    Ok(Some(raw)) => raw,
+                    Ok(None) => return None,
+                    Err(e) => {
+                        error!(
+                            "static_files read error for tx index {:?}: {:?}",
+                            hash, e
+                        );
+                        return None;
+                    }
+                };
+                match TransactionIndex::db_decode(&raw) {
+                    Ok(val) => Some(val),
+                    Err(e) => {
+                        error!(
+                            "corrupt static_files tx index {:?}: {:?}",
+                            hash, e
+                        );
+                        None
+                    }
+                }
             })
     }
 
@@ -462,17 +510,28 @@ impl DBManager {
         let encoded = self
             .load_from_db(DBTable::Blocks, &block_body_key(hash))
             .map(|b| b.into_vec())
-            .or_else(|| {
-                self.static_files
-                    .as_ref()?
-                    .get(StaticFileKind::Bodies, hash)
-                    .expect("static_files read error for block body")
+            .or_else(|| match self
+                .static_files
+                .as_ref()?
+                .get(StaticFileKind::Bodies, hash)
+            {
+                Ok(raw) => raw,
+                Err(e) => {
+                    error!(
+                        "static_files read error for block body {:?}: {:?}",
+                        hash, e
+                    );
+                    None
+                }
             })?;
         let rlp = Rlp::new(&encoded);
-        Some(
-            Block::decode_body_with_tx_public(&rlp)
-                .expect("Wrong block rlp format!"),
-        )
+        match Block::decode_body_with_tx_public(&rlp) {
+            Ok(body) => Some(body),
+            Err(e) => {
+                error!("Wrong block rlp format for {:?}: {:?}", hash, e);
+                None
+            }
+        }
     }
 
     pub fn remove_block_body_from_db(&self, hash: &H256) {
@@ -507,15 +566,31 @@ impl DBManager {
             &block_execution_result_key(hash),
         )
         .or_else(|| {
-            let raw = self
+            let raw = match self
                 .static_files
                 .as_ref()?
                 .get(StaticFileKind::Receipts, hash)
-                .expect("static_files read error for block execution result")?;
-            Some(
-                BlockExecutionResultWithEpoch::db_decode(&raw)
-                    .expect("corrupt static_files block execution result"),
-            )
+            {
+                Ok(Some(raw)) => raw,
+                Ok(None) => return None,
+                Err(e) => {
+                    error!(
+                        "static_files read error for block execution result {:?}: {:?}",
+                        hash, e
+                    );
+                    return None;
+                }
+            };
+            match BlockExecutionResultWithEpoch::db_decode(&raw) {
+                Ok(val) => Some(val),
+                Err(e) => {
+                    error!(
+                        "corrupt static_files block execution result {:?}: {:?}",
+                        hash, e
+                    );
+                    None
+                }
+            }
         })
     }
 

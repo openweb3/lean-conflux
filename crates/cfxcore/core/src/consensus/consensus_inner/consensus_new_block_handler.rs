@@ -21,9 +21,7 @@ use crate::{
     NodeType, Notifications, SharedTransactionPool,
 };
 use cfx_parameters::{consensus::*, consensus_internal::*};
-use cfx_storage::{
-    storage_db::SnapshotDbManagerTrait, StateIndex, StorageManagerTrait,
-};
+use cfx_storage::{storage_db::SnapshotDbManagerTrait, StateIndex};
 use cfx_types::H256;
 use hibitset::{BitSet, BitSetLike, DrainableBitSet};
 use parking_lot::Mutex;
@@ -2266,16 +2264,11 @@ impl ConsensusNewBlockHandler {
                 if self
                     .data_man
                     .storage_manager
-                    .get_state_no_commit(
-                        StateIndex::new_for_readonly(
-                            &pivot_hash,
-                            &commitment.state_root_with_aux_info,
-                        ),
-                        /* try_open = */ false,
-                        None,
-                    )
+                    .has_live_state(StateIndex::new_for_readonly(
+                        &pivot_hash,
+                        &commitment.state_root_with_aux_info,
+                    ))
                     .expect("DB Error")
-                    .is_some()
                 {
                     epoch_count += 1;
 

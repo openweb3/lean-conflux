@@ -1008,3 +1008,185 @@ fn test_v2_deserialize_rejects_truncated_and_failed_commit_no_drop_panic() {
     s.abort();
     drop(s);
 }
+
+#[test]
+fn test_v2_rollback_no_deadlock_and_preserves_tip_reads() {
+    use crate::state::StateTrait;
+
+    let d = TempDir::new();
+    let snap = 4u32;
+    let m = make_manager(d.path().to_str().unwrap(), StorageEngine::V2, snap, false);
+    let v2 = m.get_v2_manager().unwrap();
+
+    let g = epoch_id_from_u64(0x200);
+    let a0 = addr_bytes(1);
+    let k0 = StorageKey::AccountKey(&a0).with_native_space();
+    let mut s = m.get_state_for_genesis_write();
+    s.set(k0, b"gen".to_vec().into_boxed_slice()).unwrap();
+    let mut sr = s.compute_state_root().unwrap();
+    s.commit(g).unwrap();
+
+    let mut parent = g;
+    let mut tip_val = b"gen".to_vec();
+    for h in 1..=13u64 {
+        let mut st = m
+            .get_state_for_next_epoch(
+                StateIndex::new_for_next_epoch(&parent, &sr, h - 1, snap),
+                false,
+            )
+            .unwrap()
+            .unwrap();
+        let val = format!("v{}", h).into_bytes();
+        st.set(k0, val.clone().into_boxed_slice()).unwrap();
+        sr = st.compute_state_root().unwrap();
+        let ep = epoch_id_from_u64(0x200 + h);
+        st.commit(ep).unwrap();
+        parent = ep;
+        tip_val = val;
+    }
+
+    let prev_snap = v2
+        .reverse_diff_epochs
+        .read()
+        .iter()
+        .rev()
+        .nth(1)
+        .copied()
+        .expect("should have previous snapshot in reverse_diff_epochs");
+    let cur_snap = *v2.current_snapshot_epoch.read();
+    assert_ne!(prev_snap, cur_snap);
+
+    // Must not deadlock on snapshot_roots_by_epoch read/write lock.
+    v2.advance_snapshot_to(&prev_snap).unwrap();
+    assert_eq!(*v2.current_snapshot_epoch.read(), prev_snap);
+    assert_eq!(
+        v2.flat_state
+            .read()
+            .get_tip_value(&k0.to_key_bytes())
+            .unwrap()
+            .as_deref(),
+        Some(tip_val.as_slice())
+    );
+
+    // Advance back to the latest snapshot and confirm tip state read succeeds.
+    v2.advance_snapshot_to(&cur_snap).unwrap();
+    assert_eq!(*v2.current_snapshot_epoch.read(), cur_snap);
+    let ro = m
+        .get_state_no_commit_for_read(
+            StateIndex::new_for_readonly(&parent, &sr),
+            false,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(ro.get(k0).unwrap().as_deref(), Some(tip_val.as_slice()));
+}
+
+#[test]
+fn test_v2_state_abort_restores_delta_trie_root() {
+    use crate::state::StateTrait;
+
+    let d = TempDir::new();
+    let snap = 4u32;
+    let m = make_manager(d.path().to_str().unwrap(), StorageEngine::V2, snap, false);
+    let v2 = m.get_v2_manager().unwrap();
+
+    let g = epoch_id_from_u64(0x300);
+    let a1 = addr_bytes(1);
+    let k1 = StorageKey::AccountKey(&a1).with_native_space();
+    let mut s = m.get_state_for_genesis_write();
+    s.set(k1, b"init".to_vec().into_boxed_slice()).unwrap();
+    let sr = s.compute_state_root().unwrap();
+    s.commit(g).unwrap();
+
+    let mut st = v2
+        .get_state_for_next_epoch(&StateIndex::new_for_next_epoch(&g, &sr, 0, snap))
+        .unwrap()
+        .unwrap();
+    st.set(k1, b"uncommitted".to_vec().into_boxed_slice()).unwrap();
+    assert_eq!(st.get(k1).unwrap().as_deref(), Some(b"uncommitted".as_slice()));
+    st.abort();
+    assert_eq!(st.get(k1).unwrap().as_deref(), Some(b"init".as_slice()));
+    drop(st);
+}
+
+#[test]
+fn test_v2_restore_finalize_clears_archive_and_persists_intermediate_root() {
+    use primitives::MERKLE_NULL_NODE;
+
+    let d_ref = TempDir::new();
+    let m_ref = make_manager(d_ref.path().to_str().unwrap(), StorageEngine::V2, 4, false);
+    let a7 = addr_bytes(7);
+    let k = StorageKey::AccountKey(&a7).with_native_space();
+    let mut s = m_ref.get_state_for_genesis_write();
+    s.set(k, b"snap-val".to_vec().into_boxed_slice()).unwrap();
+    let mut sr = s.compute_state_root().unwrap();
+    let mut parent = epoch_id_from_u64(0x400);
+    s.commit(parent).unwrap();
+    for h in 1..=9u64 {
+        let mut st = m_ref
+            .get_state_for_next_epoch(
+                StateIndex::new_for_next_epoch(&parent, &sr, h - 1, 4),
+                false,
+            )
+            .unwrap()
+            .unwrap();
+        sr = st.compute_state_root().unwrap();
+        let ep = epoch_id_from_u64(0x400 + h);
+        st.commit(ep).unwrap();
+        parent = ep;
+    }
+    let v2_ref = m_ref.get_v2_manager().unwrap();
+    let snap_root = *v2_ref.current_snapshot_root.read();
+    let snap_epoch = *v2_ref.current_snapshot_epoch.read();
+    let all_kvs = v2_ref.db.scan_snapshot_kv_range(&[], None).unwrap();
+    let keys: Vec<Vec<u8>> = all_kvs.iter().map(|(k, _)| k.clone()).collect();
+    let vals: Vec<Vec<u8>> = all_kvs.iter().map(|(_, v)| v.to_vec()).collect();
+
+    // Target manager with archive history populated prior to restore.
+    let d_dst = TempDir::new();
+    let dst_dir = d_dst.path().to_str().unwrap();
+    let inter_root = MerkleHash::from_low_u64_be(0x1234_5678);
+    assert_ne!(inter_root, MERKLE_NULL_NODE);
+    {
+        let m_dst = make_archive_manager(dst_dir, 4);
+        let mut ds = m_dst.get_state_for_genesis_write();
+        ds.set(k, b"old-arch".to_vec().into_boxed_slice()).unwrap();
+        let dsr = ds.compute_state_root().unwrap();
+        ds.commit(epoch_id_from_u64(0x500)).unwrap();
+        let mut d1 = m_dst
+            .get_state_for_next_epoch(
+                StateIndex::new_for_next_epoch(&epoch_id_from_u64(0x500), &dsr, 0, 4),
+                false,
+            )
+            .unwrap()
+            .unwrap();
+        d1.set(k, b"old-arch-1".to_vec().into_boxed_slice()).unwrap();
+        let _ = d1.compute_state_root().unwrap();
+        d1.commit(epoch_id_from_u64(0x501)).unwrap();
+
+        let v2_dst = m_dst.get_v2_manager().unwrap();
+        assert!(v2_dst.full_state_start_height().is_some());
+
+        let mut restorer = v2_dst
+            .begin_streaming_snapshot_restore(snap_epoch, snap_root)
+            .unwrap();
+        restorer.append_chunk(&keys, &vals).unwrap();
+        restorer.finalize(8, None, inter_root).unwrap();
+
+        assert_eq!(v2_dst.full_state_start_height(), None);
+        assert_eq!(
+            *v2_dst.restored_intermediate_trie_root_merkle.read(),
+            Some((snap_epoch, inter_root))
+        );
+    }
+
+    // Reopen and verify both cleared archive and persisted intermediate root.
+    let m_reopen = make_archive_manager(dst_dir, 4);
+    let v2_reopen = m_reopen.get_v2_manager().unwrap();
+    assert_eq!(v2_reopen.full_state_start_height(), None);
+    assert_eq!(
+        *v2_reopen.restored_intermediate_trie_root_merkle.read(),
+        Some((snap_epoch, inter_root))
+    );
+}

@@ -861,14 +861,17 @@ impl StorageManager {
         if self.storage_conf.storage_engine == crate::StorageEngine::V2 {
             let keep_windows =
                 2u64 + self.storage_conf.additional_maintained_snapshot_count as u64;
-            let retain_span =
-                keep_windows * self.get_snapshot_epoch_count() as u64;
-            let mut boundary = state_availability_boundary.write();
+            let snap_count = self.get_snapshot_epoch_count() as u64;
+            let retain_span = keep_windows * snap_count;
+            let current_lower = state_availability_boundary.read().lower_bound;
+            let current_upper = state_availability_boundary.read().upper_bound;
             let new_lower_bound = confirmed_height
                 .saturating_sub(retain_span)
-                .min(boundary.upper_bound);
-            if new_lower_bound > boundary.lower_bound {
-                boundary.adjust_lower_bound(new_lower_bound);
+                .min(current_upper);
+            if new_lower_bound >= current_lower.saturating_add(snap_count) {
+                state_availability_boundary
+                    .write()
+                    .adjust_lower_bound(new_lower_bound);
             }
             return Ok(());
         }

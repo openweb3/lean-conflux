@@ -64,7 +64,9 @@ pub const META_SNAPSHOT_ROOT_PREFIX: &[u8] = b"snapshot_root_";
 pub const META_STAGE_PROGRESS: &[u8] = b"stage_progress";
 pub const META_WINDOW_CHECKPOINT: &[u8] = b"window_checkpoint";
 pub const META_ARCHIVE_MAX_HEIGHT: &[u8] = b"archive_max_h";
+pub const META_ARCHIVE_MIN_HEIGHT: &[u8] = b"archive_min_h";
 pub const META_ARCHIVE_EP_HEIGHT_PREFIX: &[u8] = b"archive_ep_h_";
+pub const META_RESTORED_INTERMEDIATE_ROOT: &[u8] = b"restored_intermediate_root";
 
 const V2_MAX_TOTAL_WAL_SIZE: u64 = 256 * 1024 * 1024;
 
@@ -556,6 +558,9 @@ impl V2RocksDb {
         batch
             .put_cf(cf_meta, META_STAGE_PROGRESS, b"snapshot_committed")
             .map_err(map_rdb_err)?;
+        batch
+            .delete_cf(cf_meta, META_RESTORED_INTERMEDIATE_ROOT)
+            .map_err(map_rdb_err)?;
 
         self.inner
             .write_opt(&batch, &default_write_opts())
@@ -566,13 +571,22 @@ impl V2RocksDb {
 
     /// Roll back a previously committed snapshot transition using `CF_REVERSE_DIFF`
     /// and restore the previous snapshot metadata pointers atomically.
+    ///
+    /// Returns `(kv_deletes, kv_sets, pre_rollback_vals)` describing how
+    /// `CF_FLAT_STATE` changed on disk so callers can rebase the in-memory tip
+    /// overlay without dropping `tip_epoch` or `epoch_diffs`.
+    #[allow(clippy::type_complexity)]
     pub fn rollback_snapshot_transition(
         &self,
         snapshot_epoch_id: &EpochId,
         prev_snapshot_epoch: &EpochId,
         prev_snapshot_root: &MerkleHash,
         encoded_reverse_diff_epochs: &[u8],
-    ) -> Result<()> {
+    ) -> Result<(
+        Vec<(Vec<u8>, ())>,
+        Vec<(Vec<u8>, Box<[u8]>)>,
+        HashMap<Vec<u8>, Option<Box<[u8]>>>,
+    )> {
         let prefix = snapshot_epoch_id.as_bytes();
         let entries = self.scan_prefix_cf(CF_REVERSE_DIFF, prefix)?;
 
@@ -581,6 +595,11 @@ impl V2RocksDb {
         let cf_rev = self.cf(CF_REVERSE_DIFF);
         let cf_meta = self.cf(CF_META);
         let batch = WriteBatch::default();
+
+        let mut kv_deletes: Vec<(Vec<u8>, ())> = Vec::new();
+        let mut kv_sets: Vec<(Vec<u8>, Box<[u8]>)> = Vec::new();
+        let mut pre_rollback_vals: HashMap<Vec<u8>, Option<Box<[u8]>>> =
+            HashMap::new();
 
         for (full_key, encoded_val) in entries {
             if full_key.len() < 33 || encoded_val.is_empty() {
@@ -593,11 +612,29 @@ impl V2RocksDb {
                 b'k' => cf_flat,
                 _ => continue,
             };
+            if kind == b'k' {
+                let old_on_disk = self.get_cf(CF_FLAT_STATE, orig_key)?;
+                pre_rollback_vals.insert(orig_key.to_vec(), old_on_disk);
+            }
             match encoded_val[0] {
-                0 => batch.delete_cf(target_cf, orig_key).map_err(map_rdb_err)?,
-                1 => batch
-                    .put_cf(target_cf, orig_key, &encoded_val[1..])
-                    .map_err(map_rdb_err)?,
+                0 => {
+                    batch.delete_cf(target_cf, orig_key).map_err(map_rdb_err)?;
+                    if kind == b'k' {
+                        kv_deletes.push((orig_key.to_vec(), ()));
+                    }
+                }
+                1 => {
+                    let restored_bytes = &encoded_val[1..];
+                    batch
+                        .put_cf(target_cf, orig_key, restored_bytes)
+                        .map_err(map_rdb_err)?;
+                    if kind == b'k' {
+                        kv_sets.push((
+                            orig_key.to_vec(),
+                            restored_bytes.to_vec().into_boxed_slice(),
+                        ));
+                    }
+                }
                 _ => {}
             }
             batch.delete_cf(cf_rev, &full_key).map_err(map_rdb_err)?;
@@ -627,7 +664,9 @@ impl V2RocksDb {
 
         self.inner
             .write_opt(&batch, &default_write_opts())
-            .map_err(map_rdb_err)
+            .map_err(map_rdb_err)?;
+
+        Ok((kv_deletes, kv_sets, pre_rollback_vals))
     }
 
     pub fn flush_all(&self, sync: bool) -> Result<()> {
@@ -739,22 +778,71 @@ impl V2RocksDb {
     }
 
     pub fn clear_cf(&self, cf_name: &str) -> Result<()> {
+        const CLEAR_BATCH_OPS: usize = 8192;
         let cf = self.cf(cf_name);
-        let batch = WriteBatch::default();
+        let mut batch = WriteBatch::default();
         let mut iter = self.inner.iter_cf_opt(cf, ReadOptions::default());
         iter.seek(SeekKey::Start).map_err(map_rdb_err)?;
-        let mut has_any = false;
+        let mut pending = 0usize;
         while iter.valid().map_err(map_rdb_err)? {
             batch.delete_cf(cf, iter.key()).map_err(map_rdb_err)?;
-            has_any = true;
+            pending += 1;
+            if pending >= CLEAR_BATCH_OPS {
+                self.inner
+                    .write_opt(&batch, &default_write_opts())
+                    .map_err(map_rdb_err)?;
+                batch = WriteBatch::default();
+                pending = 0;
+            }
             iter.next().map_err(map_rdb_err)?;
         }
-        if !has_any {
-            return Ok(());
+        if pending > 0 {
+            self.inner
+                .write_opt(&batch, &default_write_opts())
+                .map_err(map_rdb_err)?;
         }
-        self.inner
-            .write_opt(&batch, &default_write_opts())
-            .map_err(map_rdb_err)
+        Ok(())
+    }
+
+    /// Delete all persisted archive metadata keys (`archive_max_h`,
+    /// `archive_min_h`, and `archive_ep_h_*`) in bounded batches.
+    pub fn clear_archive_meta(&self) -> Result<()> {
+        const CLEAR_BATCH_OPS: usize = 8192;
+        let cf_meta = self.cf(CF_META);
+        let mut batch = WriteBatch::default();
+        batch
+            .delete_cf(cf_meta, META_ARCHIVE_MAX_HEIGHT)
+            .map_err(map_rdb_err)?;
+        batch
+            .delete_cf(cf_meta, META_ARCHIVE_MIN_HEIGHT)
+            .map_err(map_rdb_err)?;
+        let mut pending = 2usize;
+
+        let mut iter = self.inner.iter_cf_opt(cf_meta, ReadOptions::default());
+        iter.seek(SeekKey::Key(META_ARCHIVE_EP_HEIGHT_PREFIX))
+            .map_err(map_rdb_err)?;
+        while iter.valid().map_err(map_rdb_err)? {
+            let k = iter.key();
+            if !k.starts_with(META_ARCHIVE_EP_HEIGHT_PREFIX) {
+                break;
+            }
+            batch.delete_cf(cf_meta, k).map_err(map_rdb_err)?;
+            pending += 1;
+            if pending >= CLEAR_BATCH_OPS {
+                self.inner
+                    .write_opt(&batch, &default_write_opts())
+                    .map_err(map_rdb_err)?;
+                batch = WriteBatch::default();
+                pending = 0;
+            }
+            iter.next().map_err(map_rdb_err)?;
+        }
+        if pending > 0 {
+            self.inner
+                .write_opt(&batch, &default_write_opts())
+                .map_err(map_rdb_err)?;
+        }
+        Ok(())
     }
 
     /// Write a verified snapshot sync chunk directly into the single canonical
@@ -789,6 +877,7 @@ impl V2RocksDb {
         snapshot_epoch_id: &EpochId,
         snapshot_root: &MerkleHash,
         parent_snapshot: Option<(&EpochId, &MerkleHash)>,
+        intermediate_trie_root_merkle: &MerkleHash,
     ) -> Result<()> {
         let cf_meta = self.cf(CF_META);
         let batch = WriteBatch::default();
@@ -801,6 +890,12 @@ impl V2RocksDb {
             .map_err(map_rdb_err)?;
         batch
             .put_cf(cf_meta, META_FLAT_TIP_EPOCH, snapshot_epoch_id.as_bytes())
+            .map_err(map_rdb_err)?;
+        let mut restored_inter = [0u8; 64];
+        restored_inter[..32].copy_from_slice(snapshot_epoch_id.as_bytes());
+        restored_inter[32..].copy_from_slice(intermediate_trie_root_merkle.as_bytes());
+        batch
+            .put_cf(cf_meta, META_RESTORED_INTERMEDIATE_ROOT, &restored_inter)
             .map_err(map_rdb_err)?;
         batch
             .put_cf(

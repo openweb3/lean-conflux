@@ -51,6 +51,7 @@ pub struct V2State {
     intermediate_trie_root: Option<Arc<V2TrieNode>>,
     delta_trie_key_padding: DeltaMptKeyPadding,
     delta_trie_root: Option<Arc<V2TrieNode>>,
+    initial_delta_trie_root: Option<Arc<V2TrieNode>>,
     delta_trie_height: Option<u32>,
     height: Option<u64>,
     parent_epoch_id: EpochId,
@@ -90,7 +91,8 @@ impl V2State {
             maybe_intermediate_mpt_key_padding,
             intermediate_trie_root,
             delta_trie_key_padding,
-            delta_trie_root,
+            delta_trie_root: delta_trie_root.clone(),
+            initial_delta_trie_root: delta_trie_root,
             delta_trie_height,
             height,
             parent_epoch_id,
@@ -129,7 +131,8 @@ impl V2State {
             maybe_intermediate_mpt_key_padding,
             intermediate_trie_root,
             delta_trie_key_padding,
-            delta_trie_root,
+            delta_trie_root: delta_trie_root.clone(),
+            initial_delta_trie_root: delta_trie_root,
             delta_trie_height,
             height,
             parent_epoch_id,
@@ -141,30 +144,35 @@ impl V2State {
         }
     }
 
-    /// Discard pending uncommitted writes so dropping this state will not panic.
+    /// Discard pending uncommitted writes and restore the initial trie root so
+    /// dropping (or reusing) this state cannot leak discarded writes.
     pub fn abort(&mut self) {
+        self.delta_trie_root = self.initial_delta_trie_root.clone();
+        self.computed_merkle_root = None;
         self.dirty = false;
         self.commit_failed = false;
         self.dirty_writes = 0;
         self.pending_flat_writes.clear();
     }
 
-    fn verify_snapshot_matches_disk(&self) -> Result<()> {
+    fn verify_snapshot_matches_disk_for_proof(&self) -> Result<()> {
         if self.snapshot_epoch_id == NULL_EPOCH {
             return Ok(());
         }
         let cur_snap = *self.manager.current_snapshot_epoch.read();
-        let matches = self.snapshot_epoch_id == cur_snap
-            || (self.maybe_intermediate_mpt_key_padding.is_none()
-                && self.intermediate_epoch_id == cur_snap);
-        if matches {
-            Ok(())
-        } else {
-            Err(Error::Msg(format!(
-                "v2 snapshot {:?} is no longer on disk (current {:?})",
-                self.snapshot_epoch_id, cur_snap
-            )))
+        if self.snapshot_epoch_id == cur_snap {
+            return Ok(());
         }
+        if self.maybe_intermediate_mpt_key_padding.is_none()
+            && self.intermediate_epoch_id == cur_snap
+            && self.intermediate_trie_root_merkle == MERKLE_NULL_NODE
+        {
+            return Ok(());
+        }
+        Err(Error::Msg(format!(
+            "v2 snapshot proof unavailable: snapshot {:?} is not directly backed on disk (current {:?})",
+            self.snapshot_epoch_id, cur_snap
+        )))
     }
 
     fn state_root(&self, merkle_root: MerkleHash) -> StateRootWithAuxInfo {
@@ -590,7 +598,7 @@ impl StateTraitExt for V2State {
         }
 
         let _snap_guard = self.manager.snapshot_transition_lock.lock();
-        self.verify_snapshot_matches_disk()?;
+        self.verify_snapshot_matches_disk_for_proof()?;
 
         let raw_key = access_key.to_key_bytes();
         let mut mpt = RocksDbSnapshotMpt::new(&self.manager.db)?;
@@ -648,7 +656,7 @@ impl StateTraitExt for V2State {
             None
         } else {
             let _snap_guard = self.manager.snapshot_transition_lock.lock();
-            self.verify_snapshot_matches_disk()?;
+            self.verify_snapshot_matches_disk_for_proof()?;
 
             let raw_key = access_key.to_key_bytes();
             let mut mpt = RocksDbSnapshotMpt::new(&self.manager.db)?;

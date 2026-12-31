@@ -398,6 +398,21 @@ impl FlatStateManager {
         self.restore_tip_overlay(ops);
     }
 
+    /// Revert an uncommitted-to-archive epoch commit so retrying `commit_epoch`
+    /// does not treat it as `Noop`.
+    pub fn revert_epoch_commit(&mut self, epoch_id: &EpochId, prev_tip: &EpochId) {
+        if let Some(diff) = self.epoch_diffs.remove(epoch_id) {
+            if self.tip_epoch == *epoch_id {
+                for (k, old_v) in diff.reverse {
+                    self.dirty_keys.insert(k.clone(), old_v.clone());
+                    self.hot_cache.insert(k, old_v);
+                }
+                self.tip_epoch = diff.parent;
+            }
+        }
+        let _ = self.align_tip_to(prev_tip);
+    }
+
     pub fn prune_diffs_below_height(&mut self, min_height: u64) {
         self.epoch_diffs.retain(|_, diff| diff.height >= min_height);
     }

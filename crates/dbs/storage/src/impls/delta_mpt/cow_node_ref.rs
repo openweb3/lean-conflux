@@ -857,21 +857,24 @@ impl CowNodeRef {
         key_prefix: CompressedPathRaw, values: &mut KVInserterType,
         db: &mut DeltaDbOwnedReadTraitObj,
     ) -> Result<()> {
-        if guarded_trie_node.as_ref().as_ref().has_value() {
+        let value = if guarded_trie_node.as_ref().as_ref().has_value() {
             assert!(CompressedPathRaw::has_second_nibble(
                 key_prefix.path_mask()
             ));
-            values.push((
-                key_prefix.path_slice().to_vec(),
-                guarded_trie_node.as_ref().as_ref().value_clone().unwrap(),
-            ))?;
-        }
+            Some(guarded_trie_node.as_ref().as_ref().value_clone().unwrap())
+        } else {
+            None
+        };
 
         let children_table =
             guarded_trie_node.as_ref().as_ref().children_table.clone();
-        // Free the lock for trie_node.
-        // FIXME: try to share the lock.
+        // Free the lock for trie_node before invoking `values.push`, which may
+        // flush batches to SQLite and block on shard mutexes.
         drop(guarded_trie_node);
+
+        if let Some(v) = value {
+            values.push((key_prefix.path_slice().to_vec(), v))?;
+        }
 
         let node_memory_manager = trie.get_node_memory_manager();
         let allocator = node_memory_manager.get_allocator();

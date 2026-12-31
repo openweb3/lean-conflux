@@ -2035,6 +2035,10 @@ impl ConsensusExecutionHandler {
         &self, epoch_hash: &H256, pivot_block_header: &BlockHeader,
         on_local_pivot: bool,
     ) {
+        self.data_man
+            .state_availability_boundary
+            .write()
+            .adjust_upper_bound(pivot_block_header);
         if on_local_pivot {
             let _handoff = self.txpool_handoff_lock.lock();
             if self.tx_pool.ready_for_mining() {
@@ -2065,10 +2069,6 @@ impl ConsensusExecutionHandler {
                 }
             }
         }
-        self.data_man
-            .state_availability_boundary
-            .write()
-            .adjust_upper_bound(pivot_block_header);
         debug!("Skip execution in prefix {:?}", epoch_hash);
     }
 
