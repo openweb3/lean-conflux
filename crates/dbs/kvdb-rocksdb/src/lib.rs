@@ -847,6 +847,21 @@ impl Database {
                 if let Some(name) = column_names.pop() {
                     db.drop_cf(&name).map_err(other_io_err)?;
                 }
+                let mut overlay = self.overlay.write();
+                let mut flushing = self.flushing.write();
+                let target_len = column_names.len() + 1;
+                if overlay.len() > target_len {
+                    overlay.truncate(target_len);
+                }
+                if flushing.len() > target_len {
+                    flushing.truncate(target_len);
+                }
+                if let Some(slot) = overlay.get_mut(column_names.len()) {
+                    slot.clear();
+                }
+                if let Some(slot) = flushing.get_mut(column_names.len()) {
+                    slot.clear();
+                }
                 Ok(())
             }
             None => Ok(()),
@@ -868,6 +883,15 @@ impl Database {
                 ))
                 .map_err(other_io_err)?;
                 column_names.push(name);
+                let mut overlay = self.overlay.write();
+                let mut flushing = self.flushing.write();
+                let needed_len = column_names.len() + 1;
+                while overlay.len() < needed_len {
+                    overlay.push(HashMap::new());
+                }
+                while flushing.len() < needed_len {
+                    flushing.push(HashMap::new());
+                }
                 Ok(())
             }
             None => Ok(()),
@@ -1275,5 +1299,45 @@ mod tests {
             db.get(0, b"existing").unwrap().as_deref(),
             Some(&b"buffered"[..])
         );
+    }
+
+    #[test]
+    fn write_durable_and_any_key_matching_on_dynamically_added_columns() {
+        let tempdir = tempdir().unwrap();
+        let db = Database::open(
+            &DatabaseConfig::default(),
+            tempdir.path().to_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(db.num_columns(), 1);
+
+        // Dynamically add columns 1 and 2 and exercise both APIs before reopen.
+        db.add_column().unwrap();
+        db.add_column().unwrap();
+        assert_eq!(db.num_columns(), 3);
+
+        let mut tx = db.transaction();
+        tx.put(2, b"dyn_key", b"dyn_val");
+        db.write_durable(tx).unwrap();
+        assert_eq!(
+            db.get(2, b"dyn_key").unwrap().as_deref(),
+            Some(&b"dyn_val"[..])
+        );
+        assert!(db.any_key_matching(2, |k| k == b"dyn_key").unwrap());
+        assert!(!db.any_key_matching(2, |k| k == b"other").unwrap());
+
+        // Dropping and re-adding column 2 keeps buffers properly sized & clean.
+        let mut ov = db.transaction();
+        ov.put(2, b"stale_overlay", b"1");
+        db.write_buffered(ov);
+        db.drop_column().unwrap();
+        assert_eq!(db.num_columns(), 2);
+        db.add_column().unwrap();
+        assert_eq!(db.num_columns(), 3);
+        assert!(!db.any_key_matching(2, |k| k == b"stale_overlay").unwrap());
+        let mut tx2 = db.transaction();
+        tx2.put(2, b"fresh_key", b"fresh_val");
+        db.write_durable(tx2).unwrap();
+        assert!(db.any_key_matching(2, |k| k == b"fresh_key").unwrap());
     }
 }

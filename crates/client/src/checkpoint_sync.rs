@@ -357,6 +357,23 @@ pub fn normalize_checkpoint_bundle_url(raw_url: &str) -> Result<String, String> 
     if parsed.host_str().is_none() {
         return Err("checkpoint_sync_url must include a host".into());
     }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(
+            "checkpoint_sync_url must not contain embedded credentials (userinfo); use checkpoint_sync_auth_token_file instead"
+                .into(),
+        );
+    }
+    if parsed.query().is_some() {
+        return Err(
+            "checkpoint_sync_url must not contain query parameters; use checkpoint_sync_auth_token_file for authentication"
+                .into(),
+        );
+    }
+    if parsed.fragment().is_some() {
+        return Err(
+            "checkpoint_sync_url must not contain a URL fragment".into(),
+        );
+    }
     match parsed.scheme() {
         "https" => {}
         "http" => {
@@ -1676,6 +1693,18 @@ mod tests {
         );
         assert!(normalize_checkpoint_bundle_url("ftp://example.com").is_err());
         assert!(normalize_checkpoint_bundle_url("").is_err());
+        // Embedded credentials, query strings, and fragments must be rejected.
+        for rejected in [
+            "https://user:pass@ckpt.example.com/v1/checkpoint/latest",
+            "https://user@ckpt.example.com/",
+            "https://ckpt.example.com/v1/checkpoint/latest?token=abc",
+            "https://ckpt.example.com/v1/checkpoint/latest#frag",
+        ] {
+            let err = normalize_checkpoint_bundle_url(rejected)
+                .expect_err(&format!("must reject {}", rejected));
+            assert!(!err.contains("pass"), "leaked password: {}", err);
+            assert!(!err.contains("token=abc"), "leaked query: {}", err);
+        }
         let parse_err = normalize_checkpoint_bundle_url(
             "https://user:supersecret@not valid url?token=abc",
         )
@@ -2820,7 +2849,7 @@ mod tests {
             });
             (addr, handle)
         });
-        let url = format!("http://{}{}?token={}", addr, CHECKPOINT_LATEST_PATH, secret);
+        let url = format!("http://{}{}", addr, CHECKPOINT_LATEST_PATH);
         let err = runtime
             .block_on(fetch_checkpoint_bundle(&url, Duration::from_secs(5)))
             .expect_err("non-2xx response must return error");

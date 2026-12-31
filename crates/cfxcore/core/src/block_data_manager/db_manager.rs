@@ -891,6 +891,34 @@ impl DBManager {
         )
     }
 
+    pub fn try_execution_context_from_db(
+        &self, hash: &H256,
+    ) -> Result<Option<EpochExecutionContext>, String> {
+        let _guard = self.bootstrap_write_lock.read();
+        let Some(raw) = self
+            .table_db
+            .get(&DBTable::Blocks)
+            .ok_or_else(|| "missing Blocks table in DBManager".to_string())?
+            .get(&epoch_execution_context_key(hash))
+            .map_err(|e| {
+                format!(
+                    "failed to read execution context for {:?} from DB: {:?}",
+                    hash, e
+                )
+            })?
+        else {
+            return Ok(None);
+        };
+        EpochExecutionContext::db_decode(&raw)
+            .map(Some)
+            .map_err(|e| {
+                format!(
+                    "failed to decode execution context for {:?}: {}",
+                    hash, e
+                )
+            })
+    }
+
     pub fn remove_epoch_execution_context_from_db(&self, hash: &H256) {
         self.remove_from_db(DBTable::Blocks, &epoch_execution_context_key(hash))
     }

@@ -512,9 +512,10 @@ pub struct ConsensusGraphInner {
     /// timer chain stamp that will become valid
     invalid_block_queue: BinaryHeap<(i128, usize)>,
     /// Blocks whose preactivation was deferred because difficulty adjustment
-    /// history was not yet available in the database, grouped by parent arena
-    /// index so sibling blocks do not trigger repeated failed lookups.
-    deferred_preactivation_by_parent: HashMap<usize, HashSet<usize>>,
+    /// history was not yet available in the database, grouped by parent hash
+    /// so arena index reuse after checkpoint pruning never attaches stale
+    /// deferred children to an unrelated block.
+    deferred_preactivation_by_parent: HashMap<H256, HashSet<usize>>,
     /// `cur_era_stable_height` when deferred preactivations were last retried.
     deferred_retry_last_stable_height: u64,
     /// Wall-clock timestamp of the last deferred preactivation retry probe.
@@ -832,8 +833,12 @@ impl ConsensusGraphInner {
 
     pub(crate) fn enqueue_deferred_preactivation(&mut self, idx: usize) {
         let parent = self.arena[idx].parent;
+        if parent == NULL {
+            return;
+        }
+        let parent_hash = self.arena[parent].hash;
         self.deferred_preactivation_by_parent
-            .entry(parent)
+            .entry(parent_hash)
             .or_default()
             .insert(idx);
     }

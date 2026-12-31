@@ -147,34 +147,28 @@ impl JobDispatcher for StratumJobDispatcher {
             probs.retain(|(_, _, expires_at)| {
                 expires_at.is_none_or(|deadline| now < deadline)
             });
-            let mut found = false;
-            for (pow_prob, solved_nonce, _) in probs.iter_mut() {
-                if pow_prob.block_hash == payload.pow_hash {
-                    if solved_nonce.contains(&sol.nonce) {
-                        return Err(StratumServiceError::InvalidSolution(
-                            format!(
-                                "Problem already solved with nonce = {}! worker_id = {}",
-                                sol.nonce, payload.worker_id
-                            ),
-                        ));
-                    } else if self.pow.validate(pow_prob, &sol) {
-                        solved_nonce.insert(sol.nonce);
-                        info!(
-                            "Stratum worker {} mined a block!",
-                            payload.worker_id
-                        );
-                        found = true;
-                    } else {
-                        return Err(StratumServiceError::InvalidSolution(
-                            format!(
-                                "Incorrect Nonce! worker_id = {}!",
-                                payload.worker_id
-                            ),
-                        ));
-                    }
+            if let Some((pow_prob, solved_nonce, _)) = probs
+                .iter_mut()
+                .find(|(p, _, _)| p.block_hash == payload.pow_hash)
+            {
+                if solved_nonce.contains(&sol.nonce) {
+                    return Err(StratumServiceError::InvalidSolution(format!(
+                        "Problem already solved with nonce = {}! worker_id = {}",
+                        sol.nonce, payload.worker_id
+                    )));
+                } else if self.pow.validate(pow_prob, &sol) {
+                    solved_nonce.insert(sol.nonce);
+                    info!(
+                        "Stratum worker {} mined a block!",
+                        payload.worker_id
+                    );
+                } else {
+                    return Err(StratumServiceError::InvalidSolution(format!(
+                        "Incorrect Nonce! worker_id = {}!",
+                        payload.worker_id
+                    )));
                 }
-            }
-            if !found {
+            } else {
                 return Err(StratumServiceError::InvalidSolution(format!(
                     "Solution for a stale job! worker_id = {}",
                     payload.worker_id
@@ -208,11 +202,53 @@ impl StratumJobDispatcher {
     }
 
     fn notify_new_problem(&self, current_problem: &ProofOfWorkProblem) {
-        let mut probs = self.recent_problems.lock();
-        if probs.len() == self.window_size {
-            probs.remove(0);
+        if self.window_size == 0 {
+            return;
         }
-        probs.push((*current_problem, HashSet::new(), None));
+        let mut probs = self.recent_problems.lock();
+        let now = Instant::now();
+        probs.retain(|(_, _, expires_at)| {
+            expires_at.is_none_or(|deadline| now < deadline)
+        });
+
+        // Coalesce duplicate block hashes (e.g. heartbeat re-notification or
+        // resuming a cleared problem), preserving already-solved nonces so a
+        // first valid submission is never rejected against a duplicate entry.
+        let existing_solved = probs
+            .iter()
+            .position(|(p, _, _)| p.block_hash == current_problem.block_hash)
+            .map(|idx| probs.remove(idx).1)
+            .unwrap_or_default();
+
+        // Only count active (non-grace) entries against `window_size` so
+        // unexpired grace entries from `clear_problem` survive a new job.
+        let mut active_count =
+            probs.iter().filter(|(_, _, exp)| exp.is_none()).count();
+        while active_count >= self.window_size {
+            if let Some(pos) = probs.iter().position(|(_, _, exp)| exp.is_none())
+            {
+                probs.remove(pos);
+                active_count -= 1;
+            } else {
+                break;
+            }
+        }
+
+        // Bound retained grace entries against pathological churn.
+        let max_grace = self.window_size.max(1).saturating_mul(8);
+        let mut grace_count =
+            probs.iter().filter(|(_, _, exp)| exp.is_some()).count();
+        while grace_count > max_grace {
+            if let Some(pos) = probs.iter().position(|(_, _, exp)| exp.is_some())
+            {
+                probs.remove(pos);
+                grace_count -= 1;
+            } else {
+                break;
+            }
+        }
+
+        probs.push((*current_problem, existing_solved, None));
     }
 
     fn clear_active_problem(&self) {
@@ -541,5 +577,110 @@ mod tests {
         let pause_pos = capable_text.find("mining.pause").unwrap();
         let resume_pos = capable_text.find("2222").unwrap();
         assert!(pause_pos < resume_pos);
+    }
+
+    #[test]
+    fn notify_new_problem_coalesces_duplicate_hash_and_accepts_first_submit() {
+        let (solution_sender, solution_receiver) = mpsc::channel();
+        let dispatcher = StratumJobDispatcher::new(
+            solution_sender,
+            Arc::new(PowComputer::new(false)),
+            4,
+        );
+        let prob = ProofOfWorkProblem {
+            block_height: 10,
+            block_hash: H256::from_low_u64_be(0xabcd),
+            difficulty: U256::one(),
+            boundary: U256::MAX,
+        };
+        dispatcher.notify_new_problem(&prob);
+        dispatcher.notify_new_problem(&prob);
+        dispatcher.clear_active_problem_with_grace(Duration::from_secs(5));
+        dispatcher.notify_new_problem(&prob);
+
+        assert_eq!(dispatcher.recent_problems.lock().len(), 1);
+        assert!(dispatcher.recent_problems.lock()[0].2.is_none());
+
+        let payload = |nonce: u64| {
+            vec![
+                "worker".into(),
+                String::new(),
+                format!("0x{:x}", nonce),
+                format!("0x{:x}", prob.block_hash),
+            ]
+        };
+        dispatcher
+            .submit(payload(7))
+            .expect("first valid submit must succeed");
+        assert!(solution_receiver.try_recv().is_ok());
+
+        let dup_err = dispatcher.submit(payload(7)).unwrap_err();
+        match dup_err {
+            StratumServiceError::InvalidSolution(msg) => {
+                assert!(msg.contains("already solved"), "unexpected: {}", msg);
+            }
+            other => panic!("unexpected error: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn notify_new_problem_preserves_unexpired_grace_entry_with_window_size_one()
+    {
+        let (solution_sender, solution_receiver) = mpsc::channel();
+        let dispatcher = StratumJobDispatcher::new(
+            solution_sender,
+            Arc::new(PowComputer::new(false)),
+            1,
+        );
+        let prob1 = ProofOfWorkProblem {
+            block_height: 10,
+            block_hash: H256::from_low_u64_be(0x1111),
+            difficulty: U256::one(),
+            boundary: U256::MAX,
+        };
+        let prob2 = ProofOfWorkProblem {
+            block_height: 11,
+            block_hash: H256::from_low_u64_be(0x2222),
+            difficulty: U256::one(),
+            boundary: U256::MAX,
+        };
+        let payload = |nonce: u64, hash: H256| {
+            vec![
+                "worker".into(),
+                String::new(),
+                format!("0x{:x}", nonce),
+                format!("0x{:x}", hash),
+            ]
+        };
+
+        dispatcher.notify_new_problem(&prob1);
+        dispatcher.clear_active_problem_with_grace(Duration::from_secs(2));
+        dispatcher.notify_new_problem(&prob2);
+
+        dispatcher
+            .submit(payload(1, prob1.block_hash))
+            .expect("unexpired grace job must remain submittable");
+        dispatcher
+            .submit(payload(2, prob2.block_hash))
+            .expect("new active job must be submittable");
+        assert!(solution_receiver.try_recv().is_ok());
+        assert!(solution_receiver.try_recv().is_ok());
+
+        // After the grace deadline expires, prob1 is rejected as stale.
+        {
+            let mut probs = dispatcher.recent_problems.lock();
+            for (p, _, exp) in probs.iter_mut() {
+                if p.block_hash == prob1.block_hash {
+                    *exp = Some(Instant::now() - Duration::from_millis(1));
+                }
+            }
+        }
+        let stale_err = dispatcher.submit(payload(3, prob1.block_hash)).unwrap_err();
+        match stale_err {
+            StratumServiceError::InvalidSolution(msg) => {
+                assert!(msg.contains("stale job"), "unexpected: {}", msg);
+            }
+            other => panic!("unexpected error: {:?}", other),
+        }
     }
 }

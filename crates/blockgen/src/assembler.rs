@@ -21,17 +21,68 @@ lazy_static! {
         GaugeUsize::register_with_group("txpool", "packed_account_size");
 }
 
+/// Error category returned by [`BlockAssembler`] so callers such as the
+/// mining loop can apply category-specific retry policies without parsing
+/// formatted error strings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssembleBlockErrorKind {
+    MissingDifficultyHistory,
+    DeferredStateUnavailable,
+    BasePriceCalculation,
+    #[allow(dead_code)]
+    Other,
+}
+
 /// Error returned by [`BlockAssembler::try_assemble_new_block`] carrying the
-/// txpool snapshot tip that was selected when assembly failed.
+/// txpool snapshot tip that was selected when assembly failed, the error
+/// category, diagnostic message, and optional underlying source error.
 #[derive(Debug, Clone)]
 pub struct AssembleBlockError {
     pub best_block_hash: H256,
+    pub kind: AssembleBlockErrorKind,
     pub message: String,
+    source: Option<Arc<dyn std::error::Error + Send + Sync>>,
+}
+
+impl AssembleBlockError {
+    pub fn new(
+        best_block_hash: H256, kind: AssembleBlockErrorKind,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            best_block_hash,
+            kind,
+            message: message.into(),
+            source: None,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn with_source(
+        best_block_hash: H256, kind: AssembleBlockErrorKind,
+        message: impl Into<String>,
+        source: Arc<dyn std::error::Error + Send + Sync>,
+    ) -> Self {
+        Self {
+            best_block_hash,
+            kind,
+            message: message.into(),
+            source: Some(source),
+        }
+    }
 }
 
 impl std::fmt::Display for AssembleBlockError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.message)
+    }
+}
+
+impl std::error::Error for AssembleBlockError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source
+            .as_deref()
+            .map(|e| e as &(dyn std::error::Error + 'static))
     }
 }
 
@@ -83,7 +134,7 @@ impl BlockAssembler {
         transactions: Vec<Arc<SignedTransaction>>, difficulty: u64,
         adaptive_opt: Option<bool>, maybe_pos_reference: Option<PosBlockId>,
         maybe_base_price: Option<SpaceMap<U256>>,
-    ) -> Result<Block, String> {
+    ) -> Result<Block, AssembleBlockError> {
         trace!("{} txs packed", transactions.len());
         let consensus_graph = self.consensus_graph();
         if adaptive_opt.is_none() {
@@ -104,9 +155,13 @@ impl BlockAssembler {
         let mut expected_difficulty = consensus_inner
             .try_expected_difficulty(&parent_hash)
             .ok_or_else(|| {
-                format!(
-                    "cannot compute expected difficulty for parent {:?}: missing difficulty adjustment history",
-                    parent_hash
+                AssembleBlockError::new(
+                    parent_hash,
+                    AssembleBlockErrorKind::MissingDifficultyHistory,
+                    format!(
+                        "cannot compute expected difficulty for parent {:?}: missing difficulty adjustment history",
+                        parent_hash
+                    ),
                 )
             })?;
         let adaptive = if let Some(x) = adaptive_opt {
@@ -247,6 +302,7 @@ impl BlockAssembler {
             pos_reference.or_else(|| self.get_pos_reference(&parent_hash)),
             maybe_base_price,
         )
+        .map_err(|e| e.to_string())
     }
 
     /// Assemble a new block without nonce, returning an error if difficulty
@@ -277,9 +333,12 @@ impl BlockAssembler {
         let best_block_hash = best_info.best_block_hash;
         let state_blame_info = consensus_graph
             .get_blame_and_deferred_state_for_generation(&best_block_hash)
-            .map_err(|err| AssembleBlockError {
-                best_block_hash,
-                message: err.to_string(),
+            .map_err(|err| {
+                AssembleBlockError::new(
+                    best_block_hash,
+                    AssembleBlockErrorKind::DeferredStateUnavailable,
+                    err,
+                )
             })?;
 
         let mut referee = best_info.bounded_terminal_block_hashes.clone();
@@ -307,9 +366,9 @@ impl BlockAssembler {
             maybe_pos_reference,
             maybe_base_price,
         )
-        .map_err(|message| AssembleBlockError {
-            best_block_hash,
-            message,
+        .map_err(|mut err| {
+            err.best_block_hash = best_block_hash;
+            err
         })
     }
 
@@ -346,9 +405,12 @@ impl BlockAssembler {
         let best_block_hash = best_info.best_block_hash;
         let mut state_blame_info = consensus_graph
             .get_blame_and_deferred_state_for_generation(&best_block_hash)
-            .map_err(|err| AssembleBlockError {
-                best_block_hash,
-                message: err.to_string(),
+            .map_err(|err| {
+                AssembleBlockError::new(
+                    best_block_hash,
+                    AssembleBlockErrorKind::DeferredStateUnavailable,
+                    err,
+                )
             })?;
 
         if let Some(x) = blame_override {
@@ -378,9 +440,9 @@ impl BlockAssembler {
             self.get_pos_reference(&best_block_hash),
             maybe_base_price,
         )
-        .map_err(|message| AssembleBlockError {
-            best_block_hash,
-            message,
+        .map_err(|mut err| {
+            err.best_block_hash = best_block_hash;
+            err
         })
     }
 
@@ -402,9 +464,12 @@ impl BlockAssembler {
                 (GENESIS_GAS_LIMIT * ELASTICITY_MULTIPLIER as u64).into(),
                 transactions.iter().map(|x| &**x),
             )
-            .map_err(|err| AssembleBlockError {
-                best_block_hash: parent_hash,
-                message: err.to_string(),
+            .map_err(|err| {
+                AssembleBlockError::new(
+                    parent_hash,
+                    AssembleBlockErrorKind::BasePriceCalculation,
+                    err,
+                )
             })?;
         let block_gas_limit = GENESIS_GAS_LIMIT
             * if maybe_base_price.is_some() {
@@ -416,9 +481,12 @@ impl BlockAssembler {
         let best_block_hash = best_info.best_block_hash;
         let state_blame_info = consensus_graph
             .get_blame_and_deferred_state_for_generation(&best_block_hash)
-            .map_err(|err| AssembleBlockError {
-                best_block_hash,
-                message: err.to_string(),
+            .map_err(|err| {
+                AssembleBlockError::new(
+                    best_block_hash,
+                    AssembleBlockErrorKind::DeferredStateUnavailable,
+                    err,
+                )
             })?;
 
         let mut referee = best_info.bounded_terminal_block_hashes.clone();
@@ -435,9 +503,9 @@ impl BlockAssembler {
             self.get_pos_reference(&best_block_hash),
             maybe_base_price,
         )
-        .map_err(|message| AssembleBlockError {
-            best_block_hash,
-            message,
+        .map_err(|mut err| {
+            err.best_block_hash = best_block_hash;
+            err
         })
     }
 
@@ -467,17 +535,19 @@ impl BlockAssembler {
             GENESIS_GAS_LIMIT
         };
 
-        let mut block = self.assemble_new_block_impl(
-            parent_hash,
-            referee,
-            state_blame_info,
-            block_gas_limit.into(),
-            transactions,
-            0,
-            Some(adaptive),
-            self.get_pos_reference(&parent_hash),
-            maybe_base_price,
-        )?;
+        let mut block = self
+            .assemble_new_block_impl(
+                parent_hash,
+                referee,
+                state_blame_info,
+                block_gas_limit.into(),
+                transactions,
+                0,
+                Some(adaptive),
+                self.get_pos_reference(&parent_hash),
+                maybe_base_price,
+            )
+            .map_err(|e| e.to_string())?;
         if let Some(custom) = maybe_custom {
             block.block_header.set_custom(custom);
         }
@@ -511,17 +581,19 @@ impl BlockAssembler {
             GENESIS_GAS_LIMIT
         };
 
-        let mut block = self.assemble_new_block_impl(
-            parent_hash,
-            referee,
-            state_blame_info,
-            block_gas_limit.into(),
-            transactions,
-            0,
-            Some(adaptive),
-            self.get_pos_reference(&parent_hash),
-            maybe_base_price,
-        )?;
+        let mut block = self
+            .assemble_new_block_impl(
+                parent_hash,
+                referee,
+                state_blame_info,
+                block_gas_limit.into(),
+                transactions,
+                0,
+                Some(adaptive),
+                self.get_pos_reference(&parent_hash),
+                maybe_base_price,
+            )
+            .map_err(|e| e.to_string())?;
         block.block_header.set_nonce(nonce);
         block.block_header.set_timestamp(timestamp);
         block.block_header.compute_hash();

@@ -1,7 +1,8 @@
 mod state;
 
 use crate::{
-    miner::has_zero_high_nonce, BlockGenerator, MineWorker, SolutionReceiver,
+    assembler::AssembleBlockErrorKind, miner::has_zero_high_nonce,
+    BlockGenerator, MineWorker, SolutionReceiver,
 };
 use cfxcore::pow::ProofOfWorkProblem;
 use log::{debug, trace, warn};
@@ -11,7 +12,7 @@ use std::{
     time::{self, Duration},
 };
 
-use state::MineState;
+use state::{AssembleFailureMeta, MineState};
 
 // A maximum interval to update the mining block
 const BLOCK_FORCE_UPDATE_INTERVAL: Duration = Duration::from_secs(10);
@@ -69,8 +70,16 @@ impl<'a> MiningSession<'a> {
         // TODO: update the logic here.
 
         let consensus_tip = self.consensus.best_block_hash();
+        let consensus_state_tip =
+            self.consensus.inner.read_recursive().best_state_block_hash();
         let txpool_tip = self.assembler.txpool_best_block_hash();
-        if Self::should_backoff_failed_assemble(&self.state, txpool_tip) {
+        if Self::should_backoff_failed_assemble(
+            &self.state,
+            txpool_tip,
+            consensus_tip,
+            consensus_state_tip,
+            |parent| self.consensus.try_expected_difficulty(&parent).is_some(),
+        ) {
             Self::sync_worker_during_backoff(
                 &mut self.state,
                 &mut self.worker_has_problem,
@@ -115,13 +124,25 @@ impl<'a> MiningSession<'a> {
         }
     }
 
-    fn should_backoff_failed_assemble(
+    fn should_backoff_failed_assemble<F>(
         state: &MineState, txpool_tip: cfx_types::H256,
-    ) -> bool {
-        if let Some((failed_hash, failed_at)) = state.last_failed_assemble() {
-            if failed_hash == txpool_tip
+        consensus_tip: cfx_types::H256, consensus_state_tip: cfx_types::H256,
+        is_difficulty_ready: F,
+    ) -> bool
+    where
+        F: FnOnce(cfx_types::H256) -> bool,
+    {
+        if let Some((failed, failed_at)) = state.last_failed_assemble() {
+            if failed.txpool_tip == txpool_tip
+                && failed.consensus_tip == consensus_tip
+                && failed.consensus_state_tip == consensus_state_tip
                 && failed_at.elapsed() < BLOCK_FORCE_UPDATE_INTERVAL
             {
+                if failed.missing_difficulty_history
+                    && is_difficulty_ready(failed.txpool_tip)
+                {
+                    return false;
+                }
                 return true;
             }
         }
@@ -137,8 +158,18 @@ impl<'a> MiningSession<'a> {
             Err(e) => {
                 warn!("Deferring mining task assembly: {}", e);
                 let consensus_tip = self.consensus.best_block_hash();
-                self.state
-                    .record_failed_assemble(e.best_block_hash, consensus_tip);
+                let consensus_state_tip = self
+                    .consensus
+                    .inner
+                    .read_recursive()
+                    .best_state_block_hash();
+                self.state.record_failed_assemble(AssembleFailureMeta {
+                    txpool_tip: e.best_block_hash,
+                    consensus_tip,
+                    consensus_state_tip,
+                    missing_difficulty_history: e.kind
+                        == AssembleBlockErrorKind::MissingDifficultyHistory,
+                });
                 if self.state.mining_block().is_none() {
                     self.clear_miner_problem();
                 }
@@ -224,22 +255,78 @@ mod tests {
         let mut state = MineState::with_capacity(4);
         let tip_a = H256::from_low_u64_be(1);
         let tip_b = H256::from_low_u64_be(2);
+        let state_a = H256::from_low_u64_be(10);
+        let state_b = H256::from_low_u64_be(20);
 
-        assert!(!MiningSession::should_backoff_failed_assemble(&state, tip_a));
-
-        // Failure assembled on lagging txpool snapshot A while live consensus
-        // is already B still backs off as long as txpool remains on A, and
-        // immediately stops backing off once txpool catches up to B.
-        state.record_failed_assemble(tip_a, tip_b);
-        assert!(MiningSession::should_backoff_failed_assemble(&state, tip_a));
-        assert!(!MiningSession::should_backoff_failed_assemble(&state, tip_b));
-
-        // After backoff interval elapses, retry is allowed on the same tip.
-        state.record_failed_assemble_at(
+        assert!(!MiningSession::should_backoff_failed_assemble(
+            &state,
             tip_a,
+            tip_b,
+            state_a,
+            |_| false,
+        ));
+
+        let meta = AssembleFailureMeta {
+            txpool_tip: tip_a,
+            consensus_tip: tip_b,
+            consensus_state_tip: state_a,
+            missing_difficulty_history: true,
+        };
+        // Failure backs off while txpool, consensus tip, consensus state tip,
+        // and missing difficulty prerequisite are unchanged.
+        state.record_failed_assemble(meta);
+        assert!(MiningSession::should_backoff_failed_assemble(
+            &state,
+            tip_a,
+            tip_b,
+            state_a,
+            |_| false,
+        ));
+        // Stops backing off immediately when txpool, consensus tip, or state
+        // tip advances.
+        assert!(!MiningSession::should_backoff_failed_assemble(
+            &state,
+            tip_b,
+            tip_b,
+            state_a,
+            |_| false,
+        ));
+        assert!(!MiningSession::should_backoff_failed_assemble(
+            &state,
+            tip_a,
+            tip_a,
+            state_a,
+            |_| false,
+        ));
+        assert!(!MiningSession::should_backoff_failed_assemble(
+            &state,
+            tip_a,
+            tip_b,
+            state_b,
+            |_| false,
+        ));
+        // Stops backing off immediately when missing difficulty history becomes
+        // available even if tips are unchanged.
+        assert!(!MiningSession::should_backoff_failed_assemble(
+            &state,
+            tip_a,
+            tip_b,
+            state_a,
+            |_| true,
+        ));
+
+        // After backoff interval elapses, retry is allowed on the same tips.
+        state.record_failed_assemble_at(
+            meta,
             Instant::now() - BLOCK_FORCE_UPDATE_INTERVAL - Duration::from_secs(1),
         );
-        assert!(!MiningSession::should_backoff_failed_assemble(&state, tip_a));
+        assert!(!MiningSession::should_backoff_failed_assemble(
+            &state,
+            tip_a,
+            tip_b,
+            state_a,
+            |_| false,
+        ));
     }
 
     #[test]
@@ -247,6 +334,7 @@ mod tests {
         let mut state = MineState::with_capacity(4);
         let tip_a = H256::from_low_u64_be(1);
         let tip_b = H256::from_low_u64_be(2);
+        let state_a = H256::from_low_u64_be(10);
         let block_a = primitives::Block::new(
             primitives::BlockHeaderBuilder::new()
                 .with_parent_hash(tip_a)
@@ -265,14 +353,24 @@ mod tests {
 
         // Failure on a lagging txpool tip B while live consensus is still A
         // keeps the valid job on A intact without resetting its age.
-        assert!(!state.record_failed_assemble(tip_b, tip_a));
+        assert!(!state.record_failed_assemble(AssembleFailureMeta {
+            txpool_tip: tip_b,
+            consensus_tip: tip_a,
+            consensus_state_tip: state_a,
+            missing_difficulty_history: false,
+        }));
         assert!(state.mining_block().is_some());
         assert!(state.last_assemble_elapsed() >= Duration::from_secs(30));
 
         // Failure when live consensus has moved to B invalidates stale job A
         // (even if the failed txpool snapshot was still A) and stops heartbeat
         // re-broadcast, while preserving job_history for in-flight solutions.
-        assert!(state.record_failed_assemble(tip_a, tip_b));
+        assert!(state.record_failed_assemble(AssembleFailureMeta {
+            txpool_tip: tip_a,
+            consensus_tip: tip_b,
+            consensus_state_tip: state_a,
+            missing_difficulty_history: false,
+        }));
         assert!(state.mining_block().is_none());
         assert!(!state.invalidate_stale_job(tip_b));
         assert!(state.check_for_renotification().is_none());
@@ -304,6 +402,7 @@ mod tests {
         let mut state = MineState::with_capacity(4);
         let tip_a = H256::from_low_u64_be(1);
         let tip_b = H256::from_low_u64_be(2);
+        let state_a = H256::from_low_u64_be(10);
         let block_a = primitives::Block::new(
             primitives::BlockHeaderBuilder::new()
                 .with_parent_hash(tip_a)
@@ -321,7 +420,12 @@ mod tests {
         };
 
         // Failed assemble on lagging txpool tip B keeps active job A intact.
-        assert!(!state.record_failed_assemble(tip_b, tip_a));
+        assert!(!state.record_failed_assemble(AssembleFailureMeta {
+            txpool_tip: tip_b,
+            consensus_tip: tip_a,
+            consensus_state_tip: state_a,
+            missing_difficulty_history: false,
+        }));
         assert!(state.mining_block().is_some());
 
         // A valid solution consumes job A while backoff stays active.

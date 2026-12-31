@@ -307,7 +307,15 @@ impl ConsensusNewBlockHandler {
         }
         inner
             .deferred_preactivation_by_parent
-            .retain(|_, children| {
+            .retain(|parent_hash, children| {
+                let Some(&parent_idx) =
+                    inner.hash_to_arena_indices.get(parent_hash)
+                else {
+                    return false;
+                };
+                if !new_era_block_arena_index_set.contains(&parent_idx) {
+                    return false;
+                }
                 children.retain(|x| new_era_block_arena_index_set.contains(x));
                 !children.is_empty()
             });
@@ -1031,7 +1039,7 @@ impl ConsensusNewBlockHandler {
                 || (coalesce_known_deferred_parents
                     && inner
                         .deferred_preactivation_by_parent
-                        .contains_key(&parent))
+                        .contains_key(&parent_hash))
             {
                 return None;
             }
@@ -2014,8 +2022,9 @@ impl ConsensusNewBlockHandler {
             };
 
             activated_any = true;
+            let me_hash = inner.arena[me].hash;
             if block_status == BlockStatus::PartialInvalid {
-                inner.deferred_preactivation_by_parent.remove(&me);
+                inner.deferred_preactivation_by_parent.remove(&me_hash);
                 inner.arena[me].data.partial_invalid = true;
                 let timer =
                     self.compute_invalid_block_start_timer(inner, me);
@@ -2046,7 +2055,7 @@ impl ConsensusNewBlockHandler {
                 }
                 self.activate_block(inner, me, meter, queue);
                 if let Some(mut deferred_children) =
-                    inner.deferred_preactivation_by_parent.remove(&me)
+                    inner.deferred_preactivation_by_parent.remove(&me_hash)
                 {
                     let mut still_deferred = HashSet::new();
                     let mut unblocked = Vec::new();
@@ -2068,7 +2077,7 @@ impl ConsensusNewBlockHandler {
                     if !still_deferred.is_empty() {
                         inner
                             .deferred_preactivation_by_parent
-                            .insert(me, still_deferred);
+                            .insert(me_hash, still_deferred);
                     }
                     unblocked.sort_by_key(|&idx| {
                         (
@@ -2881,4 +2890,85 @@ fn out_of_era_child_waits_for_parent_activation() {
     let sibling = child.with_nonce(1.into()).build();
     let (_, second) = inner.insert_out_era_block(&sibling, false);
     assert_eq!(inner.arena[second].data.inactive_dependency_cnt, 0);
+}
+
+#[test]
+fn make_checkpoint_drops_pruned_parent_deferred_entries() {
+    use crate::{
+        block_data_manager::DbType,
+        sync::utils::{
+            create_simple_block_impl, initialize_synchronization_graph,
+        },
+    };
+    use primitives::BlockHeaderBuilder;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (_sync, consensus, _, genesis) = initialize_synchronization_graph(
+        dir.path().to_str().unwrap(),
+        1,
+        1,
+        1,
+        1,
+        2,
+        DbType::Rocksdb,
+    );
+    let data_man = consensus.data_manager();
+    let (_, b1) = create_simple_block_impl(
+        genesis.hash(),
+        vec![],
+        1,
+        1.into(),
+        1.into(),
+        1,
+        false,
+    );
+    let b1_hash = b1.hash();
+    data_man.insert_block(Arc::new(b1), true);
+    consensus.on_new_block(&b1_hash);
+
+    let (_, b2) = create_simple_block_impl(
+        b1_hash,
+        vec![],
+        2,
+        2.into(),
+        1.into(),
+        1,
+        false,
+    );
+    let b2_hash = b2.hash();
+    data_man.insert_block(Arc::new(b2), true);
+    consensus.on_new_block(&b2_hash);
+
+    let child_of_b1 = BlockHeaderBuilder::new()
+        .with_parent_hash(b1_hash)
+        .with_height(2)
+        .with_nonce(9.into())
+        .with_difficulty(1.into())
+        .build();
+    consensus.test_enqueue_deferred_preactivation(&child_of_b1);
+
+    let mut inner = consensus.inner.write();
+    let b2_idx = *inner.hash_to_arena_indices.get(&b2_hash).unwrap();
+    assert!(inner
+        .deferred_preactivation_by_parent
+        .contains_key(&b1_hash));
+
+    inner.test_advance_stable_height_for_deferred_retry(2);
+    ConsensusNewBlockHandler::make_checkpoint_at(&mut inner, b2_idx);
+    assert!(!inner
+        .deferred_preactivation_by_parent
+        .contains_key(&b1_hash));
+    assert!(!inner.has_deferred_preactivations());
+
+    // Inserting a new unrelated block that reuses the pruned arena slab index
+    // must never see stale deferred children.
+    let unrelated = BlockHeaderBuilder::new()
+        .with_parent_hash(b2_hash)
+        .with_height(3)
+        .with_difficulty(1.into())
+        .build();
+    let (_reused_idx, _) = inner.insert(&unrelated);
+    assert!(!inner
+        .deferred_preactivation_by_parent
+        .contains_key(&unrelated.hash()));
 }

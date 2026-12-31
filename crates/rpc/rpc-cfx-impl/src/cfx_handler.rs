@@ -112,11 +112,15 @@ struct BlockExecInfo {
 const DEV_PACK_RETRY_INITIAL_BACKOFF: Duration = Duration::from_millis(50);
 const DEV_PACK_RETRY_MAX_BACKOFF: Duration = Duration::from_millis(1000);
 const DEV_PACK_RETRY_MAX_TXS: usize = 3000;
+const DEV_PACK_SPAWN_MAX_ATTEMPTS: usize = 3;
+const DEV_PACK_SPAWN_INITIAL_DELAY: Duration = Duration::from_millis(10);
+const MAX_DEV_PACK_UNPACKED_EXTENSIONS: usize = 64;
 
 #[derive(Default)]
 struct DevPackRetryState {
     pending_epochs: u64,
     worker_active: bool,
+    unpacked_txs: std::collections::HashSet<H256>,
 }
 
 struct DevPackRetryGuard<'a> {
@@ -133,6 +137,7 @@ impl DevPackRetryGuard<'_> {
         let mut state = self.state.lock();
         if clear_pending {
             state.pending_epochs = 0;
+            state.unpacked_txs.clear();
         }
         state.worker_active = false;
         self.active = false;
@@ -148,6 +153,7 @@ impl Drop for DevPackRetryGuard<'_> {
         state.worker_active = false;
         if self.clear_pending {
             state.pending_epochs = 0;
+            state.unpacked_txs.clear();
         }
     }
 }
@@ -203,14 +209,55 @@ where R: FnMut() -> bool {
     is_running()
 }
 
-fn run_dev_pack_retry_loop<G, W, R>(
+fn spawn_dev_pack_retry_worker_with<F, S, FB, R>(
+    max_attempts: usize, initial_delay: Duration, mut is_running: R,
+    mut spawn_thread: S, mut fallback: FB, make_task: F,
+) -> Result<(), String>
+where
+    F: Fn() -> Box<dyn FnOnce() + Send + 'static>,
+    S: FnMut(Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<()>,
+    FB: FnMut(Box<dyn FnOnce() + Send + 'static>) -> Result<(), String>,
+    R: FnMut() -> bool,
+{
+    let mut delay = initial_delay;
+    let mut last_err = None;
+    for attempt in 0..max_attempts.max(1) {
+        match spawn_thread(make_task()) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                last_err = Some(err.to_string());
+                if attempt + 1 < max_attempts.max(1)
+                    && !sleep_with_stop_check(delay, &mut is_running)
+                {
+                    return Err("shutdown requested while retrying dev-mode pack worker spawn".into());
+                }
+                delay = delay.saturating_mul(2);
+            }
+        }
+    }
+    if !is_running() {
+        return Err("shutdown requested before dev-mode pack worker fallback".into());
+    }
+    fallback(make_task()).map_err(|fb_err| {
+        format!(
+            "failed to spawn dev-mode pack retry thread ({}) and fallback failed ({})",
+            last_err.unwrap_or_else(|| "unknown".into()),
+            fb_err
+        )
+    })
+}
+
+fn run_dev_pack_retry_loop<G, W, R, B, P>(
     state: &Mutex<DevPackRetryState>, initial_backoff: Duration,
-    max_backoff: Duration, mut generate_block: G, mut wait_for_block: W,
-    mut is_running: R,
+    max_backoff: Duration, deferred_epochs: u64, mut generate_block: G,
+    mut wait_for_block: W, mut is_running: R, mut packed_txs_in_block: B,
+    mut is_tx_pending_in_pool: P,
 ) where
     G: FnMut() -> Result<H256, String>,
     W: FnMut(H256) -> bool,
     R: FnMut() -> bool,
+    B: FnMut(H256) -> Vec<H256>,
+    P: FnMut(&H256) -> bool,
 {
     let mut guard = DevPackRetryGuard {
         state,
@@ -218,6 +265,7 @@ fn run_dev_pack_retry_loop<G, W, R>(
         active: true,
     };
     let mut backoff = initial_backoff;
+    let mut unpacked_extensions = 0usize;
     loop {
         if !is_running() {
             guard.finish(true);
@@ -225,21 +273,74 @@ fn run_dev_pack_retry_loop<G, W, R>(
         }
         // Reserve one epoch before assembling so concurrent requests arriving
         // during assembly/wait are never consumed when this epoch finishes.
-        {
+        let pre_reservation_pending = {
             let mut st = guard.state.lock();
             if st.pending_epochs == 0 {
+                st.unpacked_txs.clear();
                 st.worker_active = false;
                 guard.active = false;
                 return;
             }
+            let prev = st.pending_epochs;
             st.pending_epochs -= 1;
-        }
+            prev
+        };
         match generate_block() {
             Ok(hash) => {
-                backoff = initial_backoff;
                 if wait_for_block(hash) {
+                    backoff = initial_backoff;
+                    let tracked_snapshot: Vec<H256> = {
+                        let st = guard.state.lock();
+                        st.unpacked_txs.iter().copied().collect()
+                    };
+                    let mut packed_set = std::collections::HashSet::new();
+                    let mut still_pending_in_pool =
+                        std::collections::HashSet::new();
+                    if !tracked_snapshot.is_empty() {
+                        for tx_hash in packed_txs_in_block(hash) {
+                            packed_set.insert(tx_hash);
+                        }
+                        for tx_hash in &tracked_snapshot {
+                            if !packed_set.contains(tx_hash)
+                                && is_tx_pending_in_pool(tx_hash)
+                            {
+                                still_pending_in_pool.insert(*tx_hash);
+                            }
+                        }
+                    }
+
                     let mut st = guard.state.lock();
+                    if !tracked_snapshot.is_empty() {
+                        let mut packed_any_tracked = false;
+                        for tx_hash in &tracked_snapshot {
+                            if packed_set.contains(tx_hash) {
+                                if st.unpacked_txs.remove(tx_hash) {
+                                    packed_any_tracked = true;
+                                }
+                            } else if !still_pending_in_pool.contains(tx_hash) {
+                                st.unpacked_txs.remove(tx_hash);
+                            }
+                        }
+                        if packed_set.is_empty() {
+                            // Empty block means remaining tracked txs are not
+                            // currently packable (e.g. nonce gap); avoid an
+                            // infinite empty-block loop.
+                            st.unpacked_txs.clear();
+                        } else if !st.unpacked_txs.is_empty()
+                            && unpacked_extensions
+                                < MAX_DEV_PACK_UNPACKED_EXTENSIONS
+                        {
+                            unpacked_extensions += 1;
+                            st.pending_epochs =
+                                st.pending_epochs.max(deferred_epochs);
+                        } else if packed_any_tracked {
+                            st.pending_epochs = st
+                                .pending_epochs
+                                .max(deferred_epochs.saturating_sub(1));
+                        }
+                    }
                     if st.pending_epochs == 0 {
+                        st.unpacked_txs.clear();
                         st.worker_active = false;
                         guard.active = false;
                         return;
@@ -251,10 +352,12 @@ fn run_dev_pack_retry_loop<G, W, R>(
                     return;
                 }
                 // Generated block was not placed on the pivot chain; restore
-                // the reserved epoch and retry with backoff from the new tip.
+                // at least the pre-reservation count (never double-counting
+                // concurrent requests) and retry with backoff from the new tip.
                 {
                     let mut st = guard.state.lock();
-                    st.pending_epochs = st.pending_epochs.saturating_add(1);
+                    st.pending_epochs =
+                        st.pending_epochs.max(pre_reservation_pending);
                 }
                 debug!(
                     "Deferred dev-mode generated block {:?} is not on the pivot chain; retrying (backoff={:?})",
@@ -269,7 +372,8 @@ fn run_dev_pack_retry_loop<G, W, R>(
             Err(err) => {
                 {
                     let mut st = guard.state.lock();
-                    st.pending_epochs = st.pending_epochs.saturating_add(1);
+                    st.pending_epochs =
+                        st.pending_epochs.max(pre_reservation_pending);
                 }
                 debug!(
                     "Deferred dev-mode block generation retry failed (backoff={:?}): {}",
@@ -321,13 +425,18 @@ impl CfxHandler {
         }
     }
 
-    fn schedule_dev_pack_retry(&self, remaining: u64) {
+    fn schedule_dev_pack_retry(
+        &self, remaining: u64, unpacked_tx: Option<H256>,
+    ) {
         if remaining == 0 {
             return;
         }
         {
             let mut state = self.dev_pack_retry.lock();
             state.pending_epochs = state.pending_epochs.max(remaining);
+            if let Some(tx_hash) = unpacked_tx {
+                state.unpacked_txs.insert(tx_hash);
+            }
             if state.worker_active {
                 return;
             }
@@ -336,18 +445,23 @@ impl CfxHandler {
         let state = self.dev_pack_retry.clone();
         let block_gen = self.block_gen.clone();
         let consensus = self.consensus.clone();
+        let tx_pool = self.tx_pool.clone();
         let max_block_size = self
             .sync
             .get_synchronization_graph()
             .verification_config
             .max_block_size_in_bytes;
-        if let Err(err) = thread::Builder::new()
-            .name("dev-pack-retry".into())
-            .spawn(move || {
+        let make_task = move || -> Box<dyn FnOnce() + Send + 'static> {
+            let state = state.clone();
+            let block_gen = block_gen.clone();
+            let consensus = consensus.clone();
+            let tx_pool = tx_pool.clone();
+            Box::new(move || {
                 run_dev_pack_retry_loop(
                     &state,
                     DEV_PACK_RETRY_INITIAL_BACKOFF,
                     DEV_PACK_RETRY_MAX_BACKOFF,
+                    DEFERRED_STATE_EPOCH_COUNT,
                     || {
                         block_gen.generate_block(
                             DEV_PACK_RETRY_MAX_TXS,
@@ -363,15 +477,45 @@ impl CfxHandler {
                         )
                     },
                     || block_gen.is_running(),
+                    |hash| {
+                        consensus
+                            .data_manager()
+                            .block_by_hash(&hash, false)
+                            .map(|block| {
+                                block
+                                    .transactions
+                                    .iter()
+                                    .map(|tx| tx.hash())
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    },
+                    |tx_hash| tx_pool.get_transaction(tx_hash).is_some(),
                 );
             })
-        {
+        };
+        let block_gen_for_spawn = self.block_gen.clone();
+        if let Err(err) = spawn_dev_pack_retry_worker_with(
+            DEV_PACK_SPAWN_MAX_ATTEMPTS,
+            DEV_PACK_SPAWN_INITIAL_DELAY,
+            || block_gen_for_spawn.is_running(),
+            |task| {
+                thread::Builder::new()
+                    .name("dev-pack-retry".into())
+                    .spawn(task)
+                    .map(|_| ())
+            },
+            |task| {
+                let handle = tokio::runtime::Handle::try_current()
+                    .map_err(|e| format!("no active tokio runtime: {}", e))?;
+                handle.spawn_blocking(task);
+                Ok(())
+            },
+            make_task,
+        ) {
             let mut st = self.dev_pack_retry.lock();
             st.worker_active = false;
-            warn!(
-                "Failed to spawn dev-mode pack retry thread: {:?}",
-                err
-            );
+            log::error!("{} — queued dev-mode pack work remains pending", err);
         }
     }
 
@@ -1287,6 +1431,7 @@ impl CfxRpcServer for CfxHandler {
             .map_err(into_rpc_err);
 
         if r.is_ok() && self.config.dev_pack_tx_immediately {
+            let accepted_tx_hash = r.as_ref().ok().copied();
             // Try to pack and execute this new tx.
             let mut remaining = DEFERRED_STATE_EPOCH_COUNT;
             while remaining > 0 && self.block_gen.is_running() {
@@ -1303,7 +1448,11 @@ impl CfxRpcServer for CfxHandler {
                             "Failed to immediately pack dev-mode transaction {:?}: {:?}; scheduling background retry for {} remaining epoch(s)",
                             r, err, remaining
                         );
-                        self.schedule_dev_pack_retry(remaining);
+                        let unpacked_tx = (remaining
+                            == DEFERRED_STATE_EPOCH_COUNT)
+                            .then_some(accepted_tx_hash)
+                            .flatten();
+                        self.schedule_dev_pack_retry(remaining, unpacked_tx);
                         break;
                     }
                 };
@@ -1315,7 +1464,11 @@ impl CfxRpcServer for CfxHandler {
                     remaining -= 1;
                 } else {
                     if self.block_gen.is_running() {
-                        self.schedule_dev_pack_retry(remaining);
+                        let unpacked_tx = (remaining
+                            == DEFERRED_STATE_EPOCH_COUNT)
+                            .then_some(accepted_tx_hash)
+                            .flatten();
+                        self.schedule_dev_pack_retry(remaining, unpacked_tx);
                     }
                     break;
                 }
@@ -2415,6 +2568,7 @@ mod tests {
         let state = Mutex::new(DevPackRetryState {
             pending_epochs: 3,
             worker_active: true,
+            ..Default::default()
         });
         let attempts = AtomicUsize::new(0);
         let generated = Mutex::new(Vec::new());
@@ -2422,6 +2576,7 @@ mod tests {
             &state,
             Duration::from_millis(5),
             Duration::from_millis(20),
+            5,
             || {
                 let n = attempts.fetch_add(1, Ordering::SeqCst);
                 if n < 2 {
@@ -2435,6 +2590,8 @@ mod tests {
                 true
             },
             || true,
+            |_| vec![],
+            |_| false,
         );
         assert_eq!(attempts.load(Ordering::SeqCst), 5);
         assert_eq!(generated.lock().len(), 3);
@@ -2448,6 +2605,7 @@ mod tests {
         let state = Mutex::new(DevPackRetryState {
             pending_epochs: 5,
             worker_active: true,
+            unpacked_txs: [H256::from_low_u64_be(0xaa)].into_iter().collect(),
         });
         let running = AtomicBool::new(true);
         let attempts = AtomicUsize::new(0);
@@ -2455,6 +2613,7 @@ mod tests {
             &state,
             Duration::from_millis(10),
             Duration::from_millis(20),
+            5,
             || {
                 attempts.fetch_add(1, Ordering::SeqCst);
                 running.store(false, Ordering::SeqCst);
@@ -2462,10 +2621,13 @@ mod tests {
             },
             |_| true,
             || running.load(Ordering::SeqCst),
+            |_| vec![],
+            |_| false,
         );
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
         let st = state.lock();
         assert_eq!(st.pending_epochs, 0);
+        assert!(st.unpacked_txs.is_empty());
         assert!(!st.worker_active);
     }
 
@@ -2474,12 +2636,14 @@ mod tests {
         let state = Mutex::new(DevPackRetryState {
             pending_epochs: 2,
             worker_active: true,
+            ..Default::default()
         });
         let generated = AtomicUsize::new(0);
         run_dev_pack_retry_loop(
             &state,
             Duration::from_millis(1),
             Duration::from_millis(5),
+            5,
             || {
                 let idx = generated.fetch_add(1, Ordering::SeqCst);
                 Ok(H256::from_low_u64_be(idx as u64 + 1))
@@ -2495,6 +2659,8 @@ mod tests {
                 true
             },
             || true,
+            |_| vec![],
+            |_| false,
         );
         // Block 1 was reserved before assembly, so max(1, 4) = 4 remain ->
         // 5 total blocks.
@@ -2509,6 +2675,7 @@ mod tests {
         let state = Mutex::new(DevPackRetryState {
             pending_epochs: 2,
             worker_active: true,
+            ..Default::default()
         });
         let attempts = AtomicUsize::new(0);
         let pivot_blocks = Mutex::new(Vec::new());
@@ -2516,6 +2683,7 @@ mod tests {
             &state,
             Duration::from_millis(1),
             Duration::from_millis(5),
+            5,
             || {
                 let idx = attempts.fetch_add(1, Ordering::SeqCst);
                 Ok(H256::from_low_u64_be(idx as u64 + 1))
@@ -2531,6 +2699,8 @@ mod tests {
                 }
             },
             || true,
+            |_| vec![],
+            |_| false,
         );
         assert_eq!(attempts.load(Ordering::SeqCst), 3);
         assert_eq!(
@@ -2543,10 +2713,222 @@ mod tests {
     }
 
     #[test]
+    fn dev_pack_retry_loop_restore_uses_max_not_add() {
+        let state = Mutex::new(DevPackRetryState {
+            pending_epochs: 2,
+            worker_active: true,
+            ..Default::default()
+        });
+        let attempts = AtomicUsize::new(0);
+        let pivot_blocks = AtomicUsize::new(0);
+        run_dev_pack_retry_loop(
+            &state,
+            Duration::from_millis(1),
+            Duration::from_millis(2),
+            5,
+            || {
+                let n = attempts.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // Concurrent request arrives while reservation reduced 2->1
+                    // and raises pending_epochs to 4.
+                    let mut st = state.lock();
+                    st.pending_epochs = st.pending_epochs.max(4);
+                    // Fail assembly: restore must be max(4, 2) == 4, not 5.
+                    Err("temporary error".into())
+                } else {
+                    Ok(H256::from_low_u64_be(n as u64))
+                }
+            },
+            |_| {
+                pivot_blocks.fetch_add(1, Ordering::SeqCst);
+                true
+            },
+            || true,
+            |_| vec![],
+            |_| false,
+        );
+        assert_eq!(pivot_blocks.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn dev_pack_retry_loop_keeps_backing_off_on_consecutive_pivot_losses() {
+        use std::time::Instant;
+
+        let state = Mutex::new(DevPackRetryState {
+            pending_epochs: 1,
+            worker_active: true,
+            ..Default::default()
+        });
+        let attempts = AtomicUsize::new(0);
+        let timestamps = Mutex::new(Vec::new());
+        run_dev_pack_retry_loop(
+            &state,
+            Duration::from_millis(20),
+            Duration::from_millis(80),
+            5,
+            || {
+                timestamps.lock().push(Instant::now());
+                let n = attempts.fetch_add(1, Ordering::SeqCst);
+                Ok(H256::from_low_u64_be(n as u64 + 1))
+            },
+            |h| h == H256::from_low_u64_be(4),
+            || true,
+            |_| vec![],
+            |_| false,
+        );
+        let ts = timestamps.lock();
+        assert_eq!(ts.len(), 4);
+        let d1 = ts[1].duration_since(ts[0]);
+        let d2 = ts[2].duration_since(ts[1]);
+        let d3 = ts[3].duration_since(ts[2]);
+        assert!(
+            d2 >= Duration::from_millis(32) && d3 >= Duration::from_millis(64),
+            "expected exponential backoff on consecutive pivot losses, got d1={:?} d2={:?} d3={:?}",
+            d1,
+            d2,
+            d3
+        );
+    }
+
+    #[test]
+    fn dev_pack_retry_loop_extends_epochs_for_second_unpacked_tx() {
+        let tx1 = H256::from_low_u64_be(0x101);
+        let tx2 = H256::from_low_u64_be(0x202);
+        let state = Mutex::new(DevPackRetryState {
+            pending_epochs: 5,
+            worker_active: true,
+            unpacked_txs: [tx1, tx2].into_iter().collect(),
+        });
+        let generated = AtomicUsize::new(0);
+        run_dev_pack_retry_loop(
+            &state,
+            Duration::from_millis(1),
+            Duration::from_millis(5),
+            5,
+            || {
+                let idx = generated.fetch_add(1, Ordering::SeqCst);
+                Ok(H256::from_low_u64_be(idx as u64 + 1))
+            },
+            |_| true,
+            || true,
+            |hash| {
+                if hash == H256::from_low_u64_be(1) {
+                    vec![tx1]
+                } else if hash == H256::from_low_u64_be(2) {
+                    vec![tx2]
+                } else {
+                    vec![]
+                }
+            },
+            |tx| *tx == tx2,
+        );
+        // Block 1 packs tx1 (tx2 still pending -> pending_epochs=5),
+        // block 2 packs tx2 (pending_epochs=4), blocks 3..=6 execute tx2.
+        assert_eq!(generated.load(Ordering::SeqCst), 6);
+        assert!(state.lock().unpacked_txs.is_empty());
+
+        // An unpackable tx (empty retry block) must not loop indefinitely.
+        let stuck_tx = H256::from_low_u64_be(0x303);
+        let state2 = Mutex::new(DevPackRetryState {
+            pending_epochs: 2,
+            worker_active: true,
+            unpacked_txs: [stuck_tx].into_iter().collect(),
+        });
+        let gen2 = AtomicUsize::new(0);
+        run_dev_pack_retry_loop(
+            &state2,
+            Duration::from_millis(1),
+            Duration::from_millis(5),
+            5,
+            || {
+                let idx = gen2.fetch_add(1, Ordering::SeqCst);
+                Ok(H256::from_low_u64_be(idx as u64 + 1))
+            },
+            |_| true,
+            || true,
+            |_| vec![],
+            |tx| *tx == stuck_tx,
+        );
+        assert_eq!(gen2.load(Ordering::SeqCst), 2);
+        assert!(state2.lock().unpacked_txs.is_empty());
+    }
+
+    #[test]
+    fn spawn_dev_pack_retry_worker_retries_and_falls_back() {
+        let spawn_attempts = AtomicUsize::new(0);
+        let fallback_calls = AtomicUsize::new(0);
+        let ran = Arc::new(AtomicBool::new(false));
+        let ran_clone = ran.clone();
+
+        // Succeeds on 2nd spawn attempt.
+        let res = spawn_dev_pack_retry_worker_with(
+            3,
+            Duration::from_millis(1),
+            || true,
+            |task| {
+                let n = spawn_attempts.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "temp os error",
+                    ))
+                } else {
+                    task();
+                    Ok(())
+                }
+            },
+            |_| {
+                fallback_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            move || {
+                let ran = ran_clone.clone();
+                Box::new(move || ran.store(true, Ordering::SeqCst))
+            },
+        );
+        assert!(res.is_ok());
+        assert_eq!(spawn_attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(fallback_calls.load(Ordering::SeqCst), 0);
+        assert!(ran.load(Ordering::SeqCst));
+
+        // All thread spawns fail -> falls back.
+        let spawn_attempts2 = AtomicUsize::new(0);
+        let fallback_calls2 = AtomicUsize::new(0);
+        let ran2 = Arc::new(AtomicBool::new(false));
+        let ran2_clone = ran2.clone();
+        let res2 = spawn_dev_pack_retry_worker_with(
+            2,
+            Duration::from_millis(1),
+            || true,
+            |_| {
+                spawn_attempts2.fetch_add(1, Ordering::SeqCst);
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::OutOfMemory,
+                    "thread limit",
+                ))
+            },
+            |task| {
+                fallback_calls2.fetch_add(1, Ordering::SeqCst);
+                task();
+                Ok(())
+            },
+            move || {
+                let ran2 = ran2_clone.clone();
+                Box::new(move || ran2.store(true, Ordering::SeqCst))
+            },
+        );
+        assert!(res2.is_ok());
+        assert_eq!(spawn_attempts2.load(Ordering::SeqCst), 2);
+        assert_eq!(fallback_calls2.load(Ordering::SeqCst), 1);
+        assert!(ran2.load(Ordering::SeqCst));
+    }
+
+    #[test]
     fn dev_pack_retry_guard_disarm_does_not_clobber_new_worker() {
         let state = Mutex::new(DevPackRetryState {
             pending_epochs: 1,
             worker_active: true,
+            ..Default::default()
         });
         {
             let mut guard = DevPackRetryGuard {

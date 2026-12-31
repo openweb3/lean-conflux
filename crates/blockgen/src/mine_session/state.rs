@@ -13,12 +13,20 @@ pub(crate) struct MineJob {
     problem: ProofOfWorkProblem,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AssembleFailureMeta {
+    pub txpool_tip: H256,
+    pub consensus_tip: H256,
+    pub consensus_state_tip: H256,
+    pub missing_difficulty_history: bool,
+}
+
 pub(crate) struct MineState {
     job_history: VecDeque<MineJob>,
     mining_job: Option<MineJob>,
     last_notify_at: Instant,
     last_assemble_at: Instant,
-    last_failed_assemble: Option<(H256, Instant)>,
+    last_failed_assemble: Option<(AssembleFailureMeta, Instant)>,
     history_capacity: usize,
 }
 
@@ -43,7 +51,7 @@ impl MineState {
         self.last_assemble_at.elapsed()
     }
 
-    pub fn last_failed_assemble(&self) -> Option<(H256, Instant)> {
+    pub fn last_failed_assemble(&self) -> Option<(AssembleFailureMeta, Instant)> {
         self.last_failed_assemble
     }
 
@@ -66,10 +74,9 @@ impl MineState {
         false
     }
 
-    pub fn record_failed_assemble(
-        &mut self, failed_txpool_tip: H256, current_consensus_tip: H256,
-    ) -> bool {
-        self.last_failed_assemble = Some((failed_txpool_tip, Instant::now()));
+    pub fn record_failed_assemble(&mut self, meta: AssembleFailureMeta) -> bool {
+        let current_consensus_tip = meta.consensus_tip;
+        self.last_failed_assemble = Some((meta, Instant::now()));
         // Invalidate the active job against the live consensus tip rather than
         // a potentially lagging txpool snapshot, keeping `job_history` intact
         // for in-flight solutions and leaving `last_assemble_at` unchanged.
@@ -88,9 +95,9 @@ impl MineState {
 
     #[cfg(test)]
     pub fn record_failed_assemble_at(
-        &mut self, best_block_hash: H256, at: Instant,
+        &mut self, meta: AssembleFailureMeta, at: Instant,
     ) {
-        self.last_failed_assemble = Some((best_block_hash, at));
+        self.last_failed_assemble = Some((meta, at));
     }
 
     pub fn touch_last_assemble(&mut self) {
