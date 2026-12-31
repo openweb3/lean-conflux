@@ -213,3 +213,89 @@ fn put_transaction_infos(db: &PosLedgerDB, txn_infos: &[TransactionInfo]) {
         .unwrap();
     db.db.write_schemas(cs.batch, true).unwrap()
 }
+
+#[test]
+fn test_get_committed_blocks_after() {
+    use diem_types::{
+        block_info::PivotBlockDecision, committed_block::CommittedBlock,
+    };
+
+    let tmp_dir = TempDir::new().unwrap();
+    let db = PosLedgerDB::new_for_test(&tmp_dir);
+    let store = &db.ledger_store;
+
+    let hash_u64 = |v: u64| {
+        let mut bytes = [0u8; 32];
+        bytes[24..].copy_from_slice(&v.to_be_bytes());
+        HashValue::new(bytes)
+    };
+    let make_block = |idx: u64, parent: HashValue| {
+        let pivot_bytes =
+            bcs::to_bytes(&(idx, format!("0x{:064x}", 0x1000 + idx))).unwrap();
+        CommittedBlock {
+            hash: hash_u64(idx),
+            miner: None,
+            parent_hash: parent,
+            epoch: 1,
+            round: idx,
+            pivot_decision: PivotBlockDecision::from_bytes(&pivot_bytes)
+                .unwrap(),
+            version: idx,
+            timestamp: idx,
+            view: idx,
+            is_skipped: false,
+        }
+    };
+
+    let b1 = make_block(1, HashValue::zero());
+    let b2 = make_block(2, b1.hash);
+    let b3 = make_block(3, b2.hash);
+    let mut cs = ChangeSet::new();
+    store.put_committed_block(&b1, &mut cs).unwrap();
+    store.put_committed_block(&b2, &mut cs).unwrap();
+    store.put_committed_block(&b3, &mut cs).unwrap();
+    store.db.write_schemas(cs.batch, true).unwrap();
+
+    // Same block returns empty and reached_target = true.
+    assert_eq!(
+        store
+            .get_committed_blocks_after(&b1.hash, &b1.hash, 10)
+            .unwrap(),
+        Some((vec![], b1.hash, true))
+    );
+
+    // One-block advance reuses up_to_block and returns its pivot decision.
+    assert_eq!(
+        store
+            .get_committed_blocks_after(&b1.hash, &b2.hash, 10)
+            .unwrap(),
+        Some((vec![(b2.hash, b2.pivot_decision.block_hash.0)], b2.hash, true))
+    );
+
+    // Pagination stops at `limit` and sets reached_target = false.
+    assert_eq!(
+        store
+            .get_committed_blocks_after(&b1.hash, &b3.hash, 1)
+            .unwrap(),
+        Some((
+            vec![(b2.hash, b2.pivot_decision.block_hash.0)],
+            b2.hash,
+            false
+        ))
+    );
+
+    // Missing endpoint or reversed order returns Ok(None).
+    let missing = hash_u64(999);
+    assert_eq!(
+        store
+            .get_committed_blocks_after(&b1.hash, &missing, 10)
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        store
+            .get_committed_blocks_after(&b3.hash, &b1.hash, 10)
+            .unwrap(),
+        None
+    );
+}

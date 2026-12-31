@@ -1401,3 +1401,225 @@ fn test_buffers_reject_oversized_referee_headers() {
         assert_eq!(inner.gc_delta.add_seq(), graph_add_before);
     }
 }
+
+#[test]
+fn test_gc_pos_pivot_cache_bounds_in_progress_scan_under_churn() {
+    use crate::sync::synchronization_graph::{GcDeltaTracker, GcPosPivotCache};
+    use primitives::{pos::PosBlockId, BlockHeaderBuilder};
+
+    const BUDGET: usize = 2;
+    const LIVE_WINDOW: usize = 8;
+    const TOTAL_TICKS: usize = 200;
+    const ADDS_PER_TICK: usize = 4;
+
+    let mut cache = GcPosPivotCache::new(BUDGET);
+    let mut graph_delta = GcDeltaTracker::default();
+    let future_delta = GcDeltaTracker::default();
+    let mut live = std::collections::VecDeque::new();
+    let mut next_id = 1u64;
+    let mut max_queued_seen = 0usize;
+
+    let push_header =
+        |id: u64,
+         delta: &mut GcDeltaTracker,
+         live: &mut std::collections::VecDeque<primitives::BlockHeader>| {
+            let hdr = BlockHeaderBuilder::new()
+                .with_parent_hash(H256::from_low_u64_be(id))
+                .with_pos_reference(Some(PosBlockId::from_low_u64_be(id)))
+                .build();
+            delta.note_added(&hdr, false);
+            live.push_back(hdr);
+            if live.len() > LIVE_WINDOW {
+                live.pop_front();
+                delta.note_removed();
+            }
+        };
+
+    // Seed live window.
+    for _ in 0..LIVE_WINDOW {
+        push_header(next_id, &mut graph_delta, &mut live);
+        next_id += 1;
+    }
+
+    // Repeatedly churn >BUDGET new uncached headers per tick without overflowing
+    // MAX_GC_DELTA_LOG. The scan must periodically rebuild from live headers
+    // so pending/queued sets stay strictly bounded.
+    for _ in 0..TOTAL_TICKS {
+        for _ in 0..ADDS_PER_TICK {
+            push_header(next_id, &mut graph_delta, &mut live);
+            next_id += 1;
+        }
+        cache.begin_tick(BUDGET);
+        assert!(cache
+            .resolve_external_protected_with(
+                &graph_delta,
+                &future_delta,
+                None,
+                |emit| {
+                    for hdr in &live {
+                        emit(hdr, false);
+                    }
+                },
+                |id| Ok(Some(H256::from_slice(id.as_bytes()))),
+                |_, _, _| Ok(None),
+            )
+            .is_err());
+        if let Some((pending, queued, protected)) = cache.in_progress_stats() {
+            max_queued_seen = max_queued_seen.max(queued);
+            assert!(
+                queued <= LIVE_WINDOW + 64,
+                "queued_or_resolved_pos_refs grew unbounded: queued={} pending={} protected={}",
+                queued,
+                pending,
+                protected
+            );
+        }
+    }
+    assert!(max_queued_seen <= LIVE_WINDOW + 64);
+
+    // Once churn stops, remaining live headers resolve cleanly within a few ticks.
+    let live_ids: std::collections::HashSet<PosBlockId> = live
+        .iter()
+        .filter_map(|h| h.pos_reference().clone())
+        .collect();
+    let mut completed = false;
+    for _ in 0..10 {
+        cache.begin_tick(BUDGET);
+        if let Ok(protected) = cache.resolve_external_protected_with(
+            &graph_delta,
+            &future_delta,
+            None,
+            |emit| {
+                for hdr in &live {
+                    emit(hdr, false);
+                }
+            },
+            |id| Ok(Some(H256::from_slice(id.as_bytes()))),
+            |_, _, _| Ok(None),
+        ) {
+            for id in &live_ids {
+                assert!(protected.contains(&H256::from_slice(id.as_bytes())));
+            }
+            completed = true;
+            break;
+        }
+    }
+    assert!(completed, "scan should complete once churn stops");
+}
+
+#[test]
+fn test_gc_pos_pivot_cache_unlocked_io_plan() {
+    use crate::sync::synchronization_graph::{
+        GcDeltaTracker, GcPosPendingIo, GcPosPivotCache,
+    };
+    use primitives::{pos::PosBlockId, BlockHeaderBuilder};
+
+    // Use a cache smaller than the lookup batch to verify forward progress
+    // does not depend on retaining every entry in BoundedPosCache.
+    let mut cache = GcPosPivotCache::with_max_entries(4, 1);
+    let mut graph_delta = GcDeltaTracker::default();
+    let future_delta = GcDeltaTracker::default();
+
+    let refs: Vec<PosBlockId> =
+        (1..=3).map(PosBlockId::from_low_u64_be).collect();
+    let headers: Vec<_> = refs
+        .iter()
+        .enumerate()
+        .map(|(idx, r)| {
+            let h = BlockHeaderBuilder::new()
+                .with_parent_hash(H256::from_low_u64_be((idx + 10) as u64))
+                .with_pos_reference(Some(*r))
+                .build();
+            graph_delta.note_added(&h, false);
+            h
+        })
+        .collect();
+
+    let tip1 = PosBlockId::from_low_u64_be(100);
+    let tip2 = PosBlockId::from_low_u64_be(101);
+    cache.begin_tick(4);
+
+    // Step 1: plan LookupRefs without performing inline I/O.
+    let plan = match cache.try_resolve_external_protected_or_plan_io(
+        &graph_delta,
+        &future_delta,
+        Some(tip1),
+        |emit| {
+            for h in &headers {
+                emit(h, false);
+            }
+        },
+    ) {
+        Err(Some(plan)) => plan,
+        _ => panic!("expected LookupRefs I/O plan"),
+    };
+    assert!(matches!(plan, GcPosPendingIo::LookupRefs(ref batch) if batch.len() == 3));
+
+    // Step 2: execute LookupRefs unlocked (ref[0] uncommitted, others committed).
+    cache.execute_pending_io(
+        plan,
+        |id| {
+            if *id == refs[0] {
+                Ok(None)
+            } else {
+                Ok(Some(H256::from_slice(id.as_bytes())))
+            }
+        },
+        |_, _, _| panic!("unexpected committed_after"),
+    );
+
+    // Step 3: re-enter locked check with same tip -> succeeds immediately.
+    let protected = cache
+        .try_resolve_external_protected_or_plan_io(
+            &graph_delta,
+            &future_delta,
+            Some(tip1),
+            |_| panic!("should reuse in-progress scan"),
+        )
+        .expect("should finish after unlocked lookup");
+    assert!(protected.contains(&H256::from_slice(refs[1].as_bytes())));
+    assert!(protected.contains(&H256::from_slice(refs[2].as_bytes())));
+
+    // Step 4: tip advance plans CommittedAfter instead of inline I/O.
+    cache.begin_tick(4);
+    let tip_plan = match cache.try_resolve_external_protected_or_plan_io(
+        &graph_delta,
+        &future_delta,
+        Some(tip2),
+        |_| panic!("tip diff should be planned before collect"),
+    ) {
+        Err(Some(plan)) => plan,
+        _ => panic!("expected CommittedAfter I/O plan"),
+    };
+    assert!(matches!(
+        tip_plan,
+        GcPosPendingIo::CommittedAfter {
+            old_tip,
+            new_tip,
+            limit: 4
+        } if old_tip == tip1 && new_tip == tip2
+    ));
+
+    let committed_pivot = H256::from_low_u64_be(0xdead);
+    cache.execute_pending_io(
+        tip_plan,
+        |_| panic!("unexpected lookup"),
+        |after, up_to, _limit| {
+            assert_eq!(*after, tip1);
+            assert_eq!(*up_to, tip2);
+            Ok(Some((vec![(refs[0], committed_pivot)], tip2, true)))
+        },
+    );
+
+    let protected_after = cache
+        .try_resolve_external_protected_or_plan_io(
+            &graph_delta,
+            &future_delta,
+            Some(tip2),
+            |_| panic!("should reuse cached snapshot after tip diff"),
+        )
+        .expect("snapshot should be up-to-date after CommittedAfter");
+    assert!(protected_after.contains(&committed_pivot));
+    assert!(protected_after.contains(&H256::from_slice(refs[1].as_bytes())));
+    assert!(protected_after.contains(&H256::from_slice(refs[2].as_bytes())));
+}

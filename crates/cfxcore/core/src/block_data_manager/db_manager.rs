@@ -571,7 +571,7 @@ impl DBManager {
         if let Some(ref db) = self.system_db {
             db.is_column_empty(COL_EPOCH_NUMBER).unwrap_or(false)
         } else {
-            self.executed_epoch_set_hashes_from_db(1).is_none()
+            false
         }
     }
 

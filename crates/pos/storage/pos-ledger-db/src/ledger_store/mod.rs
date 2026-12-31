@@ -593,20 +593,23 @@ impl LedgerStore {
             if entries.len() >= limit {
                 return Ok(Some((entries, last_hash, false)));
             }
-            let committed = match self.get_committed_block_by_hash(&block_hash)
-            {
-                Ok(b) => b,
-                Err(err) => {
-                    if matches!(
-                        err.downcast_ref::<DiemDbError>(),
-                        Some(DiemDbError::NotFound(_))
-                    ) {
-                        return Ok(None);
+            let pivot_decision = if block_hash == *up_to_hash {
+                up_to_block.pivot_decision.block_hash.0
+            } else {
+                match self.get_committed_block_by_hash(&block_hash) {
+                    Ok(b) => b.pivot_decision.block_hash.0,
+                    Err(err) => {
+                        if matches!(
+                            err.downcast_ref::<DiemDbError>(),
+                            Some(DiemDbError::NotFound(_))
+                        ) {
+                            return Ok(None);
+                        }
+                        return Err(err);
                     }
-                    return Err(err);
                 }
             };
-            entries.push((block_hash, committed.pivot_decision.block_hash.0));
+            entries.push((block_hash, pivot_decision));
             last_hash = block_hash;
         }
         if last_hash != *up_to_hash {

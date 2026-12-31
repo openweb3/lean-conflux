@@ -1224,6 +1224,7 @@ pub struct SynchronizationGraph {
     pub consensus: SharedConsensusGraph,
     pub data_man: Arc<BlockDataManager>,
     pub pow: Arc<PowComputer>,
+    pub pos_verifier: Arc<PosVerifier>,
     pub verification_config: VerificationConfig,
     pub sync_config: SyncGraphConfig,
     pub statistics: SharedStatistics,
@@ -1288,6 +1289,8 @@ impl GcHeaderDeps {
 }
 
 const MAX_GC_DELTA_LOG: usize = 4096;
+const MIN_IN_PROGRESS_SCAN_REMOVALS: u64 = 64;
+const MAX_IN_PROGRESS_SCAN_REMOVALS: u64 = 1024;
 
 #[derive(Default)]
 pub(crate) struct GcDeltaTracker {
@@ -1410,6 +1413,7 @@ struct InProgressGcScan {
     future_add_seq: u64,
     start_future_remove_seq: u64,
     pos_tip: Option<PosBlockId>,
+    initial_live_headers: usize,
     pending_pos_refs: VecDeque<PosBlockId>,
     queued_or_resolved_pos_refs: HashSet<PosBlockId>,
     uncommitted_in_scan: HashSet<PosBlockId>,
@@ -1418,6 +1422,20 @@ struct InProgressGcScan {
 }
 
 impl InProgressGcScan {
+    fn stale_removals(&self, key: &GcSnapshotKey) -> u64 {
+        key.graph_remove_seq
+            .saturating_sub(self.start_graph_remove_seq)
+            .saturating_add(
+                key.future_remove_seq
+                    .saturating_sub(self.start_future_remove_seq),
+            )
+    }
+
+    fn max_stale_removals(&self) -> u64 {
+        (self.initial_live_headers as u64)
+            .clamp(MIN_IN_PROGRESS_SCAN_REMOVALS, MAX_IN_PROGRESS_SCAN_REMOVALS)
+    }
+
     fn fold_parts(
         &mut self, self_hash: Option<H256>, parent_hash: &H256,
         referee_hashes: &[H256], pos_reference: &Option<PosBlockId>,
@@ -1484,6 +1502,16 @@ struct CachedGcSnapshot {
     protected: HashSet<H256>,
 }
 
+#[derive(Debug)]
+pub(crate) enum GcPosPendingIo {
+    CommittedAfter {
+        old_tip: PosBlockId,
+        new_tip: PosBlockId,
+        limit: usize,
+    },
+    LookupRefs(Vec<PosBlockId>),
+}
+
 pub(crate) struct GcPosPivotCache {
     committed: BoundedPosCache<H256>,
     uncommitted: BoundedPosCache<()>,
@@ -1533,6 +1561,10 @@ impl GcPosPivotCache {
 
     pub(crate) fn has_failed_this_tick(&self) -> bool { self.failed_this_tick }
 
+    pub(crate) fn mark_failed_this_tick(&mut self) {
+        self.failed_this_tick = true;
+    }
+
     fn invalidate_uncommitted_for_tip(&mut self, current_tip: Option<PosBlockId>) {
         self.uncommitted.clear();
         self.uncommitted_tip = current_tip;
@@ -1545,22 +1577,30 @@ impl GcPosPivotCache {
         }
     }
 
-    pub(crate) fn resolve_external_protected_with<F, D>(
+    fn drain_cached_front_in_scan(&mut self) {
+        let Some(ref mut scan) = self.in_progress else {
+            return;
+        };
+        while let Some(&pos_ref) = scan.pending_pos_refs.front() {
+            if let Some(&pivot) = self.committed.get(&pos_ref) {
+                scan.pending_pos_refs.pop_front();
+                scan.protected.insert(pivot);
+            } else if self.uncommitted.contains_key(&pos_ref) {
+                scan.pending_pos_refs.pop_front();
+                scan.uncommitted_in_scan.insert(pos_ref);
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub(crate) fn try_resolve_external_protected_or_plan_io(
         &mut self, graph_delta: &GcDeltaTracker, future_delta: &GcDeltaTracker,
         current_tip: Option<PosBlockId>,
         collect_all: impl FnOnce(&mut dyn FnMut(&BlockHeader, bool)),
-        mut lookup: F, mut committed_after: D,
-    ) -> Result<&HashSet<H256>, ()>
-    where
-        F: FnMut(&PosBlockId) -> Result<Option<H256>, ()>,
-        D: FnMut(
-            &PosBlockId,
-            &PosBlockId,
-            usize,
-        ) -> Result<Option<(Vec<(PosBlockId, H256)>, PosBlockId, bool)>, ()>,
-    {
+    ) -> Result<&HashSet<H256>, Option<GcPosPendingIo>> {
         if self.failed_this_tick {
-            return Err(());
+            return Err(None);
         }
         let key = GcSnapshotKey {
             graph_add_seq: graph_delta.add_seq(),
@@ -1597,72 +1637,13 @@ impl GcPosPivotCache {
             {
                 if self.remaining_lookups == 0 {
                     self.failed_this_tick = true;
-                    return Err(());
+                    return Err(None);
                 }
-                match committed_after(&old_tip, &new_tip, self.remaining_lookups)
-                {
-                    Ok(Some((entries, new_cursor, reached_target))) => {
-                        let used = entries.len().min(self.remaining_lookups);
-                        self.remaining_lookups -= used;
-                        if !reached_target {
-                            self.remaining_lookups = 0;
-                        }
-                        for (pos_id, pivot) in entries {
-                            self.uncommitted.remove(&pos_id);
-                            self.committed.insert(pos_id, pivot);
-                            if let Some(ref mut scan) = self.in_progress {
-                                if scan.pos_tip == Some(old_tip)
-                                    && scan.uncommitted_in_scan.remove(&pos_id)
-                                {
-                                    scan.protected.insert(pivot);
-                                }
-                            }
-                            if let Some(ref mut snap) = self.cached_snapshot {
-                                if snap.key.pos_tip == Some(old_tip)
-                                    && snap.uncommitted_refs.remove(&pos_id)
-                                {
-                                    snap.protected.insert(pivot);
-                                }
-                            }
-                        }
-                        self.uncommitted_tip = Some(new_cursor);
-                        if let Some(ref mut scan) = self.in_progress {
-                            if scan.pos_tip == Some(old_tip) {
-                                scan.pos_tip = Some(new_cursor);
-                            }
-                        }
-                        if let Some(ref mut snap) = self.cached_snapshot {
-                            if snap.key.pos_tip == Some(old_tip) {
-                                snap.key.pos_tip = Some(new_cursor);
-                            }
-                        }
-                        if !reached_target {
-                            self.failed_this_tick = true;
-                            return Err(());
-                        }
-                    }
-                    Ok(None) => {
-                        self.invalidate_uncommitted_for_tip(current_tip);
-                    }
-                    Err(()) => {
-                        if let Some(ref scan) = self.in_progress {
-                            if scan.start_graph_remove_seq
-                                != key.graph_remove_seq
-                                || scan.start_future_remove_seq
-                                    != key.future_remove_seq
-                            {
-                                self.in_progress = None;
-                            } else {
-                                self.in_progress
-                                    .as_mut()
-                                    .unwrap()
-                                    .had_lookup_error = true;
-                            }
-                        }
-                        self.failed_this_tick = true;
-                        return Err(());
-                    }
-                }
+                return Err(Some(GcPosPendingIo::CommittedAfter {
+                    old_tip,
+                    new_tip,
+                    limit: self.remaining_lookups,
+                }));
             } else {
                 self.invalidate_uncommitted_for_tip(current_tip);
             }
@@ -1678,13 +1659,13 @@ impl GcPosPivotCache {
         }
         self.cached_snapshot = None;
 
-        // Discard a scan that previously stopped on a lookup error once any
-        // header has been removed, so a persistent error on an obsolete
-        // reference cannot pin the scan forever.
+        // Discard a scan that either hit a lookup error with any removal or
+        // accumulated too many stale removals under high churn so pending and
+        // protected sets stay bounded.
         if self.in_progress.as_ref().is_some_and(|scan| {
-            scan.had_lookup_error
-                && (scan.start_graph_remove_seq != key.graph_remove_seq
-                    || scan.start_future_remove_seq != key.future_remove_seq)
+            let stale_removals = scan.stale_removals(&key);
+            (scan.had_lookup_error && stale_removals > 0)
+                || stale_removals >= scan.max_stale_removals()
         }) {
             self.in_progress = None;
         }
@@ -1723,6 +1704,7 @@ impl GcPosPivotCache {
                 future_add_seq: key.future_add_seq,
                 start_future_remove_seq: key.future_remove_seq,
                 pos_tip: key.pos_tip,
+                initial_live_headers: 0,
                 pending_pos_refs: VecDeque::new(),
                 queued_or_resolved_pos_refs: HashSet::new(),
                 uncommitted_in_scan: HashSet::new(),
@@ -1730,6 +1712,8 @@ impl GcPosPivotCache {
                 had_lookup_error: false,
             };
             collect_all(&mut |header, include_self| {
+                scan.initial_live_headers =
+                    scan.initial_live_headers.saturating_add(1);
                 scan.fold_header(
                     header,
                     include_self,
@@ -1740,61 +1724,209 @@ impl GcPosPivotCache {
             self.in_progress = Some(scan);
         }
 
-        let scan = self.in_progress.as_mut().unwrap();
-        while let Some(pos_ref) = scan.pending_pos_refs.pop_front() {
-            if let Some(&pivot) = self.committed.get(&pos_ref) {
-                scan.protected.insert(pivot);
+        self.drain_cached_front_in_scan();
+        let scan = self.in_progress.as_ref().unwrap();
+        if scan.pending_pos_refs.is_empty() {
+            let finished = self.in_progress.take().unwrap();
+            let had_removals = finished.start_graph_remove_seq
+                != key.graph_remove_seq
+                || finished.start_future_remove_seq != key.future_remove_seq;
+            self.cached_snapshot = Some(CachedGcSnapshot {
+                key,
+                valid_only_for_tick: if had_removals {
+                    Some(self.tick_id)
+                } else {
+                    None
+                },
+                uncommitted_refs: finished.uncommitted_in_scan,
+                protected: finished.protected,
+            });
+            return Ok(&self.cached_snapshot.as_ref().unwrap().protected);
+        }
+        if self.remaining_lookups == 0 {
+            self.failed_this_tick = true;
+            return Err(None);
+        }
+        let mut batch = Vec::with_capacity(
+            scan.pending_pos_refs.len().min(self.remaining_lookups),
+        );
+        for &pos_ref in &scan.pending_pos_refs {
+            if self.committed.contains_key(&pos_ref)
+                || self.uncommitted.contains_key(&pos_ref)
+            {
                 continue;
             }
-            if self.uncommitted.contains_key(&pos_ref) {
-                scan.uncommitted_in_scan.insert(pos_ref);
-                continue;
+            batch.push(pos_ref);
+            if batch.len() >= self.remaining_lookups {
+                break;
             }
-            if self.remaining_lookups == 0 {
-                scan.pending_pos_refs.push_front(pos_ref);
-                self.failed_this_tick = true;
-                return Err(());
-            }
-            self.remaining_lookups -= 1;
-            match lookup(&pos_ref) {
-                Ok(Some(pivot)) => {
-                    self.committed.insert(pos_ref, pivot);
-                    scan.protected.insert(pivot);
-                }
-                Ok(None) => {
-                    self.uncommitted.insert(pos_ref, ());
-                    scan.uncommitted_in_scan.insert(pos_ref);
-                }
-                Err(()) => {
-                    if scan.start_graph_remove_seq != key.graph_remove_seq
-                        || scan.start_future_remove_seq != key.future_remove_seq
-                    {
-                        self.in_progress = None;
-                    } else {
-                        scan.pending_pos_refs.push_front(pos_ref);
-                        scan.had_lookup_error = true;
+        }
+        if batch.is_empty() {
+            self.failed_this_tick = true;
+            return Err(None);
+        }
+        Err(Some(GcPosPendingIo::LookupRefs(batch)))
+    }
+
+    pub(crate) fn execute_pending_io<F, D>(
+        &mut self, io: GcPosPendingIo, mut lookup: F, mut committed_after: D,
+    ) where
+        F: FnMut(&PosBlockId) -> Result<Option<H256>, ()>,
+        D: FnMut(
+            &PosBlockId,
+            &PosBlockId,
+            usize,
+        ) -> Result<Option<(Vec<(PosBlockId, H256)>, PosBlockId, bool)>, ()>,
+    {
+        match io {
+            GcPosPendingIo::CommittedAfter {
+                old_tip,
+                new_tip,
+                limit,
+            } => {
+                match committed_after(&old_tip, &new_tip, limit) {
+                    Ok(Some((entries, new_cursor, reached_target))) => {
+                        let used = entries.len().min(self.remaining_lookups);
+                        self.remaining_lookups -= used;
+                        if !reached_target {
+                            self.remaining_lookups = 0;
+                        }
+                        for (pos_id, pivot) in entries {
+                            self.uncommitted.remove(&pos_id);
+                            self.committed.insert(pos_id, pivot);
+                            if let Some(ref mut scan) = self.in_progress {
+                                if scan.pos_tip == Some(old_tip)
+                                    && scan.uncommitted_in_scan.remove(&pos_id)
+                                {
+                                    scan.protected.insert(pivot);
+                                }
+                            }
+                            if let Some(ref mut snap) = self.cached_snapshot {
+                                if snap.key.pos_tip == Some(old_tip)
+                                    && snap.uncommitted_refs.remove(&pos_id)
+                                {
+                                    snap.protected.insert(pivot);
+                                }
+                            }
+                        }
+                        self.uncommitted_tip = Some(new_cursor);
+                        if let Some(ref mut scan) = self.in_progress {
+                            if scan.pos_tip == Some(old_tip) {
+                                scan.pos_tip = Some(new_cursor);
+                            }
+                        }
+                        if let Some(ref mut snap) = self.cached_snapshot {
+                            if snap.key.pos_tip == Some(old_tip) {
+                                snap.key.pos_tip = Some(new_cursor);
+                            }
+                        }
+                        if !reached_target {
+                            self.failed_this_tick = true;
+                        }
                     }
-                    self.failed_this_tick = true;
-                    return Err(());
+                    Ok(None) => {
+                        self.invalidate_uncommitted_for_tip(Some(new_tip));
+                    }
+                    Err(()) => {
+                        if let Some(ref mut scan) = self.in_progress {
+                            scan.had_lookup_error = true;
+                        }
+                        self.failed_this_tick = true;
+                    }
+                }
+            }
+            GcPosPendingIo::LookupRefs(batch) => {
+                for pos_ref in batch {
+                    self.drain_cached_front_in_scan();
+                    if self.committed.contains_key(&pos_ref)
+                        || self.uncommitted.contains_key(&pos_ref)
+                    {
+                        continue;
+                    }
+                    if self.remaining_lookups == 0 {
+                        self.failed_this_tick = true;
+                        break;
+                    }
+                    self.remaining_lookups -= 1;
+                    match lookup(&pos_ref) {
+                        Ok(Some(pivot)) => {
+                            self.committed.insert(pos_ref, pivot);
+                            if let Some(ref mut scan) = self.in_progress {
+                                if scan.pending_pos_refs.front()
+                                    == Some(&pos_ref)
+                                {
+                                    scan.pending_pos_refs.pop_front();
+                                    scan.protected.insert(pivot);
+                                }
+                            }
+                        }
+                        Ok(None) => {
+                            self.uncommitted.insert(pos_ref, ());
+                            if let Some(ref mut scan) = self.in_progress {
+                                if scan.pending_pos_refs.front()
+                                    == Some(&pos_ref)
+                                {
+                                    scan.pending_pos_refs.pop_front();
+                                    scan.uncommitted_in_scan.insert(pos_ref);
+                                }
+                            }
+                        }
+                        Err(()) => {
+                            if let Some(ref mut scan) = self.in_progress {
+                                scan.had_lookup_error = true;
+                            }
+                            self.failed_this_tick = true;
+                            break;
+                        }
+                    }
                 }
             }
         }
+    }
 
-        let finished = self.in_progress.take().unwrap();
-        let had_removals = finished.start_graph_remove_seq
-            != key.graph_remove_seq
-            || finished.start_future_remove_seq != key.future_remove_seq;
-        self.cached_snapshot = Some(CachedGcSnapshot {
-            key,
-            valid_only_for_tick: if had_removals {
-                Some(self.tick_id)
-            } else {
-                None
-            },
-            uncommitted_refs: finished.uncommitted_in_scan,
-            protected: finished.protected,
-        });
-        Ok(&self.cached_snapshot.as_ref().unwrap().protected)
+    pub(crate) fn resolve_external_protected_with<F, D>(
+        &mut self, graph_delta: &GcDeltaTracker, future_delta: &GcDeltaTracker,
+        current_tip: Option<PosBlockId>,
+        collect_all: impl FnOnce(&mut dyn FnMut(&BlockHeader, bool)),
+        mut lookup: F, mut committed_after: D,
+    ) -> Result<&HashSet<H256>, ()>
+    where
+        F: FnMut(&PosBlockId) -> Result<Option<H256>, ()>,
+        D: FnMut(
+            &PosBlockId,
+            &PosBlockId,
+            usize,
+        ) -> Result<Option<(Vec<(PosBlockId, H256)>, PosBlockId, bool)>, ()>,
+    {
+        let mut collect_all = Some(collect_all);
+        loop {
+            let io_plan = match self.try_resolve_external_protected_or_plan_io(
+                graph_delta,
+                future_delta,
+                current_tip,
+                |emit| {
+                    if let Some(f) = collect_all.take() {
+                        f(emit);
+                    }
+                },
+            ) {
+                Ok(_) => {
+                    return Ok(
+                        &self.cached_snapshot.as_ref().unwrap().protected
+                    );
+                }
+                Err(None) => return Err(()),
+                Err(Some(plan)) => plan,
+            };
+            self.execute_pending_io(
+                io_plan,
+                &mut lookup,
+                &mut committed_after,
+            );
+            if self.failed_this_tick {
+                return Err(());
+            }
+        }
     }
 
     #[cfg(test)]
@@ -1802,6 +1934,17 @@ impl GcPosPivotCache {
 
     #[cfg(test)]
     pub(crate) fn uncommitted_len(&self) -> usize { self.uncommitted.len() }
+
+    #[cfg(test)]
+    pub(crate) fn in_progress_stats(&self) -> Option<(usize, usize, usize)> {
+        self.in_progress.as_ref().map(|scan| {
+            (
+                scan.pending_pos_refs.len(),
+                scan.queued_or_resolved_pos_refs.len(),
+                scan.protected.len(),
+            )
+        })
+    }
 }
 
 impl SynchronizationGraph {
@@ -1838,6 +1981,7 @@ impl SynchronizationGraph {
         let worker_data_man = data_man.clone();
         let worker_consensus = consensus.clone();
         let worker_unprocessed_count = consensus_unprocessed_count.clone();
+        let worker_pos_verifier = pos_verifier.clone();
 
         // It receives `BLOCK_GRAPH_READY` blocks in order and handles them in
         // `ConsensusGraph`
@@ -1878,8 +2022,8 @@ impl SynchronizationGraph {
                                 let header = worker_data_man.block_header_by_hash(&hash).expect("Header must exist before sending to the consensus worker!");
 
                                 // start pos with an era advance.
-                                if !pos_started && pos_verifier.is_enabled_at_height(header.height() + worker_consensus.config().inner_conf.era_epoch_count) {
-                                    if let Err(e) = pos_verifier.initialize(worker_consensus.clone()) {
+                                if !pos_started && worker_pos_verifier.is_enabled_at_height(header.height() + worker_consensus.config().inner_conf.era_epoch_count) {
+                                    if let Err(e) = worker_pos_verifier.initialize(worker_consensus.clone()) {
                                         info!("PoS cannot be started at the expected height: e={}", e);
                                     } else {
                                         pos_started = true;
@@ -1898,7 +2042,7 @@ impl SynchronizationGraph {
                                         cnt += 1;
                                     }
                                 }
-                                if let Some(pivot_decision) = header.pos_reference().as_ref().and_then(|pos_reference| pos_verifier.get_pivot_decision(pos_reference)) {
+                                if let Some(pivot_decision) = header.pos_reference().as_ref().and_then(|pos_reference| worker_pos_verifier.get_pivot_decision(pos_reference)) {
                                     if let Some(v) = reverse_map.get_mut(&pivot_decision) {
                                         v.push(hash.clone());
                                         cnt += 1;
@@ -1956,6 +2100,7 @@ impl SynchronizationGraph {
             ),
             data_man: data_man.clone(),
             pow: pow.clone(),
+            pos_verifier,
             verification_config,
             sync_config,
             consensus: consensus.clone(),
@@ -2556,6 +2701,93 @@ impl SynchronizationGraph {
         protected
     }
 
+    pub(crate) fn emit_gc_protected_headers_locked(
+        inner: &SynchronizationGraphInner,
+        future_inner: &FutureBlockContainerInner,
+        emit: &mut dyn FnMut(&BlockHeader, bool),
+    ) {
+        for &index in &inner.unready_nodes {
+            let node = &inner.arena[index];
+            if node.graph_status > BLOCK_INVALID
+                && node.graph_status < BLOCK_GRAPH_READY
+            {
+                emit(&node.block_header, false);
+            }
+        }
+        for header in inner.catchup_buffered_headers.iter() {
+            emit(header, true);
+        }
+        FutureBlockContainer::for_each_header_locked(future_inner, |header| {
+            emit(header, true);
+        });
+    }
+
+    pub(crate) fn with_gc_protected_locked<R>(
+        &self, pos_cache: &mut GcPosPivotCache,
+        f: impl FnOnce(
+            &SynchronizationGraphInner,
+            &FutureBlockContainerInner,
+            &HashSet<H256>,
+        ) -> R,
+    ) -> Result<R, ()> {
+        const MAX_UNLOCKED_IO_ROUNDS: usize = 4;
+        for _ in 0..MAX_UNLOCKED_IO_ROUNDS {
+            let current_tip = self.pos_verifier.try_get_latest_pos_reference();
+            let io_plan = {
+                let inner = self.inner.read();
+                let future_inner = self.future_blocks.read_guard();
+                match pos_cache.try_resolve_external_protected_or_plan_io(
+                    &inner.gc_delta,
+                    &future_inner.gc_delta,
+                    current_tip,
+                    |emit| {
+                        Self::emit_gc_protected_headers_locked(
+                            &inner,
+                            &future_inner,
+                            emit,
+                        );
+                    },
+                ) {
+                    Ok(ext) => return Ok(f(&inner, &future_inner, ext)),
+                    Err(None) => return Err(()),
+                    Err(Some(plan)) => plan,
+                }
+            };
+            pos_cache.execute_pending_io(
+                io_plan,
+                |pos_ref| self.pos_verifier.try_get_pivot_decision(pos_ref),
+                |after, up_to, limit| {
+                    self.pos_verifier
+                        .try_get_committed_blocks_after(after, up_to, limit)
+                },
+            );
+            if pos_cache.has_failed_this_tick() {
+                return Err(());
+            }
+        }
+        let current_tip = self.pos_verifier.try_get_latest_pos_reference();
+        let inner = self.inner.read();
+        let future_inner = self.future_blocks.read_guard();
+        match pos_cache.try_resolve_external_protected_or_plan_io(
+            &inner.gc_delta,
+            &future_inner.gc_delta,
+            current_tip,
+            |emit| {
+                Self::emit_gc_protected_headers_locked(
+                    &inner,
+                    &future_inner,
+                    emit,
+                );
+            },
+        ) {
+            Ok(ext) => Ok(f(&inner, &future_inner, ext)),
+            Err(_) => {
+                pos_cache.mark_failed_this_tick();
+                Err(())
+            }
+        }
+    }
+
     pub(crate) fn resolve_external_protected_hashes_for_gc_locked<'a>(
         inner: &SynchronizationGraphInner,
         future_inner: &FutureBlockContainerInner,
@@ -2567,22 +2799,10 @@ impl SynchronizationGraph {
             &future_inner.gc_delta,
             current_tip,
             |emit| {
-                for &index in &inner.unready_nodes {
-                    let node = &inner.arena[index];
-                    if node.graph_status > BLOCK_INVALID
-                        && node.graph_status < BLOCK_GRAPH_READY
-                    {
-                        emit(&node.block_header, false);
-                    }
-                }
-                for header in inner.catchup_buffered_headers.iter() {
-                    emit(header, true);
-                }
-                FutureBlockContainer::for_each_header_locked(
+                Self::emit_gc_protected_headers_locked(
+                    inner,
                     future_inner,
-                    |header| {
-                        emit(header, true);
-                    },
+                    emit,
                 );
             },
             |pos_ref| inner.pos_verifier.try_get_pivot_decision(pos_ref),

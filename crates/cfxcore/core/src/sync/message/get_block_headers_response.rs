@@ -193,7 +193,7 @@ impl GetBlockHeadersResponse {
                     ctx.manager
                         .graph
                         .future_blocks
-                        .insert(header.clone(), ctx.node_id);
+                        .insert(header, ctx.node_id);
                     continue;
                 }
             }

@@ -53,14 +53,23 @@ impl EraCheckpointConfig {
 
         if let Some((prev, cur)) = data_man.db_manager.checkpoint_hashes_from_db()
         {
-            if (prev, cur) == (self.era_pivot_hash, self.stable_hash)
-                && data_man.db_manager.gc_progress_state_from_db().is_none()
-                && data_man.db_manager.gc_progress_from_db().is_none()
-            {
-                data_man.advance_gc_progress_for_fresh_checkpoint(
-                    self.era_epoch,
-                );
-                return Ok(true);
+            if (prev, cur) == (self.era_pivot_hash, self.stable_hash) {
+                if data_man.db_manager.gc_progress_state_from_db().is_none() {
+                    data_man.recover_era_checkpoint(
+                        self.era_epoch,
+                        &self.era_pivot_hash,
+                        &self.stable_hash,
+                    );
+                    return Ok(true);
+                }
+                if data_man.get_cur_consensus_era_genesis_hash()
+                    == data_man.true_genesis.hash()
+                {
+                    data_man.set_in_memory_era_checkpoint(
+                        &self.era_pivot_hash,
+                        &self.stable_hash,
+                    );
+                }
             }
             return Ok(false);
         }
@@ -222,36 +231,117 @@ mod tests {
     #[test]
     fn test_era_checkpoint_recovers_partial_anchor_without_gc_state() {
         let dir = TempDir::new();
-        let data_man = make_data_man(dir.path());
-        data_man
-            .db_manager
-            .insert_executed_epoch_set_hashes_to_db(
-                1,
-                &vec![H256::from_low_u64_be(0xdef)],
-            );
         let ckpt = EraCheckpointConfig {
             era_epoch: 40_000,
             era_pivot_hash: H256::from_low_u64_be(0x4444),
             stable_hash: H256::from_low_u64_be(0x5555),
             trusted_blame_block: None,
         };
-        // Simulate crash between persisting checkpoint hashes and GC state.
-        data_man
-            .db_manager
-            .insert_checkpoint_hashes_to_db(
-                &ckpt.era_pivot_hash,
-                &ckpt.stable_hash,
-            );
-        assert!(data_man.db_manager.gc_progress_state_from_db().is_none());
-        assert!(data_man.db_manager.gc_progress_from_db().is_none());
+        {
+            let data_man = make_data_man(dir.path());
+            data_man
+                .db_manager
+                .insert_executed_epoch_set_hashes_to_db(
+                    1,
+                    &vec![H256::from_low_u64_be(0xdef)],
+                );
+            // Simulate crash between persisting checkpoint hashes and GC state.
+            data_man
+                .db_manager
+                .insert_checkpoint_hashes_to_db(
+                    &ckpt.era_pivot_hash,
+                    &ckpt.stable_hash,
+                );
+            assert!(data_man.db_manager.gc_progress_state_from_db().is_none());
+            assert!(data_man.db_manager.gc_progress_from_db().is_none());
+        }
 
-        assert!(ckpt.apply_to_fresh_db(&data_man, 20_000).unwrap());
-        assert_eq!(data_man.db_manager.gc_progress_from_db(), Some(0));
+        // Reopening against the same DB must not panic on the incomplete anchor.
+        {
+            let reopened = make_data_man(dir.path());
+            assert_eq!(
+                reopened.get_cur_consensus_era_genesis_hash(),
+                reopened.true_genesis.hash()
+            );
+            assert!(ckpt.apply_to_fresh_db(&reopened, 20_000).unwrap());
+            assert_eq!(
+                reopened.get_cur_consensus_era_genesis_hash(),
+                ckpt.era_pivot_hash
+            );
+            assert_eq!(
+                reopened.get_cur_consensus_era_stable_hash(),
+                ckpt.stable_hash
+            );
+            assert_eq!(reopened.db_manager.gc_progress_from_db(), Some(0));
+            assert_eq!(
+                reopened.db_manager.gc_progress_state_from_db(),
+                Some((0, 40_000, 0, 0, Some((40_000, 40_000))))
+            );
+            // Subsequent call with persisted GC state is idempotent.
+            assert!(!ckpt.apply_to_fresh_db(&reopened, 20_000).unwrap());
+        }
+
+        // Reopening a second time with full GC state but still unsynced anchor
+        // header/context must also succeed without panicking and restore the
+        // in-memory checkpoint hashes.
+        {
+            let reopened2 = make_data_man(dir.path());
+            assert!(!ckpt.apply_to_fresh_db(&reopened2, 20_000).unwrap());
+            assert_eq!(
+                reopened2.get_cur_consensus_era_genesis_hash(),
+                ckpt.era_pivot_hash
+            );
+            assert_eq!(
+                reopened2.get_cur_consensus_era_stable_hash(),
+                ckpt.stable_hash
+            );
+        }
+    }
+
+    #[test]
+    fn test_era_checkpoint_recovers_missing_gc_state_preserving_legacy_cursor() {
+        let dir = TempDir::new();
+        let ckpt = EraCheckpointConfig {
+            era_epoch: 40_000,
+            era_pivot_hash: H256::from_low_u64_be(0x6666),
+            stable_hash: H256::from_low_u64_be(0x7777),
+            trusted_blame_block: None,
+        };
+        {
+            let data_man = make_data_man(dir.path());
+            data_man
+                .db_manager
+                .insert_executed_epoch_set_hashes_to_db(
+                    1,
+                    &vec![H256::from_low_u64_be(0x123)],
+                );
+            // Simulate SQLite crash after writing checkpoint and legacy cursor,
+            // before writing full GC_PROGRESS_STATE_KEY.
+            data_man
+                .db_manager
+                .insert_checkpoint_hashes_to_db(
+                    &ckpt.era_pivot_hash,
+                    &ckpt.stable_hash,
+                );
+            data_man.db_manager.insert_gc_progress_to_db(123);
+            assert!(data_man.db_manager.gc_progress_state_from_db().is_none());
+            assert_eq!(data_man.db_manager.gc_progress_from_db(), Some(123));
+        }
+
+        let reopened = make_data_man(dir.path());
+        assert!(ckpt.apply_to_fresh_db(&reopened, 20_000).unwrap());
         assert_eq!(
-            data_man.db_manager.gc_progress_state_from_db(),
-            Some((0, 40_000, 0, 0, Some((40_000, 40_000))))
+            reopened.get_cur_consensus_era_genesis_hash(),
+            ckpt.era_pivot_hash
         );
-        // Subsequent call with persisted GC state is idempotent.
-        assert!(!ckpt.apply_to_fresh_db(&data_man, 20_000).unwrap());
+        assert_eq!(
+            reopened.get_cur_consensus_era_stable_hash(),
+            ckpt.stable_hash
+        );
+        assert_eq!(reopened.db_manager.gc_progress_from_db(), Some(123));
+        assert_eq!(
+            reopened.db_manager.gc_progress_state_from_db(),
+            Some((123, 40_000, 0, 0, Some((40_000, 40_000))))
+        );
     }
 }
