@@ -20,6 +20,7 @@ use tokio::{
 };
 
 const EXPIRED_CLEANUP_INTERVAL: Duration = Duration::from_millis(250);
+const MAX_LATENCY_ENTRIES: usize = 4096;
 pub const MAX_LATENCY_MS: f64 = 60_000.0;
 
 pub(crate) fn validate_latency_ms(latency_ms: f64) -> Result<Duration, Error> {
@@ -140,8 +141,23 @@ impl DelayScheduler {
         &self, node_id: NodeId, latency_ms: f64,
     ) -> Result<(), Error> {
         let duration = validate_latency_ms(latency_ms)?;
-        self.latencies.write().insert(node_id, duration);
+        if duration.is_zero() {
+            self.latencies.write().remove(&node_id);
+            return Ok(());
+        }
+        let mut map = self.latencies.write();
+        if !map.contains_key(&node_id) && map.len() >= MAX_LATENCY_ENTRIES {
+            return Err(Error::Msg(format!(
+                "latency table full (max {} entries)",
+                MAX_LATENCY_ENTRIES
+            )));
+        }
+        map.insert(node_id, duration);
         Ok(())
+    }
+
+    pub fn remove_latency(&self, node_id: &NodeId) {
+        self.latencies.write().remove(node_id);
     }
 
     pub fn latency_for(&self, node_id: &NodeId) -> Option<Duration> {
@@ -194,5 +210,35 @@ mod tests {
                 invalid
             );
         }
+    }
+
+    #[tokio::test]
+    async fn latency_map_removes_zero_and_caps_entries() {
+        let (_tx, rx) = watch::channel(false);
+        let scheduler =
+            DelayScheduler::spawn(&tokio::runtime::Handle::current(), rx);
+        let id0 = NodeId::from_low_u64_be(0);
+        scheduler.set_latency(id0, 50.0).unwrap();
+        assert_eq!(scheduler.latency_for(&id0), Some(Duration::from_millis(50)));
+        scheduler.set_latency(id0, 0.0).unwrap();
+        assert_eq!(scheduler.latency_for(&id0), None);
+
+        scheduler.set_latency(id0, 25.0).unwrap();
+        scheduler.remove_latency(&id0);
+        assert_eq!(scheduler.latency_for(&id0), None);
+
+        for i in 0..MAX_LATENCY_ENTRIES {
+            scheduler
+                .set_latency(NodeId::from_low_u64_be(1000 + i as u64), 10.0)
+                .unwrap();
+        }
+        // Updating an existing entry still succeeds when at capacity.
+        scheduler
+            .set_latency(NodeId::from_low_u64_be(1000), 20.0)
+            .unwrap();
+        // Adding a new entry past capacity is rejected.
+        assert!(scheduler
+            .set_latency(NodeId::from_low_u64_be(999_999), 10.0)
+            .is_err());
     }
 }

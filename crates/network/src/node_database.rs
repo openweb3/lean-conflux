@@ -628,14 +628,19 @@ impl NodeDatabase {
         }
         if selected.len() < target {
             let remaining = target - selected.len();
-            let entries = self.trusted_nodes.collect_nodes_with_tag_excluding(
+            let ids = self.trusted_node_tag_index.collect_matching(
                 remaining,
-                filter,
                 key,
                 value,
-                &mut |id| selected.contains(id) || exclude(id),
+                |id| {
+                    !selected.contains(id)
+                        && self
+                            .get(id, true)
+                            .is_some_and(|n| n.endpoint.is_allowed(filter))
+                        && !exclude(id)
+                },
             );
-            selected.extend(entries.into_iter().map(|e| e.id));
+            selected.extend(ids);
         }
         selected
     }
@@ -662,32 +667,23 @@ impl NodeDatabase {
     }
 
     /// Persist trust and untrusted node tables and clear all useless nodes.
-    pub fn save(&mut self) {
-        for snapshot in self.prepare_save() {
-            snapshot.write();
-        }
-    }
+    pub fn save(&mut self) { self.prepare_save().write(); }
 
     /// Snapshot all node tables in memory and clear useless entries so disk
     /// I/O can run on a blocking worker without holding the database lock.
-    pub fn prepare_save(
-        &mut self,
-    ) -> Vec<crate::node_table::NodeTableSaveSnapshot> {
-        let mut snapshots = Vec::with_capacity(3);
-        if let Some(s) = self.trusted_nodes.snapshot_for_save() {
-            snapshots.push(s);
-        }
+    pub fn prepare_save(&mut self) -> NodeDatabaseSaveBatch {
+        let trusted = self.trusted_nodes.snapshot_for_save();
         self.trusted_nodes.clear_useless();
 
-        if let Some(s) = self.untrusted_nodes.snapshot_for_save() {
-            snapshots.push(s);
-        }
+        let untrusted = self.untrusted_nodes.snapshot_for_save();
         self.untrusted_nodes.clear_useless();
 
-        if let Some(s) = self.blacklisted_nodes.snapshot_for_save() {
-            snapshots.push(s);
+        let blacklisted = self.blacklisted_nodes.snapshot_for_save();
+        NodeDatabaseSaveBatch {
+            trusted,
+            untrusted,
+            blacklisted,
         }
-        snapshots
     }
 
     /// Promote untrusted nodes to trusted with the given duration.
@@ -1536,5 +1532,123 @@ mod tests {
                 |_| false
             )
             .is_empty());
+    }
+
+    #[test]
+    fn sample_trusted_node_ids_with_tag_excluding_finds_rare_tag_via_index() {
+        let mut db = NodeDatabase::new(None, 0);
+        for i in 1..=50u64 {
+            db.insert_trusted(NodeEntry {
+                id: NodeId::from_low_u64_be(i),
+                endpoint: NodeEndpoint {
+                    address: format!("203.0.113.{}:32323", i)
+                        .parse()
+                        .unwrap(),
+                    udp_port: 32323,
+                },
+            });
+        }
+        let rare_id = NodeId::from_low_u64_be(999);
+        let key = "node_type".to_string();
+        let val = "archive".to_string();
+        db.insert_trusted(NodeEntry {
+            id: rare_id,
+            endpoint: NodeEndpoint {
+                address: "198.51.100.1:32323".parse().unwrap(),
+                udp_port: 32323,
+            },
+        });
+        db.set_tag(rare_id, &key, &val);
+
+        let filter = crate::IpFilter::default();
+        let found = db.sample_trusted_node_ids_with_tag_excluding(
+            4,
+            &filter,
+            &key,
+            &val,
+            |_| false,
+        );
+        assert_eq!(found, [rare_id].into_iter().collect());
+    }
+
+    #[test]
+    fn save_skips_untrusted_when_trusted_write_fails_preserving_promoted_peer() {
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/cfx-node-db-save-order-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dir_str = dir.to_string_lossy().to_string();
+        let id = NodeId::from_low_u64_be(4242);
+        let entry = NodeEntry {
+            id,
+            endpoint: NodeEndpoint {
+                address: "198.51.100.42:32323".parse().unwrap(),
+                udp_port: 32323,
+            },
+        };
+        {
+            let mut db = NodeDatabase::new(Some(dir_str.clone()), 1);
+            db.set_save_on_drop(false);
+            db.insert_with_token(entry.clone(), 1);
+            db.save();
+        }
+        // Replace trusted file with a directory so writing trusted fails.
+        let trusted_path = dir.join(super::TRUSTED_NODES_FILE);
+        let _ = std::fs::remove_file(&trusted_path);
+        std::fs::create_dir_all(&trusted_path).unwrap();
+
+        {
+            let mut db = NodeDatabase::new(Some(dir_str.clone()), 1);
+            db.set_save_on_drop(false);
+            db.insert_trusted(entry);
+            db.save();
+        }
+
+        // Remove blocking dir and reopen: promoted peer must still exist in untrusted.
+        let _ = std::fs::remove_dir_all(&trusted_path);
+        let mut reopened = NodeDatabase::new(Some(dir_str), 1);
+        reopened.set_save_on_drop(false);
+        assert!(
+            reopened.get(&id, false).is_some(),
+            "promoted peer must remain in untrusted file when trusted save fails"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Ordered snapshot batch for `NodeDatabase`. Writing trusted before untrusted
+/// and skipping untrusted if trusted fails to publish prevents losing promoted
+/// peers from both files on partial disk failure.
+pub struct NodeDatabaseSaveBatch {
+    trusted: Option<crate::node_table::NodeTableSaveSnapshot>,
+    untrusted: Option<crate::node_table::NodeTableSaveSnapshot>,
+    blacklisted: Option<crate::node_table::NodeTableSaveSnapshot>,
+}
+
+impl NodeDatabaseSaveBatch {
+    pub fn is_empty(&self) -> bool {
+        self.trusted.is_none()
+            && self.untrusted.is_none()
+            && self.blacklisted.is_none()
+    }
+
+    pub fn write(self) {
+        let trusted_ok = match self.trusted {
+            Some(s) => s.write(),
+            None => true,
+        };
+        if let Some(s) = self.untrusted {
+            if trusted_ok {
+                let _ = s.write();
+            } else {
+                warn!(
+                    "Skipping untrusted node table save because trusted node table failed to publish"
+                );
+            }
+        }
+        if let Some(s) = self.blacklisted {
+            let _ = s.write();
+        }
     }
 }

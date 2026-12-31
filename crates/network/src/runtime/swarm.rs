@@ -3,13 +3,14 @@
 // See http://www.gnu.org/licenses/
 
 use crate::{
-    node_database::DropCheck,
-    node_table::{NodeId, NodeTableSaveSnapshot},
+    node_database::{DropCheck, NodeDatabaseSaveBatch},
+    node_table::NodeId,
     runtime::{
         discovery_service::{DiscoveryCommand, DiscoveryService},
         session_active::run_active_session,
         session_manager::{
-            IngressAdmission, ReputationState, RuntimeSessionManager,
+            AppliedPenalty, IngressAdmission, ReputationState,
+            RuntimeSessionManager,
         },
         session_pending::{
             run_pending_inbound, run_pending_outbound,
@@ -48,7 +49,7 @@ const PROVISIONAL_ARCHIVE_CONFIRM_TIMEOUT: Duration = Duration::from_secs(15);
 const ARCHIVE_RETRY_COOLDOWN: Duration = Duration::from_secs(300);
 
 struct SaveQueueState {
-    latest_snapshots: Option<Vec<NodeTableSaveSnapshot>>,
+    latest_snapshots: Option<NodeDatabaseSaveBatch>,
     pending_acks: Vec<std::sync::mpsc::SyncSender<()>>,
     closed: bool,
 }
@@ -76,9 +77,7 @@ impl SaveQueue {
             .spawn(move || {
                 while let Some((snapshots, acks)) = worker.take_next() {
                     if let Some(snapshots) = snapshots {
-                        for snapshot in snapshots {
-                            snapshot.write();
-                        }
+                        snapshots.write();
                     }
                     for tx in acks {
                         let _ = tx.send(());
@@ -103,7 +102,7 @@ impl SaveQueue {
     }
 
     pub(crate) fn enqueue(
-        &self, snapshots: Vec<NodeTableSaveSnapshot>,
+        &self, snapshots: NodeDatabaseSaveBatch,
         ack: Option<std::sync::mpsc::SyncSender<()>>,
     ) {
         let mut state = self.inner.0.lock();
@@ -129,7 +128,7 @@ impl SaveQueue {
     fn take_next(
         &self,
     ) -> Option<(
-        Option<Vec<NodeTableSaveSnapshot>>,
+        Option<NodeDatabaseSaveBatch>,
         Vec<std::sync::mpsc::SyncSender<()>>,
     )> {
         let mut state = self.inner.0.lock();
@@ -718,6 +717,9 @@ impl Swarm {
                     ));
                 }
                 self.shared.node_db.write().remove_dropped(&node_id);
+                if let Some(ref delay) = self.shared.delay {
+                    delay.remove_latency(&node_id);
+                }
                 if let Some(ref disc_tx) = self.discovery_tx {
                     if let Err(mpsc::error::SendError(
                         DiscoveryCommand::InvalidateNode { ack: Some(tx), .. },
@@ -830,8 +832,29 @@ impl Swarm {
         }
 
         let self_id = *self.shared.keys.public();
-        let sampled_archive_nodes = self.sample_archive_nodes(&self_id);
         let handshake_count = self.sessions.pending_count();
+        let max_handshakes_per_round =
+            (self.shared.config.max_handshakes / 2).max(1);
+        let budget = min(
+            max_handshakes_per_round,
+            self.shared
+                .config
+                .max_handshakes
+                .saturating_sub(handshake_count),
+        );
+        if budget == 0 {
+            trace!(
+                "Skipping housekeeping dial round: handshake slots full ({}/{})",
+                handshake_count,
+                self.shared.config.max_handshakes
+            );
+            return;
+        }
+        let sampled_archive_nodes = self.sample_archive_nodes(&self_id);
+        let non_reserved_sampled_archive_count = sampled_archive_nodes
+            .iter()
+            .filter(|id| !reserved_set.contains(*id))
+            .count();
         let egress_count = self.sessions.non_reserved_egress_count(&reserved_set);
         let pending_egress_count =
             self.sessions.non_reserved_pending_outbound_count(&reserved_set);
@@ -842,7 +865,9 @@ impl Swarm {
             .config
             .max_outgoing_peers
             .saturating_sub(
-                egress_count + pending_egress_count + sampled_archive_nodes.len(),
+                egress_count
+                    + pending_egress_count
+                    + non_reserved_sampled_archive_count,
             );
         let samples: Vec<NodeId> = if egress_attempt_count == 0 {
             Vec::new()
@@ -875,15 +900,6 @@ impl Swarm {
             reserved_nodes.rotate_left(rot);
             self.reserved_cursor = self.reserved_cursor.wrapping_add(1);
         }
-        let max_handshakes_per_round =
-            (self.shared.config.max_handshakes / 2).max(1);
-        let budget = min(
-            max_handshakes_per_round,
-            self.shared
-                .config
-                .max_handshakes
-                .saturating_sub(handshake_count),
-        );
 
         let mut started = 0usize;
         let mut remaining_non_reserved = self
@@ -1111,7 +1127,16 @@ impl Swarm {
                         "Session closed: peer={}, node={:?}, reason={}, rep_state={:?}",
                         peer_id, node_id, reason, rec.reputation_state
                     );
-                    if rec.is_provisional_archive() && op.is_some() {
+                    let penalized_close = op.is_some()
+                        || matches!(
+                            rec.reputation_state,
+                            ReputationState::Settled(
+                                AppliedPenalty::Failure
+                                    | AppliedPenalty::Demotion
+                                    | AppliedPenalty::Remove
+                            )
+                        );
+                    if rec.is_provisional_archive() && penalized_close {
                         self.archive_retry_backoff.insert(
                             node_id,
                             tokio::time::Instant::now()
@@ -1531,6 +1556,9 @@ impl Swarm {
             }
             UpdateNodeOperation::Remove => {
                 self.shared.node_db.write().set_blacklisted(node_id);
+                if let Some(ref delay) = self.shared.delay {
+                    delay.remove_latency(node_id);
+                }
             }
         }
     }
@@ -3646,5 +3674,124 @@ mod tests {
             ack_rx.try_recv(),
             Err(std::sync::mpsc::TryRecvError::Disconnected)
         ));
+    }
+
+    #[tokio::test]
+    async fn housekeeping_returns_early_when_handshake_budget_is_zero() {
+        use crate::node_table::{NodeEndpoint, NodeEntry};
+        let (mut swarm, _, _, shared) = make_test_swarm(2, 1).await;
+        shared
+            .minimum_peer_protocol_version
+            .write()
+            .push(crate::ProtocolInfo {
+                protocol: *b"cfx",
+                version: crate::ProtocolVersion(1),
+            });
+        let reserved_id = NodeId::from_low_u64_be(501);
+        shared.reserved_nodes.write().insert(reserved_id);
+        shared.node_db.write().insert_trusted(NodeEntry {
+            id: reserved_id,
+            endpoint: NodeEndpoint {
+                address: "198.51.100.11:43501".parse().unwrap(),
+                udp_port: 43501,
+            },
+        });
+        let max_hs = shared.config.max_handshakes;
+        for i in 0..max_hs {
+            let addr: SocketAddr = format!("10.20.0.{}:32323", (i % 250) + 1)
+                .parse()
+                .unwrap();
+            let _ = swarm.sessions.try_begin_outbound(
+                NodeId::from_low_u64_be(1000 + i as u64),
+                addr,
+                false,
+            );
+        }
+        assert_eq!(swarm.sessions.pending_count(), max_hs);
+        let cursor_before = swarm.reserved_cursor;
+        swarm.on_housekeeping();
+        assert_eq!(swarm.reserved_cursor, cursor_before);
+        assert!(!swarm.sessions.contains_node(&reserved_id));
+    }
+
+    #[tokio::test]
+    async fn reserved_archive_sample_does_not_consume_ordinary_outgoing_quota() {
+        use crate::node_table::{NodeEndpoint, NodeEntry};
+        let (mut swarm, _, _, shared) = make_test_swarm(1, 1).await;
+        shared
+            .minimum_peer_protocol_version
+            .write()
+            .push(crate::ProtocolInfo {
+                protocol: *b"cfx",
+                version: crate::ProtocolVersion(1),
+            });
+        let reserved_archive = NodeId::from_low_u64_be(601);
+        let ordinary_peer = NodeId::from_low_u64_be(602);
+        let key: String = NODE_TAG_NODE_TYPE.into();
+        let val: String = NODE_TAG_ARCHIVE.into();
+        shared.reserved_nodes.write().insert(reserved_archive);
+        {
+            let mut db = shared.node_db.write();
+            db.insert_trusted(NodeEntry {
+                id: reserved_archive,
+                endpoint: NodeEndpoint {
+                    address: "198.51.100.1:43601".parse().unwrap(),
+                    udp_port: 43601,
+                },
+            });
+            db.set_tag(reserved_archive, &key, &val);
+            db.insert_trusted(NodeEntry {
+                id: ordinary_peer,
+                endpoint: NodeEndpoint {
+                    address: "203.0.113.2:43602".parse().unwrap(),
+                    udp_port: 43602,
+                },
+            });
+        }
+        swarm.on_housekeeping();
+        assert!(swarm.sessions.contains_node(&reserved_archive));
+        assert!(swarm.sessions.contains_node(&ordinary_peer));
+    }
+
+    #[tokio::test]
+    async fn provisional_archive_settled_failure_triggers_retry_backoff() {
+        let (mut swarm, _, _, shared) = make_test_swarm(1, 1).await;
+        let node_id = NodeId::from_low_u64_be(701);
+        let addr: SocketAddr = "127.0.0.1:43701".parse().unwrap();
+        let (handle, ..) = ActiveSessionHandle::new(
+            701,
+            SessionId::default(),
+            node_id,
+            addr,
+            true,
+            vec![],
+            0,
+        );
+        shared.router.insert_if_live(handle.clone());
+        swarm.sessions.insert_active(handle);
+        swarm
+            .sessions
+            .mark_provisional_archive(701, tokio::time::Instant::now());
+
+        swarm.handle_command(SwarmCommand::Disconnect {
+            peer_id: Some(701),
+            node_id,
+            op: Some(UpdateNodeOperation::Failure),
+            reason: "protocol error".into(),
+            cancelled: None,
+            ack: None,
+        });
+        assert!(!swarm.archive_retry_backoff.contains_key(&node_id));
+
+        swarm.handle_event(SwarmEvent::SessionClosed {
+            peer_id: 701,
+            node_id,
+            op: None,
+            reason: "protocol error".into(),
+        });
+        assert!(
+            swarm.archive_retry_backoff.contains_key(&node_id),
+            "settled Failure on Disconnect must back off provisional archive on SessionClosed(None)"
+        );
     }
 }

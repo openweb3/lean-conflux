@@ -466,31 +466,6 @@ impl NodeTable {
         &self, count: usize, filter: &IpFilter,
         exclude: &mut impl FnMut(&NodeId) -> bool,
     ) -> Vec<NodeEntry> {
-        self.collect_nodes_matching_excluding(
-            count,
-            Some(filter),
-            |_| true,
-            exclude,
-        )
-    }
-
-    pub(crate) fn collect_nodes_with_tag_excluding(
-        &self, count: usize, filter: &IpFilter, key: &str, value: &str,
-        exclude: &mut impl FnMut(&NodeId) -> bool,
-    ) -> Vec<NodeEntry> {
-        self.collect_nodes_matching_excluding(
-            count,
-            Some(filter),
-            |n| n.tags.get(key).map(|v| v.as_str()) == Some(value),
-            exclude,
-        )
-    }
-
-    fn collect_nodes_matching_excluding(
-        &self, count: usize, filter: Option<&IpFilter>,
-        predicate: impl Fn(&Node) -> bool,
-        exclude: &mut impl FnMut(&NodeId) -> bool,
-    ) -> Vec<NodeEntry> {
         if count == 0 {
             return Vec::new();
         }
@@ -521,12 +496,7 @@ impl NodeTable {
                     }
                 })
                 .expect("index within total");
-            if let Some(f) = filter {
-                if !node.endpoint.is_allowed(f) {
-                    continue;
-                }
-            }
-            if !predicate(node) || exclude(&node.id) {
+            if !node.endpoint.is_allowed(filter) || exclude(&node.id) {
                 continue;
             }
             selected.push(NodeEntry {
@@ -1107,6 +1077,67 @@ impl From<std::io::Error> for SnapshotWriteError {
     }
 }
 
+/// If a stale `.recovery` file already exists beside `target`, atomically
+/// replace it with the synced new snapshot bytes before renaming `tmp_path`
+/// over `target`. Otherwise, a crash between renaming `target` and unlinking
+/// the stale `.recovery` (or an unlink failure) would let the next startup
+/// load the older `.recovery` snapshot and roll back newer state.
+fn sync_stale_recovery_before_rename(
+    target: &Path, tmp_path: &Path, serialized: &[u8],
+) -> Result<bool, SnapshotWriteError> {
+    let Some(recovery_path) = recovery_path_for(target) else {
+        return Ok(false);
+    };
+    match fs::symlink_metadata(&recovery_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(false);
+        }
+        Err(e) => return Err(e.into()),
+        Ok(_) => {}
+    }
+
+    let mut recovery_tmp_os = tmp_path.as_os_str().to_os_string();
+    recovery_tmp_os.push(".rec");
+    let recovery_tmp_path = PathBuf::from(recovery_tmp_os);
+
+    #[cfg(unix)]
+    let rec_file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&recovery_tmp_path)?
+    };
+    #[cfg(not(unix))]
+    let rec_file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&recovery_tmp_path)?;
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut writer = BufWriter::new(&rec_file);
+        writer.write_all(serialized)?;
+        writer.flush()?;
+        drop(writer);
+        rec_file.sync_all()?;
+        drop(rec_file);
+        fs::rename(&recovery_tmp_path, &recovery_path)?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&recovery_tmp_path);
+        return Err(err.into());
+    }
+    if let Some(err) = sync_parent_dir(target) {
+        return Err(SnapshotWriteError {
+            err,
+            published_recovery: true,
+        });
+    }
+    Ok(true)
+}
+
 fn write_snapshot_in_place_with_recovery(
     existing_file: &mut fs::File, target: &Path, synced_tmp: &Path,
     serialized: &[u8], created_tmp: &mut bool,
@@ -1239,6 +1270,8 @@ fn write_snapshot_with_tmp(
                 return Ok(None);
             }
         }
+        let published_recovery =
+            sync_stale_recovery_before_rename(target, tmp_path, &serialized)?;
         if let Err(err) = fs::rename(tmp_path, target) {
             #[cfg(unix)]
             if is_rename_ebusy_error(&err) {
@@ -1252,11 +1285,18 @@ fn write_snapshot_with_tmp(
                         tmp_path,
                         &serialized,
                         &mut created_tmp,
-                    )?;
+                    )
+                    .map_err(|mut e| {
+                        e.published_recovery |= published_recovery;
+                        e
+                    })?;
                     return Ok(None);
                 }
             }
-            return Err(err.into());
+            return Err(SnapshotWriteError {
+                err,
+                published_recovery,
+            });
         }
         created_tmp = false;
         #[cfg(unix)]
@@ -1313,7 +1353,10 @@ fn write_snapshot_with_retry(
 }
 
 impl NodeTableSaveSnapshot {
-    pub fn write(self) {
+    /// Persist the snapshot to disk. Returns `true` when the snapshot (or a
+    /// newer generation) is durably published (including via `.recovery`), and
+    /// `false` if publication failed before replacing on-disk state.
+    pub fn write(self) -> bool {
         let target = match resolve_save_target(&self.path) {
             Ok(t) => t,
             Err(e) => {
@@ -1321,27 +1364,27 @@ impl NodeTableSaveSnapshot {
                     "Error resolving node table path {:?}: {:?}",
                     self.path, e
                 );
-                return;
+                return false;
             }
         };
         if let Some(dir) = target.parent() {
             if !dir.as_os_str().is_empty() {
                 if let Err(e) = fs::create_dir_all(dir) {
                     warn!("Error creating node table directory: {:?}", e);
-                    return;
+                    return false;
                 }
             }
         }
         if target.file_name().is_none() {
             warn!("Invalid node table path without file name: {:?}", target);
-            return;
+            return false;
         }
 
         let lock_key = normalize_lock_key(&target);
         let path_lock = lock_for_path(&lock_key);
         let mut last_gen = path_lock.lock();
         if self.generation <= *last_gen {
-            return;
+            return true;
         }
 
         match write_snapshot_with_retry(&target, &self.table, &mut || {
@@ -1357,9 +1400,11 @@ impl NodeTableSaveSnapshot {
                         target, e
                     );
                 }
+                true
             }
             Err(write_err) => {
-                if write_err.published_recovery {
+                let published = write_err.published_recovery;
+                if published {
                     // Once the synced `.recovery` file is published, startup
                     // treats it as authoritative, so advance generation even
                     // if updating the live primary file subsequently failed.
@@ -1369,6 +1414,7 @@ impl NodeTableSaveSnapshot {
                     "Error writing node table file {:?}: {:?}",
                     target, write_err.err
                 );
+                published
             }
         }
     }
@@ -2105,5 +2151,76 @@ mod unix_perm_tests {
             std::io::ErrorKind::Other,
             "not ebusy"
         )));
+    }
+
+    #[test]
+    fn stale_recovery_is_updated_before_rename_and_never_rolls_back() {
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/cfx-node-table-stale-rec-rollback-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("nodes.json");
+        let recovery = recovery_path_for(&target).unwrap();
+
+        let id_a = NodeId::from_low_u64_be(91);
+        let id_b = NodeId::from_low_u64_be(92);
+        let node_a = Node::new(
+            id_a,
+            NodeEndpoint {
+                address: "127.0.0.1:32391".parse().unwrap(),
+                udp_port: 32391,
+            },
+        );
+        let node_b = Node::new(
+            id_b,
+            NodeEndpoint {
+                address: "127.0.0.1:32392".parse().unwrap(),
+                udp_port: 32392,
+            },
+        );
+        let json_a = serde_json::to_vec_pretty(&json::NodeTable {
+            nodes: vec![json::Node::from(&node_a)],
+        })
+        .unwrap();
+        let table_b = json::NodeTable {
+            nodes: vec![json::Node::from(&node_b)],
+        };
+        let json_b = serde_json::to_vec_pretty(&table_b).unwrap();
+
+        // Case 1: syncing stale `.recovery` A before rename overwrites it with B
+        // so even if `.recovery` survives (e.g. unlink fails), startup loads B.
+        fs::write(&target, &json_a).unwrap();
+        fs::write(&recovery, &json_a).unwrap();
+        let tmp_b = dir.join("nodes.json.tmp.b");
+        assert!(sync_stale_recovery_before_rename(&target, &tmp_b, &json_b).unwrap());
+        let mut loaded = NodeTable::new(
+            Some(dir.to_string_lossy().to_string()),
+            "nodes.json",
+        );
+        loaded.set_save_on_drop(false);
+        assert!(loaded.get(&id_b).is_some());
+        assert!(loaded.get(&id_a).is_none());
+
+        // Case 2: normal save with stale `.recovery` A publishes B and removes `.recovery`.
+        fs::write(&target, &json_a).unwrap();
+        fs::write(&recovery, &json_a).unwrap();
+        let snap = NodeTableSaveSnapshot {
+            path: target.clone(),
+            generation: SNAPSHOT_GEN.fetch_add(1, Ordering::AcqRel),
+            table: table_b,
+        };
+        assert!(snap.write());
+        assert!(!recovery.exists());
+        let mut loaded2 = NodeTable::new(
+            Some(dir.to_string_lossy().to_string()),
+            "nodes.json",
+        );
+        loaded2.set_save_on_drop(false);
+        assert!(loaded2.get(&id_b).is_some());
+        assert!(loaded2.get(&id_a).is_none());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

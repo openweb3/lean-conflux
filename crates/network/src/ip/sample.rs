@@ -59,6 +59,10 @@ impl<K: Hash + Eq + Clone, V> SampleHashMap<K, V> {
     }
 
     pub fn is_empty(&self) -> bool { self.items.is_empty() }
+
+    pub fn len(&self) -> usize { self.items.len() }
+
+    pub fn iter(&self) -> Iter<'_, (K, V)> { self.items.iter() }
 }
 
 /// HashSet that provide sampling in O(1) complexity.

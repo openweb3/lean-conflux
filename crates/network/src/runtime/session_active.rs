@@ -349,7 +349,8 @@ async fn run_active_session_with_timeouts(
         return;
     }
 
-    let (mut reader, mut writer) = stream.into_split();
+    let (reader, mut writer) = stream.into_split();
+    let mut reader = tokio::io::BufReader::with_capacity(8 * 1024, reader);
     let codec = ConfluxFrameCodec::default();
     let mut writer_stop_rx = disconnect_rx;
     let writer_handle = handle.clone();
@@ -463,6 +464,7 @@ async fn run_active_session_with_timeouts(
     let mut connected_deadline: Option<tokio::time::Instant> =
         Some(connected_deadline_initial);
     let mut first_frame_deadline: Option<tokio::time::Instant> = None;
+    let mut partial_header_deadline: Option<tokio::time::Instant> = None;
     let mut dispatched_required_first_frame = false;
 
     let liveness_timeout_close = |is_first_frame: bool| {
@@ -549,6 +551,7 @@ async fn run_active_session_with_timeouts(
                 &codec,
                 idle_deadline,
                 READ_FRAME_HEADER_TIMEOUT,
+                &mut partial_header_deadline,
                 |buf_len| handle.record_read(buf_len),
             ) => match hdr_res {
                 Ok(result) => Ok(result),
@@ -763,8 +766,6 @@ async fn run_active_session_with_timeouts(
                 if negotiated && shared.handlers.read().contains_key(&protocol) {
                     let data =
                         detach_if_large_slab(packet.data, read_buf_slab_cap);
-                    let is_required_frame = !dispatched_required_first_frame
-                        && PROTOCOLS_REQUIRING_FIRST_FRAME.contains(&protocol);
                     let dispatch_cost =
                         data.len().clamp(1, DISPATCH_SHARD_BYTE_BUDGET) as u32;
                     let acquire_fut = shard
@@ -823,7 +824,7 @@ async fn run_active_session_with_timeouts(
                                 }
                             }
                             _ = tokio::time::sleep_until(ld), if active_liveness.is_some() => {
-                                let close = if ld_is_ff && is_required_frame {
+                                let close = if ld_is_ff {
                                     (None, "dispatch congestion timeout".to_string())
                                 } else {
                                     liveness_timeout_close(ld_is_ff)
@@ -903,7 +904,7 @@ async fn run_active_session_with_timeouts(
                                 }
                             }
                             _ = tokio::time::sleep_until(ld), if active_liveness.is_some() => {
-                                let close = if ld_is_ff && is_required_frame {
+                                let close = if ld_is_ff {
                                     (None, "dispatch congestion timeout".to_string())
                                 } else {
                                     liveness_timeout_close(ld_is_ff)
@@ -1109,6 +1110,7 @@ async fn wait_done(rx: &mut watch::Receiver<bool>) {
 async fn read_next_frame_header<R, F>(
     reader: &mut R, read_buf: &mut BytesMut, codec: &ConfluxFrameCodec,
     idle_deadline: Option<tokio::time::Instant>, header_timeout: Duration,
+    partial_header_deadline: &mut Option<tokio::time::Instant>,
     mut on_read: F,
 ) -> Result<Option<usize>, HeaderReadError>
 where
@@ -1116,6 +1118,7 @@ where
     F: FnMut(usize),
 {
     if read_buf.is_empty() {
+        *partial_header_deadline = None;
         let mut limited = reader.take(codec.data_len_bytes() as u64);
         let n = match idle_deadline {
             Some(deadline) => tokio::time::timeout_at(
@@ -1134,16 +1137,22 @@ where
             return Ok(None);
         }
         on_read(read_buf.len());
+        if read_buf.len() < codec.data_len_bytes() {
+            *partial_header_deadline =
+                Some(tokio::time::Instant::now() + header_timeout);
+        }
     }
     if read_buf.len() >= codec.data_len_bytes() {
+        *partial_header_deadline = None;
         return codec.peek_frame_len(read_buf).map_err(HeaderReadError::Io);
     }
-    let header_deadline = tokio::time::Instant::now() + header_timeout;
+    let header_deadline = *partial_header_deadline
+        .get_or_insert_with(|| tokio::time::Instant::now() + header_timeout);
     let (effective_deadline, is_first_frame) = match idle_deadline {
         Some(ffd) if ffd <= header_deadline => (ffd, true),
         _ => (header_deadline, false),
     };
-    tokio::time::timeout_at(
+    let result = tokio::time::timeout_at(
         effective_deadline,
         read_frame_header_with_progress(reader, read_buf, codec, on_read),
     )
@@ -1155,7 +1164,9 @@ where
             HeaderReadError::HeaderTimeout
         }
     })?
-    .map_err(HeaderReadError::Io)
+    .map_err(HeaderReadError::Io)?;
+    *partial_header_deadline = None;
+    Ok(result)
 }
 
 enum HeaderReadError {
@@ -1520,12 +1531,14 @@ mod tests {
         let short_timeout = Duration::from_millis(80);
 
         // Phase 1: idle stream with 0 bytes must remain pending past header timeout.
+        let mut partial_deadline = None;
         let mut read_fut = Box::pin(read_next_frame_header(
             &mut reader,
             &mut read_buf,
             &codec,
             None,
             short_timeout,
+            &mut partial_deadline,
             |_| {},
         ));
         tokio::select! {
@@ -1545,6 +1558,7 @@ mod tests {
             &codec,
             None,
             short_timeout,
+            &mut partial_deadline,
             |_| {},
         )
         .await;
@@ -1556,12 +1570,14 @@ mod tests {
         let codec = ConfluxFrameCodec::default();
         let (_writer, mut reader) = tokio::io::duplex(64);
         let mut read_buf = BytesMut::new();
+        let mut partial_deadline = None;
         let err = read_next_frame_header(
             &mut reader,
             &mut read_buf,
             &codec,
             Some(tokio::time::Instant::now() + Duration::from_millis(80)),
             Duration::from_secs(5),
+            &mut partial_deadline,
             |_| {},
         )
         .await;
@@ -2036,13 +2052,18 @@ mod tests {
             _ => panic!("expected Connected"),
         };
         let _ = connected_done_tx.send(());
-        // Send an `hsb` frame so the reader blocks on shard.byte_budget while
-        // the required `cfx` first-frame deadline is ticking.
+        // Send an `hsb` frame followed by a queued `cfx` frame so the reader
+        // blocks on shard.byte_budget while the required `cfx` first-frame
+        // deadline is ticking.
         let codec = ConfluxFrameCodec::default();
         let hsb_frame =
             SessionPacket::assemble(PACKET_USER, 0, Some(*b"hsb"), vec![1; 16])
                 .unwrap();
+        let cfx_frame =
+            SessionPacket::assemble(PACKET_USER, 0, Some(*b"cfx"), vec![9; 16])
+                .unwrap();
         write_frame(&mut client, &codec, hsb_frame).await.unwrap();
+        write_frame(&mut client, &codec, cfx_frame).await.unwrap();
 
         let closed =
             tokio::time::timeout(Duration::from_secs(1), event_rx.recv())
@@ -2050,8 +2071,12 @@ mod tests {
                 .expect("dispatch byte-budget wait must honor first frame timeout")
                 .unwrap();
         match closed {
-            SwarmEvent::SessionClosed { reason, .. } => {
-                assert_eq!(reason, "first frame timeout");
+            SwarmEvent::SessionClosed { op, reason, .. } => {
+                assert!(
+                    op.is_none(),
+                    "local dispatch backpressure on mixed hsb/cfx session must not penalize peer"
+                );
+                assert_eq!(reason, "dispatch congestion timeout");
             }
             _ => panic!("expected SessionClosed"),
         }
@@ -2169,7 +2194,11 @@ mod tests {
         let hsb_frame =
             SessionPacket::assemble(PACKET_USER, 0, Some(*b"hsb"), vec![2; 16])
                 .unwrap();
+        let cfx_frame =
+            SessionPacket::assemble(PACKET_USER, 0, Some(*b"cfx"), vec![8; 16])
+                .unwrap();
         write_frame(&mut client, &codec, hsb_frame).await.unwrap();
+        write_frame(&mut client, &codec, cfx_frame).await.unwrap();
 
         let closed =
             tokio::time::timeout(Duration::from_secs(1), event_rx.recv())
@@ -2177,8 +2206,12 @@ mod tests {
                 .expect("shard.send wait must honor first frame timeout")
                 .unwrap();
         match closed {
-            SwarmEvent::SessionClosed { reason, .. } => {
-                assert_eq!(reason, "first frame timeout");
+            SwarmEvent::SessionClosed { op, reason, .. } => {
+                assert!(
+                    op.is_none(),
+                    "local dispatch backpressure on mixed hsb/cfx session must not penalize peer"
+                );
+                assert_eq!(reason, "dispatch congestion timeout");
             }
             _ => panic!("expected SessionClosed"),
         }
@@ -2737,5 +2770,118 @@ mod tests {
         }
         task.await.unwrap();
         drop(held_permit);
+    }
+
+    #[tokio::test]
+    async fn buf_reader_coalesces_back_to_back_frames_into_single_poll_read() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        struct CountingReader {
+            data: Vec<u8>,
+            pos: usize,
+            reads: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl tokio::io::AsyncRead for CountingReader {
+            fn poll_read(
+                mut self: Pin<&mut Self>, _cx: &mut Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                self.reads.fetch_add(1, Ordering::SeqCst);
+                let rem = &self.data[self.pos..];
+                let n = rem.len().min(buf.remaining());
+                buf.put_slice(&rem[..n]);
+                self.pos += n;
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let codec = ConfluxFrameCodec::default();
+        let mut wire_buf = BytesMut::new();
+        for i in 0..4u8 {
+            let payload = vec![i; 8];
+            codec.encode_slice(&payload, &mut wire_buf).unwrap();
+        }
+        let wire = wire_buf.to_vec();
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut reader = tokio::io::BufReader::with_capacity(
+            8 * 1024,
+            CountingReader {
+                data: wire,
+                pos: 0,
+                reads: reads.clone(),
+            },
+        );
+        let mut read_buf = BytesMut::new();
+        let mut partial_deadline = None;
+        for i in 0..4u8 {
+            let len = read_next_frame_header(
+                &mut reader,
+                &mut read_buf,
+                &codec,
+                None,
+                Duration::from_secs(5),
+                &mut partial_deadline,
+                |_| {},
+            )
+            .await
+            .ok()
+            .flatten()
+            .unwrap();
+            assert_eq!(len, 8);
+            let frame =
+                read_frame_with_progress(&mut reader, &mut read_buf, &codec, |_| {})
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(&frame[..], &vec![i; 8][..]);
+        }
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn partial_header_deadline_is_not_reset_on_retry() {
+        let codec = ConfluxFrameCodec::default();
+        let (mut writer, mut reader) = tokio::io::duplex(64);
+        let mut read_buf = BytesMut::new();
+        let mut partial_deadline = None;
+        let header_timeout = Duration::from_millis(200);
+
+        writer.write_all(&[10]).await.unwrap();
+        let start = tokio::time::Instant::now();
+        {
+            let mut fut = Box::pin(read_next_frame_header(
+                &mut reader,
+                &mut read_buf,
+                &codec,
+                None,
+                header_timeout,
+                &mut partial_deadline,
+                |_| {},
+            ));
+            tokio::select! {
+                _ = &mut fut => panic!("must not complete after 1 byte"),
+                _ = tokio::time::sleep(Duration::from_millis(120)) => {}
+            }
+            // Drop `fut` to simulate `connected_done_rx` cancelling the select arm.
+        }
+        assert!(partial_deadline.is_some());
+        let err = read_next_frame_header(
+            &mut reader,
+            &mut read_buf,
+            &codec,
+            None,
+            header_timeout,
+            &mut partial_deadline,
+            |_| {},
+        )
+        .await;
+        let elapsed = start.elapsed();
+        assert!(matches!(err, Err(HeaderReadError::HeaderTimeout)));
+        assert!(
+            elapsed < Duration::from_millis(320),
+            "partial header deadline must not reset on retry (elapsed={:?})",
+            elapsed
+        );
     }
 }

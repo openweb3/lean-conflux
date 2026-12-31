@@ -501,7 +501,6 @@ impl RuntimeSessionManager {
                 .filter(|r| {
                     r.originated
                         && r.holds_ip_slot
-                        && !r.handle.is_expired()
                         && r.remote_addr.ip() == ip
                 })
                 .count();
@@ -1441,5 +1440,36 @@ mod tests {
         assert!(mgr.try_begin_inbound(addr_d, 0).is_ok());
         assert!(mgr.try_begin_inbound(addr_e, 0).is_ok());
         assert!(mgr.try_begin_inbound("10.0.9.6:32323".parse().unwrap(), 0).is_err());
+    }
+
+    #[test]
+    fn expired_outbound_holding_ip_slot_allows_provisional_inbound() {
+        let own = NodeId::from_low_u64_be(1);
+        let remote = NodeId::from_low_u64_be(2);
+        let ip_cfg = SessionIpLimitConfig::try_from("1,1,1,1".to_string())
+            .unwrap();
+        let mut mgr = RuntimeSessionManager::new(own, 4, 4, &ip_cfg);
+        let addr: SocketAddr = "10.0.10.1:32323".parse().unwrap();
+
+        let (conn_out, ..) = mgr.try_begin_outbound(remote, addr, false).unwrap();
+        mgr.take_pending(conn_out).unwrap();
+        let (handle_out, ..) = ActiveSessionHandle::new(
+            conn_out,
+            SessionId::default(),
+            remote,
+            addr,
+            true,
+            vec![],
+            0,
+        );
+        mgr.insert_active(handle_out.clone());
+
+        // Mark outbound expired while it still holds its IP slot during teardown.
+        handle_out.mark_expired();
+        let (conn_in, ..) = mgr
+            .try_begin_inbound(addr, 0)
+            .expect("expired outbound holding IP slot must allow provisional inbound");
+        let rec_in = mgr.pending_by_conn.get(&conn_in).unwrap();
+        assert!(!rec_in.holds_ip_slot);
     }
 }

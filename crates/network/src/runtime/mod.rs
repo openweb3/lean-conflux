@@ -20,7 +20,10 @@ use crate::{
     runtime::{
         delay::DelayScheduler,
         dispatch::{DispatchPool, GeneralCallback},
-        nat::{resolve_initial_public_endpoint, spawn_nat_mapping},
+        nat::{
+            resolve_initial_public_endpoint, spawn_nat_mapping,
+            NatCleanupTracker, NAT_CLEANUP_SHUTDOWN_TIMEOUT,
+        },
         session_router::{OutboundFrame, SessionRouter},
         swarm::{SaveQueue, Swarm, SwarmCommand},
     },
@@ -111,6 +114,7 @@ pub struct TokioNetworkService {
     swarm_done_rx: parking_lot::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     save_queue: SaveQueue,
     save_thread: parking_lot::Mutex<Option<std::thread::JoinHandle<()>>>,
+    nat_cleanup: NatCleanupTracker,
 }
 
 impl TokioNetworkService {
@@ -215,7 +219,7 @@ impl TokioNetworkService {
         let worker_threads = std::thread::available_parallelism()
             .map(|n| n.get().clamp(2, 8))
             .unwrap_or(2);
-        let runtime = RuntimeInitGuard::new(
+        let mut runtime = RuntimeInitGuard::new(
             RuntimeBuilder::new_multi_thread()
                 .worker_threads(worker_threads)
                 .thread_name("p2p-io")
@@ -270,13 +274,14 @@ impl TokioNetworkService {
             }
         }
 
-        let nat_ready = spawn_nat_mapping(
+        let (nat_ready, nat_cleanup) = spawn_nat_mapping(
             &rt_handle,
             config,
             local_endpoint,
             public_endpoint.clone(),
             shutdown_rx.clone(),
         );
+        runtime.set_nat_cleanup(nat_cleanup.clone());
 
         let shared = Arc::new(TokioSharedState {
             network_id: config.id,
@@ -345,6 +350,7 @@ impl TokioNetworkService {
             swarm_done_rx: parking_lot::Mutex::new(Some(swarm_done_rx)),
             save_queue,
             save_thread: parking_lot::Mutex::new(Some(save_thread)),
+            nat_cleanup,
         })
     }
 
@@ -685,27 +691,43 @@ impl TokioNetworkService {
     }
 }
 
-struct RuntimeInitGuard(Option<Runtime>);
+struct RuntimeInitGuard {
+    rt: Option<Runtime>,
+    nat_cleanup: Option<NatCleanupTracker>,
+}
 
 impl RuntimeInitGuard {
-    fn new(rt: Runtime) -> Self { Self(Some(rt)) }
+    fn new(rt: Runtime) -> Self {
+        Self {
+            rt: Some(rt),
+            nat_cleanup: None,
+        }
+    }
+
+    fn set_nat_cleanup(&mut self, tracker: NatCleanupTracker) {
+        self.nat_cleanup = Some(tracker);
+    }
 
     fn handle(&self) -> &tokio::runtime::Handle {
-        self.0.as_ref().expect("runtime present during init").handle()
+        self.rt.as_ref().expect("runtime present during init").handle()
     }
 
     fn into_inner(mut self) -> Runtime {
-        self.0.take().expect("runtime present during init")
+        self.nat_cleanup = None;
+        self.rt.take().expect("runtime present during init")
     }
 }
 
 impl Drop for RuntimeInitGuard {
     fn drop(&mut self) {
-        if let Some(rt) = self.0.take() {
+        if let Some(rt) = self.rt.take() {
             if tokio::runtime::Handle::try_current().is_ok() {
                 rt.shutdown_background();
             } else {
                 rt.shutdown_timeout(Duration::from_secs(2));
+                if let Some(tracker) = self.nat_cleanup.take() {
+                    let _ = tracker.wait_timeout(NAT_CLEANUP_SHUTDOWN_TIMEOUT);
+                }
             }
         }
     }
@@ -726,6 +748,7 @@ struct ShutdownHandoff {
     save_queue: SaveQueue,
     save_thread: Option<std::thread::JoinHandle<()>>,
     shared: Arc<TokioSharedState>,
+    nat_cleanup: NatCleanupTracker,
 }
 
 fn finish_saves(
@@ -752,6 +775,7 @@ fn shutdown_runtime_fallback(in_tokio: bool, handoff: ShutdownHandoff) {
             let _ = rx.recv_timeout(SWARM_SHUTDOWN_WAIT_TIMEOUT);
         }
         handoff.rt.shutdown_timeout(Duration::from_secs(2));
+        let _ = handoff.nat_cleanup.wait_timeout(NAT_CLEANUP_SHUTDOWN_TIMEOUT);
     }
     handoff.dispatch.shutdown();
     finish_saves(handoff.save_queue, handoff.save_thread, handoff.shared);
@@ -777,6 +801,7 @@ impl Drop for TokioNetworkService {
         let save_queue = self.save_queue.clone();
         let save_thread = self.save_thread.lock().take();
         let shared = self.shared.clone();
+        let nat_cleanup = self.nat_cleanup.clone();
 
         if let Some(rt) = self.runtime.take() {
             let in_tokio = tokio::runtime::Handle::try_current().is_ok();
@@ -794,6 +819,7 @@ impl Drop for TokioNetworkService {
                     save_queue,
                     save_thread,
                     shared,
+                    nat_cleanup,
                 };
                 let (handoff_tx, handoff_rx) =
                     std::sync::mpsc::sync_channel::<ShutdownHandoff>(1);
@@ -807,6 +833,9 @@ impl Drop for TokioNetworkService {
                             let _ = rx.recv_timeout(SWARM_SHUTDOWN_WAIT_TIMEOUT);
                         }
                         handoff.rt.shutdown_timeout(Duration::from_secs(2));
+                        let _ = handoff
+                            .nat_cleanup
+                            .wait_timeout(NAT_CLEANUP_SHUTDOWN_TIMEOUT);
                         handoff.dispatch.shutdown();
                         finish_saves(
                             handoff.save_queue,
@@ -834,8 +863,10 @@ impl Drop for TokioNetworkService {
                 let _ = rx.recv_timeout(SWARM_SHUTDOWN_WAIT_TIMEOUT);
             }
             rt.shutdown_timeout(Duration::from_secs(2));
+            let _ = nat_cleanup.wait_timeout(NAT_CLEANUP_SHUTDOWN_TIMEOUT);
         } else if let Some(rx) = swarm_done_rx {
             let _ = rx.recv_timeout(SWARM_SHUTDOWN_WAIT_TIMEOUT);
+            let _ = nat_cleanup.wait_timeout(NAT_CLEANUP_SHUTDOWN_TIMEOUT);
         }
         self.dispatch.shutdown();
         finish_saves(save_queue, save_thread, shared);
@@ -1410,6 +1441,7 @@ mod tests {
             save_queue: svc.save_queue.clone(),
             save_thread: svc.save_thread.lock().take(),
             shared: svc.shared.clone(),
+            nat_cleanup: svc.nat_cleanup.clone(),
         };
         let (handoff_tx, handoff_rx) =
             std::sync::mpsc::sync_channel::<ShutdownHandoff>(1);

@@ -10,6 +10,7 @@ use crate::{
     node_table::{NodeId, NodeTable},
     Node,
 };
+use rand::Rng;
 use std::collections::{HashMap, HashSet};
 
 /// Tag based node index, so as to filter nodes by tag in node database.
@@ -95,6 +96,43 @@ impl NodeTagIndex {
         }
 
         Some(sampled)
+    }
+
+    /// Collect up to `count` node IDs carrying `(key, value)` that satisfy
+    /// `accept`, scanning only the matching tag buckets starting from a random
+    /// subnet bucket.
+    pub fn collect_matching(
+        &self, count: usize, key: &String, value: &String,
+        mut accept: impl FnMut(&NodeId) -> bool,
+    ) -> Vec<NodeId> {
+        if count == 0 {
+            return Vec::new();
+        }
+        let Some(buckets) = self.items.get(key).and_then(|m| m.get(value))
+        else {
+            return Vec::new();
+        };
+        if buckets.is_empty() {
+            return Vec::new();
+        }
+        let start = rand::rng().random_range(0..buckets.len());
+        let mut selected = Vec::new();
+        let slice: Vec<_> = buckets.iter().collect();
+        for offset in 0..slice.len() {
+            if selected.len() >= count {
+                break;
+            }
+            let (_, bucket) = slice[(start + offset) % slice.len()];
+            for id in bucket.iter() {
+                if selected.len() >= count {
+                    break;
+                }
+                if accept(id) {
+                    selected.push(*id);
+                }
+            }
+        }
+        selected
     }
 
     pub fn add_node(&mut self, node: &Node) {
@@ -192,5 +230,29 @@ mod tests {
         );
         let sampled = index.sample(1, &"k1".into(), &"v1".into());
         assert_eq!(sampled.unwrap().into_iter().next(), Some(n1));
+    }
+
+    #[test]
+    fn test_collect_matching() {
+        let mut index = NodeTagIndex::default();
+        let n1 = NodeId::from_low_u64_be(1);
+        let n2 = NodeId::from_low_u64_be(2);
+        let n3 = NodeId::from_low_u64_be(3);
+        let key = "node_type".to_string();
+        let val = "archive".to_string();
+        assert!(index.collect_matching(4, &key, &val, |_| true).is_empty());
+
+        index.insert(n1, 10, key.clone(), val.clone());
+        index.insert(n2, 20, key.clone(), val.clone());
+        index.insert(n3, 30, key.clone(), val.clone());
+
+        let filtered =
+            index.collect_matching(5, &key, &val, |id| *id != n2);
+        assert_eq!(filtered.len(), 2);
+        assert!(filtered.contains(&n1));
+        assert!(filtered.contains(&n3));
+
+        let limited = index.collect_matching(1, &key, &val, |_| true);
+        assert_eq!(limited.len(), 1);
     }
 }
