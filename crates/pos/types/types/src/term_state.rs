@@ -224,8 +224,10 @@ fn scan_election_nonce_range(
     vrf_output: &HashValue, start: u64, end: u64, max_size: usize,
     initial_cutoff: Option<HashValue>,
 ) -> ChunkCandidates {
-    let mut buf = [0u8; HashValue::LENGTH + std::mem::size_of::<u64>()];
-    buf[..HashValue::LENGTH].copy_from_slice(vrf_output.as_ref());
+    use crate::keccak_batch::{hash_hi_u64, VrfSha3Prefix};
+
+    let prefix = VrfSha3Prefix::new(vrf_output);
+    let mut cutoff_hi = initial_cutoff.map(|c| hash_hi_u64(&c));
     let len = (end - start) as usize;
 
     // Fast path: chunk cannot exceed max_size, so avoid heapifying at all.
@@ -233,16 +235,14 @@ fn scan_election_nonce_range(
     if len <= max_size {
         let mut entries =
             Vec::with_capacity(if initial_cutoff.is_none() { len } else { 0 });
-        for nonce in start..end {
-            buf[HashValue::LENGTH..].copy_from_slice(&nonce.to_be_bytes());
-            let priority = HashValue::sha3_256_of(&buf);
+        prefix.scan_nonces(start, end, &mut cutoff_hi, |nonce, priority, _| {
             if let Some(cutoff) = initial_cutoff {
                 if priority >= cutoff {
-                    continue;
+                    return;
                 }
             }
             entries.push((priority, nonce));
-        }
+        });
         return ChunkCandidates {
             entries,
             nonce_sorted: true,
@@ -257,35 +257,45 @@ fn scan_election_nonce_range(
         0
     });
     let mut local_heap: Option<BinaryHeap<(HashValue, u64)>> = None;
+    let mut cutoff = initial_cutoff;
 
-    for nonce in start..end {
-        buf[HashValue::LENGTH..].copy_from_slice(&nonce.to_be_bytes());
-        let priority = HashValue::sha3_256_of(&buf);
-        if let Some(cutoff) = initial_cutoff {
-            if priority >= cutoff {
-                continue;
-            }
-        }
-        if let Some(heap) = local_heap.as_mut() {
-            if let Some(&(max_val, _)) = heap.peek() {
-                if priority < max_val {
-                    heap.pop();
-                    heap.push((priority, nonce));
+    prefix.scan_nonces(
+        start,
+        end,
+        &mut cutoff_hi,
+        |nonce, priority, cutoff_hi| {
+            if let Some(c) = cutoff {
+                if priority >= c {
+                    return;
                 }
             }
-        } else if survivors.len() < max_size {
-            survivors.push((priority, nonce));
-        } else {
-            let mut heap = BinaryHeap::from(std::mem::take(&mut survivors));
-            if let Some(&(max_val, _)) = heap.peek() {
-                if priority < max_val {
-                    heap.pop();
-                    heap.push((priority, nonce));
+            if let Some(heap) = local_heap.as_mut() {
+                if let Some(&(max_val, _)) = heap.peek() {
+                    if priority < max_val {
+                        heap.pop();
+                        heap.push((priority, nonce));
+                        let next_cutoff = heap.peek().map(|&(v, _)| v);
+                        cutoff = next_cutoff;
+                        *cutoff_hi = next_cutoff.map(|v| hash_hi_u64(&v));
+                    }
                 }
+            } else if survivors.len() < max_size {
+                survivors.push((priority, nonce));
+            } else {
+                let mut heap = BinaryHeap::from(std::mem::take(&mut survivors));
+                if let Some(&(max_val, _)) = heap.peek() {
+                    if priority < max_val {
+                        heap.pop();
+                        heap.push((priority, nonce));
+                    }
+                }
+                let next_cutoff = heap.peek().map(|&(v, _)| v);
+                cutoff = next_cutoff;
+                *cutoff_hi = next_cutoff.map(|v| hash_hi_u64(&v));
+                local_heap = Some(heap);
             }
-            local_heap = Some(heap);
-        }
-    }
+        },
+    );
 
     match local_heap {
         Some(heap) => ChunkCandidates {
