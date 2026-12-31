@@ -4,10 +4,15 @@
 
 use crate::configuration::Configuration;
 use axum::{
-    extract::State, http::StatusCode, response::IntoResponse, routing::get,
+    body::Bytes,
+    extract::State,
+    http::{header, StatusCode},
+    response::IntoResponse,
+    routing::get,
     Json, Router,
 };
 use cfx_tasks::TaskExecutor;
+use cfx_types::H256;
 use cfxcore::{
     block_data_manager::BlockDataManager,
     sync::{
@@ -29,10 +34,71 @@ const MAX_ERROR_BODY_BYTES: usize = 4 * 1024;
 const ERROR_BODY_SNIPPET_LEN: usize = 256;
 const MAX_HTTP_REDIRECTS: usize = 5;
 
+type LatestBundleCache = Option<((H256, H256), Bytes)>;
+
 #[derive(Clone)]
 struct CheckpointServerState {
     data_man: Arc<BlockDataManager>,
     era_epoch_count: u64,
+    latest_cache: Arc<tokio::sync::Mutex<LatestBundleCache>>,
+}
+
+fn redact_url_for_display(raw_url: &str) -> String {
+    Url::parse(raw_url)
+        .ok()
+        .filter(|parsed| {
+            matches!(parsed.scheme(), "http" | "https")
+                && parsed.host_str().is_some()
+        })
+        .map(|parsed| parsed.origin().ascii_serialization())
+        .unwrap_or_else(|| "<invalid-url>".into())
+}
+
+fn validate_redirect_scheme(
+    initial_is_https: bool, target_scheme: &str,
+) -> Result<(), String> {
+    match target_scheme {
+        "https" => Ok(()),
+        "http" if !initial_is_https => Ok(()),
+        "http" => Err(
+            "refusing HTTPS-to-HTTP redirect downgrade for checkpoint sync URL"
+                .into(),
+        ),
+        other => Err(format!(
+            "refusing checkpoint sync redirect to unsupported scheme {:?}",
+            other
+        )),
+    }
+}
+
+fn build_checkpoint_http_client(
+    normalized_url: &str, timeout: Duration,
+) -> Result<reqwest::Client, String> {
+    let initial_is_https = Url::parse(normalized_url)
+        .map(|u| u.scheme() == "https")
+        .unwrap_or(false);
+    let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= MAX_HTTP_REDIRECTS {
+            return attempt.error("too many redirects");
+        }
+        match validate_redirect_scheme(
+            initial_is_https,
+            attempt.url().scheme(),
+        ) {
+            Ok(()) => attempt.follow(),
+            Err(msg) => attempt.error(msg),
+        }
+    });
+    let mut client_builder = reqwest::Client::builder()
+        .timeout(timeout)
+        .https_only(initial_is_https)
+        .redirect(redirect_policy);
+    if is_loopback_host(normalized_url) {
+        client_builder = client_builder.no_proxy();
+    }
+    client_builder
+        .build()
+        .map_err(|e| format!("failed to build HTTP client: {}", e.without_url()))
 }
 
 /// Normalize a user-supplied checkpoint sync URL.
@@ -46,7 +112,11 @@ pub fn normalize_checkpoint_bundle_url(raw_url: &str) -> Result<String, String> 
         return Err("checkpoint_sync_url must not be empty".into());
     }
     let mut parsed = Url::parse(trimmed).map_err(|e| {
-        format!("invalid checkpoint_sync_url {:?}: {}", raw_url, e)
+        format!(
+            "invalid checkpoint_sync_url {}: {}",
+            redact_url_for_display(trimmed),
+            e
+        )
     })?;
     match parsed.scheme() {
         "http" | "https" => {}
@@ -59,8 +129,8 @@ pub fn normalize_checkpoint_bundle_url(raw_url: &str) -> Result<String, String> 
     }
     if parsed.host_str().is_none() {
         return Err(format!(
-            "checkpoint_sync_url {:?} must include a host",
-            raw_url
+            "checkpoint_sync_url {} must include a host",
+            redact_url_for_display(trimmed)
         ));
     }
     if !parsed.username().is_empty() || parsed.password().is_some() {
@@ -106,11 +176,9 @@ async fn read_body_with_limit(
         }
     }
     let mut body = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|e| format!("failed to read HTTP response chunk: {}", e))?
-    {
+    while let Some(chunk) = response.chunk().await.map_err(|e| {
+        format!("failed to read HTTP response chunk: {}", e.without_url())
+    })? {
         if body.len().saturating_add(chunk.len()) > max_bytes {
             return Err(format!(
                 "response body exceeds limit {} bytes",
@@ -134,20 +202,14 @@ async fn fetch_checkpoint_bundle_with_limit(
     url: &str, timeout: Duration, max_bytes: usize,
 ) -> Result<EraCheckpointBundle, String> {
     let normalized_url = normalize_checkpoint_bundle_url(url)?;
-    let mut client_builder = reqwest::Client::builder()
-        .timeout(timeout)
-        .redirect(reqwest::redirect::Policy::limited(MAX_HTTP_REDIRECTS));
-    if is_loopback_host(&normalized_url) {
-        client_builder = client_builder.no_proxy();
-    }
-    let client = client_builder
-        .build()
-        .map_err(|e| format!("failed to build HTTP client: {}", e))?;
+    let display_url = redact_url_for_display(&normalized_url);
+    let client = build_checkpoint_http_client(&normalized_url, timeout)?;
 
     let mut response = client.get(&normalized_url).send().await.map_err(|e| {
         format!(
             "failed to fetch checkpoint bundle from {}: {}",
-            normalized_url, e
+            display_url,
+            e.without_url()
         )
     })?;
 
@@ -169,7 +231,7 @@ async fn fetch_checkpoint_bundle_with_limit(
         let snippet: String = body.chars().take(ERROR_BODY_SNIPPET_LEN).collect();
         return Err(format!(
             "checkpoint sync server {} returned HTTP {}: {}",
-            normalized_url, status, snippet
+            display_url, status, snippet
         ));
     }
 
@@ -177,14 +239,14 @@ async fn fetch_checkpoint_bundle_with_limit(
         |e| {
             format!(
                 "failed to read checkpoint bundle body from {}: {}",
-                normalized_url, e
+                display_url, e
             )
         },
     )?;
     serde_json::from_slice::<EraCheckpointBundle>(&body).map_err(|e| {
         format!(
             "failed to decode checkpoint bundle JSON from {}: {}",
-            normalized_url, e
+            display_url, e
         )
     })
 }
@@ -199,6 +261,14 @@ pub fn bootstrap_from_checkpoint_sync_url(
     tokio_runtime: &TokioRuntime, data_man: &BlockDataManager,
     conf: &Configuration, node_type: NodeType,
 ) -> Result<bool, String> {
+    if conf.raw_conf.checkpoint_sync_listen_addr.is_some()
+        && matches!(node_type, NodeType::Light)
+    {
+        return Err(
+            "checkpoint_sync_listen_addr is not supported for Light nodes"
+                .into(),
+        );
+    }
     let Some(raw_url) = conf.raw_conf.checkpoint_sync_url.as_deref() else {
         return Ok(false);
     };
@@ -213,18 +283,19 @@ pub fn bootstrap_from_checkpoint_sync_url(
     }
     let trusted_hash = conf.checkpoint_sync_trusted_hash()?;
     let normalized_url = normalize_checkpoint_bundle_url(raw_url)?;
+    let display_url = redact_url_for_display(&normalized_url);
 
     if !is_fresh_for_checkpoint_sync(data_man) {
         info!(
             "Skipping checkpoint sync from {}: database is already anchored or contains terminals",
-            normalized_url
+            display_url
         );
         return Ok(false);
     }
 
     info!(
         "Bootstrapping fresh database from checkpoint sync URL: {}",
-        normalized_url
+        display_url
     );
     let bundle = tokio_runtime.block_on(fetch_checkpoint_bundle(
         &normalized_url,
@@ -241,7 +312,7 @@ pub fn bootstrap_from_checkpoint_sync_url(
             "Checkpoint sync bootstrap complete! url={} era_epoch={} era_pivot_hash={:?} \
              stable_epoch={} stable_hash={:?} stable_state_root={:?} \
              boundary_headers={} executed_epoch_sets={}",
-            normalized_url,
+            display_url,
             bundle.era_epoch,
             bundle.era_pivot_hash,
             bundle.stable_epoch,
@@ -267,6 +338,7 @@ pub fn build_checkpoint_sync_router(
     let state = CheckpointServerState {
         data_man,
         era_epoch_count,
+        latest_cache: Arc::new(tokio::sync::Mutex::new(None)),
     };
     Router::new()
         .route(CHECKPOINT_LATEST_PATH, get(handle_latest))
@@ -277,18 +349,51 @@ pub fn build_checkpoint_sync_router(
 async fn handle_latest(
     State(state): State<CheckpointServerState>,
 ) -> impl IntoResponse {
+    let mut cache = state.latest_cache.lock().await;
+    let cached_key = cache.as_ref().map(|(key, _)| *key);
     let data_man = state.data_man.clone();
     let era_epoch_count = state.era_epoch_count;
     let res = tokio::task::spawn_blocking(move || {
-        EraCheckpointBundle::extract_from_data_manager(
+        let current_key = data_man.db_manager.checkpoint_hashes_from_db();
+        if let (Some(current), Some(cached)) = (current_key, cached_key) {
+            if current == cached {
+                return Ok::<Option<((H256, H256), Bytes)>, String>(None);
+            }
+        }
+        let bundle = EraCheckpointBundle::extract_from_data_manager(
             &data_man,
             era_epoch_count,
             None,
-        )
+        )?;
+        let key = (bundle.era_pivot_hash, bundle.stable_hash);
+        let json_bytes = serde_json::to_vec(&bundle).map_err(|e| {
+            format!("failed to serialize checkpoint bundle: {}", e)
+        })?;
+        Ok(Some((key, Bytes::from(json_bytes))))
     })
     .await;
     match res {
-        Ok(Ok(bundle)) => (StatusCode::OK, Json(bundle)).into_response(),
+        Ok(Ok(None)) => {
+            let body = cache
+                .as_ref()
+                .map(|(_, bytes)| bytes.clone())
+                .unwrap_or_default();
+            (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "application/json")],
+                body,
+            )
+                .into_response()
+        }
+        Ok(Ok(Some((key, body)))) => {
+            *cache = Some((key, body.clone()));
+            (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "application/json")],
+                body,
+            )
+                .into_response()
+        }
         Ok(Err(err)) => (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": err })),
@@ -360,6 +465,7 @@ pub async fn start_checkpoint_sync_server(
 mod tests {
     use super::*;
     use cfx_executor::machine::VmFactory;
+    use cfx_parameters::consensus_internal::REWARD_EPOCH_COUNT;
     use cfx_types::{H256, U256};
     use cfxcore::{
         block_data_manager::{
@@ -427,40 +533,47 @@ mod tests {
         data_man: &BlockDataManager, era_epoch_count: u64,
     ) -> (H256, H256) {
         let genesis_hash = data_man.true_genesis.hash();
-        let (boundary_hash, boundary_block) = create_simple_block_impl(
-            genesis_hash,
-            vec![],
-            era_epoch_count - 1,
-            U256::from(1),
-            U256::from(10),
-            1,
-            false,
-        );
-        data_man.insert_block_header(
-            boundary_hash,
-            Arc::new(boundary_block.block_header.clone()),
-            true,
-        );
-        data_man.insert_local_block_info(
-            &boundary_hash,
-            LocalBlockInfo::new(
-                BlockStatus::Valid,
-                10,
-                data_man.get_instance_id(),
-            ),
-        );
-        data_man.insert_executed_epoch_set_hashes_to_db(
-            era_epoch_count - 1,
-            &vec![boundary_hash],
-        );
+        let reward_start = if era_epoch_count >= REWARD_EPOCH_COUNT {
+            era_epoch_count - REWARD_EPOCH_COUNT + 1
+        } else {
+            1
+        };
+        let mut parent = genesis_hash;
+        for epoch in reward_start..era_epoch_count {
+            let offset = epoch - reward_start;
+            let (hash, block) = create_simple_block_impl(
+                parent,
+                vec![],
+                epoch,
+                U256::from(1),
+                U256::from(10),
+                (offset + 1) as u32,
+                false,
+            );
+            data_man.insert_block_header(
+                hash,
+                Arc::new(block.block_header.clone()),
+                true,
+            );
+            data_man.insert_local_block_info(
+                &hash,
+                LocalBlockInfo::new(
+                    BlockStatus::Valid,
+                    10 + offset,
+                    data_man.get_instance_id(),
+                ),
+            );
+            data_man.insert_executed_epoch_set_hashes_to_db(epoch, &vec![hash]);
+            parent = hash;
+        }
 
         let (era_hash, era_block) = create_simple_block_impl(
-            boundary_hash,
+            parent,
             vec![],
             era_epoch_count,
             U256::from(2),
             U256::from(10),
-            2,
+            (REWARD_EPOCH_COUNT + 1) as u32,
             false,
         );
         data_man.insert_block_header(
@@ -472,7 +585,7 @@ mod tests {
             &era_hash,
             LocalBlockInfo::new(
                 BlockStatus::Valid,
-                20,
+                30,
                 data_man.get_instance_id(),
             ),
         );
@@ -494,7 +607,7 @@ mod tests {
             era_epoch_count + 4,
             U256::from(3),
             U256::from(10),
-            3,
+            (REWARD_EPOCH_COUNT + 2) as u32,
             false,
         );
         data_man.insert_block_header(
@@ -506,13 +619,9 @@ mod tests {
             &stable_hash,
             LocalBlockInfo::new(
                 BlockStatus::Valid,
-                24,
+                34,
                 data_man.get_instance_id(),
             ),
-        );
-        data_man.insert_executed_epoch_set_hashes_to_db(
-            era_epoch_count + 4,
-            &vec![stable_hash],
         );
 
         data_man.set_cur_consensus_era_genesis_hash(&era_hash, &stable_hash);
@@ -684,7 +793,8 @@ mod tests {
         )
         .expect("bootstrap succeeds"));
         assert_eq!(dst_dm.get_cur_consensus_era_genesis_hash(), era_hash);
-        assert_eq!(dst_dm.get_cur_consensus_era_stable_hash(), stable_hash);
+        // Distinct stable_hash is deferred until header sync establishes it.
+        assert_eq!(dst_dm.get_cur_consensus_era_stable_hash(), era_hash);
 
         // Shut down server, then verify restart skips network completely.
         let _ = shutdown_tx.send(());
@@ -728,6 +838,105 @@ mod tests {
         .expect_err("trusted hash mismatch must fail");
         assert!(err.contains("mismatch"), "unexpected error: {}", err);
         assert!(is_fresh_for_checkpoint_sync(&dst_dm));
+
+        let _ = shutdown_tx.send(());
+        let _ = rt.block_on(server_handle);
+    }
+
+    #[test]
+    fn test_bootstrap_rejects_listen_addr_on_light_node() {
+        let dir = TempDir::new();
+        let data_man = make_data_man(dir.path());
+        let rt = TokioRuntime::new().unwrap();
+
+        let mut conf = Configuration::default();
+        conf.raw_conf.checkpoint_sync_listen_addr =
+            Some("127.0.0.1:0".into());
+        let err = bootstrap_from_checkpoint_sync_url(
+            &rt,
+            &data_man,
+            &conf,
+            NodeType::Light,
+        )
+        .expect_err("light node with checkpoint_sync_listen_addr must fail");
+        assert!(err.contains("Light"), "unexpected error: {}", err);
+    }
+
+    #[test]
+    fn test_redact_url_for_display() {
+        assert_eq!(
+            redact_url_for_display(
+                "https://example.com:8443/v1/checkpoint/latest?token=secret#frag"
+            ),
+            "https://example.com:8443"
+        );
+        assert_eq!(
+            redact_url_for_display("http://127.0.0.1:12540/path?key=abc"),
+            "http://127.0.0.1:12540"
+        );
+        assert_eq!(redact_url_for_display("ftp://example.com/x"), "<invalid-url>");
+        assert_eq!(redact_url_for_display("not-a-url"), "<invalid-url>");
+    }
+
+    #[test]
+    fn test_redirect_scheme_and_https_only_client() {
+        assert!(validate_redirect_scheme(true, "https").is_ok());
+        assert!(validate_redirect_scheme(true, "http").is_err());
+        assert!(validate_redirect_scheme(true, "ftp").is_err());
+        assert!(validate_redirect_scheme(false, "http").is_ok());
+        assert!(validate_redirect_scheme(false, "https").is_ok());
+        assert!(validate_redirect_scheme(false, "file").is_err());
+
+        let rt = TokioRuntime::new().unwrap();
+        let client = build_checkpoint_http_client(
+            "https://example.com/v1/checkpoint/latest",
+            Duration::from_secs(5),
+        )
+        .expect("build https-only client");
+        let err = rt
+            .block_on(client.get("http://127.0.0.1:1/").send())
+            .expect_err("https-only client must reject plain http");
+        assert!(!err.is_timeout());
+    }
+
+    #[test]
+    fn test_concurrent_latest_requests_share_cached_json() {
+        let era_epoch_count = 20_000;
+        let src_dir = TempDir::new();
+        let src_dm = make_data_man(src_dir.path());
+        let (era_hash, _) = anchor_sample_source(&src_dm, era_epoch_count);
+        let rt = TokioRuntime::new().unwrap();
+
+        let (addr, shutdown_tx, server_handle) =
+            rt.block_on(start_test_server(src_dm, era_epoch_count));
+        let url = format!("http://{}{}", addr, CHECKPOINT_LATEST_PATH);
+
+        let bodies: Vec<Vec<u8>> = rt.block_on(async {
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let mut handles = Vec::new();
+            for _ in 0..8 {
+                let c = client.clone();
+                let u = url.clone();
+                handles.push(tokio::spawn(async move {
+                    let resp = c.get(&u).send().await.unwrap();
+                    assert_eq!(resp.status(), StatusCode::OK);
+                    resp.bytes().await.unwrap().to_vec()
+                }));
+            }
+            let mut out = Vec::with_capacity(handles.len());
+            for h in handles {
+                out.push(h.await.unwrap());
+            }
+            out
+        });
+
+        assert_eq!(bodies.len(), 8);
+        for body in &bodies[1..] {
+            assert_eq!(body, &bodies[0]);
+        }
+        let bundle: EraCheckpointBundle =
+            serde_json::from_slice(&bodies[0]).expect("valid bundle JSON");
+        assert_eq!(bundle.era_pivot_hash, era_hash);
 
         let _ = shutdown_tx.send(());
         let _ = rt.block_on(server_handle);
