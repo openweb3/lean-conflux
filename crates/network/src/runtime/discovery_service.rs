@@ -4,7 +4,7 @@
 
 use crate::{
     node_database::NodeDatabase,
-    node_table::{NodeEndpoint, NodeEntry, NodeId},
+    node_table::{NodeContact, NodeEndpoint, NodeEntry, NodeId},
     wire::discovery::{
         chunk_neighbors, decode_discovery_packet, encode_discovery_packet,
         DiscoveryPacket, DISCOVER_PROTOCOL_VERSION, MAX_DATAGRAM_SIZE,
@@ -34,6 +34,16 @@ const DISCOVERY_MAX_STEPS: u16 = 4;
 const MAX_PENDING_PINGS: usize = 1024;
 const MAX_BLOCKED_RETRIES_PER_ROUND: u16 = 8;
 const MAX_CLOCK_SKEW_SECS: u64 = 60;
+
+fn has_active_or_newer_conn(
+    existing: &crate::node_table::Node, sent_system_time: SystemTime,
+) -> bool {
+    existing.stream_token.is_some()
+        || existing.last_connected.is_some_and(|c| {
+            !matches!(c, NodeContact::Failure(_))
+                && c.time() >= sent_system_time
+        })
+}
 
 #[derive(Default)]
 struct PendingPingQueue {
@@ -432,40 +442,55 @@ impl DiscoveryService {
                         let mut db = self.node_db.write();
                         let existing_trusted = db.get(&sender_id, true).cloned();
                         if let Some(existing) = existing_trusted {
-                            if canonical_socket_addr(
+                            let same_udp = canonical_socket_addr(
                                 existing.endpoint.udp_address(),
                             ) == canonical_socket_addr(
                                 node.endpoint.udp_address(),
+                            );
+                            if has_active_or_newer_conn(
+                                &existing,
+                                sent_system_time,
                             ) {
-                                // UDP Pong confirms liveness without proving
-                                // the old TCP endpoint is newer than HELLO.
+                                if same_udp {
+                                    // UDP Pong confirms liveness without proving
+                                    // the old TCP endpoint is newer than HELLO.
+                                    db.note_success(
+                                        &sender_id, None, true, /* trusted_only */
+                                    );
+                                }
+                            } else if same_udp
+                                && existing.endpoint == node.endpoint
+                            {
                                 db.note_success(
                                     &sender_id, None, true, /* trusted_only */
                                 );
-                            } else if existing.stream_token.is_none()
-                                && existing
-                                    .last_connected
-                                    .is_none_or(|t| t.time() < sent_system_time)
-                            {
+                            } else {
+                                db.insert_with_conditional_promotion(node);
+                            }
+                        } else if let Some(existing) =
+                            db.get(&sender_id, false).cloned()
+                        {
+                            let same_udp = canonical_socket_addr(
+                                existing.endpoint.udp_address(),
+                            ) == canonical_socket_addr(
+                                node.endpoint.udp_address(),
+                            );
+                            if has_active_or_newer_conn(
+                                &existing,
+                                sent_system_time,
+                            ) {
+                                if same_udp {
+                                    let mut entry = node;
+                                    entry.endpoint = existing.endpoint;
+                                    db.insert_with_conditional_promotion(entry);
+                                }
+                                // Else discard stale Pong so an old UDP endpoint
+                                // cannot promote a newer unconfirmed endpoint.
+                            } else {
                                 db.insert_with_conditional_promotion(node);
                             }
                         } else {
-                            let mut entry = node;
-                            if let Some(existing) = db.get(&sender_id, false) {
-                                let same_udp = canonical_socket_addr(
-                                    existing.endpoint.udp_address(),
-                                ) == canonical_socket_addr(
-                                    entry.endpoint.udp_address(),
-                                );
-                                let newer_conn = existing.stream_token.is_some()
-                                    || existing.last_connected.is_some_and(|t| {
-                                        t.time() >= sent_system_time
-                                    });
-                                if same_udp || newer_conn {
-                                    entry.endpoint = existing.endpoint.clone();
-                                }
-                            }
-                            db.insert_with_conditional_promotion(entry);
+                            db.insert_with_conditional_promotion(node);
                         }
                     }
                 }
@@ -483,7 +508,7 @@ impl DiscoveryService {
                 }
                 self.check_timestamp(expire_timestamp)?;
 
-                let neighbors = {
+                let mut neighbors = {
                     let db = self.node_db.read();
                     match tag_key {
                         None => db.sample_trusted_nodes(
@@ -503,6 +528,7 @@ impl DiscoveryService {
                         }
                     }
                 };
+                neighbors.retain(|n| n.endpoint.is_allowed(&self.ip_filter));
 
                 let chunks = chunk_neighbors(neighbors);
                 for chunk in &chunks {
@@ -1264,5 +1290,192 @@ mod tests {
         assert!(svc.check_timestamp(now.saturating_add(10)).is_ok());
         assert!(matches!(svc.check_timestamp(now.saturating_add(3600)), Err(Error::Expired)));
         assert!(matches!(svc.check_timestamp(u64::MAX), Err(Error::Expired)));
+    }
+
+    #[tokio::test]
+    async fn find_node_filters_untagged_and_tagged_results_by_ip_filter() {
+        use crate::keylib::{Generator, Random};
+        use crate::NetworkConfiguration;
+
+        let local_keys = Random.generate().unwrap();
+        let mut net_cfg =
+            NetworkConfiguration::new(1, DiscoveryConfiguration::default());
+        net_cfg.discovery_config.discover_node_count = 32;
+        let db = Arc::new(RwLock::new(NodeDatabase::new(None, 2)));
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let local_ep = Arc::new(RwLock::new(NodeEndpoint {
+            address: udp.local_addr().unwrap(),
+            udp_port: udp.local_addr().unwrap().port(),
+        }));
+        let mut svc =
+            DiscoveryService::new(&local_keys, local_ep, &net_cfg, db.clone(), udp);
+        svc.ip_filter = IpFilter::parse("none 203.0.113.0/24").unwrap();
+
+        let allowed_id = NodeId::from_low_u64_be(1);
+        let blocked_id = NodeId::from_low_u64_be(2);
+        {
+            let mut w = db.write();
+            w.insert_trusted(NodeEntry {
+                id: allowed_id,
+                endpoint: NodeEndpoint {
+                    address: "203.0.113.10:32323".parse().unwrap(),
+                    udp_port: 32323,
+                },
+            });
+            w.set_tag(allowed_id, NODE_TAG_NODE_TYPE, NODE_TAG_ARCHIVE);
+            w.insert_trusted(NodeEntry {
+                id: blocked_id,
+                endpoint: NodeEndpoint {
+                    address: "198.51.100.10:32323".parse().unwrap(),
+                    udp_port: 32323,
+                },
+            });
+            w.set_tag(blocked_id, NODE_TAG_NODE_TYPE, NODE_TAG_ARCHIVE);
+        }
+
+        let peer_keys = Random.generate().unwrap();
+        let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let receiver_addr = receiver.local_addr().unwrap();
+
+        for (tag_key, tag_value) in [
+            (None, None),
+            (
+                Some(NODE_TAG_NODE_TYPE.to_string()),
+                Some(NODE_TAG_ARCHIVE.to_string()),
+            ),
+        ] {
+            // Reset per-IP FIND_NODES throttling between the two sub-cases.
+            svc.find_nodes_throttling =
+                TimeWindowBucket::new(std::time::Duration::from_secs(60), 10);
+            let req = DiscoveryPacket::FindNode {
+                tag_key,
+                tag_value,
+                expire_timestamp: svc.config.expire_timestamp(),
+            };
+            let (raw, _) = encode_discovery_packet(&req, peer_keys.secret()).unwrap();
+            svc.on_datagram(&raw, receiver_addr).await.unwrap();
+
+            let mut buf = [0u8; MAX_DATAGRAM_SIZE];
+            let (len, _) =
+                tokio::time::timeout(std::time::Duration::from_secs(1), receiver.recv_from(&mut buf))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let decoded = decode_discovery_packet(&buf[..len]).unwrap().unwrap();
+            match decoded.packet {
+                DiscoveryPacket::Neighbours { neighbors, .. } => {
+                    assert_eq!(neighbors.len(), 1);
+                    assert_eq!(neighbors[0].id, allowed_id);
+                }
+                _ => panic!("expected Neighbours packet"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ordinary_pong_updates_stale_disconnected_tcp_port_and_discards_untrusted_different_udp_pong()
+    {
+        use crate::keylib::{Generator, Random};
+        use crate::NetworkConfiguration;
+
+        let local_keys = Random.generate().unwrap();
+        let net_cfg =
+            NetworkConfiguration::new(1, DiscoveryConfiguration::default());
+        let db = Arc::new(RwLock::new(NodeDatabase::new(None, 2)));
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let local_ep = Arc::new(RwLock::new(NodeEndpoint {
+            address: udp.local_addr().unwrap(),
+            udp_port: udp.local_addr().unwrap().port(),
+        }));
+        let mut svc =
+            DiscoveryService::new(&local_keys, local_ep.clone(), &net_cfg, db.clone(), udp);
+
+        // Case 1: disconnected trusted node with stale TCP port and same UDP port.
+        let peer1_keys = Random.generate().unwrap();
+        let peer1_id = *peer1_keys.public();
+        let p1_old = NodeEndpoint {
+            address: "198.51.100.20:32323".parse().unwrap(),
+            udp_port: 32323,
+        };
+        let p1_new = NodeEndpoint {
+            address: "198.51.100.20:32324".parse().unwrap(),
+            udp_port: 32323,
+        };
+        let sent_system_time = SystemTime::now();
+        db.write().insert_trusted(NodeEntry {
+            id: peer1_id,
+            endpoint: p1_old.clone(),
+        });
+        let echo_hash_1 = H256::from_low_u64_be(51);
+        svc.in_flight_pings.insert(
+            peer1_id,
+            PingRequest {
+                sent_at: Instant::now(),
+                sent_system_time,
+                node: NodeEntry {
+                    id: peer1_id,
+                    endpoint: p1_new.clone(),
+                },
+                echo_hash: echo_hash_1,
+                confirm_liveness: false,
+            },
+        );
+        let pong_1 = DiscoveryPacket::Pong {
+            to: local_ep.read().clone(),
+            echo_hash: echo_hash_1,
+            expire_timestamp: svc.config.expire_timestamp(),
+        };
+        let (raw_1, _) = encode_discovery_packet(&pong_1, peer1_keys.secret()).unwrap();
+        svc.on_datagram(&raw_1, p1_new.udp_address()).await.unwrap();
+        assert_eq!(
+            db.read().get(&peer1_id, true).unwrap().endpoint,
+            p1_new
+        );
+
+        // Case 2: active untrusted node on new UDP endpoint must NOT be promoted
+        // by a stale Pong from its old UDP endpoint.
+        let peer2_keys = Random.generate().unwrap();
+        let peer2_id = *peer2_keys.public();
+        let p2_old = NodeEndpoint {
+            address: "198.51.100.21:32323".parse().unwrap(),
+            udp_port: 32323,
+        };
+        let p2_new = NodeEndpoint {
+            address: "198.51.100.21:32324".parse().unwrap(),
+            udp_port: 32324,
+        };
+        db.write().insert_with_token(
+            NodeEntry {
+                id: peer2_id,
+                endpoint: p2_new.clone(),
+            },
+            9,
+        );
+        let echo_hash_2 = H256::from_low_u64_be(52);
+        svc.in_flight_pings.insert(
+            peer2_id,
+            PingRequest {
+                sent_at: Instant::now(),
+                sent_system_time,
+                node: NodeEntry {
+                    id: peer2_id,
+                    endpoint: p2_old.clone(),
+                },
+                echo_hash: echo_hash_2,
+                confirm_liveness: false,
+            },
+        );
+        let pong_2 = DiscoveryPacket::Pong {
+            to: local_ep.read().clone(),
+            echo_hash: echo_hash_2,
+            expire_timestamp: svc.config.expire_timestamp(),
+        };
+        let (raw_2, _) = encode_discovery_packet(&pong_2, peer2_keys.secret()).unwrap();
+        svc.on_datagram(&raw_2, p2_old.udp_address()).await.unwrap();
+        assert!(db.read().get(&peer2_id, true).is_none());
+        assert_eq!(
+            db.read().get(&peer2_id, false).unwrap().endpoint,
+            p2_new
+        );
     }
 }

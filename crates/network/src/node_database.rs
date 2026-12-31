@@ -3,7 +3,7 @@
 // See http://www.gnu.org/licenses/
 
 use crate::{
-    ip::{NodeIpLimit, NodeTagIndex, ValidateInsertResult},
+    ip::{NodeIpLimit, NodeTagIndex, SubnetType, ValidateInsertResult},
     node_table::{Node, NodeContact, NodeEntry, NodeId, NodeTable},
     IpFilter,
 };
@@ -546,9 +546,8 @@ impl NodeDatabase {
             return;
         }
 
-        let Some(subnet) = self.ip_limit.subnet(&id) else {
-            return;
-        };
+        let ip = node.endpoint.address.ip();
+        let subnet = SubnetType::C.subnet(&ip);
 
         // remove the old tag index
         if let Some(removed) = removed {
@@ -979,6 +978,32 @@ mod tests {
         assert_eq!(
             db_cross.sample_trusted_node_ids_with_tag(4, &key, &full),
             [id_cross].into_iter().collect()
+        );
+    }
+
+    #[test]
+    fn test_set_tag_updates_index_with_zero_subnet_quota() {
+        let mut db = NodeDatabase::new(None, 0);
+        let entry = new_entry("10.0.3.1:32323");
+        let id = entry.id;
+        let key = crate::NODE_TAG_NODE_TYPE.to_string();
+        let archive = crate::NODE_TAG_ARCHIVE.to_string();
+        let full = "full".to_string();
+
+        db.insert_trusted(entry);
+        db.set_tag(id, &key, &archive);
+        assert_eq!(
+            db.sample_trusted_node_ids_with_tag(4, &key, &archive),
+            [id].into_iter().collect()
+        );
+
+        db.set_tag(id, &key, &full);
+        assert!(db
+            .sample_trusted_node_ids_with_tag(4, &key, &archive)
+            .is_empty());
+        assert_eq!(
+            db.sample_trusted_node_ids_with_tag(4, &key, &full),
+            [id].into_iter().collect()
         );
     }
 }

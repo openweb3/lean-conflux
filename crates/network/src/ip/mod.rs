@@ -5,6 +5,7 @@ mod sample;
 mod sessions_limit;
 mod util;
 
+pub(crate) use self::util::SubnetType;
 pub use self::{
     node_limit::{NodeIpLimit, ValidateInsertResult},
     node_tag_index::NodeTagIndex,

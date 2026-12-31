@@ -120,6 +120,12 @@ pub struct ActiveRecord {
     pub provisional_archive_since: Option<tokio::time::Instant>,
 }
 
+impl ActiveRecord {
+    pub fn is_provisional_archive(&self) -> bool {
+        self.provisional_archive_since.is_some()
+    }
+}
+
 pub enum IngressAdmission {
     Insert,
     ReplaceActive {

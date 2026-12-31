@@ -33,6 +33,7 @@ pub const DISPATCH_SHARD_LARGE_READ_BUDGET: usize = 48 * 1024 * 1024;
 pub const DISPATCH_SHARD_SMALL_READ_BUDGET: usize = 16 * 1024 * 1024;
 pub const SMALL_FRAME_THRESHOLD: usize = 64 * 1024;
 const GENERAL_WORKERS: usize = 4;
+const WORK_BURST_BEFORE_TIMEOUT: usize = 8;
 const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
@@ -43,8 +44,60 @@ pub struct ShardHandle {
     pub small_read_budget: Arc<Semaphore>,
 }
 
+#[derive(Default)]
+struct ProtocolGeneralQueue {
+    init: VecDeque<GeneralCallback>,
+    timeouts: VecDeque<(u64, GeneralCallback)>,
+    work: VecDeque<(u64, GeneralCallback)>,
+    next_seq: u64,
+    consecutive_work: usize,
+}
+
+impl ProtocolGeneralQueue {
+    fn is_empty(&self) -> bool {
+        self.init.is_empty() && self.timeouts.is_empty() && self.work.is_empty()
+    }
+
+    fn push_back(&mut self, cb: GeneralCallback) {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        match cb {
+            GeneralCallback::Initialize { .. } => self.init.push_back(cb),
+            GeneralCallback::Timeout { .. } => {
+                self.timeouts.push_back((seq, cb));
+            }
+            GeneralCallback::Work { .. } => self.work.push_back((seq, cb)),
+        }
+    }
+
+    fn pop_next(&mut self) -> Option<GeneralCallback> {
+        if let Some(cb) = self.init.pop_front() {
+            self.consecutive_work = 0;
+            return Some(cb);
+        }
+        let pick_timeout = match (self.timeouts.front(), self.work.front()) {
+            (Some((t_seq, _)), Some((w_seq, _))) => {
+                self.consecutive_work >= WORK_BURST_BEFORE_TIMEOUT
+                    || t_seq < w_seq
+            }
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if pick_timeout {
+            self.consecutive_work = 0;
+            self.timeouts.pop_front().map(|(_, cb)| cb)
+        } else {
+            let cb = self.work.pop_front().map(|(_, cb)| cb);
+            if cb.is_some() {
+                self.consecutive_work += 1;
+            }
+            cb
+        }
+    }
+}
+
 struct GeneralQueueState {
-    per_protocol: HashMap<ProtocolId, VecDeque<GeneralCallback>>,
+    per_protocol: HashMap<ProtocolId, ProtocolGeneralQueue>,
     ready_order: VecDeque<ProtocolId>,
     in_flight: HashSet<ProtocolId>,
     pending_timeouts: HashSet<(ProtocolId, TimerToken, u64)>,
@@ -139,8 +192,9 @@ impl GeneralQueue {
         let protocol = cb.protocol();
         let became_ready = {
             let entry = state.per_protocol.entry(protocol).or_default();
+            let was_empty = entry.is_empty();
             entry.push_back(cb);
-            entry.len() == 1 && !state.in_flight.contains(&protocol)
+            was_empty && !state.in_flight.contains(&protocol)
         };
         if became_ready {
             state.ready_order.push_back(protocol);
@@ -160,7 +214,7 @@ impl GeneralQueue {
                 let cb = state
                     .per_protocol
                     .get_mut(&protocol)
-                    .and_then(|q| q.pop_front());
+                    .and_then(|q| q.pop_next());
                 let Some(cb) = cb else {
                     state.per_protocol.remove(&protocol);
                     continue;
@@ -243,6 +297,7 @@ pub enum SessionCallback {
         node_id: NodeId,
         peer_protocols: Vec<ProtocolInfo>,
         pos_public_key: Option<(ConsensusPublicKey, ConsensusVRFPublicKey)>,
+        on_connected_done: Option<tokio::sync::oneshot::Sender<()>>,
     },
     Message {
         protocol: ProtocolId,
@@ -652,7 +707,17 @@ fn handle_session_callback(state: &Arc<TokioSharedState>, cb: SessionCallback) {
             node_id,
             peer_protocols,
             pos_public_key,
+            on_connected_done,
         } => {
+            struct ConnectedDoneGuard(Option<tokio::sync::oneshot::Sender<()>>);
+            impl Drop for ConnectedDoneGuard {
+                fn drop(&mut self) {
+                    if let Some(tx) = self.0.take() {
+                        let _ = tx.send(());
+                    }
+                }
+            }
+            let _connected_done = ConnectedDoneGuard(on_connected_done);
             // Publish the replacement into `router` strictly on the NodeId's
             // FIFO dispatch shard after all callbacks from any previous
             // session for this NodeId have completed.
@@ -1418,6 +1483,7 @@ mod tests {
                     },
                 ],
                 pos_public_key: None,
+                on_connected_done: None,
             },
         );
         assert!(second_called.load(Ordering::Acquire));
@@ -1998,5 +2064,53 @@ mod tests {
 
         assert_eq!(msg_calls.load(Ordering::Acquire), 1);
         assert_eq!(work_calls.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn general_queue_services_timeout_during_work_backlog_after_bounded_burst() {
+        let q = GeneralQueue::new();
+        let proto = *b"cfx";
+        let (ack_tx, _ack_rx) = std::sync::mpsc::sync_channel(1);
+        let reg = Arc::new(HandlerRegistration::new(1));
+        let handler: Arc<dyn NetworkProtocolHandler + Sync> =
+            Arc::new(PanicOnInitHandler);
+
+        for i in 0..40 {
+            assert!(q.push(GeneralCallback::Work {
+                protocol: proto,
+                work_type: i,
+                reg: Some(reg.clone()),
+            }));
+        }
+        assert!(q.push(GeneralCallback::Initialize {
+            protocol: proto,
+            handler,
+            reg: reg.clone(),
+            ack: ack_tx,
+        }));
+        assert!(q.push(GeneralCallback::Timeout {
+            protocol: proto,
+            token: 77,
+            reg: Some(reg),
+        }));
+
+        let mut popped = Vec::new();
+        for _ in 0..15 {
+            let (cb, lease) = q.pop().unwrap();
+            let kind = match cb {
+                GeneralCallback::Initialize { .. } => "init",
+                GeneralCallback::Timeout { .. } => "timeout",
+                GeneralCallback::Work { .. } => "work",
+            };
+            popped.push(kind);
+            drop(lease);
+        }
+
+        assert_eq!(popped[0], "init");
+        let timeout_pos = popped
+            .iter()
+            .position(|k| *k == "timeout")
+            .expect("timeout must be served during work backlog");
+        assert_eq!(timeout_pos, 1 + WORK_BURST_BEFORE_TIMEOUT);
     }
 }

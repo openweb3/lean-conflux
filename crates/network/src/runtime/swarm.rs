@@ -28,7 +28,10 @@ use std::{
     cmp::min,
     collections::{HashMap, HashSet},
     net::SocketAddr,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     thread::JoinHandle,
     time::Duration,
 };
@@ -154,6 +157,7 @@ pub enum SwarmCommand {
     },
     DropPeer {
         node_id: NodeId,
+        cancelled: Arc<AtomicBool>,
         ack: Option<std::sync::mpsc::SyncSender<()>>,
     },
     AddTag {
@@ -571,6 +575,11 @@ impl Swarm {
                 reason,
                 ack,
             } => {
+                let replaced_by_newer = peer_id.is_some_and(|pid| {
+                    self.sessions
+                        .get_active_by_node(&node_id)
+                        .is_some_and(|(cur_pid, _)| cur_pid != pid)
+                });
                 let target = match peer_id {
                     Some(pid) => {
                         self.sessions.get_active_by_peer(pid).map(|h| (pid, h))
@@ -585,12 +594,15 @@ impl Swarm {
                     self.shared.router.remove_if_peer_id(&node_id, pid);
                     // Only apply reputation/disconnect for an unscoped request
                     // if it actually expired a live handle; explicit peer_id
-                    // requests still apply late callback penalties.
+                    // requests still apply late callback penalties unless a
+                    // replacement session for this node is already active.
                     if newly_expired || peer_id.is_some() {
-                        if let Some(op) =
-                            self.sessions.mark_reputation_applied(pid, op)
-                        {
-                            self.apply_reputation(&node_id, op);
+                        if !replaced_by_newer {
+                            if let Some(op) =
+                                self.sessions.mark_reputation_applied(pid, op)
+                            {
+                                self.apply_reputation(&node_id, op);
+                            }
                         }
                         handle.trigger_disconnect(DisconnectReason::Custom(
                             reason,
@@ -605,7 +617,7 @@ impl Swarm {
                     }
                     true
                 } else {
-                    if peer_id.is_some() {
+                    if peer_id.is_some() && !replaced_by_newer {
                         if let Some(
                             op @ (UpdateNodeOperation::Remove
                             | UpdateNodeOperation::Demotion),
@@ -613,7 +625,7 @@ impl Swarm {
                         {
                             // Even if SessionClosed raced ahead with op=None,
                             // preserve explicit blacklist/demote decisions for
-                            // a known session.
+                            // a known session unless replaced by a newer one.
                             self.apply_reputation(&node_id, op);
                         }
                     }
@@ -623,7 +635,14 @@ impl Swarm {
                     let _ = tx.try_send(disconnected);
                 }
             }
-            SwarmCommand::DropPeer { node_id, ack } => {
+            SwarmCommand::DropPeer {
+                node_id,
+                cancelled,
+                ack,
+            } => {
+                if cancelled.swap(true, Ordering::AcqRel) {
+                    return;
+                }
                 self.sessions.cancel_pending_outbound(&node_id);
                 if let Some((peer_id, handle)) =
                     self.sessions.get_active_by_node(&node_id)
@@ -992,6 +1011,13 @@ impl Swarm {
                         "Session closed: peer={}, node={:?}, reason={}, rep_state={:?}",
                         peer_id, node_id, reason, rec.reputation_state
                     );
+                    if rec.is_provisional_archive() && op.is_some() {
+                        self.archive_retry_backoff.insert(
+                            node_id,
+                            tokio::time::Instant::now()
+                                + ARCHIVE_RETRY_COOLDOWN,
+                        );
+                    }
                     if rec.reputation_state == ReputationState::Pending {
                         if let Some(op) = op {
                             self.apply_reputation(&node_id, op);
@@ -2605,5 +2631,134 @@ mod tests {
         nat_tx.send(true).unwrap();
         swarm.on_housekeeping();
         assert_eq!(swarm.sessions.pending_outbound_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn delayed_scoped_disconnect_does_not_penalize_replacement_session() {
+        use crate::node_table::{NodeEndpoint, NodeEntry};
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let (mut swarm, _, _, shared) = make_test_swarm(2, 0).await;
+        let node_id = NodeId::from_low_u64_be(95);
+        let addr =
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 4, 0, 1)), 32323);
+        shared.node_db.write().insert_trusted(NodeEntry {
+            id: node_id,
+            endpoint: NodeEndpoint {
+                address: addr,
+                udp_port: addr.port(),
+            },
+        });
+
+        let (old_handle, ..) = ActiveSessionHandle::new(
+            1,
+            SessionId::default(),
+            node_id,
+            addr,
+            true,
+            vec![],
+            0,
+        );
+        let (new_handle, ..) = ActiveSessionHandle::new(
+            2,
+            SessionId::default(),
+            node_id,
+            addr,
+            true,
+            vec![],
+            0,
+        );
+        swarm.sessions.insert_active(old_handle.clone());
+        // Simulate a replacement session taking ownership of `node_id`.
+        swarm.sessions.insert_active(new_handle.clone());
+
+        // Delayed Remove for peer 1 (still present in active_by_peer) must not blacklist `node_id`.
+        swarm.handle_command(SwarmCommand::Disconnect {
+            peer_id: Some(1),
+            node_id,
+            op: Some(UpdateNodeOperation::Remove),
+            reason: "stale remove".into(),
+            ack: None,
+        });
+        assert!(!shared.node_db.write().evaluate_blacklisted(&node_id));
+        assert!(shared.node_db.read().get(&node_id, true).is_some());
+        assert!(!new_handle.is_expired());
+
+        // Also verify missing-record fallback after SessionClosed(peer 1).
+        let _ = swarm.sessions.on_session_closed(1);
+        swarm.handle_command(SwarmCommand::Disconnect {
+            peer_id: Some(1),
+            node_id,
+            op: Some(UpdateNodeOperation::Remove),
+            reason: "stale remove after close".into(),
+            ack: None,
+        });
+        assert!(!shared.node_db.write().evaluate_blacklisted(&node_id));
+        assert!(shared.node_db.read().get(&node_id, true).is_some());
+    }
+
+    #[tokio::test]
+    async fn cancelled_drop_peer_does_not_remove_subsequently_added_peer() {
+        use crate::node_table::{NodeEndpoint, NodeEntry};
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let (mut swarm, _, _, shared) = make_test_swarm(1, 0).await;
+        let node_id = NodeId::from_low_u64_be(96);
+        let addr =
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 5, 0, 1)), 32323);
+        shared.node_db.write().insert_trusted(NodeEntry {
+            id: node_id,
+            endpoint: NodeEndpoint {
+                address: addr,
+                udp_port: addr.port(),
+            },
+        });
+
+        let cancelled = Arc::new(AtomicBool::new(true));
+        swarm.handle_command(SwarmCommand::DropPeer {
+            node_id,
+            cancelled,
+            ack: None,
+        });
+        assert!(shared.node_db.read().get(&node_id, true).is_some());
+    }
+
+    #[tokio::test]
+    async fn provisional_archive_transport_close_applies_cooldown() {
+        use crate::node_table::{NodeEndpoint, NodeEntry};
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let (mut swarm, _, _, shared) = make_test_swarm(1, 1).await;
+        let node_id = NodeId::from_low_u64_be(97);
+        let addr =
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 6, 0, 1)), 32323);
+        shared.node_db.write().insert_trusted(NodeEntry {
+            id: node_id,
+            endpoint: NodeEndpoint {
+                address: addr,
+                udp_port: addr.port(),
+            },
+        });
+        let (handle, ..) = ActiveSessionHandle::new(
+            7,
+            SessionId::default(),
+            node_id,
+            addr,
+            true,
+            vec![],
+            0,
+        );
+        swarm.sessions.insert_active(handle);
+        swarm
+            .sessions
+            .mark_provisional_archive(7, tokio::time::Instant::now());
+
+        swarm.handle_event(SwarmEvent::SessionClosed {
+            peer_id: 7,
+            node_id,
+            op: Some(UpdateNodeOperation::Failure),
+            reason: "connection closed".into(),
+        });
+        assert!(swarm.archive_retry_backoff.contains_key(&node_id));
     }
 }

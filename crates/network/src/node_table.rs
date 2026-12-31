@@ -1035,8 +1035,6 @@ fn write_snapshot_with_tmp(
             }
             file.set_permissions(meta.permissions())?;
         }
-        #[cfg(unix)]
-        drop(existing_target);
         let mut writer = BufWriter::new(&file);
         serde_json::to_writer_pretty(&mut writer, table)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
@@ -1044,7 +1042,22 @@ fn write_snapshot_with_tmp(
         drop(writer);
         file.sync_all()?;
         drop(file);
-        fs::rename(tmp_path, target)?;
+        if let Err(err) = fs::rename(tmp_path, target) {
+            #[cfg(unix)]
+            if is_rename_ebusy_error(&err) {
+                if let Some((ref mut existing_file, _)) = existing_target {
+                    // Single-file bind mounts on Linux return EBUSY on rename;
+                    // fall back to updating the validated target file in place.
+                    let _ = fs::remove_file(tmp_path);
+                    created_tmp = false;
+                    write_snapshot_in_place(existing_file, table)?;
+                    return Ok(None);
+                }
+            }
+            return Err(err);
+        }
+        #[cfg(unix)]
+        drop(existing_target);
         #[cfg(unix)]
         let dir_sync_err = {
             let dir = target
@@ -1061,6 +1074,11 @@ fn write_snapshot_with_tmp(
         let _ = fs::remove_file(tmp_path);
     }
     res
+}
+
+#[cfg(unix)]
+fn is_rename_ebusy_error(err: &std::io::Error) -> bool {
+    err.raw_os_error() == Some(libc::EBUSY)
 }
 
 const MAX_TMP_RETRIES: usize = 64;
@@ -1648,5 +1666,20 @@ mod unix_perm_tests {
         let saved = fs::read_to_string(&target).unwrap();
         assert!(saved.contains("127.0.0.1:32329"));
         let _: json::NodeTable = serde_json::from_str(&saved).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn is_rename_ebusy_error_matches_ebusy_only() {
+        assert!(is_rename_ebusy_error(&std::io::Error::from_raw_os_error(
+            libc::EBUSY
+        )));
+        assert!(!is_rename_ebusy_error(&std::io::Error::from_raw_os_error(
+            libc::EPERM
+        )));
+        assert!(!is_rename_ebusy_error(&std::io::Error::new(
+            std::io::ErrorKind::Other,
+            "not ebusy"
+        )));
     }
 }

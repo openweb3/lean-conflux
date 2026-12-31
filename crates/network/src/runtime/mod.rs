@@ -358,12 +358,14 @@ impl TokioNetworkService {
     }
 
     pub fn drop_peer(&self, node: NodeEntry) -> Result<(), Error> {
+        let cancelled = Arc::new(AtomicBool::new(false));
         let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
         if self
             .shared
             .swarm_tx
             .send(SwarmCommand::DropPeer {
                 node_id: node.id,
+                cancelled: cancelled.clone(),
                 ack: Some(ack_tx),
             })
             .is_err()
@@ -377,7 +379,22 @@ impl TokioNetworkService {
                 Err(Error::Expired)
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                Err(Error::Msg("drop_peer timed out waiting for swarm".into()))
+                if !cancelled.swap(true, Ordering::AcqRel) {
+                    return Err(Error::Msg(
+                        "drop_peer timed out waiting for swarm".into(),
+                    ));
+                }
+                match ack_rx.recv_timeout(Duration::from_secs(2)) {
+                    Ok(()) => Ok(()),
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        Err(Error::Expired)
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        Err(Error::Msg(
+                            "drop_peer timed out waiting for swarm".into(),
+                        ))
+                    }
+                }
             }
         }
     }

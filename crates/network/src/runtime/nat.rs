@@ -90,6 +90,7 @@ where
         return rx;
     }
 
+    let deadline = tokio::time::Instant::now() + timeout;
     let (ready_tx, ready_rx) = watch::channel(false);
     let (result_tx, result_rx) = oneshot::channel();
     if let Err(e) = std::thread::Builder::new()
@@ -110,14 +111,16 @@ where
                 debug!("NAT mapping aborted due to shutdown");
             }
             res = result_rx => {
-                if !*shutdown_rx.borrow() {
+                if !*shutdown_rx.borrow()
+                    && tokio::time::Instant::now() < deadline
+                {
                     if let Ok(Some(endpoint)) = res {
                         info!("NAT mapped to external address {}", endpoint.address);
                         *public_endpoint.write() = endpoint;
                     }
                 }
             }
-            _ = tokio::time::sleep(timeout) => {
+            _ = tokio::time::sleep_until(deadline) => {
                 debug!("NAT mapping timed out after {:?}", timeout);
             }
         }
@@ -217,6 +220,41 @@ mod tests {
 
         let _ = gate_tx.send(());
         tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(public_endpoint.read().address, initial.address);
+    }
+
+    #[tokio::test]
+    async fn nat_mapping_discards_result_ready_past_deadline() {
+        let cfg = test_nat_config();
+        let initial = NodeEndpoint {
+            address: "127.0.0.1:32323".parse().unwrap(),
+            udp_port: 32323,
+        };
+        let mapped = NodeEndpoint {
+            address: "203.0.113.12:32323".parse().unwrap(),
+            udp_port: 32323,
+        };
+        let public_endpoint = Arc::new(RwLock::new(initial.clone()));
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let mut ready_rx = spawn_nat_mapping_with_mapper(
+            &Handle::current(),
+            &cfg,
+            initial.clone(),
+            public_endpoint.clone(),
+            shutdown_rx,
+            Duration::ZERO,
+            move |_| Some(mapped),
+        );
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !*ready_rx.borrow() {
+                ready_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("ready_rx should flip true immediately");
+
         assert_eq!(public_endpoint.read().address, initial.address);
     }
 }
