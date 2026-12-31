@@ -11,15 +11,17 @@ use parking_lot::RwLock;
 use std::{
     cmp::Reverse,
     collections::{BinaryHeap, HashMap},
+    sync::Arc,
     time::Duration,
 };
 use tokio::{
     runtime::Handle,
-    sync::{mpsc, watch},
+    sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore},
     time::{Instant, MissedTickBehavior},
 };
 
 const EXPIRED_CLEANUP_INTERVAL: Duration = Duration::from_millis(250);
+const MAX_PENDING_DELAYED_ENTRIES: usize = 8192;
 pub const MAX_LATENCY_MS: f64 = 60_000.0;
 
 pub(crate) fn validate_latency_ms(latency_ms: f64) -> Result<Duration, Error> {
@@ -38,6 +40,7 @@ struct DelayedEntry {
     seq: u64,
     slot: ReservedOutboundSlot,
     frame: OutboundFrame,
+    _permit: OwnedSemaphorePermit,
 }
 
 impl PartialEq for DelayedEntry {
@@ -63,6 +66,7 @@ impl Ord for DelayedEntry {
 pub struct DelayScheduler {
     latencies: RwLock<HashMap<NodeId, Duration>>,
     tx: mpsc::UnboundedSender<DelayedEntry>,
+    pending_permits: Arc<Semaphore>,
     next_seq: std::sync::atomic::AtomicU64,
 }
 
@@ -132,6 +136,9 @@ impl DelayScheduler {
         Self {
             latencies: RwLock::new(HashMap::new()),
             tx,
+            pending_permits: Arc::new(Semaphore::new(
+                MAX_PENDING_DELAYED_ENTRIES,
+            )),
             next_seq: std::sync::atomic::AtomicU64::new(0),
         }
     }
@@ -152,6 +159,11 @@ impl DelayScheduler {
         &self, delay: Duration, slot: ReservedOutboundSlot,
         frame: OutboundFrame,
     ) -> Result<(), Error> {
+        let permit = self
+            .pending_permits
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Error::Throttling(crate::ThrottlingReason::QueueFull))?;
         let seq = self
             .next_seq
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -160,6 +172,7 @@ impl DelayScheduler {
             seq,
             slot,
             frame,
+            _permit: permit,
         };
         self.tx.send(entry).map_err(|_| Error::Expired)
     }
@@ -194,5 +207,55 @@ mod tests {
                 invalid
             );
         }
+    }
+
+    #[tokio::test]
+    async fn schedule_rejects_when_pending_permits_exhausted() {
+        use crate::{
+            runtime::session_router::ActiveSessionHandle,
+            throttling::ThrottleGuard, SendQueuePriority, SessionId,
+        };
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let mut sched =
+            DelayScheduler::spawn(&tokio::runtime::Handle::current(), shutdown_rx);
+        sched.pending_permits = Arc::new(Semaphore::new(1));
+
+        let (h, _high_rx, _normal_rx, _low_rx, _disc_rx) =
+            ActiveSessionHandle::new(
+            1,
+            SessionId::default(),
+            NodeId::from_low_u64_be(1),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 32323),
+            true,
+            vec![],
+            0,
+        );
+        let make_frame = || OutboundFrame {
+            bytes: vec![1],
+            created_at: std::time::Instant::now(),
+            is_high_priority: false,
+            _guard: ThrottleGuard::try_acquire(1, false).unwrap(),
+            _queue_guard: None,
+        };
+        let slot1 = h.try_reserve_slot(SendQueuePriority::Normal).unwrap();
+        let slot2 = h.try_reserve_slot(SendQueuePriority::Normal).unwrap();
+        sched
+            .schedule(Duration::from_millis(50), slot1, make_frame())
+            .unwrap();
+        let err = sched
+            .schedule(Duration::from_millis(50), slot2, make_frame())
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            Error::Throttling(crate::ThrottlingReason::QueueFull)
+        ));
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let slot3 = h.try_reserve_slot(SendQueuePriority::Normal).unwrap();
+        sched
+            .schedule(Duration::from_millis(10), slot3, make_frame())
+            .unwrap();
     }
 }

@@ -150,7 +150,7 @@ async fn pending_outbound_inner(
         Some(DATA_LEN_BYTES + AUTH_PACKET_SIZE),
     );
     let mut read_buf = BytesMut::new();
-    let bypass = shared.config.test_mode;
+    let bypass = shared.config.test_mode && remote_addr.ip().is_loopback();
 
     let handshaked_id = tokio::time::timeout(
         HANDSHAKE_TIMEOUT,
@@ -192,7 +192,7 @@ async fn pending_inbound_inner(
         Some(DATA_LEN_BYTES + AUTH_PACKET_SIZE),
     );
     let mut read_buf = BytesMut::new();
-    let bypass = shared.config.test_mode;
+    let bypass = shared.config.test_mode && remote_addr.ip().is_loopback();
 
     let remote_id = tokio::time::timeout(
         HANDSHAKE_TIMEOUT,

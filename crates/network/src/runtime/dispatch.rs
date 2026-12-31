@@ -13,7 +13,7 @@ use crate::{
 };
 use bytes::Bytes;
 use diem_types::validator_config::{ConsensusPublicKey, ConsensusVRFPublicKey};
-use log::warn;
+use log::{debug, warn};
 use parking_lot::{Condvar, Mutex};
 use std::{
     sync::{
@@ -23,11 +23,19 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 
 pub const DISPATCH_SHARD_CAPACITY: usize = 4096;
+pub const DISPATCH_SHARD_BYTE_BUDGET: usize = 32 * 1024 * 1024;
+const DISPATCH_GENERAL_CAPACITY: usize = 4096;
 const GENERAL_WORKERS: usize = 4;
 const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Clone)]
+pub struct ShardHandle {
+    pub tx: mpsc::Sender<SessionCallback>,
+    pub byte_budget: Arc<Semaphore>,
+}
 
 struct WorkerExitGuard {
     finished: Arc<AtomicBool>,
@@ -53,11 +61,14 @@ pub enum SessionCallback {
     },
     Message {
         protocol: ProtocolId,
+        peer_id: usize,
         session_id: SessionId,
         node_id: NodeId,
         data: Bytes,
+        _byte_permit: Option<OwnedSemaphorePermit>,
     },
     Disconnected {
+        peer_id: usize,
         session_id: SessionId,
         node_id: NodeId,
         peer_protocols: Vec<ProtocolInfo>,
@@ -89,7 +100,8 @@ pub enum GeneralCallback {
 /// - `general_tx`: shared pool for `initialize`, `on_timeout`, and
 ///   `on_work_dispatch`.
 pub struct DispatchPool {
-    shard_senders: Mutex<Option<Vec<mpsc::Sender<SessionCallback>>>>,
+    shard_senders: Mutex<Option<Vec<ShardHandle>>>,
+    shard_byte_budgets: Vec<Arc<Semaphore>>,
     general_tx: Mutex<Option<crossbeam_channel::Sender<GeneralCallback>>>,
     threads: Mutex<Vec<(JoinHandle<()>, Arc<AtomicBool>)>>,
     active_workers: Arc<(Mutex<usize>, Condvar)>,
@@ -104,11 +116,15 @@ impl DispatchPool {
         let total_workers = num_shards + GENERAL_WORKERS;
         let active_workers = Arc::new((Mutex::new(total_workers), Condvar::new()));
         let mut shard_senders = Vec::with_capacity(num_shards);
+        let mut shard_byte_budgets = Vec::with_capacity(num_shards);
         let mut threads = Vec::with_capacity(total_workers);
 
         for idx in 0..num_shards {
             let (tx, mut rx) = mpsc::channel(DISPATCH_SHARD_CAPACITY);
-            shard_senders.push(tx);
+            let byte_budget =
+                Arc::new(Semaphore::new(DISPATCH_SHARD_BYTE_BUDGET));
+            shard_byte_budgets.push(byte_budget.clone());
+            shard_senders.push(ShardHandle { tx, byte_budget });
             let state = shared.clone();
             let finished = Arc::new(AtomicBool::new(false));
             let guard_finished = finished.clone();
@@ -129,7 +145,9 @@ impl DispatchPool {
         }
 
         let (general_tx, general_rx) =
-            crossbeam_channel::unbounded::<GeneralCallback>();
+            crossbeam_channel::bounded::<GeneralCallback>(
+                DISPATCH_GENERAL_CAPACITY,
+            );
         for idx in 0..GENERAL_WORKERS {
             let rx = general_rx.clone();
             let state = shared.clone();
@@ -153,15 +171,14 @@ impl DispatchPool {
 
         Self {
             shard_senders: Mutex::new(Some(shard_senders)),
+            shard_byte_budgets,
             general_tx: Mutex::new(Some(general_tx)),
             threads: Mutex::new(threads),
             active_workers,
         }
     }
 
-    pub fn shard_sender(
-        &self, node_id: &NodeId,
-    ) -> Option<mpsc::Sender<SessionCallback>> {
+    pub fn shard_sender(&self, node_id: &NodeId) -> Option<ShardHandle> {
         let guard = self.shard_senders.lock();
         let senders = guard.as_ref()?;
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -175,11 +192,26 @@ impl DispatchPool {
     pub fn send_general(&self, cb: GeneralCallback) -> bool {
         let guard = self.general_tx.lock();
         match guard.as_ref() {
-            Some(tx) => tx.send(cb).is_ok(),
+            Some(tx) => match cb {
+                init @ GeneralCallback::Initialize { .. } => {
+                    tx.send(init).is_ok()
+                }
+                other => match tx.try_send(other) {
+                    Ok(()) => true,
+                    Err(crossbeam_channel::TrySendError::Full(_)) => {
+                        debug!("General dispatch queue full; dropping callback");
+                        true
+                    }
+                    Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                        false
+                    }
+                },
+            },
             None => false,
         }
     }
 
+    #[cfg(test)]
     pub fn is_pool_thread(&self) -> bool {
         let cur = thread::current().id();
         self.threads.lock().iter().any(|(h, _)| h.thread().id() == cur)
@@ -187,6 +219,9 @@ impl DispatchPool {
 
     pub fn shutdown(&self) {
         self.shard_senders.lock().take();
+        for sem in &self.shard_byte_budgets {
+            sem.close();
+        }
         self.general_tx.lock().take();
         let cur = thread::current().id();
         let threads: Vec<_> = self.threads.lock().drain(..).collect();
@@ -231,6 +266,7 @@ fn handle_session_callback(state: &Arc<TokioSharedState>, cb: SessionCallback) {
             // Publish the replacement into `router` strictly on the NodeId's
             // FIFO dispatch shard after all callbacks from any previous
             // session for this NodeId have completed.
+            let peer_id = handle.peer_id;
             state.router.insert_if_live(handle);
             for proto in peer_protocols {
                 let handler = state.handlers.read().get(&proto.protocol).cloned();
@@ -241,6 +277,7 @@ fn handle_session_callback(state: &Arc<TokioSharedState>, cb: SessionCallback) {
                         proto.protocol,
                         Some(&session_id),
                         Some(node_id),
+                        Some(peer_id),
                     );
                     handler.on_peer_connected(
                         &ctx,
@@ -253,9 +290,11 @@ fn handle_session_callback(state: &Arc<TokioSharedState>, cb: SessionCallback) {
         }
         SessionCallback::Message {
             protocol,
+            peer_id,
             session_id,
             node_id,
             data,
+            _byte_permit: _,
         } => {
             let handler = state.handlers.read().get(&protocol).cloned();
             if let Some(handler) = handler {
@@ -265,6 +304,7 @@ fn handle_session_callback(state: &Arc<TokioSharedState>, cb: SessionCallback) {
                     protocol,
                     Some(&session_id),
                     Some(node_id),
+                    Some(peer_id),
                 );
                 handler.on_message(&ctx, &node_id, &data);
             } else {
@@ -272,6 +312,7 @@ fn handle_session_callback(state: &Arc<TokioSharedState>, cb: SessionCallback) {
             }
         }
         SessionCallback::Disconnected {
+            peer_id,
             session_id,
             node_id,
             peer_protocols,
@@ -285,6 +326,7 @@ fn handle_session_callback(state: &Arc<TokioSharedState>, cb: SessionCallback) {
                         proto.protocol,
                         Some(&session_id),
                         Some(node_id),
+                        Some(peer_id),
                     );
                     handler.on_peer_disconnected(&ctx, &node_id);
                 }
@@ -306,6 +348,7 @@ fn handle_general_callback(state: &Arc<TokioSharedState>, cb: GeneralCallback) {
                 protocol,
                 None,
                 None,
+                None,
             );
             handler.initialize(&ctx);
             let _ = ack.send(());
@@ -317,6 +360,7 @@ fn handle_general_callback(state: &Arc<TokioSharedState>, cb: GeneralCallback) {
                     state,
                     handler.clone(),
                     protocol,
+                    None,
                     None,
                     None,
                 );
@@ -335,6 +379,7 @@ fn handle_general_callback(state: &Arc<TokioSharedState>, cb: GeneralCallback) {
                     protocol,
                     None,
                     None,
+                    None,
                 );
                 handler.on_work_dispatch(&ctx, work_type);
             } else {
@@ -351,23 +396,50 @@ mod tests {
     #[test]
     fn shard_sender_is_stable_per_node_id() {
         let mut senders = Vec::new();
+        let mut budgets = Vec::new();
         let mut receivers = Vec::new();
         for _ in 0..8 {
             let (tx, rx) = mpsc::channel(4);
-            senders.push(tx);
+            let byte_budget =
+                Arc::new(Semaphore::new(DISPATCH_SHARD_BYTE_BUDGET));
+            budgets.push(byte_budget.clone());
+            senders.push(ShardHandle { tx, byte_budget });
             receivers.push(rx);
         }
         let pool = DispatchPool {
             shard_senders: Mutex::new(Some(senders)),
+            shard_byte_budgets: budgets,
             general_tx: Mutex::new(None),
             threads: Mutex::new(Vec::new()),
             active_workers: Arc::new((Mutex::new(0), Condvar::new())),
         };
 
         let node_id = NodeId::from_low_u64_be(42);
-        let tx1 = pool.shard_sender(&node_id).unwrap();
-        let tx2 = pool.shard_sender(&node_id).unwrap();
-        assert!(tx1.same_channel(&tx2));
+        let h1 = pool.shard_sender(&node_id).unwrap();
+        let h2 = pool.shard_sender(&node_id).unwrap();
+        assert!(h1.tx.same_channel(&h2.tx));
+    }
+
+    #[test]
+    fn send_general_drops_work_when_bounded_queue_full() {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let pool = DispatchPool {
+            shard_senders: Mutex::new(Some(Vec::new())),
+            shard_byte_budgets: Vec::new(),
+            general_tx: Mutex::new(Some(tx)),
+            threads: Mutex::new(Vec::new()),
+            active_workers: Arc::new((Mutex::new(0), Condvar::new())),
+        };
+        assert!(pool.send_general(GeneralCallback::Work {
+            protocol: *b"cfx",
+            work_type: 1,
+        }));
+        // Must not block when full, and must report queue still open.
+        assert!(pool.send_general(GeneralCallback::Work {
+            protocol: *b"cfx",
+            work_type: 2,
+        }));
+        assert_eq!(rx.len(), 1);
     }
 
     #[test]
@@ -393,6 +465,7 @@ mod tests {
             .unwrap();
         let pool = Arc::new(DispatchPool {
             shard_senders: Mutex::new(Some(Vec::new())),
+            shard_byte_budgets: Vec::new(),
             general_tx: Mutex::new(None),
             threads: Mutex::new(vec![(handle, finished)]),
             active_workers,

@@ -55,6 +55,7 @@ pub struct HandshakeMachine {
 }
 
 impl HandshakeMachine {
+    /// Note: `bypass_crypto` must only be enabled for loopback / in-process tests.
     pub fn try_new(
         role: HandshakeRole, local_public: Public, local_secret: Secret,
         bypass_crypto: bool,
@@ -184,6 +185,7 @@ impl HandshakeMachine {
 }
 
 /// Execute the full 3-way ECIES handshake over an async framed stream.
+/// Note: `bypass_crypto` must only be enabled for loopback / in-process tests.
 pub async fn run_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S, read_buf: &mut BytesMut, codec: &ConfluxFrameCodec,
     role: HandshakeRole, local_public: NodeId, local_secret: &Secret,

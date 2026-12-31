@@ -56,6 +56,7 @@ pub struct ActiveRecord {
     pub originated: bool,
     pub handle: Arc<ActiveSessionHandle>,
     pub reputation_applied: bool,
+    pub accounting_released: bool,
 }
 
 pub enum IngressAdmission {
@@ -404,6 +405,7 @@ impl RuntimeSessionManager {
                 originated,
                 handle,
                 reputation_applied: false,
+                accounting_released: false,
             },
         );
     }
@@ -440,10 +442,12 @@ impl RuntimeSessionManager {
         if self.active_node_to_peer.get(&rec.node_id) == Some(&peer_id) {
             self.active_node_to_peer.remove(&rec.node_id);
         }
-        if !rec.originated {
-            self.cur_ingress = self.cur_ingress.saturating_sub(1);
+        if !rec.accounting_released {
+            if !rec.originated {
+                self.cur_ingress = self.cur_ingress.saturating_sub(1);
+            }
+            let _ = self.ip_limit.remove(&rec.remote_addr.ip());
         }
-        let _ = self.ip_limit.remove(&rec.remote_addr.ip());
         self.tag_index.remove(peer_id);
         Some(rec)
     }
@@ -454,6 +458,13 @@ impl RuntimeSessionManager {
             rec.reputation_applied = true;
             if self.active_node_to_peer.get(&rec.node_id) == Some(&old_peer_id) {
                 self.active_node_to_peer.remove(&rec.node_id);
+            }
+            if !rec.accounting_released {
+                rec.accounting_released = true;
+                if !rec.originated {
+                    self.cur_ingress = self.cur_ingress.saturating_sub(1);
+                }
+                let _ = self.ip_limit.remove(&rec.remote_addr.ip());
             }
             self.tag_index.remove(old_peer_id);
         }
@@ -700,5 +711,36 @@ mod tests {
             val.clone()
         ));
         assert_eq!(mgr.count_with_tag(&key, &val), 1);
+    }
+
+    #[test]
+    fn detach_replaced_active_releases_accounting_once() {
+        let own = NodeId::from_low_u64_be(1);
+        let remote = NodeId::from_low_u64_be(2);
+        let ip_cfg = SessionIpLimitConfig::try_from("1,4,4,4".to_string()).unwrap();
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)), 32323);
+        let mut mgr = RuntimeSessionManager::new(own, 1, 4, &ip_cfg);
+
+        let (conn_id, ..) = mgr.try_begin_inbound(addr).unwrap();
+        let _rec = mgr.take_pending(conn_id).unwrap();
+        assert!(!mgr.is_ip_allowed(&addr.ip()));
+        assert_eq!(mgr.cur_ingress, 1);
+
+        let (h1, ..) = ActiveSessionHandle::new(1, SessionId::default(), remote, addr, false, vec![], 0);
+        mgr.insert_active(h1);
+        mgr.detach_replaced_active(1);
+        assert!(mgr.is_ip_allowed(&addr.ip()));
+        assert_eq!(mgr.cur_ingress, 0);
+
+        let (conn2, ..) = mgr.try_begin_inbound(addr).unwrap();
+        let _rec2 = mgr.take_pending(conn2).unwrap();
+        assert!(!mgr.is_ip_allowed(&addr.ip()));
+        assert_eq!(mgr.cur_ingress, 1);
+
+        // Closing the detached session must not release the replacement's slot.
+        let closed = mgr.on_session_closed(1).unwrap();
+        assert!(closed.accounting_released);
+        assert!(!mgr.is_ip_allowed(&addr.ip()));
+        assert_eq!(mgr.cur_ingress, 1);
     }
 }

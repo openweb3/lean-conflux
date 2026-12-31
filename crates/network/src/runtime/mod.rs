@@ -84,6 +84,8 @@ pub struct TokioNetworkService {
     dispatch: Arc<DispatchPool>,
     shutdown_tx: watch::Sender<bool>,
     swarm_done_rx: parking_lot::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    save_queue: crate::runtime::swarm::SaveQueue,
+    save_thread: parking_lot::Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl TokioNetworkService {
@@ -270,14 +272,37 @@ impl TokioNetworkService {
 
         // Runtime-owned NodeDatabase disables synchronous drop saves so
         // dropping `Arc<TokioSharedState>` never blocks async threads or spawns
-        // untracked detached threads; Swarm flushes via its blocking save task.
+        // untracked detached threads; Swarm flushes via a dedicated OS thread.
         shared.node_db.write().set_save_on_drop(false);
+        let save_queue = crate::runtime::swarm::SaveQueue::new();
+        let worker_queue = save_queue.clone();
+        let save_thread = std::thread::Builder::new()
+            .name("p2p-node-db-save".into())
+            .spawn(move || {
+                while let Some((snapshots, acks)) =
+                    worker_queue.take_next_blocking()
+                {
+                    if let Some(snapshots) = snapshots {
+                        for snapshot in snapshots {
+                            snapshot.write();
+                        }
+                    }
+                    for tx in acks {
+                        let _ = tx.send(());
+                    }
+                }
+            })
+            .map_err(|e| {
+                dispatch.shutdown();
+                Error::Io(e)
+            })?;
         let swarm = Swarm::new(
             shared.clone(),
             tcp_listener,
             udp_socket,
             swarm_rx,
             shutdown_rx,
+            save_queue.clone(),
         );
         let (swarm_done_tx, swarm_done_rx) = std::sync::mpsc::sync_channel(0);
         rt_handle.spawn(async move {
@@ -291,6 +316,8 @@ impl TokioNetworkService {
             dispatch,
             shutdown_tx,
             swarm_done_rx: parking_lot::Mutex::new(Some(swarm_done_rx)),
+            save_queue,
+            save_thread: parking_lot::Mutex::new(Some(save_thread)),
         })
     }
 
@@ -370,7 +397,14 @@ impl TokioNetworkService {
         &self, handler: Arc<dyn NetworkProtocolHandler + Sync>,
         protocol: ProtocolId,
     ) -> TokioNetworkContext<'_> {
-        TokioNetworkContext::new(&self.shared, handler, protocol, None, None)
+        TokioNetworkContext::new(
+            &self.shared,
+            handler,
+            protocol,
+            None,
+            None,
+            None,
+        )
     }
 
     pub fn get_peer_info(&self) -> Vec<PeerInfo> {
@@ -507,33 +541,52 @@ impl Drop for TokioNetworkService {
         let _ = self.shutdown_tx.send(true);
         let _ = self.shared.swarm_tx.send(SwarmCommand::Shutdown);
         let swarm_done_rx = self.swarm_done_rx.lock().take();
+        let save_thread = self.save_thread.lock().take();
         if let Some(rt) = self.runtime.take() {
-            if tokio::runtime::Handle::try_current().is_ok()
-                || self.dispatch.is_pool_thread()
-            {
+            if tokio::runtime::Handle::try_current().is_ok() {
                 // Dropping a Tokio Runtime from inside another Tokio runtime
-                // or from a DispatchPool worker thread panics / deadlocks.
-                // Hand off shutdown to a dedicated OS thread.
-                let dispatch = self.dispatch.clone();
-                let _ = std::thread::Builder::new()
+                // panics; run runtime shutdown on a helper OS thread and join.
+                let rt_slot = Arc::new(parking_lot::Mutex::new(Some(rt)));
+                let rt_worker = rt_slot.clone();
+                match std::thread::Builder::new()
                     .name("p2p-rt-shutdown".into())
                     .spawn(move || {
                         if let Some(rx) = swarm_done_rx {
                             let _ = rx.recv_timeout(Duration::from_millis(3500));
                         }
-                        rt.shutdown_timeout(Duration::from_secs(2));
-                        dispatch.shutdown();
-                    });
-                return;
+                        if let Some(rt) = rt_worker.lock().take() {
+                            rt.shutdown_timeout(Duration::from_secs(2));
+                        }
+                    }) {
+                    Ok(handle) => {
+                        let _ = handle.join();
+                    }
+                    Err(_) => {
+                        if let Some(rt) = rt_slot.lock().take() {
+                            rt.shutdown_background();
+                        }
+                    }
+                }
+            } else {
+                if let Some(rx) = swarm_done_rx {
+                    let _ = rx.recv_timeout(Duration::from_millis(3500));
+                }
+                rt.shutdown_timeout(Duration::from_secs(2));
             }
-            if let Some(rx) = swarm_done_rx {
-                let _ = rx.recv_timeout(Duration::from_millis(3500));
-            }
-            rt.shutdown_timeout(Duration::from_secs(2));
         } else if let Some(rx) = swarm_done_rx {
             let _ = rx.recv_timeout(Duration::from_millis(3500));
         }
         self.dispatch.shutdown();
+        if !self.save_queue.is_closed() {
+            let final_snapshots = self.shared.node_db.write().prepare_save();
+            if !final_snapshots.is_empty() {
+                self.save_queue.enqueue(final_snapshots, None);
+            }
+            self.save_queue.close();
+        }
+        if let Some(handle) = save_thread {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -544,6 +597,7 @@ pub struct TokioNetworkContext<'a> {
     min_supported_version: ProtocolVersion,
     session_id: Option<&'a SessionId>,
     callback_node_id: Option<NodeId>,
+    callback_peer_id: Option<usize>,
 }
 
 impl<'a> TokioNetworkContext<'a> {
@@ -551,6 +605,7 @@ impl<'a> TokioNetworkContext<'a> {
         shared: &'a Arc<TokioSharedState>,
         handler: Arc<dyn NetworkProtocolHandler + Sync>, protocol: ProtocolId,
         session_id: Option<&'a SessionId>, callback_node_id: Option<NodeId>,
+        callback_peer_id: Option<usize>,
     ) -> Self {
         let min_supported_version = handler.minimum_supported_version();
         Self {
@@ -560,6 +615,7 @@ impl<'a> TokioNetworkContext<'a> {
             min_supported_version,
             session_id,
             callback_node_id,
+            callback_peer_id,
         }
     }
 
@@ -675,6 +731,12 @@ impl<'a> NetworkContextTrait for TokioNetworkContext<'a> {
     fn disconnect_peer(
         &self, node_id: &NodeId, op: Option<UpdateNodeOperation>, reason: &str,
     ) {
+        let is_explicit_penalty = matches!(
+            op,
+            Some(UpdateNodeOperation::Remove | UpdateNodeOperation::Demotion)
+        );
+        let matches_callback =
+            self.callback_node_id == Some(*node_id) && self.session_id.is_some();
         let removed = match (self.callback_node_id, self.session_id) {
             (Some(cb_node), Some(cb_sid)) if cb_node == *node_id => {
                 self.shared.router.remove_if_matches(node_id, cb_sid)
@@ -682,7 +744,7 @@ impl<'a> NetworkContextTrait for TokioNetworkContext<'a> {
             _ => self.shared.router.remove_by_id(node_id),
         };
         if let Some(handle) = removed {
-            if handle.mark_expired() {
+            if handle.mark_expired() || is_explicit_penalty {
                 if self
                     .shared
                     .swarm_tx
@@ -699,6 +761,16 @@ impl<'a> NetworkContextTrait for TokioNetworkContext<'a> {
                         reason.into(),
                     ));
                 }
+            }
+        } else if is_explicit_penalty && matches_callback {
+            if let Some(cb_peer_id) = self.callback_peer_id {
+                let _ = self.shared.swarm_tx.send(SwarmCommand::Disconnect {
+                    peer_id: Some(cb_peer_id),
+                    node_id: *node_id,
+                    op,
+                    reason: reason.into(),
+                    ack: None,
+                });
             }
         }
     }
@@ -707,10 +779,16 @@ impl<'a> NetworkContextTrait for TokioNetworkContext<'a> {
         &self, node_id: &NodeId, session: &SessionId,
         op: Option<UpdateNodeOperation>, reason: &str,
     ) {
+        let is_explicit_penalty = matches!(
+            op,
+            Some(UpdateNodeOperation::Remove | UpdateNodeOperation::Demotion)
+        );
+        let matches_callback = self.callback_node_id == Some(*node_id)
+            && self.session_id == Some(session);
         if let Some(handle) =
             self.shared.router.remove_if_matches(node_id, session)
         {
-            if handle.mark_expired() {
+            if handle.mark_expired() || is_explicit_penalty {
                 if self
                     .shared
                     .swarm_tx
@@ -727,6 +805,16 @@ impl<'a> NetworkContextTrait for TokioNetworkContext<'a> {
                         reason.into(),
                     ));
                 }
+            }
+        } else if is_explicit_penalty && matches_callback {
+            if let Some(cb_peer_id) = self.callback_peer_id {
+                let _ = self.shared.swarm_tx.send(SwarmCommand::Disconnect {
+                    peer_id: Some(cb_peer_id),
+                    node_id: *node_id,
+                    op,
+                    reason: reason.into(),
+                    ack: None,
+                });
             }
         }
     }

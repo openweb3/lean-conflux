@@ -137,13 +137,16 @@ impl FindNodeRequest {
     }
 }
 
+const MAX_FUTURE_TIMESTAMP_DRIFT_SECS: u64 = 300;
+
 pub struct DiscoveryService {
     id: NodeId,
     secret: Secret,
     public_endpoint: Arc<RwLock<NodeEndpoint>>,
     discovery_initiated: bool,
     discovery_round: Option<u16>,
-    discovery_nodes: HashSet<NodeId>,
+    discovery_general_nodes: HashSet<NodeId>,
+    discovery_archive_nodes: HashSet<NodeId>,
     in_flight_pings: HashMap<NodeId, PingRequest>,
     in_flight_find_nodes: HashMap<NodeId, FindNodeRequest>,
     adding_nodes: PendingPingQueue,
@@ -170,7 +173,8 @@ impl DiscoveryService {
             public_endpoint,
             discovery_initiated: false,
             discovery_round: None,
-            discovery_nodes: HashSet::new(),
+            discovery_general_nodes: HashSet::new(),
+            discovery_archive_nodes: HashSet::new(),
             in_flight_pings: HashMap::new(),
             in_flight_find_nodes: HashMap::new(),
             adding_nodes: PendingPingQueue::default(),
@@ -266,8 +270,11 @@ impl DiscoveryService {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        if timestamp < secs_since_epoch {
-            debug!("Expired discovery packet");
+        let max_allowed = secs_since_epoch
+            .saturating_add(self.config.expire_time.as_secs())
+            .saturating_add(MAX_FUTURE_TIMESTAMP_DRIFT_SECS);
+        if timestamp < secs_since_epoch || timestamp > max_allowed {
+            debug!("Expired or out-of-window discovery packet");
             return Err(Error::Expired);
         }
         Ok(())
@@ -473,12 +480,14 @@ impl DiscoveryService {
 
     fn start_round(&mut self) {
         self.discovery_round = Some(0);
-        self.discovery_nodes.clear();
+        self.discovery_general_nodes.clear();
+        self.discovery_archive_nodes.clear();
     }
 
     fn stop_round(&mut self) {
         self.discovery_round = None;
-        self.discovery_nodes.clear();
+        self.discovery_general_nodes.clear();
+        self.discovery_archive_nodes.clear();
         self.disc_general = false;
         self.disc_archive = false;
     }
@@ -547,7 +556,7 @@ impl DiscoveryService {
                 )
                 .into_iter()
                 .filter(|n| {
-                    !self.discovery_nodes.contains(&n.id)
+                    !self.discovery_general_nodes.contains(&n.id)
                         && !self.in_flight_find_nodes.contains_key(&n.id)
                 })
                 .collect();
@@ -572,7 +581,7 @@ impl DiscoveryService {
                     .into_iter()
                     .chain(random)
                     .filter(|id| {
-                        !self.discovery_nodes.contains(id)
+                        !self.discovery_archive_nodes.contains(id)
                             && !self.in_flight_find_nodes.contains_key(id)
                     })
                     .collect();
@@ -609,7 +618,11 @@ impl DiscoveryService {
                         node.id,
                         FindNodeRequest::new(node.endpoint.udp_address()),
                     );
-                    self.discovery_nodes.insert(node.id);
+                    if tag_key.is_some() {
+                        self.discovery_archive_nodes.insert(node.id);
+                    } else {
+                        self.discovery_general_nodes.insert(node.id);
+                    }
                     sent += 1;
                 }
                 Err(e) => {
@@ -627,6 +640,7 @@ impl DiscoveryService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn merge_refresh_flags_preserves_active_classes() {
@@ -727,5 +741,80 @@ mod tests {
         assert_eq!(advance_discovery_round(DISCOVERY_MAX_STEPS - 2, 1), Some(DISCOVERY_MAX_STEPS - 1));
         assert_eq!(advance_discovery_round(DISCOVERY_MAX_STEPS - 1, 1), None);
         assert_eq!(advance_discovery_round(0, 0), None);
+    }
+
+    #[tokio::test]
+    async fn check_timestamp_rejects_past_and_far_future() {
+        use crate::keylib::{Generator, Random};
+
+        let keys = Random.generate().unwrap();
+        let mut cfg = NetworkConfiguration::new_with_port(
+            1,
+            0,
+            DiscoveryConfiguration::default(),
+        );
+        cfg.discovery_config.expire_time = Duration::from_secs(60);
+        let pub_ep = Arc::new(RwLock::new(NodeEndpoint {
+            address: "127.0.0.1:32323".parse().unwrap(),
+            udp_port: 32323,
+        }));
+        let db = Arc::new(RwLock::new(NodeDatabase::new(None, 2)));
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let svc = DiscoveryService::new(&keys, pub_ep, &cfg, db, sock);
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert!(svc.check_timestamp(now + 10).is_ok());
+        assert!(svc.check_timestamp(now.saturating_sub(1)).is_err());
+        assert!(
+            svc.check_timestamp(now + 60 + MAX_FUTURE_TIMESTAMP_DRIFT_SECS + 5)
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn combined_refresh_tracks_general_and_archive_visited_separately() {
+        use crate::keylib::{Generator, Random};
+
+        let keys = Random.generate().unwrap();
+        let mut cfg = NetworkConfiguration::new_with_port(
+            1,
+            0,
+            DiscoveryConfiguration::default(),
+        );
+        cfg.discovery_config.discover_node_count = 128;
+        let pub_ep = Arc::new(RwLock::new(NodeEndpoint {
+            address: "127.0.0.1:32323".parse().unwrap(),
+            udp_port: 32323,
+        }));
+        let db = Arc::new(RwLock::new(NodeDatabase::new(None, 0)));
+        let seed_id = NodeId::from_low_u64_be(9);
+        let sink = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sink_addr = sink.local_addr().unwrap();
+        db.write().insert_trusted(NodeEntry {
+            id: seed_id,
+            endpoint: NodeEndpoint {
+                address: sink_addr,
+                udp_port: sink_addr.port(),
+            },
+        });
+        assert!(db.read().get(&seed_id, true).is_some());
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut svc = DiscoveryService::new(&keys, pub_ep, &cfg, db, sock);
+        svc.disc_general = true;
+        svc.disc_archive = true;
+        svc.start_round();
+
+        svc.discover().await;
+        assert!(svc.discovery_general_nodes.contains(&seed_id));
+        assert!(!svc.discovery_archive_nodes.contains(&seed_id));
+
+        // Once the general FindNode completes, the same seed must still be
+        // eligible for the archive tagged query in the same round.
+        svc.in_flight_find_nodes.clear();
+        svc.discover().await;
+        assert!(svc.discovery_archive_nodes.contains(&seed_id));
     }
 }
