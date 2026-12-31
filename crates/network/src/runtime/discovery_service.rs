@@ -632,7 +632,9 @@ impl DiscoveryService {
     ) -> usize {
         let mut sent = 0;
         for node in nodes {
-            if self.in_flight_find_nodes.contains_key(&node.id) {
+            if !self.is_allowed(&node)
+                || self.in_flight_find_nodes.contains_key(&node.id)
+            {
                 continue;
             }
             let msg = DiscoveryPacket::FindNode {

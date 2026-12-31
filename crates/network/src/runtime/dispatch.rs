@@ -164,6 +164,12 @@ impl GeneralQueue {
                     ack,
                 });
             }
+            if let Some(key @ (protocol, token)) =
+                state.timeout_order.pop_front()
+            {
+                state.pending_timeouts.remove(&key);
+                return Some(GeneralCallback::Timeout { protocol, token });
+            }
             if let Some(key @ (protocol, work_type)) =
                 state.work_order.pop_front()
             {
@@ -184,12 +190,6 @@ impl GeneralQueue {
                     protocol,
                     work_type,
                 });
-            }
-            if let Some(key @ (protocol, token)) =
-                state.timeout_order.pop_front()
-            {
-                state.pending_timeouts.remove(&key);
-                return Some(GeneralCallback::Timeout { protocol, token });
             }
             cvar.wait(&mut state);
         }

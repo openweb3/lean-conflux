@@ -368,10 +368,20 @@ impl Swarm {
                 .await
             {
                 Ok(Some(SwarmEvent::SessionClosed {
-                    peer_id, node_id, ..
+                    peer_id,
+                    node_id,
+                    op,
+                    ..
                 })) => {
                     self.shared.router.remove_if_peer_id(&node_id, peer_id);
-                    let _ = self.sessions.on_session_closed(peer_id);
+                    if let Some(rec) = self.sessions.on_session_closed(peer_id)
+                    {
+                        if !rec.suppress_close_op {
+                            if let Some(op) = op {
+                                self.apply_reputation(&node_id, op);
+                            }
+                        }
+                    }
                 }
                 Ok(Some(_)) => {}
                 Ok(None) | Err(_) => break,
