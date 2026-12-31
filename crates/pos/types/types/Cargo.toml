@@ -18,6 +18,7 @@ mirai-annotations = "1.10.1"
 proptest = { version = "1.0.0", optional = true }
 proptest-derive = { version = "0.5.1", default-features = false, optional = true }
 rand_08 = { workspace = true }
+rayon = { workspace = true }
 serde = { workspace = true, default-features = false }
 serde_json = "1.0.64"
 serde_bytes = "0.11.5"

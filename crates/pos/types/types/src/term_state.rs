@@ -12,12 +12,14 @@ use std::{
 use anyhow::{anyhow, bail, ensure, Result};
 #[cfg(any(test, feature = "fuzzing"))]
 use proptest_derive::Arbitrary;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use cfx_types::H256;
+#[cfg(test)]
+use diem_crypto::vrf_number_with_nonce;
 use diem_crypto::{
-    bls::deserialize_bls_public_key_unchecked, vrf_number_with_nonce,
-    HashValue, Signature, VRFProof,
+    bls::deserialize_bls_public_key_unchecked, HashValue, Signature, VRFProof,
 };
 use diem_logger::prelude::*;
 pub use incentives::*;
@@ -159,9 +161,11 @@ impl NodeList {
         }
     }
 
-    fn add_node(&mut self, vrf_output: HashValue, node_id: ElectionNodeID) {
+    fn add_node_with_nonces(
+        &mut self, vrf_output: &HashValue, node_id: &NodeID, voting_power: u64,
+    ) {
         if let NodeList::Electing(heap) = self {
-            heap.add_node(vrf_output, node_id);
+            heap.add_node_with_nonces(vrf_output, node_id, voting_power);
         } else {
             panic!("The term is finalized");
         }
@@ -208,6 +212,39 @@ impl ElectedMap {
     pub fn inner(&self) -> &BTreeMap<AccountAddress, u64> { &self.0 }
 }
 
+const PARALLEL_ELECTION_THRESHOLD: u64 = 4096;
+const MIN_ELECTION_CHUNK_SIZE: u64 = 4096;
+
+fn scan_election_nonce_range(
+    vrf_output: &HashValue, start: u64, end: u64, max_size: usize,
+    initial_cutoff: Option<HashValue>,
+) -> Vec<(HashValue, u64)> {
+    let mut buf = [0u8; HashValue::LENGTH + std::mem::size_of::<u64>()];
+    buf[..HashValue::LENGTH].copy_from_slice(vrf_output.as_ref());
+    let capacity = max_size.min((end - start) as usize);
+    let mut local_heap: BinaryHeap<(HashValue, u64)> =
+        BinaryHeap::with_capacity(capacity);
+
+    for nonce in start..end {
+        buf[HashValue::LENGTH..].copy_from_slice(&nonce.to_be_bytes());
+        let priority = HashValue::sha3_256_of(&buf);
+        if let Some(cutoff) = initial_cutoff {
+            if priority >= cutoff {
+                continue;
+            }
+        }
+        if local_heap.len() < max_size {
+            local_heap.push((priority, nonce));
+        } else if let Some(&(max_val, _)) = local_heap.peek() {
+            if priority < max_val {
+                local_heap.pop();
+                local_heap.push((priority, nonce));
+            }
+        }
+    }
+    local_heap.into_vec()
+}
+
 impl ElectingHeap {
     pub fn read_top_electing(&self) -> BTreeMap<AccountAddress, u64> {
         let mut top_electing: BTreeMap<AccountAddress, u64> = BTreeMap::new();
@@ -251,6 +288,67 @@ impl ElectingHeap {
             self.0.push((hash, node_id.clone()));
             if self.0.len() > POS_STATE_CONFIG.term_max_size() {
                 self.0.pop();
+            }
+        }
+    }
+
+    pub fn add_node_with_nonces(
+        &mut self, vrf_output: &HashValue, node_id: &NodeID, voting_power: u64,
+    ) {
+        if voting_power == 0 {
+            return;
+        }
+        self.1.insert(node_id.addr);
+        let max_size = POS_STATE_CONFIG.term_max_size();
+        if max_size == 0 {
+            return;
+        }
+        let initial_cutoff = (self.0.len() >= max_size)
+            .then(|| self.0.peek().expect("non-empty when len >= max_size > 0").0);
+
+        let mut candidates = if voting_power < PARALLEL_ELECTION_THRESHOLD {
+            scan_election_nonce_range(
+                vrf_output,
+                0,
+                voting_power,
+                max_size,
+                initial_cutoff,
+            )
+        } else {
+            let target_chunks = (rayon::current_num_threads().max(1) as u64)
+                .saturating_mul(4);
+            let chunk_size =
+                (voting_power / target_chunks).max(MIN_ELECTION_CHUNK_SIZE);
+            let num_chunks = (voting_power - 1) / chunk_size + 1;
+            (0..num_chunks)
+                .into_par_iter()
+                .flat_map(|chunk_idx| {
+                    let start = chunk_idx * chunk_size;
+                    let end = start.saturating_add(chunk_size).min(voting_power);
+                    scan_election_nonce_range(
+                        vrf_output,
+                        start,
+                        end,
+                        max_size,
+                        initial_cutoff,
+                    )
+                })
+                .collect()
+        };
+
+        // Replay surviving candidates in ascending nonce order so tie-breaks
+        // match the original sequential `0..voting_power` loop identically.
+        candidates.sort_unstable_by_key(|&(_, nonce)| nonce);
+        for (hash, nonce) in candidates {
+            let is_not_full_set = self.0.len() < max_size;
+            if self.0.peek().map_or(true, |(max_value, _)| {
+                is_not_full_set || hash < *max_value
+            }) {
+                self.0
+                    .push((hash, ElectionNodeID::new(node_id.clone(), nonce)));
+                if self.0.len() > max_size {
+                    self.0.pop();
+                }
             }
         }
     }
@@ -388,15 +486,11 @@ impl TermList {
             return Ok(());
         }
 
-        for nonce in 0..voting_power {
-            // Hash after appending the nonce to get multiple identifier for
-            // election.
-            let priority = vrf_number_with_nonce(&event.vrf_output, nonce);
-            term.node_list.add_node(
-                priority,
-                ElectionNodeID::new(event.node_id.clone(), nonce),
-            );
-        }
+        term.node_list.add_node_with_nonces(
+            &event.vrf_output,
+            &event.node_id,
+            voting_power,
+        );
         Ok(())
     }
 
@@ -2206,5 +2300,68 @@ mod tests {
                 DiscardedVMStatus::ELECTION_NON_EXISTENT_NODE,
             )
             .is_ok());
+    }
+
+    #[test]
+    fn electing_heap_add_node_with_nonces_matches_sequential() {
+        let _ = POS_STATE_CONFIG.set(PosStateConfig::default());
+
+        let node_id_for = |k: &Keys| NodeID {
+            public_key: k.bls_pk.clone(),
+            vrf_public_key: k.vrf_pk.clone(),
+            addr: k.addr,
+        };
+        let add_sequential = |heap: &mut ElectingHeap,
+                              vrf_output: &HashValue,
+                              node_id: &NodeID,
+                              voting_power: u64| {
+            for nonce in 0..voting_power {
+                let priority = vrf_number_with_nonce(vrf_output, nonce);
+                heap.add_node(
+                    priority,
+                    ElectionNodeID::new(node_id.clone(), nonce),
+                );
+            }
+        };
+        let assert_heap_eq = |actual: &ElectingHeap, expected: &ElectingHeap| {
+            assert_eq!(actual.1, expected.1);
+            assert_eq!(
+                actual.0.clone().into_sorted_vec(),
+                expected.0.clone().into_sorted_vec()
+            );
+            assert_eq!(actual.read_top_electing(), expected.read_top_electing());
+            assert_eq!(actual.clone().finalize(), expected.clone().finalize());
+        };
+
+        let alice = node_id_for(&keys_from_seed(11));
+        let bob = node_id_for(&keys_from_seed(22));
+        let carol = node_id_for(&keys_from_seed(33));
+
+        let vrf_a = HashValue::sha3_256_of(b"alice-vrf");
+        let vrf_b = HashValue::sha3_256_of(b"bob-vrf");
+        let vrf_c = HashValue::sha3_256_of(b"carol-vrf");
+
+        // Zero voting power leaves both heap and elected address set untouched.
+        let mut seq_heap = ElectingHeap::default();
+        let mut par_heap = ElectingHeap::default();
+        add_sequential(&mut seq_heap, &vrf_a, &alice, 0);
+        par_heap.add_node_with_nonces(&vrf_a, &alice, 0);
+        assert!(par_heap.0.is_empty());
+        assert!(par_heap.1.is_empty());
+        assert_heap_eq(&par_heap, &seq_heap);
+
+        // Mix sequential (< threshold) and parallel (>= threshold) runs across
+        // empty and pre-populated heaps with multiple competing nodes.
+        for (vrf, node, power) in [
+            (&vrf_a, &alice, 1u64),
+            (&vrf_b, &bob, 500u64),
+            (&vrf_c, &carol, 10_000u64),
+            (&vrf_a, &alice, 10_000u64),
+            (&vrf_b, &bob, 4_096u64),
+        ] {
+            add_sequential(&mut seq_heap, vrf, node, power);
+            par_heap.add_node_with_nonces(vrf, node, power);
+            assert_heap_eq(&par_heap, &seq_heap);
+        }
     }
 }
