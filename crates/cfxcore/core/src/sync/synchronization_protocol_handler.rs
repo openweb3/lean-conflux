@@ -1712,6 +1712,7 @@ impl SynchronizationProtocolHandler {
     }
 
     fn gc(&self) {
+        self.graph.clear_old_era_blocks();
         self.graph.data_man.cache_gc();
         self.graph
             .data_man

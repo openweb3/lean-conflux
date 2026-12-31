@@ -431,8 +431,9 @@ impl BlockDataManager {
         if persistent {
             self.db_manager.insert_block_body_to_db(block.as_ref());
         }
+        let mut blocks = self.blocks.write();
+        blocks.insert(hash, block);
         self.cache_man.lock().note_used(CacheId::Block(hash));
-        self.blocks.write().insert(hash, block);
     }
 
     pub fn insert_block_body_encoded(
@@ -441,8 +442,9 @@ impl BlockDataManager {
         if let Some(bytes) = encoded_body {
             self.db_manager.insert_block_body_bytes_to_db(&hash, bytes);
         }
+        let mut blocks = self.blocks.write();
+        blocks.insert(hash, block);
         self.cache_man.lock().note_used(CacheId::Block(hash));
-        self.blocks.write().insert(hash, block);
     }
 
     /// remove block body in memory cache and db
@@ -450,7 +452,9 @@ impl BlockDataManager {
         if remove_db {
             self.db_manager.remove_block_body_from_db(hash);
         }
-        self.blocks.write().remove(hash);
+        let mut blocks = self.blocks.write();
+        blocks.remove(hash);
+        self.cache_man.lock().note_removed(&CacheId::Block(*hash));
     }
 
     /// TODO Also set block header
@@ -616,7 +620,11 @@ impl BlockDataManager {
         if remove_db {
             self.db_manager.remove_block_trace_from_db(hash);
         }
-        self.block_traces.write().remove(hash);
+        let mut traces = self.block_traces.write();
+        traces.remove(hash);
+        self.cache_man
+            .lock()
+            .note_removed(&CacheId::BlockTraces(*hash));
     }
 
     pub fn block_header_by_hash(
@@ -650,7 +658,11 @@ impl BlockDataManager {
         if remove_db {
             self.db_manager.remove_block_header_from_db(hash);
         }
-        self.block_headers.write().remove(hash);
+        let mut headers = self.block_headers.write();
+        headers.remove(hash);
+        self.cache_man
+            .lock()
+            .note_removed(&CacheId::BlockHeader(*hash));
     }
 
     pub fn block_height_by_hash(&self, hash: &H256) -> Option<u64> {
@@ -852,8 +864,15 @@ impl BlockDataManager {
     }
 
     pub fn remove_block_result(&self, hash: &H256, remove_db: bool) {
-        self.block_receipts.write().remove(hash);
-        self.block_rewards.write().remove(hash);
+        {
+            let mut receipts = self.block_receipts.write();
+            let mut rewards = self.block_rewards.write();
+            receipts.remove(hash);
+            rewards.remove(hash);
+            let mut cache_man = self.cache_man.lock();
+            cache_man.note_removed(&CacheId::BlockReceipts(*hash));
+            cache_man.note_removed(&CacheId::BlockRewards(*hash));
+        }
         if remove_db {
             self.db_manager.remove_block_execution_result_from_db(hash);
             self.db_manager.remove_block_reward_result_from_db(hash);
@@ -1031,7 +1050,13 @@ impl BlockDataManager {
     }
 
     pub fn remove_local_block_info(&self, hash: &H256, remove_db: bool) {
-        self.local_block_info.write().remove(hash);
+        {
+            let mut local_block_info = self.local_block_info.write();
+            local_block_info.remove(hash);
+            self.cache_man
+                .lock()
+                .note_removed(&CacheId::LocalBlockInfo(*hash));
+        }
         if remove_db {
             self.db_manager.remove_local_block_info_from_db(hash);
         }
@@ -1067,7 +1092,13 @@ impl BlockDataManager {
     }
 
     pub fn remove_blamed_header_verified_roots(&self, height: u64) {
-        self.blamed_header_verified_roots.write().remove(&height);
+        {
+            let mut roots = self.blamed_header_verified_roots.write();
+            roots.remove(&height);
+            self.cache_man
+                .lock()
+                .note_removed(&CacheId::BlamedHeaderVerifiedRoots(height));
+        }
         self.db_manager
             .remove_blamed_header_verified_roots_from_db(height);
     }
@@ -1635,6 +1666,10 @@ impl BlockDataManager {
             self.hash_by_block_number.read().size_of(malloc_ops);
         let local_block_infos =
             self.local_block_info.read().size_of(malloc_ops);
+        let blamed_header_verified_roots =
+            self.blamed_header_verified_roots.read().size_of(malloc_ops);
+        let cache_manager =
+            self.cache_man.lock().shallow_tracking_size(malloc_ops);
 
         CacheSize {
             block_headers,
@@ -1646,10 +1681,15 @@ impl BlockDataManager {
             compact_blocks,
             local_block_infos,
             hash_by_block_number,
+            blamed_header_verified_roots,
+            cache_manager,
         }
     }
 
     fn block_cache_gc(&self) {
+        // Reclaim empty over-allocated tracking buckets before measuring size
+        // so stale bucket capacity does not trigger unnecessary evictions.
+        self.cache_man.lock().shrink_to_fit();
         let current_size = self.cache_size().total();
         let mut block_headers = self.block_headers.write();
         let mut blocks = self.blocks.write();
@@ -1724,6 +1764,8 @@ impl BlockDataManager {
                 + tx_indices.size_of(malloc_ops)
                 + compact_blocks.size_of(malloc_ops)
                 + local_block_info.size_of(malloc_ops)
+                + blamed_header_verified_roots.size_of(malloc_ops)
+                + hash_by_block_number.size_of(malloc_ops)
         });
 
         block_headers.shrink_to_fit();
@@ -1734,6 +1776,9 @@ impl BlockDataManager {
         tx_indices.shrink_to_fit();
         compact_blocks.shrink_to_fit();
         local_block_info.shrink_to_fit();
+        blamed_header_verified_roots.shrink_to_fit();
+        hash_by_block_number.shrink_to_fit();
+        cache_man.shrink_to_fit();
     }
 
     pub fn cache_gc(&self) { self.block_cache_gc(); }
@@ -2425,7 +2470,15 @@ mod tests {
         dm.set_cur_consensus_era_genesis_hash(&h3_era_genesis, &h4_era_stable);
 
         // Pruning epoch 2 (normal old-era epoch) removes header + metadata + epoch set.
+        let cache_len_before = dm.cache_man.lock().len();
         dm.gc_base_epoch(10);
+        let cache_len_after = dm.cache_man.lock().len();
+        assert!(
+            cache_len_after + 2 <= cache_len_before,
+            "expected cache_man to drop removed header and local_block_info (before={}, after={})",
+            cache_len_before,
+            cache_len_after
+        );
         assert!(dm.block_header_by_hash(&h2).is_none());
         assert!(dm.db_manager.block_header_from_db(&h2).is_none());
         assert!(dm.local_block_info_by_hash(&h2).is_none());

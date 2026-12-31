@@ -20,7 +20,9 @@
 
 use cfx_types::H256;
 use log::debug;
-use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
+use malloc_size_of::{
+    new_malloc_size_ops, MallocShallowSizeOf, MallocSizeOf, MallocSizeOfOps,
+};
 use malloc_size_of_derive::MallocSizeOf as DeriveMallocSizeOf;
 use std::{
     collections::{HashSet, VecDeque},
@@ -88,6 +90,37 @@ where T: Eq + Hash
         }
     }
 
+    pub fn note_removed(&mut self, id: &T) {
+        for cache in &mut self.cache_usage {
+            if cache.remove(id) {
+                break;
+            }
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.cache_usage.iter().map(HashSet::len).sum()
+    }
+
+    pub fn shrink_to_fit(&mut self) {
+        for cache in &mut self.cache_usage {
+            if cache.capacity() > cache.len().saturating_mul(2).max(1024) {
+                cache.shrink_to_fit();
+            }
+        }
+    }
+
+    /// Estimate tracking set heap overhead in O(buckets) using shallow sizes
+    /// (exact for heap-free keys such as `CacheId`).
+    pub fn shallow_tracking_size(&self, ops: &mut MallocSizeOfOps) -> usize {
+        self.cache_usage.shallow_size_of(ops)
+            + self
+                .cache_usage
+                .iter()
+                .map(|c| c.shallow_size_of(ops))
+                .sum::<usize>()
+    }
+
     /// Collects unused objects from cache.
     /// First params is the current size of the cache.
     /// Second one is an with objects to remove. It should also return new size
@@ -102,10 +135,14 @@ where T: Eq + Hash
 
         for _ in 0..COLLECTION_QUEUE_SIZE {
             if let Some(back) = self.cache_usage.pop_back() {
-                let current_size = notify_unused(back);
-                debug!("Cache Manager new_size={}", current_size);
+                let new_size = notify_unused(back);
+                debug!("Cache Manager new_size={}", new_size);
                 self.cache_usage.push_front(Default::default());
-                if current_size < self.max_cache_size {
+                let mut malloc_ops = new_malloc_size_ops();
+                let tracking_bytes = self.shallow_tracking_size(&mut malloc_ops);
+                if new_size.saturating_add(tracking_bytes)
+                    < self.max_cache_size
+                {
                     break;
                 }
             }
@@ -147,6 +184,10 @@ pub struct CacheSize {
     pub local_block_infos: usize,
     /// Block number index cache size.
     pub hash_by_block_number: usize,
+    /// Blamed header verified roots cache size.
+    pub blamed_header_verified_roots: usize,
+    /// Cache manager tracking set overhead.
+    pub cache_manager: usize,
 }
 
 impl CacheSize {
@@ -160,5 +201,92 @@ impl CacheSize {
             + self.block_traces
             + self.transaction_indices
             + self.local_block_infos
+            + self.hash_by_block_number
+            + self.blamed_header_verified_roots
+            + self.cache_manager
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_note_removed_and_shrink_to_fit() {
+        let mut cache_man = CacheManager::new(1024, 2048, 1);
+        for i in 0..2000u64 {
+            cache_man.note_used(CacheId::HashByBlockNumber(i));
+        }
+        // `note_used` does not rotate buckets, so bucket 0 grows past capacity 1024.
+        assert!(cache_man.cache_usage[0].capacity() > 1024);
+        cache_man.rotate_cache_if_needed();
+        for i in 2000..2500u64 {
+            cache_man.note_used(CacheId::HashByBlockNumber(i));
+        }
+        assert_eq!(cache_man.len(), 2500);
+
+        for i in 0..2500u64 {
+            cache_man.note_removed(&CacheId::HashByBlockNumber(i));
+        }
+        assert_eq!(cache_man.len(), 0);
+        assert!(cache_man.cache_usage.iter().any(|b| b.capacity() > 1024));
+
+        cache_man.shrink_to_fit();
+        for bucket in &cache_man.cache_usage {
+            assert!(bucket.capacity() <= 1024);
+        }
+    }
+
+    #[test]
+    fn test_repeated_insert_remove_gc_stays_bounded() {
+        let mut cache_man =
+            CacheManager::new(1024 * 1024, 2 * 1024 * 1024, 1024);
+        for round in 0..20u64 {
+            for j in 0..200u64 {
+                let id =
+                    CacheId::BlockHeader(H256::from_low_u64_be(round * 200 + j));
+                cache_man.note_used(id.clone());
+                cache_man.note_removed(&id);
+            }
+            cache_man.collect_garbage(0, |_| 0);
+            cache_man.shrink_to_fit();
+            assert_eq!(cache_man.len(), 0);
+        }
+        let max_cap: usize =
+            cache_man.cache_usage.iter().map(HashSet::capacity).sum();
+        assert!(max_cap <= COLLECTION_QUEUE_SIZE * 1024);
+    }
+
+    #[test]
+    fn test_collect_garbage_evicts_when_tracking_bytes_exceed_budget() {
+        let entry_size = std::mem::size_of::<CacheId>();
+        let pref = entry_size * 500;
+        let max = entry_size * 1000;
+        let mut cache_man = CacheManager::new(pref, max, entry_size);
+
+        for i in 0..3000u64 {
+            cache_man.note_used(CacheId::BlockHeader(H256::from_low_u64_be(i)));
+            if i % 400 == 399 {
+                cache_man.rotate_cache_if_needed();
+            }
+        }
+        let initial_len = cache_man.len();
+        assert_eq!(initial_len, 3000);
+
+        let tracking_bytes =
+            cache_man.shallow_tracking_size(&mut new_malloc_size_ops());
+        assert_eq!(tracking_bytes, cache_man.size_of(&mut new_malloc_size_ops()));
+        assert!(tracking_bytes > pref);
+
+        let mut evicted = 0usize;
+        cache_man.collect_garbage(tracking_bytes, |ids| {
+            evicted += ids.len();
+            0
+        });
+        assert!(evicted > 0);
+        assert!(cache_man.len() < initial_len);
+        let remaining_tracking =
+            cache_man.shallow_tracking_size(&mut new_malloc_size_ops());
+        assert!(remaining_tracking < max);
     }
 }
