@@ -171,15 +171,16 @@ impl TableDb {
         }
         match self {
             TableDb::Rocksdb(db) => {
+                let mut tx = db.kvdb.transaction();
                 for (key, value) in puts {
-                    KeyValueDbTrait::put(db, key, value)
-                        .map_err(|e| format!("db batch insertion failure: {}", e))?;
+                    tx.put(db.col, key, value);
                 }
                 for key in deletes {
-                    KeyValueDbTrait::delete(db, key)
-                        .map_err(|e| format!("db removal failure: {}", e))?;
+                    tx.delete(db.col, key);
                 }
-                Ok(())
+                db.kvdb
+                    .write_durable(tx)
+                    .map_err(|e| format!("rocksdb batch commit failure: {}", e))
             }
             TableDb::Sqlite(db) => {
                 let mut txn = db.start_transaction(true).map_err(|e| {
@@ -785,12 +786,90 @@ impl DBManager {
         );
     }
 
+    pub fn with_mutation_lock<T, F: FnOnce() -> T>(&self, f: F) -> T {
+        let _guard = self.bootstrap_write_lock.read();
+        let _mutation = DbMutationGuard::new(self);
+        f()
+    }
+
     pub fn insert_instance_id_to_db(&self, instance_id: u64) {
         self.insert_encodable_val(DBTable::Misc, b"instance", &instance_id);
     }
 
+    pub fn try_insert_instance_id_to_db(
+        &self, instance_id: u64,
+    ) -> Result<(), String> {
+        let _guard = self.bootstrap_write_lock.read();
+        let _mutation = DbMutationGuard::new(self);
+        self.table_db
+            .get(&DBTable::Misc)
+            .ok_or_else(|| "missing Misc table in DBManager".to_string())?
+            .put(b"instance", &instance_id.db_encode())
+            .map(|_| ())
+            .map_err(|e| format!("failed to write instance id to DB: {:?}", e))
+    }
+
     pub fn instance_id_from_db(&self) -> Option<u64> {
         self.load_decodable_val(DBTable::Misc, b"instance")
+    }
+
+    pub fn try_instance_id_from_db(&self) -> Result<Option<u64>, String> {
+        let _guard = self.bootstrap_write_lock.read();
+        let Some(raw) = self
+            .table_db
+            .get(&DBTable::Misc)
+            .ok_or_else(|| "missing Misc table in DBManager".to_string())?
+            .get(b"instance")
+            .map_err(|e| {
+                format!("failed to read instance id from DB: {:?}", e)
+            })?
+        else {
+            return Ok(None);
+        };
+        <u64 as DatabaseDecodable>::db_decode(&raw)
+            .map(Some)
+            .map_err(|e| format!("failed to decode instance id: {}", e))
+    }
+
+    pub fn try_local_block_info_from_db(
+        &self, hash: &H256,
+    ) -> Result<Option<LocalBlockInfo>, String> {
+        let _guard = self.bootstrap_write_lock.read();
+        let Some(raw) = self
+            .table_db
+            .get(&DBTable::Blocks)
+            .ok_or_else(|| "missing Blocks table in DBManager".to_string())?
+            .get(&local_block_info_key(hash))
+            .map_err(|e| {
+                format!(
+                    "failed to read local_block_info for {:?} from DB: {:?}",
+                    hash, e
+                )
+            })?
+        else {
+            return Ok(None);
+        };
+        LocalBlockInfo::db_decode(&raw).map(Some).map_err(|e| {
+            format!("failed to decode local_block_info for {:?}: {}", hash, e)
+        })
+    }
+
+    pub fn try_insert_local_block_info_to_db(
+        &self, hash: &H256, value: &LocalBlockInfo,
+    ) -> Result<(), String> {
+        let _guard = self.bootstrap_write_lock.read();
+        let _mutation = DbMutationGuard::new(self);
+        self.table_db
+            .get(&DBTable::Blocks)
+            .ok_or_else(|| "missing Blocks table in DBManager".to_string())?
+            .put(&local_block_info_key(hash), &value.db_encode())
+            .map(|_| ())
+            .map_err(|e| {
+                format!(
+                    "failed to write local_block_info for {:?} to DB: {:?}",
+                    hash, e
+                )
+            })
     }
 
     pub fn insert_execution_context_to_db(
@@ -1248,9 +1327,16 @@ impl DBManager {
     /// Exclusively verify the destination database has no non-genesis state
     /// (and no genesis overlap), optionally persist the SQLite rollback
     /// journal (including the prior `gc_progress` value), and flush the
-    /// checkpoint bootstrap batch durably. On non-atomic SQLite storage, the
-    /// final `Misc` transaction atomically commits all checkpoint metadata
-    /// keys and deletes `checkpoint_sync_in_progress`.
+    /// checkpoint bootstrap batch durably.
+    ///
+    /// On RocksDB, all column-family writes commit atomically in a single
+    /// WAL-enabled `WriteBatch`. On SQLite, each `DBTable` lives in its own
+    /// database file, so cross-table writes are not a single SQLite
+    /// transaction; instead crash-recovery atomicity is provided by the
+    /// pre-written `checkpoint_sync_in_progress` rollback journal, exclusive
+    /// `bootstrap_write_lock`, ordered per-table commits with `Misc` last
+    /// (deleting `checkpoint_sync_in_progress` inside that `Misc`
+    /// transaction), and startup recovery before any state is read.
     pub fn commit_checkpoint_bootstrap_exclusive<F>(
         &self, true_genesis: &Block, boundary_hashes: &[H256],
         era_pivot_hash: H256, epochs: &[u64], batch: EpochDbBatch,
@@ -1339,11 +1425,12 @@ impl DBManager {
     /// journal, returning `(filtered_boundary_hashes, era_pivot_opt)` if keys
     /// were deleted so the caller can evict matching in-memory caches.
     ///
-    /// On SQLite, the commit transaction atomically writes all `Misc` metadata
-    /// keys and deletes `checkpoint_sync_in_progress`, so any surviving marker
-    /// always means the bootstrap did not commit and every bootstrap-owned key
-    /// (including `checkpoint`, `gc_progress`, and
-    /// `checkpoint_bootstrap_range`) must be rolled back.
+    /// On SQLite, tables reside in separate database files, so the final
+    /// `Misc` transaction writes all `Misc` metadata keys and deletes
+    /// `checkpoint_sync_in_progress` together; any surviving marker means the
+    /// bootstrap did not complete and every bootstrap-owned key (including
+    /// `checkpoint`, `gc_progress`, and `checkpoint_bootstrap_range`) must be
+    /// rolled back before startup reads them.
     pub fn recover_incomplete_checkpoint_bootstrap_exclusive<F>(
         &self, true_genesis_hash: H256, decode_journal: F,
     ) -> Result<Option<(Vec<H256>, Option<H256>)>, String>
@@ -1410,19 +1497,10 @@ impl DBManager {
             block_keys.push(local_block_info_key(&era_hash));
             block_keys.push(epoch_execution_context_key(&era_hash));
         }
-        self.table_db
-            .get(&DBTable::Blocks)
-            .unwrap()
-            .try_delete_batch_tx(&block_keys)?;
-
         let epoch_keys: Vec<Vec<u8>> = epochs
             .iter()
             .map(|epoch| executed_epoch_set_key(*epoch)[0..9].to_vec())
             .collect();
-        self.table_db
-            .get(&DBTable::EpochNumbers)
-            .unwrap()
-            .try_delete_batch_tx(&epoch_keys)?;
 
         let mut misc_puts = Vec::new();
         let mut misc_deletes = vec![
@@ -1435,6 +1513,37 @@ impl DBManager {
         } else {
             misc_deletes.push(GC_PROGRESS_KEY.to_vec());
         }
+
+        if let Some(ref db) = self.system_db {
+            let mut puts = Vec::with_capacity(misc_puts.len());
+            for (k, v) in misc_puts {
+                puts.push((rocks_db_col(DBTable::Misc), k, v));
+            }
+            let mut deletes = Vec::with_capacity(
+                block_keys.len() + epoch_keys.len() + misc_deletes.len(),
+            );
+            for k in block_keys {
+                deletes.push((rocks_db_col(DBTable::Blocks), k));
+            }
+            for k in epoch_keys {
+                deletes.push((rocks_db_col(DBTable::EpochNumbers), k));
+            }
+            for k in misc_deletes {
+                deletes.push((rocks_db_col(DBTable::Misc), k));
+            }
+            return db
+                .write_batch_durable(puts, deletes)
+                .map_err(|e| format!("failed to roll back atomic DB batch: {}", e));
+        }
+
+        self.table_db
+            .get(&DBTable::Blocks)
+            .unwrap()
+            .try_delete_batch_tx(&block_keys)?;
+        self.table_db
+            .get(&DBTable::EpochNumbers)
+            .unwrap()
+            .try_delete_batch_tx(&epoch_keys)?;
         self.table_db
             .get(&DBTable::Misc)
             .unwrap()
@@ -1554,11 +1663,14 @@ impl DBManager {
                 format!("failed to commit atomic DB batch: {}", e)
             })
         } else {
-            // Group writes into one SQLite transaction per DBTable, flushing
-            // `Misc` (which carries `checkpoint`, `gc_progress`, and
-            // `checkpoint_bootstrap_range`) strictly last — and, when
-            // requested, deleting `checkpoint_sync_in_progress` inside that
-            // exact same SQLite transaction so commit is atomic.
+            // SQLite uses separate database files per `DBTable`, so commits are
+            // not atomic across tables. Flush data tables first and `Misc`
+            // (carrying `checkpoint`, `gc_progress`, and
+            // `checkpoint_bootstrap_range`) strictly last — deleting
+            // `checkpoint_sync_in_progress` in that same `Misc` transaction.
+            // A crash before `Misc` commits leaves the marker on disk so
+            // startup recovery rolls back all earlier tables before any state
+            // is read.
             let mut by_table: HashMap<DBTable, Vec<(Vec<u8>, Vec<u8>)>> =
                 HashMap::new();
             for (table, key, value) in batch.ops {

@@ -559,13 +559,24 @@ pub async fn fetch_checkpoint_bundle_with_auth(
 pub fn validate_checkpoint_sync_node_config(
     conf: &Configuration, node_type: NodeType,
 ) -> Result<(), String> {
-    if matches!(node_type, NodeType::Light)
-        && conf.raw_conf.checkpoint_sync_listen_addr.is_some()
-    {
-        return Err(
-            "checkpoint_sync_listen_addr is not supported for Light nodes"
-                .into(),
-        );
+    if conf.raw_conf.checkpoint_sync_listen_addr.is_some() {
+        if matches!(node_type, NodeType::Light) {
+            return Err(
+                "checkpoint_sync_listen_addr is not supported for Light nodes"
+                    .into(),
+            );
+        }
+        let has_token_file = conf
+            .raw_conf
+            .checkpoint_sync_auth_token_file
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty());
+        if !has_token_file {
+            return Err(
+                "checkpoint_sync_listen_addr requires checkpoint_sync_auth_token_file to authenticate local requests"
+                    .into(),
+            );
+        }
     }
     Ok(())
 }
@@ -3686,6 +3697,28 @@ mod tests {
         let err = validate_checkpoint_sync_node_config(&conf, NodeType::Light)
             .expect_err("light node with listener must be rejected");
         assert!(err.contains("Light"), "unexpected error: {}", err);
+
+        for node_type in [NodeType::Full, NodeType::Archive] {
+            let err = validate_checkpoint_sync_node_config(&conf, node_type)
+                .expect_err("listener without auth token file must be rejected");
+            assert!(
+                err.contains("checkpoint_sync_auth_token_file"),
+                "unexpected error: {}",
+                err
+            );
+        }
+
+        conf.raw_conf.checkpoint_sync_auth_token_file = Some("   ".into());
+        let err = validate_checkpoint_sync_node_config(&conf, NodeType::Full)
+            .expect_err("listener with blank auth token file must be rejected");
+        assert!(
+            err.contains("checkpoint_sync_auth_token_file"),
+            "unexpected error: {}",
+            err
+        );
+
+        conf.raw_conf.checkpoint_sync_auth_token_file =
+            Some("/run/secrets/checkpoint-sync.token".into());
         assert!(validate_checkpoint_sync_node_config(&conf, NodeType::Full).is_ok());
         assert!(validate_checkpoint_sync_node_config(&conf, NodeType::Archive).is_ok());
     }

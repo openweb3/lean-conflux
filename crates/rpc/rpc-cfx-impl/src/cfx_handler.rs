@@ -122,16 +122,68 @@ struct DevPackRetryState {
 struct DevPackRetryGuard<'a> {
     state: &'a Mutex<DevPackRetryState>,
     clear_pending: bool,
+    active: bool,
+}
+
+impl DevPackRetryGuard<'_> {
+    fn finish(&mut self, clear_pending: bool) {
+        if !self.active {
+            return;
+        }
+        let mut state = self.state.lock();
+        if clear_pending {
+            state.pending_epochs = 0;
+        }
+        state.worker_active = false;
+        self.active = false;
+    }
 }
 
 impl Drop for DevPackRetryGuard<'_> {
     fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
         let mut state = self.state.lock();
         state.worker_active = false;
         if self.clear_pending {
             state.pending_epochs = 0;
         }
     }
+}
+
+fn wait_for_generated_block_on_pivot(
+    consensus: &ConsensusGraph, block_gen: &BlockGeneratorTestApi,
+    generated: H256,
+) -> bool {
+    while block_gen.is_running() {
+        if consensus.best_block_hash() == generated
+            || consensus
+                .get_block_epoch_number_with_pivot_check(&generated, true)
+                .is_ok()
+        {
+            return true;
+        }
+        // `generate_block` already waits for consensus to process the block.
+        // If it is present in consensus/db without being on the pivot chain,
+        // it lost a fork race to a sibling and `best_block_hash()` will never
+        // equal `generated`, so stop waiting and let the caller retry.
+        if consensus
+            .inner
+            .read_recursive()
+            .hash_to_arena_indices
+            .contains_key(&generated)
+            || consensus.get_block_epoch_number(&generated).is_some()
+            || consensus
+                .data_manager()
+                .local_block_info_by_hash(&generated)
+                .is_some()
+        {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    false
 }
 
 fn sleep_with_stop_check<R>(
@@ -157,41 +209,74 @@ fn run_dev_pack_retry_loop<G, W, R>(
     mut is_running: R,
 ) where
     G: FnMut() -> Result<H256, String>,
-    W: FnMut(H256),
+    W: FnMut(H256) -> bool,
     R: FnMut() -> bool,
 {
     let mut guard = DevPackRetryGuard {
         state,
         clear_pending: false,
+        active: true,
     };
     let mut backoff = initial_backoff;
     loop {
         if !is_running() {
-            guard.clear_pending = true;
+            guard.finish(true);
             return;
         }
-        let pending = guard.state.lock().pending_epochs;
-        if pending == 0 {
-            return;
+        // Reserve one epoch before assembling so concurrent requests arriving
+        // during assembly/wait are never consumed when this epoch finishes.
+        {
+            let mut st = guard.state.lock();
+            if st.pending_epochs == 0 {
+                st.worker_active = false;
+                guard.active = false;
+                return;
+            }
+            st.pending_epochs -= 1;
         }
         match generate_block() {
             Ok(hash) => {
                 backoff = initial_backoff;
-                wait_for_block(hash);
-                let mut st = guard.state.lock();
-                st.pending_epochs = st.pending_epochs.saturating_sub(1);
-                if st.pending_epochs == 0 {
-                    st.worker_active = false;
+                if wait_for_block(hash) {
+                    let mut st = guard.state.lock();
+                    if st.pending_epochs == 0 {
+                        st.worker_active = false;
+                        guard.active = false;
+                        return;
+                    }
+                    continue;
+                }
+                if !is_running() {
+                    guard.finish(true);
                     return;
                 }
+                // Generated block was not placed on the pivot chain; restore
+                // the reserved epoch and retry with backoff from the new tip.
+                {
+                    let mut st = guard.state.lock();
+                    st.pending_epochs = st.pending_epochs.saturating_add(1);
+                }
+                debug!(
+                    "Deferred dev-mode generated block {:?} is not on the pivot chain; retrying (backoff={:?})",
+                    hash, backoff
+                );
+                if !sleep_with_stop_check(backoff, &mut is_running) {
+                    guard.finish(true);
+                    return;
+                }
+                backoff = backoff.saturating_mul(2).min(max_backoff);
             }
             Err(err) => {
+                {
+                    let mut st = guard.state.lock();
+                    st.pending_epochs = st.pending_epochs.saturating_add(1);
+                }
                 debug!(
                     "Deferred dev-mode block generation retry failed (backoff={:?}): {}",
                     backoff, err
                 );
                 if !sleep_with_stop_check(backoff, &mut is_running) {
-                    guard.clear_pending = true;
+                    guard.finish(true);
                     return;
                 }
                 backoff = backoff.saturating_mul(2).min(max_backoff);
@@ -271,11 +356,11 @@ impl CfxHandler {
                         )
                     },
                     |generated| {
-                        while block_gen.is_running()
-                            && consensus.best_block_hash() != generated
-                        {
-                            thread::sleep(Duration::from_millis(10));
-                        }
+                        wait_for_generated_block_on_pivot(
+                            &consensus,
+                            &block_gen,
+                            generated,
+                        )
                     },
                     || block_gen.is_running(),
                 );
@@ -1204,7 +1289,7 @@ impl CfxRpcServer for CfxHandler {
         if r.is_ok() && self.config.dev_pack_tx_immediately {
             // Try to pack and execute this new tx.
             let mut remaining = DEFERRED_STATE_EPOCH_COUNT;
-            while remaining > 0 {
+            while remaining > 0 && self.block_gen.is_running() {
                 let generated = match self.generate_one_block(
                     1, /* num_txs */
                     self.sync
@@ -1222,14 +1307,17 @@ impl CfxRpcServer for CfxHandler {
                         break;
                     }
                 };
-                remaining -= 1;
-                while self.block_gen.is_running()
-                    && self.consensus.best_block_hash() != generated
-                {
-                    // Wait for the new block to be fully processed, so all
-                    // generated blocks form a chain for
-                    // `tx` to be executed.
-                    thread::sleep(Duration::from_millis(10));
+                if wait_for_generated_block_on_pivot(
+                    &self.consensus,
+                    &self.block_gen,
+                    generated,
+                ) {
+                    remaining -= 1;
+                } else {
+                    if self.block_gen.is_running() {
+                        self.schedule_dev_pack_retry(remaining);
+                    }
+                    break;
                 }
             }
         }
@@ -2342,7 +2430,10 @@ mod tests {
                     Ok(H256::from_low_u64_be(n as u64))
                 }
             },
-            |h| generated.lock().push(h),
+            |h| {
+                generated.lock().push(h);
+                true
+            },
             || true,
         );
         assert_eq!(attempts.load(Ordering::SeqCst), 5);
@@ -2369,7 +2460,7 @@ mod tests {
                 running.store(false, Ordering::SeqCst);
                 Err("transient".into())
             },
-            |_| {},
+            |_| true,
             || running.load(Ordering::SeqCst),
         );
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
@@ -2394,19 +2485,82 @@ mod tests {
                 Ok(H256::from_low_u64_be(idx as u64 + 1))
             },
             |h| {
-                // Simulate a concurrent RPC failure arriving while the worker
-                // is already active and requesting 4 remaining epochs.
+                // Simulate a concurrent RPC failure arriving while block 1 is
+                // already in flight (already reserved before assembly) and
+                // requesting 4 remaining epochs.
                 if h == H256::from_low_u64_be(1) {
                     let mut st = state.lock();
                     st.pending_epochs = st.pending_epochs.max(4);
                 }
+                true
             },
             || true,
         );
-        // After epoch 1 completes: max(2, 4) - 1 = 3 remain -> 4 total blocks.
-        assert_eq!(generated.load(Ordering::SeqCst), 4);
+        // Block 1 was reserved before assembly, so max(1, 4) = 4 remain ->
+        // 5 total blocks.
+        assert_eq!(generated.load(Ordering::SeqCst), 5);
         let st = state.lock();
         assert_eq!(st.pending_epochs, 0);
         assert!(!st.worker_active);
+    }
+
+    #[test]
+    fn dev_pack_retry_loop_restores_epoch_when_block_loses_pivot_race() {
+        let state = Mutex::new(DevPackRetryState {
+            pending_epochs: 2,
+            worker_active: true,
+        });
+        let attempts = AtomicUsize::new(0);
+        let pivot_blocks = Mutex::new(Vec::new());
+        run_dev_pack_retry_loop(
+            &state,
+            Duration::from_millis(1),
+            Duration::from_millis(5),
+            || {
+                let idx = attempts.fetch_add(1, Ordering::SeqCst);
+                Ok(H256::from_low_u64_be(idx as u64 + 1))
+            },
+            |h| {
+                // First block loses the fork race (not on pivot chain);
+                // subsequent blocks land on pivot.
+                if h == H256::from_low_u64_be(1) {
+                    false
+                } else {
+                    pivot_blocks.lock().push(h);
+                    true
+                }
+            },
+            || true,
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            *pivot_blocks.lock(),
+            vec![H256::from_low_u64_be(2), H256::from_low_u64_be(3)]
+        );
+        let st = state.lock();
+        assert_eq!(st.pending_epochs, 0);
+        assert!(!st.worker_active);
+    }
+
+    #[test]
+    fn dev_pack_retry_guard_disarm_does_not_clobber_new_worker() {
+        let state = Mutex::new(DevPackRetryState {
+            pending_epochs: 1,
+            worker_active: true,
+        });
+        {
+            let mut guard = DevPackRetryGuard {
+                state: &state,
+                clear_pending: true,
+                active: true,
+            };
+            guard.finish(false);
+            // Simulate a new worker starting immediately after the old worker
+            // cleared `worker_active` under the lock.
+            state.lock().worker_active = true;
+        }
+        let st = state.lock();
+        assert_eq!(st.pending_epochs, 1);
+        assert!(st.worker_active);
     }
 }

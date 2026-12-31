@@ -667,16 +667,21 @@ pub fn initialize_not_light_node_modules(
 
     let checkpoint_sync_server_handle =
         if let Some(addr) = conf.raw_conf.checkpoint_sync_listen_addr.as_ref() {
-            let auth_token = match conf
+            let auth_token_path = conf
                 .raw_conf
                 .checkpoint_sync_auth_token_file
                 .as_deref()
-            {
-                Some(path) => Some(
-                    crate::checkpoint_sync::load_auth_token_from_file(path)?,
-                ),
-                None => None,
-            };
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    "checkpoint_sync_listen_addr requires checkpoint_sync_auth_token_file to authenticate local requests"
+                        .to_string()
+                })?;
+            let auth_token = Some(
+                crate::checkpoint_sync::load_auth_token_from_file(
+                    auth_token_path,
+                )?,
+            );
             Some(tokio_runtime.block_on(
                 crate::checkpoint_sync::start_checkpoint_sync_server(
                     addr,

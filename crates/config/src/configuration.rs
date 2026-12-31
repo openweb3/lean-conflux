@@ -1139,6 +1139,16 @@ impl Configuration {
 
     pub fn data_mananger_config(&self) -> DataManagerConfiguration {
         let profile = self.parsed_storage_profile();
+        let db_type = match self.raw_conf.block_db_type.as_str() {
+            "rocksdb" => DbType::Rocksdb,
+            "sqlite" => DbType::Sqlite,
+            _ => panic!("Invalid block_db_type parameter!"),
+        };
+        let db_dir: PathBuf = match &self.raw_conf.block_db_dir {
+            Some(dir) => dir.into(),
+            None => Path::new(&self.raw_conf.conflux_data_dir)
+                .join(BLOCK_DB_DIR_NAME),
+        };
         let mut conf = DataManagerConfiguration {
             persist_tx_index: self.raw_conf.persist_tx_index,
             persist_block_number_index: self
@@ -1147,12 +1157,9 @@ impl Configuration {
             tx_cache_index_maintain_timeout: Duration::from_millis(
                 self.raw_conf.tx_cache_index_maintain_timeout_ms,
             ),
-            db_type: match self.raw_conf.block_db_type.as_str() {
-                "rocksdb" => DbType::Rocksdb,
-                "sqlite" => DbType::Sqlite,
-                _ => panic!("Invalid block_db_type parameter!"),
-            },
-            sqlite_db_path: None,
+            db_type,
+            sqlite_db_path: matches!(db_type, DbType::Sqlite)
+                .then(|| db_dir.clone()),
             additional_maintained_block_body_epoch_count: self
                 .raw_conf
                 .additional_maintained_block_body_epoch_count,
@@ -1176,11 +1183,6 @@ impl Configuration {
             strict_tx_index_gc: self.raw_conf.strict_tx_index_gc,
             enable_static_files: self.raw_conf.enable_static_files,
             static_files_dir: if self.raw_conf.enable_static_files {
-                let db_dir: PathBuf = match &self.raw_conf.block_db_dir {
-                    Some(dir) => dir.into(),
-                    None => Path::new(&self.raw_conf.conflux_data_dir)
-                        .join(BLOCK_DB_DIR_NAME),
-                };
                 Some(db_dir.join("static_files"))
             } else {
                 None
@@ -2017,5 +2019,31 @@ mod tests {
                 .into(),
         );
         assert!(conf.checkpoint_sync_trusted_hash().is_err());
+    }
+
+    #[test]
+    fn test_data_manager_config_populates_sqlite_db_path() {
+        use std::path::{Path, PathBuf};
+
+        let mut conf = super::Configuration::default();
+        conf.raw_conf.block_db_type = "rocksdb".into();
+        assert_eq!(conf.data_mananger_config().sqlite_db_path, None);
+
+        conf.raw_conf.block_db_type = "sqlite".into();
+        conf.raw_conf.conflux_data_dir = "/tmp/cfx-default-data".into();
+        conf.raw_conf.block_db_dir = None;
+        assert_eq!(
+            conf.data_mananger_config().sqlite_db_path,
+            Some(
+                Path::new("/tmp/cfx-default-data")
+                    .join(super::BLOCK_DB_DIR_NAME)
+            )
+        );
+
+        conf.raw_conf.block_db_dir = Some("/tmp/cfx-custom-db".into());
+        assert_eq!(
+            conf.data_mananger_config().sqlite_db_path,
+            Some(PathBuf::from("/tmp/cfx-custom-db"))
+        );
     }
 }

@@ -443,9 +443,8 @@ mod tests {
     #[test]
     fn clear_problem_pauses_capable_worker_without_zero_boundary_notify() {
         use std::{
-            io::{Read, Write},
-            net::{Shutdown, TcpStream},
-            thread,
+            io::{BufRead, BufReader, Write},
+            net::TcpStream,
         };
 
         let (solution_sender, _solution_receiver) = mpsc::channel();
@@ -468,34 +467,37 @@ mod tests {
         .expect("start stratum");
         let addr: SocketAddr = format!("127.0.0.1:{}", port).parse().unwrap();
 
-        let mut legacy = TcpStream::connect(addr).unwrap();
-        let mut capable = TcpStream::connect(addr).unwrap();
-        legacy
+        let legacy_stream = TcpStream::connect(addr).unwrap();
+        let capable_stream = TcpStream::connect(addr).unwrap();
+        legacy_stream
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
-        capable
+        capable_stream
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
+        let mut legacy = BufReader::new(legacy_stream);
+        let mut capable = BufReader::new(capable_stream);
         legacy
+            .get_mut()
             .write_all(
                 br#"{"jsonrpc": "2.0", "method": "mining.subscribe", "params": ["legacy", ""], "id": 1}
 "#,
             )
             .unwrap();
         capable
+            .get_mut()
             .write_all(
                 br#"{"jsonrpc": "2.0", "method": "mining.subscribe", "params": ["capable", "", ["mining.pause"]], "id": 2}
 "#,
             )
             .unwrap();
 
-        let mut ack = [0u8; 256];
-        let n1 = legacy.read(&mut ack).unwrap();
-        assert!(String::from_utf8_lossy(&ack[..n1]).contains("\"result\":true"));
-        let n2 = capable.read(&mut ack).unwrap();
-        assert!(String::from_utf8_lossy(&ack[..n2]).contains("\"result\":true"));
-
-        thread::sleep(Duration::from_millis(50));
+        let mut ack_line = String::new();
+        let n1 = legacy.read_line(&mut ack_line).unwrap();
+        assert!(n1 > 0 && ack_line.contains("\"result\":true"), "legacy ack: {}", ack_line);
+        ack_line.clear();
+        let n2 = capable.read_line(&mut ack_line).unwrap();
+        assert!(n2 > 0 && ack_line.contains("\"result\":true"), "capable ack: {}", ack_line);
 
         let prob1 = ProofOfWorkProblem {
             block_height: 10,
@@ -513,21 +515,27 @@ mod tests {
         stratum.clear_problem();
         stratum.receive_problem(prob2);
 
-        thread::sleep(Duration::from_millis(100));
-        legacy.shutdown(Shutdown::Write).unwrap();
-        capable.shutdown(Shutdown::Write).unwrap();
+        let read_until_marker = |reader: &mut BufReader<TcpStream>, marker: &str| {
+            let mut lines = Vec::new();
+            loop {
+                let mut line = String::new();
+                let n = reader.read_line(&mut line).unwrap();
+                assert!(n > 0, "unexpected EOF before observing {}: {:?}", marker, lines);
+                let found = line.contains(marker);
+                lines.push(line);
+                if found {
+                    return lines.join("");
+                }
+            }
+        };
 
-        let mut legacy_out = Vec::new();
-        legacy.read_to_end(&mut legacy_out).unwrap();
-        let legacy_text = String::from_utf8(legacy_out).unwrap();
+        let legacy_text = read_until_marker(&mut legacy, "2222");
         assert!(!legacy_text.contains("\"0x0\""));
         assert!(!legacy_text.contains("mining.pause"));
         assert!(legacy_text.contains("1111"));
         assert!(legacy_text.contains("2222"));
 
-        let mut capable_out = Vec::new();
-        capable.read_to_end(&mut capable_out).unwrap();
-        let capable_text = String::from_utf8(capable_out).unwrap();
+        let capable_text = read_until_marker(&mut capable, "2222");
         assert!(!capable_text.contains("\"0x0\""));
         assert!(capable_text.contains("mining.pause"));
         let pause_pos = capable_text.find("mining.pause").unwrap();

@@ -255,11 +255,6 @@ impl BlockDataManager {
                 }
             }
         }
-        let previous_db_progress =
-            db_manager.try_gc_progress_from_db()?.unwrap_or(0);
-        let checkpoint_bootstrap_range =
-            db_manager.checkpoint_bootstrap_range_from_db()?;
-
         let data_man = Self {
             block_headers: RwLock::new(HashMap::new()),
             blocks: RwLock::new(HashMap::new()),
@@ -297,21 +292,24 @@ impl BlockDataManager {
                     None,
                 ),
             ),
-            gc_progress: Arc::new(Mutex::new(GCProgress::new(
-                previous_db_progress,
-            ))),
-            checkpoint_bootstrap_range: RwLock::new(checkpoint_bootstrap_range),
+            gc_progress: Arc::new(Mutex::new(GCProgress::new(0))),
+            checkpoint_bootstrap_range: RwLock::new(None),
             freeze_in_progress: AtomicBool::new(false),
         };
 
-        // Recover any interrupted SQLite checkpoint bootstrap before normal
-        // startup or sync can write into overlapping keys/epochs, regardless
-        // of whether `checkpoint_sync_url` is configured on this restart.
-        // Abort initialization if recovery fails so partial state cannot be
-        // consumed or extended.
+        // Recover any interrupted SQLite checkpoint bootstrap before reading
+        // any metadata or writing into overlapping keys/epochs, regardless of
+        // whether `checkpoint_sync_url` is configured on this restart. Abort
+        // initialization if recovery fails so partial state cannot be consumed
+        // or extended.
         data_man.recover_incomplete_checkpoint_bootstrap()?;
 
-        data_man.initialize_instance_id();
+        data_man.gc_progress.lock().next_to_process =
+            data_man.db_manager.try_gc_progress_from_db()?.unwrap_or(0);
+        *data_man.checkpoint_bootstrap_range.write() =
+            data_man.db_manager.checkpoint_bootstrap_range_from_db()?;
+
+        data_man.try_initialize_instance_id()?;
 
         let cur_era_genesis_hash =
             match data_man.db_manager.try_checkpoint_hashes_from_db()? {
@@ -406,10 +404,15 @@ impl BlockDataManager {
     pub fn get_instance_id(&self) -> u64 { *self.instance_id.lock() }
 
     pub fn initialize_instance_id(&self) {
+        self.try_initialize_instance_id()
+            .expect("Failed to initialize instance_id");
+    }
+
+    pub fn try_initialize_instance_id(&self) -> Result<(), String> {
         let mut my_instance_id = self.instance_id.lock();
         if *my_instance_id == 0 {
             // load last instance id
-            let instance_id = self.db_manager.instance_id_from_db();
+            let instance_id = self.db_manager.try_instance_id_from_db()?;
 
             // set new instance id
             if let Some(instance_id) = instance_id {
@@ -420,21 +423,22 @@ impl BlockDataManager {
             // bodies. And we should change the instance_id of genesis block to
             // current one.
             *my_instance_id += 1;
-            if let Some(mut local_block_info) =
-                self.db_manager.local_block_info_from_db(
-                    &self.get_cur_consensus_era_genesis_hash(),
-                )
+            let era_genesis_hash = self.get_cur_consensus_era_genesis_hash();
+            if let Some(mut local_block_info) = self
+                .db_manager
+                .try_local_block_info_from_db(&era_genesis_hash)?
             {
                 local_block_info.instance_id = *my_instance_id;
-                self.db_manager.insert_local_block_info_to_db(
-                    &self.get_cur_consensus_era_genesis_hash(),
+                self.db_manager.try_insert_local_block_info_to_db(
+                    &era_genesis_hash,
                     &local_block_info,
-                );
+                )?;
             }
         }
 
         // persist new instance id
-        self.db_manager.insert_instance_id_to_db(*my_instance_id);
+        self.db_manager
+            .try_insert_instance_id_to_db(*my_instance_id)
     }
 
     /// This will return the state root of true genesis block.
@@ -1882,10 +1886,16 @@ impl BlockDataManager {
         Ok(true)
     }
 
-    /// Persist a validated checkpoint bootstrap atomically (single RocksDB
-    /// `WriteBatch` across all column families; durable recovery journal and
-    /// atomic `Misc` commit transaction on SQLite) and update in-memory caches
+    /// Persist a validated checkpoint bootstrap and update in-memory caches
     /// only after the DB commit succeeds.
+    ///
+    /// On RocksDB, all column-family writes commit atomically in a single
+    /// WAL-enabled `WriteBatch`. On SQLite, each table lives in a separate
+    /// database file (not cross-table atomic in SQLite); crash-recovery
+    /// atomicity is provided by the `checkpoint_sync_in_progress` rollback
+    /// journal, exclusive `bootstrap_write_lock`, ordered per-table commits
+    /// with `Misc` last (clearing the marker in the same `Misc` transaction),
+    /// and startup recovery before any state is read.
     pub fn commit_checkpoint_bootstrap(
         &self, boundary_headers: &[(H256, BlockHeader, LocalBlockInfo)],
         era_pivot_hash: H256, cur_era_stable_hash: H256,
@@ -1893,6 +1903,23 @@ impl BlockDataManager {
         era_exec_ctx: EpochExecutionContext,
         executed_epoch_sets: &BTreeMap<u64, Vec<H256>>,
     ) -> Result<(), String> {
+        let computed_era_hash = era_genesis_header.hash();
+        if era_pivot_hash != computed_era_hash {
+            return Err(format!(
+                "refusing checkpoint bootstrap: era_pivot_hash {:?} does not match era_genesis_header hash {:?}",
+                era_pivot_hash, computed_era_hash
+            ));
+        }
+        for (hash, header, _) in boundary_headers {
+            let computed_hash = header.hash();
+            if *hash != computed_hash {
+                return Err(format!(
+                    "refusing checkpoint bootstrap: boundary header key {:?} does not match header hash {:?}",
+                    hash, computed_hash
+                ));
+            }
+        }
+
         let true_genesis_hash = self.true_genesis.hash();
         let mut batch = EpochDbBatch::new();
         let mut boundary_hashes = Vec::with_capacity(boundary_headers.len());
@@ -2355,15 +2382,40 @@ impl BlockDataManager {
             }
         }
 
-        let stats = FreezeStats {
-            era_id,
-            headers: store.write_era_segment(StaticFileKind::Headers, era_id, headers)?,
-            bodies: store.write_era_segment(StaticFileKind::Bodies, era_id, bodies)?,
-            receipts: store.write_era_segment(StaticFileKind::Receipts, era_id, receipts)?,
-            traces: store.write_era_segment(StaticFileKind::Traces, era_id, traces)?,
-            tx_indices: store.write_era_segment(StaticFileKind::TxIndices, era_id, tx_indices)?,
-        };
-        store.mark_era_frozen(era_id)?;
+        let stats = self.db_manager.with_mutation_lock(
+            || -> std::io::Result<FreezeStats> {
+                let stats = FreezeStats {
+                    era_id,
+                    headers: store.write_era_segment(
+                        StaticFileKind::Headers,
+                        era_id,
+                        headers,
+                    )?,
+                    bodies: store.write_era_segment(
+                        StaticFileKind::Bodies,
+                        era_id,
+                        bodies,
+                    )?,
+                    receipts: store.write_era_segment(
+                        StaticFileKind::Receipts,
+                        era_id,
+                        receipts,
+                    )?,
+                    traces: store.write_era_segment(
+                        StaticFileKind::Traces,
+                        era_id,
+                        traces,
+                    )?,
+                    tx_indices: store.write_era_segment(
+                        StaticFileKind::TxIndices,
+                        era_id,
+                        tx_indices,
+                    )?,
+                };
+                store.mark_era_frozen(era_id)?;
+                Ok(stats)
+            },
+        )?;
 
         if prune_hot_db {
             // Remove tx indices before block bodies, matching `gc_base_epoch`.
@@ -4523,6 +4575,397 @@ mod tests {
             1,
             &vec![H256::from_low_u64_be(9)],
         );
+        assert!(dm
+            .db_manager
+            .has_any_non_genesis_bootstrap_state(&genesis)
+            .unwrap());
+    }
+
+    #[test]
+    fn test_commit_checkpoint_bootstrap_rejects_mismatched_hashes() {
+        let dir = TempDir::new("cfx_ckpt_hash_mismatch");
+        let db_dir = dir.0.join("db");
+        let storage_dir = dir.0.join("storage");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        std::fs::create_dir_all(&storage_dir).unwrap();
+        let ledger_db = db::open_database(
+            db_dir.to_str().unwrap(),
+            &db::db_config(
+                &db_dir,
+                Some(32),
+                db::DatabaseCompactionProfile::default(),
+                crate::db::NUM_COLUMNS,
+                false,
+            ),
+        )
+        .unwrap();
+        let storage_manager = Arc::new(
+            StorageManager::new(StorageConfiguration::new_default(
+                storage_dir.to_str().unwrap(),
+                10,
+                4,
+            ))
+            .unwrap(),
+        );
+        let worker_pool = Arc::new(Mutex::new(ThreadPool::with_name(
+            "test_ckpt_hash_mismatch".into(),
+            1,
+        )));
+        let machine = Arc::new(cfx_executor::machine::Machine::new_with_builtin(
+            Default::default(),
+            cfx_executor::machine::VmFactory::default(),
+        ));
+        let genesis = Arc::new(crate::genesis_block::genesis_block(
+            &storage_manager,
+            Default::default(),
+            cfx_types::Address::zero(),
+            cfx_types::U256::from(10),
+            machine,
+            false,
+            None,
+            &Some(crate::genesis_block::GenesisPosState {
+                initial_nodes: vec![],
+                initial_committee: vec![],
+                initial_seed: Default::default(),
+            }),
+        ));
+        let dm = BlockDataManager::new(
+            CacheConfig::default(),
+            genesis.clone(),
+            ledger_db,
+            storage_manager,
+            worker_pool,
+            DataManagerConfiguration::new(
+                false,
+                false,
+                Duration::from_secs(60),
+                DbType::Rocksdb,
+            ),
+            Arc::new(PowComputer::new(true)),
+        );
+
+        let mut era_header = primitives::BlockHeaderBuilder::new()
+            .with_parent_hash(genesis.hash())
+            .with_height(10)
+            .build();
+        era_header.compute_hash();
+        let era_hash = era_header.hash();
+        let wrong_hash = H256::from_low_u64_be(0xdeadbeef);
+        let info = LocalBlockInfo::new(BlockStatus::Valid, 0, 0);
+        let ctx = EpochExecutionContext {
+            start_block_number: 10,
+        };
+        let mut executed = BTreeMap::new();
+        executed.insert(10, vec![era_hash]);
+
+        let err = dm
+            .commit_checkpoint_bootstrap(
+                &[],
+                wrong_hash,
+                era_hash,
+                era_header.clone(),
+                info.clone(),
+                ctx.clone(),
+                &executed,
+            )
+            .unwrap_err();
+        assert!(err.contains("era_pivot_hash"), "unexpected error: {}", err);
+
+        let mut boundary_header = primitives::BlockHeaderBuilder::new()
+            .with_parent_hash(genesis.hash())
+            .with_height(9)
+            .build();
+        boundary_header.compute_hash();
+        let err = dm
+            .commit_checkpoint_bootstrap(
+                &[(wrong_hash, boundary_header, info.clone())],
+                era_hash,
+                era_hash,
+                era_header,
+                info,
+                ctx,
+                &executed,
+            )
+            .unwrap_err();
+        assert!(err.contains("boundary header"), "unexpected error: {}", err);
+        assert!(!dm
+            .db_manager
+            .has_any_non_genesis_bootstrap_state(&genesis)
+            .unwrap());
+    }
+
+    #[test]
+    fn test_try_new_returns_err_on_corrupt_instance_id() {
+        let dir = TempDir::new("cfx_corrupt_instance_id");
+        let db_dir = dir.0.join("db");
+        let storage_dir = dir.0.join("storage");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        std::fs::create_dir_all(&storage_dir).unwrap();
+        let ledger_db = db::open_database(
+            db_dir.to_str().unwrap(),
+            &db::db_config(
+                &db_dir,
+                Some(32),
+                db::DatabaseCompactionProfile::default(),
+                crate::db::NUM_COLUMNS,
+                false,
+            ),
+        )
+        .unwrap();
+        ledger_db
+            .write_puts(vec![(
+                crate::db::COL_MISC,
+                b"instance".to_vec(),
+                vec![0xff, 0x01, 0x02],
+            )])
+            .unwrap();
+        let storage_manager = Arc::new(
+            StorageManager::new(StorageConfiguration::new_default(
+                storage_dir.to_str().unwrap(),
+                10,
+                4,
+            ))
+            .unwrap(),
+        );
+        let worker_pool = Arc::new(Mutex::new(ThreadPool::with_name(
+            "test_corrupt_instance_id".into(),
+            1,
+        )));
+        let machine = Arc::new(cfx_executor::machine::Machine::new_with_builtin(
+            Default::default(),
+            cfx_executor::machine::VmFactory::default(),
+        ));
+        let genesis = Arc::new(crate::genesis_block::genesis_block(
+            &storage_manager,
+            Default::default(),
+            cfx_types::Address::zero(),
+            cfx_types::U256::from(10),
+            machine,
+            false,
+            None,
+            &Some(crate::genesis_block::GenesisPosState {
+                initial_nodes: vec![],
+                initial_committee: vec![],
+                initial_seed: Default::default(),
+            }),
+        ));
+        let err = match BlockDataManager::try_new(
+            CacheConfig::default(),
+            genesis,
+            ledger_db,
+            storage_manager,
+            worker_pool,
+            DataManagerConfiguration::new(
+                false,
+                false,
+                Duration::from_secs(60),
+                DbType::Rocksdb,
+            ),
+            Arc::new(PowComputer::new(true)),
+        ) {
+            Ok(_) => panic!("corrupt instance id must fail try_new"),
+            Err(err) => err,
+        };
+        assert!(err.contains("instance id"), "unexpected error: {}", err);
+    }
+
+    #[test]
+    fn test_rocksdb_rollback_checkpoint_bootstrap_keys_atomic() {
+        let dir = TempDir::new("cfx_rocksdb_rollback_atomic");
+        let db_dir = dir.0.join("db");
+        let storage_dir = dir.0.join("storage");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        std::fs::create_dir_all(&storage_dir).unwrap();
+        let ledger_db = db::open_database(
+            db_dir.to_str().unwrap(),
+            &db::db_config(
+                &db_dir,
+                Some(32),
+                db::DatabaseCompactionProfile::default(),
+                crate::db::NUM_COLUMNS,
+                false,
+            ),
+        )
+        .unwrap();
+        let storage_manager = Arc::new(
+            StorageManager::new(StorageConfiguration::new_default(
+                storage_dir.to_str().unwrap(),
+                10,
+                4,
+            ))
+            .unwrap(),
+        );
+        let worker_pool = Arc::new(Mutex::new(ThreadPool::with_name(
+            "test_rocksdb_rollback_atomic".into(),
+            1,
+        )));
+        let machine = Arc::new(cfx_executor::machine::Machine::new_with_builtin(
+            Default::default(),
+            cfx_executor::machine::VmFactory::default(),
+        ));
+        let genesis = Arc::new(crate::genesis_block::genesis_block(
+            &storage_manager,
+            Default::default(),
+            cfx_types::Address::zero(),
+            cfx_types::U256::from(10),
+            machine,
+            false,
+            None,
+            &Some(crate::genesis_block::GenesisPosState {
+                initial_nodes: vec![],
+                initial_committee: vec![],
+                initial_seed: Default::default(),
+            }),
+        ));
+        let dm = BlockDataManager::new(
+            CacheConfig::default(),
+            genesis.clone(),
+            ledger_db,
+            storage_manager,
+            worker_pool,
+            DataManagerConfiguration::new(
+                false,
+                false,
+                Duration::from_secs(60),
+                DbType::Rocksdb,
+            ),
+            Arc::new(PowComputer::new(true)),
+        );
+
+        let mut era_header = primitives::BlockHeaderBuilder::new()
+            .with_parent_hash(genesis.hash())
+            .with_height(10)
+            .build();
+        era_header.compute_hash();
+        let era_hash = era_header.hash();
+        let mut boundary_header = primitives::BlockHeaderBuilder::new()
+            .with_parent_hash(genesis.hash())
+            .with_height(9)
+            .build();
+        boundary_header.compute_hash();
+        let boundary_hash = boundary_header.hash();
+        let prev_gc_encoded =
+            cfx_internal_common::DatabaseEncodable::db_encode(&7u64);
+
+        dm.db_manager.insert_block_header_to_db(&era_header);
+        dm.db_manager.insert_block_header_to_db(&boundary_header);
+        dm.db_manager.insert_local_block_info_to_db(
+            &era_hash,
+            &LocalBlockInfo::new(BlockStatus::Valid, 0, 0),
+        );
+        dm.db_manager.insert_local_block_info_to_db(
+            &boundary_hash,
+            &LocalBlockInfo::new(BlockStatus::Valid, 0, 0),
+        );
+        dm.db_manager.insert_execution_context_to_db(
+            &era_hash,
+            &EpochExecutionContext {
+                start_block_number: 10,
+            },
+        );
+        dm.db_manager
+            .insert_executed_epoch_set_hashes_to_db(10, &vec![era_hash]);
+        dm.db_manager
+            .insert_checkpoint_hashes_to_db(&era_hash, &era_hash);
+        dm.db_manager.insert_gc_progress_to_db(10);
+
+        dm.db_manager
+            .try_rollback_checkpoint_bootstrap_keys(
+                &[boundary_hash],
+                Some(era_hash),
+                &[10],
+                Some(&prev_gc_encoded),
+            )
+            .unwrap();
+
+        assert!(dm.db_manager.block_header_from_db(&era_hash).is_none());
+        assert!(dm.db_manager.block_header_from_db(&boundary_hash).is_none());
+        assert!(dm.db_manager.local_block_info_from_db(&era_hash).is_none());
+        assert!(dm
+            .db_manager
+            .local_block_info_from_db(&boundary_hash)
+            .is_none());
+        assert!(dm.db_manager.execution_context_from_db(&era_hash).is_none());
+        assert!(dm
+            .db_manager
+            .executed_epoch_set_hashes_from_db(10)
+            .is_none());
+        assert!(dm.db_manager.checkpoint_hashes_from_db().is_none());
+        assert_eq!(dm.db_manager.gc_progress_from_db(), Some(7));
+    }
+
+    #[test]
+    fn test_freeze_epoch_range_invalidates_freshness_cache() {
+        let dir = TempDir::new("cfx_freeze_invalidates_freshness");
+        let db_dir = dir.0.join("db");
+        let storage_dir = dir.0.join("storage");
+        let sf_dir = dir.0.join("static_files");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        std::fs::create_dir_all(&storage_dir).unwrap();
+        let ledger_db = db::open_database(
+            db_dir.to_str().unwrap(),
+            &db::db_config(
+                &db_dir,
+                Some(32),
+                db::DatabaseCompactionProfile::default(),
+                crate::db::NUM_COLUMNS,
+                false,
+            ),
+        )
+        .unwrap();
+        let storage_manager = Arc::new(
+            StorageManager::new(StorageConfiguration::new_default(
+                storage_dir.to_str().unwrap(),
+                10,
+                4,
+            ))
+            .unwrap(),
+        );
+        let worker_pool = Arc::new(Mutex::new(ThreadPool::with_name(
+            "test_freeze_invalidates_freshness".into(),
+            1,
+        )));
+        let machine = Arc::new(cfx_executor::machine::Machine::new_with_builtin(
+            Default::default(),
+            cfx_executor::machine::VmFactory::default(),
+        ));
+        let genesis = Arc::new(crate::genesis_block::genesis_block(
+            &storage_manager,
+            Default::default(),
+            cfx_types::Address::zero(),
+            cfx_types::U256::from(10),
+            machine,
+            false,
+            None,
+            &Some(crate::genesis_block::GenesisPosState {
+                initial_nodes: vec![],
+                initial_committee: vec![],
+                initial_seed: Default::default(),
+            }),
+        ));
+        let mut dm_conf = DataManagerConfiguration::new(
+            false,
+            false,
+            Duration::from_secs(60),
+            DbType::Rocksdb,
+        );
+        dm_conf.enable_static_files = true;
+        dm_conf.static_files_dir = Some(sf_dir);
+        let dm = BlockDataManager::new(
+            CacheConfig::default(),
+            genesis.clone(),
+            ledger_db,
+            storage_manager,
+            worker_pool,
+            dm_conf,
+            Arc::new(PowComputer::new(true)),
+        );
+
+        assert!(!dm
+            .db_manager
+            .has_any_non_genesis_bootstrap_state(&genesis)
+            .unwrap());
+        dm.freeze_epoch_range(0, 0, 1, false).unwrap();
         assert!(dm
             .db_manager
             .has_any_non_genesis_bootstrap_state(&genesis)

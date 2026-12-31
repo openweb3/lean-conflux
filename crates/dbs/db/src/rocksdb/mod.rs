@@ -53,12 +53,25 @@ impl SystemDB {
     pub fn write_puts_durable(
         &self, ops: Vec<(u32, Vec<u8>, Vec<u8>)>,
     ) -> io::Result<()> {
-        if ops.is_empty() {
+        self.write_batch_durable(ops, Vec::new())
+    }
+
+    /// Write a batch of puts and deletes across column families in a single
+    /// WAL-enabled, synced RocksDB `WriteBatch`, even when the DB was opened
+    /// with `disable_wal = true`.
+    pub fn write_batch_durable(
+        &self, puts: Vec<(u32, Vec<u8>, Vec<u8>)>,
+        deletes: Vec<(u32, Vec<u8>)>,
+    ) -> io::Result<()> {
+        if puts.is_empty() && deletes.is_empty() {
             return Ok(());
         }
         let mut tx = self.key_value.transaction();
-        for (col, key, value) in ops {
+        for (col, key, value) in puts {
             tx.put(col, &key, &value);
+        }
+        for (col, key) in deletes {
+            tx.delete(col, &key);
         }
         self.key_value.write_durable(tx)
     }

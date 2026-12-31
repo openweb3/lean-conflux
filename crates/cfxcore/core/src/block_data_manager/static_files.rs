@@ -378,6 +378,9 @@ fn segment_paths(
 /// era data (`headers`, `bodies`, `receipts`, `traces`, `tx_indices`).
 pub struct StaticFileStore {
     dir: PathBuf,
+    /// Serializes segment/metadata mutations against `has_any_state()` scans.
+    /// Lock order is strictly `DBManager::bootstrap_write_lock -> io_lock -> segments`.
+    io_lock: RwLock<()>,
     segments: RwLock<HashMap<StaticFileKind, Vec<Arc<SegmentReader>>>>,
     /// Next era ID that has not yet been frozen (0 if none frozen yet).
     next_era_to_freeze: AtomicU64,
@@ -450,6 +453,7 @@ impl StaticFileStore {
 
         Ok(Self {
             dir: dir.to_path_buf(),
+            io_lock: RwLock::new(()),
             segments: RwLock::new(segments),
             next_era_to_freeze: AtomicU64::new(next_era_to_freeze),
         })
@@ -464,6 +468,7 @@ impl StaticFileStore {
     /// Returns `true` if this static store contains any frozen metadata,
     /// loaded segments, or recognized segment/metadata files on disk.
     pub fn has_any_state(&self) -> Result<bool, String> {
+        let _io = self.io_lock.read();
         if self.next_era_to_freeze() > 0 {
             return Ok(true);
         }
@@ -501,6 +506,7 @@ impl StaticFileStore {
     }
 
     pub fn mark_era_frozen(&self, era_id: u64) -> io::Result<()> {
+        let _io = self.io_lock.write();
         let next_era = era_id + 1;
         let current = self.next_era_to_freeze.load(Ordering::Acquire);
         if next_era <= current {
@@ -530,6 +536,7 @@ impl StaticFileStore {
         if entries.is_empty() {
             return Ok(0);
         }
+        let _io = self.io_lock.write();
         entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         entries.dedup_by(|a, b| a.0 == b.0);
 

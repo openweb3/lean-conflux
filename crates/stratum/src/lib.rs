@@ -676,16 +676,21 @@ mod tests {
 
     #[test]
     fn test_pause_work_all_only_notifies_pause_capable_workers() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
         let addr: SocketAddr = "127.0.0.1:19974".parse().unwrap();
         let stratum = Stratum::start(&addr, Arc::new(VoidManager), None)
             .expect("Should start stratum");
 
         let runtime = Runtime::new().expect("tokio runtime");
         runtime.block_on(async {
-            let mut legacy = TcpStream::connect(addr).await.unwrap();
-            let mut capable = TcpStream::connect(addr).await.unwrap();
+            let mut legacy =
+                BufReader::new(TcpStream::connect(addr).await.unwrap());
+            let mut capable =
+                BufReader::new(TcpStream::connect(addr).await.unwrap());
 
             legacy
+                .get_mut()
                 .write_all(
                     br#"{"jsonrpc": "2.0", "method": "mining.subscribe", "params": ["legacy", ""], "id": 1}
 "#,
@@ -693,6 +698,7 @@ mod tests {
                 .await
                 .unwrap();
             capable
+                .get_mut()
                 .write_all(
                     br#"{"jsonrpc": "2.0", "method": "mining.subscribe", "params": ["capable", "", ["mining.pause"]], "id": 2}
 "#,
@@ -700,25 +706,34 @@ mod tests {
                 .await
                 .unwrap();
 
-            let mut ack_buf = [0u8; 256];
+            let mut ack_line = String::new();
             let n1 = tokio::time::timeout(
                 std::time::Duration::from_secs(2),
-                legacy.read(&mut ack_buf),
+                legacy.read_line(&mut ack_line),
             )
             .await
             .expect("legacy subscribe ack timeout")
             .unwrap();
-            assert!(String::from_utf8_lossy(&ack_buf[..n1]).contains("\"result\":true"));
+            assert!(
+                n1 > 0 && ack_line.contains("\"result\":true"),
+                "legacy ack: {}",
+                ack_line
+            );
+            ack_line.clear();
             let n2 = tokio::time::timeout(
                 std::time::Duration::from_secs(2),
-                capable.read(&mut ack_buf),
+                capable.read_line(&mut ack_line),
             )
             .await
             .expect("capable subscribe ack timeout")
             .unwrap();
-            assert!(String::from_utf8_lossy(&ack_buf[..n2]).contains("\"result\":true"));
+            assert!(
+                n2 > 0 && ack_line.contains("\"result\":true"),
+                "capable ack: {}",
+                ack_line
+            );
 
-            sleep(std::time::Duration::from_millis(50)).await;
+            assert_eq!(2, stratum.implementation.workers.read().len());
             stratum
                 .push_work_all(r#"["0x1", "1", "0x1", "0xff"]"#.to_owned())
                 .unwrap();
@@ -727,32 +742,39 @@ mod tests {
                 .push_work_all(r#"["0x2", "2", "0x2", "0xff"]"#.to_owned())
                 .unwrap();
 
-            sleep(std::time::Duration::from_millis(100)).await;
-            legacy.shutdown().await.unwrap();
-            capable.shutdown().await.unwrap();
+            async fn read_until_marker(
+                reader: &mut BufReader<TcpStream>, marker: &str,
+            ) -> String {
+                let mut lines = Vec::new();
+                loop {
+                    let mut line = String::new();
+                    let n = tokio::time::timeout(
+                        std::time::Duration::from_secs(2),
+                        reader.read_line(&mut line),
+                    )
+                    .await
+                    .expect("read_line timeout")
+                    .unwrap();
+                    assert!(
+                        n > 0,
+                        "unexpected EOF before observing {}: {:?}",
+                        marker,
+                        lines
+                    );
+                    let found = line.contains(marker);
+                    lines.push(line);
+                    if found {
+                        return lines.join("");
+                    }
+                }
+            }
 
-            let mut legacy_out = Vec::new();
-            tokio::time::timeout(
-                std::time::Duration::from_secs(2),
-                legacy.read_to_end(&mut legacy_out),
-            )
-            .await
-            .expect("legacy read_to_end timeout")
-            .unwrap();
-            let legacy_text = String::from_utf8(legacy_out).unwrap();
+            let legacy_text = read_until_marker(&mut legacy, "\"0x2\"").await;
             assert!(legacy_text.contains("\"0x1\""));
             assert!(legacy_text.contains("\"0x2\""));
             assert!(!legacy_text.contains("mining.pause"));
 
-            let mut capable_out = Vec::new();
-            tokio::time::timeout(
-                std::time::Duration::from_secs(2),
-                capable.read_to_end(&mut capable_out),
-            )
-            .await
-            .expect("capable read_to_end timeout")
-            .unwrap();
-            let capable_text = String::from_utf8(capable_out).unwrap();
+            let capable_text = read_until_marker(&mut capable, "\"0x2\"").await;
             assert!(capable_text.contains("\"0x1\""));
             assert!(capable_text.contains("\"method\": \"mining.pause\""));
             assert!(capable_text.contains("\"0x2\""));

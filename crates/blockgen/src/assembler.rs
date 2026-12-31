@@ -274,13 +274,14 @@ impl BlockAssembler {
         }
         PACKED_ACCOUNT_SIZE.update(sender_accounts.len());
 
-        let state_blame_info = consensus_graph
-            .get_blame_and_deferred_state_for_generation(
-                &best_info.best_block_hash,
-            )
-            .unwrap();
-
         let best_block_hash = best_info.best_block_hash;
+        let state_blame_info = consensus_graph
+            .get_blame_and_deferred_state_for_generation(&best_block_hash)
+            .map_err(|err| AssembleBlockError {
+                best_block_hash,
+                message: err.to_string(),
+            })?;
+
         let mut referee = best_info.bounded_terminal_block_hashes.clone();
         let maybe_pos_reference = if self
             .pos_verifier
@@ -342,11 +343,13 @@ impl BlockAssembler {
                 additional_transactions,
             );
 
+        let best_block_hash = best_info.best_block_hash;
         let mut state_blame_info = consensus_graph
-            .get_blame_and_deferred_state_for_generation(
-                &best_info.best_block_hash,
-            )
-            .unwrap();
+            .get_blame_and_deferred_state_for_generation(&best_block_hash)
+            .map_err(|err| AssembleBlockError {
+                best_block_hash,
+                message: err.to_string(),
+            })?;
 
         if let Some(x) = blame_override {
             state_blame_info.blame = x;
@@ -361,7 +364,6 @@ impl BlockAssembler {
             state_blame_info.logs_bloom_vec_root = x;
         }
 
-        let best_block_hash = best_info.best_block_hash;
         let mut referee = best_info.bounded_terminal_block_hashes.clone();
         referee.retain(|r| *r != best_block_hash);
 
@@ -400,7 +402,10 @@ impl BlockAssembler {
                 (GENESIS_GAS_LIMIT * ELASTICITY_MULTIPLIER as u64).into(),
                 transactions.iter().map(|x| &**x),
             )
-            .unwrap();
+            .map_err(|err| AssembleBlockError {
+                best_block_hash: parent_hash,
+                message: err.to_string(),
+            })?;
         let block_gas_limit = GENESIS_GAS_LIMIT
             * if maybe_base_price.is_some() {
                 ELASTICITY_MULTIPLIER as u64
@@ -408,13 +413,14 @@ impl BlockAssembler {
                 1
             };
 
-        let state_blame_info = consensus_graph
-            .get_blame_and_deferred_state_for_generation(
-                &best_info.best_block_hash,
-            )
-            .unwrap();
-
         let best_block_hash = best_info.best_block_hash;
+        let state_blame_info = consensus_graph
+            .get_blame_and_deferred_state_for_generation(&best_block_hash)
+            .map_err(|err| AssembleBlockError {
+                best_block_hash,
+                message: err.to_string(),
+            })?;
+
         let mut referee = best_info.bounded_terminal_block_hashes.clone();
         referee.retain(|r| *r != best_block_hash);
 
