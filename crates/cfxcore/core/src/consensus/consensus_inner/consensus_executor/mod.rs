@@ -35,6 +35,7 @@ use cfx_types::{
     AddressSpaceUtil, AllChainID, BigEndianHash, Space, H160, H256,
     KECCAK_EMPTY_BLOOM, U256, U512,
 };
+use hibitset::{BitSet, BitSetLike};
 use metrics::{register_meter_with_group, Meter, MeterTimer};
 use primitives::{
     compute_block_number, receipt::BlockReceipts, Block, BlockHeader,
@@ -47,6 +48,7 @@ use crate::{
         PosRewardInfo,
     },
     consensus::{
+        anticone_cache::AnticoneCacheEntry,
         consensus_inner::{
             consensus_new_block_handler::ConsensusNewBlockHandler,
             StateBlameInfo,
@@ -679,15 +681,10 @@ impl ConsensusExecutor {
 
                 let epoch_difficulty =
                     inner.arena[pivot_arena_index].difficulty;
-                let anticone_cutoff_epoch_anticone_set_ref_opt = inner
-                    .anticone_cache
-                    .get(anticone_penalty_cutoff_epoch_arena_index);
-                let anticone_cutoff_epoch_anticone_set;
-                if let Some(r) = anticone_cutoff_epoch_anticone_set_ref_opt {
-                    anticone_cutoff_epoch_anticone_set = r.clone();
-                } else {
-                    anticone_cutoff_epoch_anticone_set = ConsensusNewBlockHandler::compute_anticone_hashset_bruteforce(inner, anticone_penalty_cutoff_epoch_arena_index);
-                }
+                let anticone_cutoff_epoch_anticone_set = get_owned_anticone(
+                    inner,
+                    anticone_penalty_cutoff_epoch_arena_index,
+                );
                 let ordered_epoch_blocks = inner.get_ordered_executable_epoch_blocks(pivot_arena_index).clone();
                 for index in ordered_epoch_blocks.iter() {
                     let block_consensus_node = &inner.arena[*index];
@@ -712,22 +709,12 @@ impl ConsensusExecutor {
                     // it to 0.
                     let mut anticone_difficulty: U512 = 0.into();
                     if !no_reward {
-                        let block_consensus_node_anticone_opt =
-                            inner.anticone_cache.get(*index);
-                        let block_consensus_node_anticone = if let Some(r) = block_consensus_node_anticone_opt {
-                            r.clone()
-                        } else {
-                            ConsensusNewBlockHandler::compute_anticone_hashset_bruteforce(inner, *index)
-                        };
-
-                        for idx in block_consensus_node_anticone {
-                            if inner.is_same_era(idx, pivot_arena_index) && !anticone_cutoff_epoch_anticone_set.contains(&idx) {
-                                anticone_difficulty +=
-                                    U512::from(U256::from(inner.block_weight(
-                                        idx
-                                    )));
-                            }
-                        }
+                        anticone_difficulty = compute_anticone_difficulty(
+                            inner,
+                            pivot_arena_index,
+                            *index,
+                            &anticone_cutoff_epoch_anticone_set,
+                        );
 
                         // TODO: check the clear definition of anticone penalty,
                         // normally and around the time of difficulty
@@ -843,18 +830,10 @@ impl ConsensusExecutor {
             .get_ordered_executable_epoch_blocks(pivot_arena_index)
             .clone();
         let epoch_difficulty = inner.arena[pivot_arena_index].difficulty;
-        let anticone_cutoff_epoch_anticone_set =
-            if let Some(r) = inner
-                .anticone_cache
-                .get(anticone_penalty_cutoff_epoch_arena_index)
-            {
-                r.clone()
-            } else {
-                ConsensusNewBlockHandler::compute_anticone_hashset_bruteforce(
-                    inner,
-                    anticone_penalty_cutoff_epoch_arena_index,
-                )
-            };
+        let anticone_cutoff_epoch_anticone_set = get_owned_anticone(
+            inner,
+            anticone_penalty_cutoff_epoch_arena_index,
+        );
 
         let mut pending_hashes: HashSet<H256> = pending_state_valid_chain
             .iter()
@@ -878,22 +857,12 @@ impl ConsensusExecutor {
             let mut anticone_difficulty: U512 = 0.into();
             let mut penalized = partial_invalid;
             if !partial_invalid {
-                let block_consensus_node_anticone =
-                    if let Some(r) = inner.anticone_cache.get(*index) {
-                        r.clone()
-                    } else {
-                        ConsensusNewBlockHandler::compute_anticone_hashset_bruteforce(
-                            inner, *index,
-                        )
-                    };
-                for idx in block_consensus_node_anticone {
-                    if inner.is_same_era(idx, pivot_arena_index)
-                        && !anticone_cutoff_epoch_anticone_set.contains(&idx)
-                    {
-                        anticone_difficulty +=
-                            U512::from(U256::from(inner.block_weight(idx)));
-                    }
-                }
+                anticone_difficulty = compute_anticone_difficulty(
+                    inner,
+                    pivot_arena_index,
+                    *index,
+                    &anticone_cutoff_epoch_anticone_set,
+                );
                 if anticone_difficulty / U512::from(epoch_difficulty)
                     >= anticone_penalty_ratio
                 {
@@ -2668,5 +2637,164 @@ mod tests {
                 info1.logs_bloom_vec_root
             )
         );
+    }
+
+    #[test]
+    fn anticone_diff_difficulty_matches_hashset_reference() {
+        let mut small_a = HashSet::new();
+        let mut small_b = HashSet::new();
+        let mut large_a = BitSet::new();
+        let mut large_b = BitSet::new();
+        for idx in [1usize, 3, 5, 7, 100, 2500] {
+            small_a.insert(idx);
+            large_a.add(idx as u32);
+        }
+        for idx in [3usize, 7, 9, 2500, 4096] {
+            small_b.insert(idx);
+            large_b.add(idx as u32);
+        }
+        let weight_of = |idx: usize| U512::from((idx as u64 + 1) * 10);
+        let in_era = |idx: usize| idx != 100;
+
+        let expected: U512 = small_a
+            .iter()
+            .copied()
+            .filter(|&idx| in_era(idx) && !small_b.contains(&idx))
+            .fold(U512::zero(), |acc, idx| acc + weight_of(idx));
+
+        let owned_small = OwnedAnticone::Small(small_b);
+        let owned_large = OwnedAnticone::Large(large_b);
+
+        for block_entry in [
+            AnticoneCacheEntry::Small(&small_a),
+            AnticoneCacheEntry::Large {
+                anticone: &large_a,
+                barrier: &large_a,
+            },
+        ] {
+            for cutoff in [&owned_small, &owned_large] {
+                let got = sum_anticone_diff_difficulty(
+                    &block_entry,
+                    cutoff,
+                    in_era,
+                    weight_of,
+                );
+                assert_eq!(got, expected);
+            }
+        }
+    }
+}
+
+enum OwnedAnticone {
+    Small(HashSet<usize>),
+    Large(BitSet),
+}
+
+impl OwnedAnticone {
+    fn contains(&self, idx: usize) -> bool {
+        match self {
+            OwnedAnticone::Small(s) => s.contains(&idx),
+            OwnedAnticone::Large(bs) => bs.contains(idx as u32),
+        }
+    }
+}
+
+fn get_owned_anticone(
+    inner: &ConsensusGraphInner, arena_index: usize,
+) -> OwnedAnticone {
+    match inner.anticone_cache.get(arena_index) {
+        Some(AnticoneCacheEntry::Small(s)) => OwnedAnticone::Small(s.clone()),
+        Some(AnticoneCacheEntry::Large { anticone, .. }) => {
+            OwnedAnticone::Large(anticone.clone())
+        }
+        None => OwnedAnticone::Large(
+            ConsensusNewBlockHandler::compute_anticone_bruteforce(
+                inner,
+                arena_index,
+            ),
+        ),
+    }
+}
+
+fn sum_anticone_bitset_diff<FInclude, FWeight>(
+    block_bs: &BitSet, cutoff_anticone: &OwnedAnticone, mut include: FInclude,
+    mut weight_of: FWeight,
+) -> U512
+where
+    FInclude: FnMut(usize) -> bool,
+    FWeight: FnMut(usize) -> U512,
+{
+    let mut difficulty: U512 = 0.into();
+    match cutoff_anticone {
+        OwnedAnticone::Large(cutoff_bs) => {
+            for idx in (block_bs & !cutoff_bs).iter() {
+                let idx_usize = idx as usize;
+                if include(idx_usize) {
+                    difficulty += weight_of(idx_usize);
+                }
+            }
+        }
+        OwnedAnticone::Small(cutoff_set) => {
+            for idx in block_bs.iter() {
+                let idx_usize = idx as usize;
+                if include(idx_usize) && !cutoff_set.contains(&idx_usize) {
+                    difficulty += weight_of(idx_usize);
+                }
+            }
+        }
+    }
+    difficulty
+}
+
+fn sum_anticone_diff_difficulty<FInclude, FWeight>(
+    block_anticone: &AnticoneCacheEntry<'_>, cutoff_anticone: &OwnedAnticone,
+    mut include: FInclude, mut weight_of: FWeight,
+) -> U512
+where
+    FInclude: FnMut(usize) -> bool,
+    FWeight: FnMut(usize) -> U512,
+{
+    match block_anticone {
+        AnticoneCacheEntry::Small(block_set) => {
+            let mut difficulty: U512 = 0.into();
+            for &idx in *block_set {
+                if include(idx) && !cutoff_anticone.contains(idx) {
+                    difficulty += weight_of(idx);
+                }
+            }
+            difficulty
+        }
+        AnticoneCacheEntry::Large { anticone, .. } => sum_anticone_bitset_diff(
+            anticone,
+            cutoff_anticone,
+            include,
+            weight_of,
+        ),
+    }
+}
+
+fn compute_anticone_difficulty(
+    inner: &ConsensusGraphInner, pivot_arena_index: usize, block_index: usize,
+    cutoff_anticone: &OwnedAnticone,
+) -> U512 {
+    let include = |idx| inner.is_same_era(idx, pivot_arena_index);
+    let weight_of = |idx| U512::from(U256::from(inner.block_weight(idx)));
+    match inner.anticone_cache.get(block_index) {
+        Some(entry) => {
+            sum_anticone_diff_difficulty(&entry, cutoff_anticone, include, weight_of)
+        }
+        None => {
+            let block_bs =
+                ConsensusNewBlockHandler::compute_anticone_bruteforce(
+                    inner,
+                    block_index,
+                );
+            sum_anticone_bitset_diff(
+                &block_bs,
+                cutoff_anticone,
+                include,
+                weight_of,
+            )
+        }
     }
 }
