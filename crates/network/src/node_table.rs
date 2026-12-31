@@ -419,37 +419,114 @@ impl NodeTable {
 
     fn load_from_file(&mut self) {
         let path = match self.path {
-            Some(ref path) => path,
+            Some(ref path) => path.clone(),
             None => return,
         };
 
-        let file = match fs::File::open(path) {
-            Ok(file) => file,
-            Err(e) => {
-                debug!("node table file not found: {:?}", e);
-                return;
+        let table = match try_load_table_file(&path) {
+            Ok(table) => Some(table),
+            Err(primary_err) => {
+                if primary_err.kind() != std::io::ErrorKind::NotFound {
+                    warn!(
+                        "Error reading node table file {:?}: {:?}",
+                        path, primary_err
+                    );
+                } else {
+                    debug!("node table file not found: {:?}", primary_err);
+                }
+                load_from_recovery_candidates(&path)
             }
         };
-        let res: Result<json::NodeTable, _> = serde_json::from_reader(file);
-        match res {
-            Ok(table) => {
-                for n in table.nodes {
-                    let node = n.into_node();
-                    if let Some(node) = node {
-                        if !self.node_index.contains_key(&node.id) {
-                            let node_rep =
-                                Self::node_reputation(&node.last_contact);
-                            self.add_to_reputation_level(node_rep, node);
-                        } else {
-                            warn!("There exist multiple entries for same node id: {:?}", node.id);
-                        }
+
+        if let Some(table) = table {
+            for n in table.nodes {
+                let node = n.into_node();
+                if let Some(node) = node {
+                    if !self.node_index.contains_key(&node.id) {
+                        let node_rep =
+                            Self::node_reputation(&node.last_contact);
+                        self.add_to_reputation_level(node_rep, node);
+                    } else {
+                        warn!("There exist multiple entries for same node id: {:?}", node.id);
                     }
                 }
             }
-            Err(e) => {
-                warn!("Error reading node table file: {:?}", e);
-            }
         }
+    }
+
+    pub(crate) fn collect_nodes_excluding(
+        &self, count: usize, filter: &IpFilter,
+        exclude: &mut impl FnMut(&NodeId) -> bool,
+    ) -> Vec<NodeEntry> {
+        self.collect_nodes_matching_excluding(
+            count,
+            Some(filter),
+            |_| true,
+            exclude,
+        )
+    }
+
+    pub(crate) fn collect_nodes_with_tag_excluding(
+        &self, count: usize, key: &str, value: &str,
+        exclude: &mut impl FnMut(&NodeId) -> bool,
+    ) -> Vec<NodeEntry> {
+        self.collect_nodes_matching_excluding(
+            count,
+            None,
+            |n| n.tags.get(key).map(|v| v.as_str()) == Some(value),
+            exclude,
+        )
+    }
+
+    fn collect_nodes_matching_excluding(
+        &self, count: usize, filter: Option<&IpFilter>,
+        predicate: impl Fn(&Node) -> bool,
+        exclude: &mut impl FnMut(&NodeId) -> bool,
+    ) -> Vec<NodeEntry> {
+        if count == 0 {
+            return Vec::new();
+        }
+        let buckets = [
+            &self.node_reputation_table[NodeReputation::Success],
+            &self.node_reputation_table[NodeReputation::Unknown],
+            &self.node_reputation_table[NodeReputation::Failure],
+        ];
+        let total: usize = buckets.iter().map(|b| b.len()).sum();
+        if total == 0 {
+            return Vec::new();
+        }
+        let start = rand::rng().random_range(0..total);
+        let mut selected = Vec::new();
+        for step in 0..total {
+            if selected.len() >= count {
+                break;
+            }
+            let mut idx = (start + step) % total;
+            let node = buckets
+                .iter()
+                .find_map(|b| {
+                    if idx < b.len() {
+                        Some(&b[idx])
+                    } else {
+                        idx -= b.len();
+                        None
+                    }
+                })
+                .expect("index within total");
+            if let Some(f) = filter {
+                if !node.endpoint.is_allowed(f) {
+                    continue;
+                }
+            }
+            if !predicate(node) || exclude(&node.id) {
+                continue;
+            }
+            selected.push(NodeEntry {
+                id: node.id,
+                endpoint: node.endpoint.clone(),
+            });
+        }
+        selected
     }
 
     pub fn sample_nodes(
@@ -935,6 +1012,57 @@ fn normalize_lock_key(target: &Path) -> PathBuf {
     target.to_path_buf()
 }
 
+fn recovery_path_for(target: &Path) -> Option<PathBuf> {
+    let file_name = target.file_name()?;
+    Some(target.with_file_name(format!("{}.recovery", file_name.to_string_lossy())))
+}
+
+fn sync_parent_dir(target: &Path) -> Option<std::io::Error> {
+    #[cfg(unix)]
+    {
+        let dir = target
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::File::open(dir).and_then(|d| d.sync_all()).err()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = target;
+        None
+    }
+}
+
+fn try_load_table_file(path: &Path) -> std::io::Result<json::NodeTable> {
+    let file = fs::File::open(path)?;
+    serde_json::from_reader(file)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+fn load_from_recovery_candidates(path: &Path) -> Option<json::NodeTable> {
+    let mut candidates = Vec::new();
+    if let Ok(resolved) = resolve_save_target(path) {
+        if let Some(rec) = recovery_path_for(&resolved) {
+            candidates.push(rec);
+        }
+    }
+    if let Some(rec) = recovery_path_for(path) {
+        if !candidates.contains(&rec) {
+            candidates.push(rec);
+        }
+    }
+    for rec in candidates {
+        if let Ok(table) = try_load_table_file(&rec) {
+            warn!(
+                "Recovered node table {:?} from recovery snapshot {:?}",
+                path, rec
+            );
+            return Some(table);
+        }
+    }
+    None
+}
+
 fn write_snapshot_in_place(
     file: &mut fs::File, table: &json::NodeTable,
 ) -> std::io::Result<()> {
@@ -944,6 +1072,28 @@ fn write_snapshot_in_place(
     file.write_all(&buf)?;
     file.set_len(buf.len() as u64)?;
     file.sync_all()?;
+    Ok(())
+}
+
+fn write_snapshot_in_place_with_recovery(
+    existing_file: &mut fs::File, target: &Path, synced_tmp: &Path,
+    table: &json::NodeTable, created_tmp: &mut bool,
+) -> std::io::Result<()> {
+    let recovery_path = recovery_path_for(target).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("Invalid node table path without file name: {:?}", target),
+        )
+    })?;
+    fs::rename(synced_tmp, &recovery_path)?;
+    *created_tmp = false;
+    let _ = sync_parent_dir(target);
+
+    // If updating the live file fails, leave `recovery_path` on disk so the
+    // next startup can recover the latest synced snapshot.
+    write_snapshot_in_place(existing_file, table)?;
+    let _ = fs::remove_file(&recovery_path);
+    let _ = sync_parent_dir(target);
     Ok(())
 }
 
@@ -975,22 +1125,11 @@ fn write_snapshot_with_tmp(
         #[cfg(unix)]
         let file = {
             use std::os::unix::fs::OpenOptionsExt;
-            match fs::OpenOptions::new()
+            fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
-                .open(tmp_path)
-            {
-                Ok(f) => f,
-                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                    if let Some((ref mut existing_file, _)) = existing_target {
-                        write_snapshot_in_place(existing_file, table)?;
-                        return Ok(None);
-                    }
-                    return Err(e);
-                }
-                Err(e) => return Err(e),
-            }
+                .open(tmp_path)?
         };
         #[cfg(not(unix))]
         let file = fs::OpenOptions::new()
@@ -999,7 +1138,9 @@ fn write_snapshot_with_tmp(
             .open(tmp_path)?;
         created_tmp = true;
         #[cfg(unix)]
-        if let Some((ref mut existing_file, ref meta)) = existing_target {
+        let mut fallback_in_place_after_sync = false;
+        #[cfg(unix)]
+        if let Some((_, ref meta)) = existing_target {
             use std::os::unix::{fs::MetadataExt, io::AsRawFd};
             let target_uid = meta.uid();
             let target_gid = meta.gid();
@@ -1022,18 +1163,18 @@ fn write_snapshot_with_tmp(
                     let err = std::io::Error::last_os_error();
                     if err.kind() == std::io::ErrorKind::PermissionDenied {
                         // Target is writable (e.g. group-writable file owned by
-                        // another user such as root:conflux 0660); update it in
-                        // place under the path lock instead of discarding saves.
-                        drop(file);
-                        let _ = fs::remove_file(tmp_path);
-                        created_tmp = false;
-                        write_snapshot_in_place(existing_file, table)?;
-                        return Ok(None);
+                        // another user such as root:conflux 0660); keep the
+                        // synced temp file as a recovery snapshot and update
+                        // the target in place under the path lock.
+                        fallback_in_place_after_sync = true;
+                    } else {
+                        return Err(err);
                     }
-                    return Err(err);
                 }
             }
-            file.set_permissions(meta.permissions())?;
+            if !fallback_in_place_after_sync {
+                file.set_permissions(meta.permissions())?;
+            }
         }
         let mut writer = BufWriter::new(&file);
         serde_json::to_writer_pretty(&mut writer, table)
@@ -1042,32 +1183,45 @@ fn write_snapshot_with_tmp(
         drop(writer);
         file.sync_all()?;
         drop(file);
+        #[cfg(unix)]
+        if fallback_in_place_after_sync {
+            if let Some((ref mut existing_file, _)) = existing_target {
+                write_snapshot_in_place_with_recovery(
+                    existing_file,
+                    target,
+                    tmp_path,
+                    table,
+                    &mut created_tmp,
+                )?;
+                return Ok(None);
+            }
+        }
         if let Err(err) = fs::rename(tmp_path, target) {
             #[cfg(unix)]
             if is_rename_ebusy_error(&err) {
                 if let Some((ref mut existing_file, _)) = existing_target {
                     // Single-file bind mounts on Linux return EBUSY on rename;
-                    // fall back to updating the validated target file in place.
-                    let _ = fs::remove_file(tmp_path);
-                    created_tmp = false;
-                    write_snapshot_in_place(existing_file, table)?;
+                    // preserve the synced temp file as a recovery snapshot
+                    // while updating the validated target file in place.
+                    write_snapshot_in_place_with_recovery(
+                        existing_file,
+                        target,
+                        tmp_path,
+                        table,
+                        &mut created_tmp,
+                    )?;
                     return Ok(None);
                 }
             }
             return Err(err);
         }
+        created_tmp = false;
         #[cfg(unix)]
         drop(existing_target);
-        #[cfg(unix)]
-        let dir_sync_err = {
-            let dir = target
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            fs::File::open(dir).and_then(|d| d.sync_all()).err()
-        };
-        #[cfg(not(unix))]
-        let dir_sync_err = None;
+        let dir_sync_err = sync_parent_dir(target);
+        if let Some(recovery_path) = recovery_path_for(target) {
+            let _ = fs::remove_file(recovery_path);
+        }
         Ok(dir_sync_err)
     })();
     if res.is_err() && created_tmp {
@@ -1617,7 +1771,7 @@ mod unix_perm_tests {
 
     #[cfg(unix)]
     #[test]
-    fn node_table_save_falls_back_in_place_when_parent_dir_readonly() {
+    fn node_table_save_refuses_unbacked_inplace_when_parent_dir_readonly() {
         use std::os::unix::fs::PermissionsExt;
         if unsafe { libc::geteuid() } == 0 {
             return;
@@ -1663,9 +1817,75 @@ mod unix_perm_tests {
         let snap = table.snapshot_for_save().unwrap();
         snap.write();
 
+        // Without permission to create a recovery copy, the existing file must
+        // stay untouched rather than risking a torn in-place overwrite.
         let saved = fs::read_to_string(&target).unwrap();
-        assert!(saved.contains("127.0.0.1:32329"));
+        assert_eq!(saved, r#"{"nodes":[]}"#);
         let _: json::NodeTable = serde_json::from_str(&saved).unwrap();
+    }
+
+    #[test]
+    fn write_snapshot_in_place_with_recovery_recovers_corrupted_target() {
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/cfx-node-table-recovery-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("nodes.json");
+        let tmp = dir.join("nodes.json.tmp.rec");
+        let recovery = recovery_path_for(&target).unwrap();
+        fs::write(&target, r#"{"nodes":[]}"#).unwrap();
+
+        let mut table = NodeTable::new(
+            Some(dir.to_string_lossy().to_string()),
+            "nodes.json",
+        );
+        table.set_save_on_drop(false);
+        let node_id = NodeId::from_low_u64_be(60);
+        table.add_node(
+            Node::new(
+                node_id,
+                NodeEndpoint {
+                    address: "127.0.0.1:32330".parse().unwrap(),
+                    udp_port: 32330,
+                },
+            ),
+            false,
+        );
+        let snap = table.snapshot_for_save().unwrap();
+        let serialized = serde_json::to_vec_pretty(&snap.table).unwrap();
+        fs::write(&tmp, &serialized).unwrap();
+        let mut created_tmp = true;
+        let mut existing =
+            fs::OpenOptions::new().write(true).open(&target).unwrap();
+        write_snapshot_in_place_with_recovery(
+            &mut existing,
+            &target,
+            &tmp,
+            &snap.table,
+            &mut created_tmp,
+        )
+        .unwrap();
+        drop(existing);
+        assert!(!created_tmp);
+        assert!(!tmp.exists());
+        assert!(!recovery.exists());
+        assert!(fs::read_to_string(&target)
+            .unwrap()
+            .contains("127.0.0.1:32330"));
+
+        // Simulate a crash leaving a truncated target and intact recovery file.
+        fs::write(&target, "{truncated").unwrap();
+        fs::write(&recovery, &serialized).unwrap();
+        let mut recovered = NodeTable::new(
+            Some(dir.to_string_lossy().to_string()),
+            "nodes.json",
+        );
+        recovered.set_save_on_drop(false);
+        assert!(recovered.get(&node_id).is_some());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]

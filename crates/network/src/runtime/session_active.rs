@@ -399,7 +399,7 @@ async fn run_active_session_with_first_frame_timeout(
     let mut connected_completed = !requires_first_frame;
     let mut first_frame_deadline: Option<tokio::time::Instant> = None;
     let mut dispatched_required_first_frame = false;
-    let (close_op, close_reason): (Option<UpdateNodeOperation>, String) = loop {
+    let (close_op, close_reason): (Option<UpdateNodeOperation>, String) = 'read_loop: loop {
         if read_buf.is_empty() && read_buf_slab_cap > 64 * 1024 {
             read_buf = BytesMut::new();
             read_buf_slab_cap = 0;
@@ -526,23 +526,60 @@ async fn run_active_session_with_first_frame_timeout(
                 body_len.min(DISPATCH_SHARD_LARGE_READ_BUDGET) as u32,
             )
         };
-        let read_permit = tokio::select! {
-            biased;
-            res = wait_disconnect(&mut reader_stop_rx) => {
-                let reason = res
-                    .map(|r| r.to_string())
-                    .unwrap_or_else(|| "disconnect requested".to_string());
-                let op = if writer_failed.load(Ordering::Acquire) {
-                    Some(UpdateNodeOperation::Failure)
-                } else {
-                    None
-                };
-                break (op, reason);
+        let acquire_fut = read_sem.acquire_many_owned(read_cost);
+        tokio::pin!(acquire_fut);
+        let read_permit = loop {
+            if requires_first_frame
+                && !dispatched_required_first_frame
+                && !connected_completed
+            {
+                match connected_done_rx.try_recv() {
+                    Ok(())
+                    | Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                        connected_completed = true;
+                        first_frame_deadline = Some(
+                            tokio::time::Instant::now() + first_frame_timeout,
+                        );
+                    }
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+                }
             }
-            permit = read_sem.acquire_many_owned(read_cost) => {
-                match permit {
-                    Ok(p) => p,
-                    Err(_) => break (None, "dispatch closed".to_string()),
+            let ff_deadline = first_frame_deadline
+                .unwrap_or_else(tokio::time::Instant::now);
+            tokio::select! {
+                biased;
+                res = wait_disconnect(&mut reader_stop_rx) => {
+                    let reason = res
+                        .map(|r| r.to_string())
+                        .unwrap_or_else(|| "disconnect requested".to_string());
+                    let op = if writer_failed.load(Ordering::Acquire) {
+                        Some(UpdateNodeOperation::Failure)
+                    } else {
+                        None
+                    };
+                    break 'read_loop (op, reason);
+                }
+                _ = &mut connected_done_rx, if requires_first_frame && !dispatched_required_first_frame && !connected_completed => {
+                    connected_completed = true;
+                    first_frame_deadline = Some(
+                        tokio::time::Instant::now() + first_frame_timeout,
+                    );
+                }
+                _ = tokio::time::sleep_until(ff_deadline), if requires_first_frame && !dispatched_required_first_frame && first_frame_deadline.is_some() => {
+                    debug!(
+                        "Timed out waiting for read budget before first frame (first frame timeout): peer={}, node={:?}",
+                        peer_id, node_id
+                    );
+                    break 'read_loop (
+                        Some(UpdateNodeOperation::Failure),
+                        "first frame timeout".to_string(),
+                    );
+                }
+                permit = &mut acquire_fut => {
+                    match permit {
+                        Ok(p) => break p,
+                        Err(_) => break 'read_loop (None, "dispatch closed".to_string()),
+                    }
                 }
             }
         };
@@ -1477,7 +1514,7 @@ mod tests {
         let mut client = client_res.unwrap();
         let (server, _) = server_res.unwrap();
 
-        let timeout = Duration::from_millis(120);
+        let timeout = Duration::from_millis(200);
         let task = tokio::spawn(run_active_session_with_first_frame_timeout(
             server,
             BytesMut::new(),
@@ -1521,8 +1558,9 @@ mod tests {
         let _ = connected_done_tx.send(());
         let start = tokio::time::Instant::now();
 
-        // Send an unnegotiated frame mid-window; it must neither satisfy nor reset the deadline.
-        tokio::time::sleep(timeout / 2).await;
+        // Send an unnegotiated frame late in the window so a restarted timer
+        // would push expiration clearly beyond the assertion bound.
+        tokio::time::sleep(Duration::from_millis(130)).await;
         let codec = ConfluxFrameCodec::default();
         let ignored =
             SessionPacket::assemble(PACKET_USER, 0, Some(*b"zzz"), vec![1, 2, 3])
@@ -1535,7 +1573,7 @@ mod tests {
             .unwrap();
         let elapsed = start.elapsed();
         assert!(
-            elapsed < timeout + Duration::from_millis(80),
+            elapsed < Duration::from_millis(280),
             "ignored frame must not reset first frame deadline: elapsed={elapsed:?}"
         );
         match closed {
@@ -1748,5 +1786,128 @@ mod tests {
             }
             task.await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn first_frame_timeout_fires_while_waiting_for_read_budget() {
+        let cfg = NetworkConfiguration::new_with_port(
+            1,
+            0,
+            crate::DiscoveryConfiguration::default(),
+        );
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 32323);
+        let local_ep = NodeEndpoint {
+            address: addr,
+            udp_port: 32323,
+        };
+        let pub_ep = resolve_initial_public_endpoint(&cfg, &local_ep);
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (swarm_tx, _swarm_rx) = mpsc::unbounded_channel();
+        let (_nat_tx, nat_ready) = watch::channel(true);
+        let shared = Arc::new(TokioSharedState {
+            network_id: 1,
+            keys: Random.generate().unwrap(),
+            config: cfg,
+            local_address: addr,
+            public_endpoint: Arc::new(parking_lot::RwLock::new(pub_ep)),
+            protocols: parking_lot::RwLock::new(vec![]),
+            minimum_peer_protocol_version: parking_lot::RwLock::new(vec![]),
+            handlers: parking_lot::RwLock::new(std::collections::HashMap::new()),
+            handler_regs: parking_lot::RwLock::new(std::collections::HashMap::new()),
+            next_handler_reg_id: std::sync::atomic::AtomicU64::new(1),
+            router: crate::runtime::session_router::SessionRouter::new(),
+            node_db: Arc::new(parking_lot::RwLock::new(
+                crate::node_database::NodeDatabase::new(None, 1),
+            )),
+            reserved_nodes: parking_lot::RwLock::new(
+                std::collections::HashSet::new(),
+            ),
+            pos_public_key: None,
+            delay: None,
+            swarm_tx,
+            dispatch: std::sync::OnceLock::new(),
+            rt_handle: tokio::runtime::Handle::current(),
+            shutdown_rx,
+            nat_ready,
+        });
+        let (shard_tx, mut shard_rx) = mpsc::channel(8);
+        let small_budget =
+            Arc::new(tokio::sync::Semaphore::new(SMALL_FRAME_THRESHOLD));
+        let held_permit = small_budget
+            .clone()
+            .acquire_many_owned(SMALL_FRAME_THRESHOLD as u32)
+            .await
+            .unwrap();
+        let shard = ShardHandle {
+            tx: shard_tx,
+            byte_budget: Arc::new(tokio::sync::Semaphore::new(1024)),
+            read_budget: Arc::new(tokio::sync::Semaphore::new(1024)),
+            small_read_budget: small_budget,
+        };
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let (handle, high_rx, normal_rx, low_rx, disc_rx) =
+            ActiveSessionHandle::new(
+                1,
+                SessionId::default(),
+                NodeId::from_low_u64_be(55),
+                addr,
+                false,
+                vec![ProtocolInfo {
+                    protocol: *b"cfx",
+                    version: ProtocolVersion(1),
+                }],
+                0,
+            );
+        let (done_tx, _done_rx) = watch::channel(false);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let laddr = listener.local_addr().unwrap();
+        let (c, s) = tokio::join!(TcpStream::connect(laddr), listener.accept());
+        let mut client = c.unwrap();
+        let (server, _) = s.unwrap();
+        let timeout = Duration::from_millis(200);
+        let task = tokio::spawn(run_active_session_with_first_frame_timeout(
+            server,
+            BytesMut::new(),
+            handle,
+            high_rx,
+            normal_rx,
+            low_rx,
+            disc_rx,
+            shard,
+            event_tx,
+            shared,
+            None,
+            None,
+            done_tx,
+            timeout,
+        ));
+
+        let connected_done_tx = match shard_rx.recv().await.unwrap() {
+            SessionCallback::Connected {
+                on_connected_done, ..
+            } => on_connected_done.unwrap(),
+            _ => panic!("expected Connected"),
+        };
+        let _ = connected_done_tx.send(());
+        // Send a valid small frame header so the reader blocks on small_read_budget.
+        let mut hdr = [0u8; DATA_LEN_BYTES];
+        hdr.copy_from_slice(&(16u32).to_le_bytes()[..DATA_LEN_BYTES]);
+        client.write_all(&hdr).await.unwrap();
+
+        let closed =
+            tokio::time::timeout(Duration::from_secs(1), event_rx.recv())
+                .await
+                .expect("read-budget wait must still honor first frame timeout")
+                .unwrap();
+        match closed {
+            SwarmEvent::SessionClosed { reason, .. } => {
+                assert_eq!(reason, "first frame timeout");
+            }
+            _ => panic!("expected SessionClosed"),
+        }
+        task.await.unwrap();
+        drop(held_permit);
     }
 }

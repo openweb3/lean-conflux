@@ -243,6 +243,12 @@ impl NodeDatabase {
             if self.insert_ip_limit(node.id, ip, true /* trusted */) {
                 if let Some(old) = old_trusted {
                     self.trusted_node_tag_index.remove_node(&old);
+                    // Preserve runtime metadata and tags in case inserting the
+                    // new IP into a full subnet self-evicted the existing node
+                    // record inside `insert_ip_limit`.
+                    node.last_connected = old.last_connected;
+                    node.stream_token = old.stream_token;
+                    node.tags = old.tags;
                 }
                 let id = node.id;
                 self.trusted_nodes.update_last_contact(node);
@@ -307,11 +313,22 @@ impl NodeDatabase {
         }
     }
 
+    #[cfg(test)]
     pub fn drop_generation(&self, id: &NodeId) -> u64 {
         self.dropped_peers
             .get(id)
             .copied()
             .unwrap_or(self.dropped_evicted_epoch)
+    }
+
+    pub fn current_drop_seq(&self) -> u64 { self.drop_seq }
+
+    pub fn was_dropped_since(&self, id: &NodeId, since_drop_seq: u64) -> bool {
+        self.dropped_peers
+            .get(id)
+            .copied()
+            .unwrap_or(self.dropped_evicted_epoch)
+            > since_drop_seq
     }
 
     pub fn remove_dropped(&mut self, id: &NodeId) {
@@ -435,6 +452,75 @@ impl NodeDatabase {
         self.trusted_node_tag_index
             .sample(count, key, value)
             .unwrap_or_default()
+    }
+
+    pub fn sample_trusted_nodes_excluding(
+        &self, count: u32, filter: &IpFilter,
+        mut exclude: impl FnMut(&NodeId) -> bool,
+    ) -> Vec<NodeEntry> {
+        let target = count as usize;
+        if target == 0 {
+            return Vec::new();
+        }
+        let mut selected = Vec::new();
+        let mut seen = HashSet::new();
+        for _ in 0..4 {
+            for entry in self.sample_trusted_nodes(count, filter) {
+                if selected.len() >= target {
+                    return selected;
+                }
+                if !entry.endpoint.is_allowed(filter)
+                    || exclude(&entry.id)
+                    || !seen.insert(entry.id)
+                {
+                    continue;
+                }
+                selected.push(entry);
+            }
+            if !selected.is_empty() {
+                break;
+            }
+        }
+        if selected.is_empty() {
+            selected = self
+                .trusted_nodes
+                .collect_nodes_excluding(target, filter, &mut exclude);
+        }
+        selected
+    }
+
+    pub fn sample_trusted_node_ids_with_tag_excluding(
+        &self, count: u32, key: &String, value: &String,
+        mut exclude: impl FnMut(&NodeId) -> bool,
+    ) -> HashSet<NodeId> {
+        let target = count as usize;
+        if target == 0 {
+            return HashSet::new();
+        }
+        let mut selected = HashSet::new();
+        for _ in 0..4 {
+            for id in self.sample_trusted_node_ids_with_tag(count, key, value) {
+                if selected.len() >= target {
+                    return selected;
+                }
+                if !exclude(&id) {
+                    selected.insert(id);
+                }
+            }
+            if !selected.is_empty() {
+                break;
+            }
+        }
+        if selected.is_empty() {
+            let entries = self.trusted_nodes.collect_nodes_with_tag_excluding(
+                target,
+                key,
+                value,
+                &mut exclude,
+            );
+            selected.extend(entries.into_iter().map(|e| e.id));
+        }
+        selected
     }
 
     pub fn get_nodes(
@@ -1098,5 +1184,70 @@ mod tests {
             db.sample_trusted_node_ids_with_tag(4, &key, &archive),
             [id].into_iter().collect()
         );
+    }
+
+    #[test]
+    fn conditional_promotion_self_eviction_preserves_tags_and_conn_metadata() {
+        let mut db = NodeDatabase::new(None, 1);
+        let entry1 = new_entry("10.0.5.1:32323");
+        let id = entry1.id;
+        let key = crate::NODE_TAG_NODE_TYPE.to_string();
+        let archive = crate::NODE_TAG_ARCHIVE.to_string();
+
+        db.insert_trusted(entry1);
+        db.set_tag(id, &key, &archive);
+        let entry2_same_ip = NodeEntry {
+            id,
+            endpoint: new_entry("10.0.5.1:32323").endpoint,
+        };
+        db.insert_with_token(entry2_same_ip, 77);
+        let before = db.get(&id, true).unwrap().clone();
+        assert_eq!(before.stream_token, Some(77));
+        assert!(before.last_connected.is_some());
+
+        // Move the same trusted peer to another IP in the full quota-1 subnet.
+        let moved = NodeEntry {
+            id,
+            endpoint: new_entry("10.0.5.2:32323").endpoint,
+        };
+        db.insert_with_conditional_promotion(moved.clone());
+
+        let after = db.get(&id, true).expect("peer must remain trusted");
+        assert_eq!(after.endpoint, moved.endpoint);
+        assert_eq!(after.tags.get(&key), Some(&archive));
+        assert_eq!(after.stream_token, Some(77));
+        assert_eq!(
+            after.last_connected.map(|c| c.time()),
+            before.last_connected.map(|c| c.time())
+        );
+        assert_eq!(
+            db.sample_trusted_node_ids_with_tag(4, &key, &archive),
+            [id].into_iter().collect()
+        );
+    }
+
+    #[test]
+    fn was_dropped_since_avoids_false_positives_after_4096_unrelated_drops() {
+        let mut db = NodeDatabase::new(None, 0);
+        let live_id = NodeId::from_low_u64_be(900_001);
+
+        for i in 0..(super::MAX_DROPPED_PEER_GENERATIONS + 10) {
+            db.remove_dropped(&NodeId::from_low_u64_be(i as u64 + 1));
+        }
+        let seq = db.current_drop_seq();
+
+        // Dropping another unrelated peer after the map is full must not mark
+        // `live_id` as dropped since `seq`.
+        db.remove_dropped(&NodeId::from_low_u64_be(800_001));
+        assert!(!db.was_dropped_since(&live_id, seq));
+
+        // Once `live_id` itself is dropped, it must stay invalidated both
+        // immediately and after its entry is evicted from `dropped_peers`.
+        db.remove_dropped(&live_id);
+        assert!(db.was_dropped_since(&live_id, seq));
+        for i in 0..(super::MAX_DROPPED_PEER_GENERATIONS + 10) {
+            db.remove_dropped(&NodeId::from_low_u64_be(1_000_000 + i as u64));
+        }
+        assert!(db.was_dropped_since(&live_id, seq));
     }
 }

@@ -445,12 +445,12 @@ impl TokioNetworkService {
             rollback();
             return Err(Error::Expired);
         }
-        match ack_rx.recv_timeout(Duration::from_secs(30)) {
-            Ok(Ok(())) => {}
+        let min_version = match ack_rx.recv_timeout(Duration::from_secs(30)) {
+            Ok(Ok(v)) => v,
             Ok(Err(msg)) => {
                 rollback();
                 return Err(Error::Msg(format!(
-                    "protocol register error: initialize panicked: {}",
+                    "protocol register error: {}",
                     msg
                 )));
             }
@@ -465,26 +465,6 @@ impl TokioNetworkService {
                 return Err(Error::Msg(
                     "protocol register error: initialize timed out".into(),
                 ));
-            }
-        }
-
-        let min_version = match std::panic::catch_unwind(
-            std::panic::AssertUnwindSafe(|| handler.minimum_supported_version()),
-        ) {
-            Ok(v) => v,
-            Err(payload) => {
-                let msg = payload
-                    .downcast_ref::<&str>()
-                    .copied()
-                    .or_else(|| {
-                        payload.downcast_ref::<String>().map(|s| s.as_str())
-                    })
-                    .unwrap_or("non-string panic payload");
-                rollback();
-                return Err(Error::Msg(format!(
-                    "protocol register error: minimum_supported_version panicked: {}",
-                    msg
-                )));
             }
         };
 
@@ -1507,5 +1487,98 @@ mod tests {
 
         svc.register_protocol(Arc::new(NoopHandler), proto, ProtocolVersion(1))
             .expect("protocol must remain registerable after rollback");
+    }
+
+    #[test]
+    fn register_protocol_min_version_panic_cancels_queued_work_under_lease() {
+        use crate::DiscoveryConfiguration;
+        use diem_crypto::{PrivateKey, Uniform};
+        use diem_types::validator_config::{
+            ConsensusPrivateKey, ConsensusVRFPrivateKey,
+        };
+
+        struct PanicAfterDispatchHandler {
+            min_ver_calls: std::sync::atomic::AtomicUsize,
+            work_calls: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl NetworkProtocolHandler for PanicAfterDispatchHandler {
+            fn minimum_supported_version(&self) -> ProtocolVersion {
+                if self
+                    .min_ver_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    == 1
+                {
+                    panic!("boom after initialize queued work");
+                }
+                ProtocolVersion(1)
+            }
+            fn initialize(&self, io: &dyn NetworkContext) {
+                io.dispatch_work(42);
+            }
+            fn on_message(
+                &self, _io: &dyn NetworkContext, _node: &NodeId, _data: &[u8],
+            ) {
+            }
+            fn on_peer_connected(
+                &self, _io: &dyn NetworkContext, _node: &NodeId,
+                _peer_protocol_version: ProtocolVersion,
+                _pos_public_key: Option<(
+                    ConsensusPublicKey,
+                    ConsensusVRFPublicKey,
+                )>,
+            ) {
+            }
+            fn on_peer_disconnected(
+                &self, _io: &dyn NetworkContext, _node: &NodeId,
+            ) {
+            }
+            fn on_timeout(&self, _io: &dyn NetworkContext, _token: TimerToken) {}
+            fn on_work_dispatch(
+                &self, _io: &dyn NetworkContext, _work_type: HandlerWorkType,
+            ) {
+                self.work_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            fn send_local_message(
+                &self, _io: &dyn NetworkContext, _message: Vec<u8>,
+            ) {
+            }
+        }
+
+        let keys = Random.generate().unwrap();
+        let mut cfg =
+            NetworkConfiguration::new(1, DiscoveryConfiguration::default());
+        cfg.discovery_enabled = false;
+        cfg.config_path = None;
+        cfg.nat_enabled = false;
+        cfg.udp_port = Some(0);
+        cfg.listen_address = Some("127.0.0.1:0".parse().unwrap());
+        cfg.public_address = None;
+        cfg.use_secret = Some(keys.secret().clone());
+        let mut rng =
+            <rand_08::rngs::StdRng as rand_08::SeedableRng>::seed_from_u64(82);
+        let bls = ConsensusPrivateKey::generate(&mut rng);
+        let vrf = ConsensusVRFPrivateKey::generate(&mut rng);
+        let svc =
+            TokioNetworkService::new(&cfg, (bls.public_key(), vrf.public_key()))
+                .unwrap();
+
+        let work_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let proto = *b"pdl";
+        let err = svc
+            .register_protocol(
+                Arc::new(PanicAfterDispatchHandler {
+                    min_ver_calls: std::sync::atomic::AtomicUsize::new(0),
+                    work_calls: work_calls.clone(),
+                }),
+                proto,
+                ProtocolVersion(1),
+            )
+            .expect_err("panicking minimum_supported_version must fail");
+        assert!(err.to_string().contains("minimum_supported_version panicked"));
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(work_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(!svc.shared.handlers.read().contains_key(&proto));
+        assert!(!svc.shared.handler_regs.read().contains_key(&proto));
     }
 }

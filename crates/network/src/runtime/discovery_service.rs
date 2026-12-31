@@ -45,6 +45,16 @@ fn has_active_or_newer_conn(
         })
 }
 
+fn has_active_or_newer_success(
+    existing: &crate::node_table::Node, sent_system_time: SystemTime,
+) -> bool {
+    has_active_or_newer_conn(existing, sent_system_time)
+        || matches!(
+            existing.last_contact,
+            Some(NodeContact::Success(t)) if t >= sent_system_time
+        )
+}
+
 #[derive(Default)]
 struct PendingPingQueue {
     queue: VecDeque<NodeEntry>,
@@ -125,7 +135,7 @@ pub enum DiscoveryCommand {
 struct PingRequest {
     sent_at: Instant,
     sent_system_time: SystemTime,
-    drop_gen: u64,
+    ping_drop_seq: u64,
     node: NodeEntry,
     echo_hash: H256,
     confirm_liveness: bool,
@@ -143,6 +153,7 @@ fn canonical_socket_addr(addr: SocketAddr) -> SocketAddr {
 
 struct FindNodeRequest {
     sent_at: Instant,
+    sent_system_time: SystemTime,
     endpoint: SocketAddr,
     num_chunks: usize,
     received_chunks: HashSet<usize>,
@@ -152,6 +163,7 @@ impl FindNodeRequest {
     fn new(endpoint: SocketAddr) -> Self {
         Self {
             sent_at: Instant::now(),
+            sent_system_time: SystemTime::now(),
             endpoint,
             num_chunks: 0,
             received_chunks: HashSet::new(),
@@ -437,7 +449,7 @@ impl DiscoveryService {
                                 entry.get().node.clone(),
                                 entry.get().confirm_liveness,
                                 entry.get().sent_system_time,
-                                entry.get().drop_gen,
+                                entry.get().ping_drop_seq,
                             ))
                         } else {
                             None
@@ -450,11 +462,15 @@ impl DiscoveryService {
                     Entry::Vacant(_) => None,
                 };
 
-                if let Some((node, confirm_liveness, sent_system_time, drop_gen)) =
-                    expected_node
+                if let Some((
+                    node,
+                    confirm_liveness,
+                    sent_system_time,
+                    ping_drop_seq,
+                )) = expected_node
                 {
                     let mut db = self.node_db.write();
-                    if db.drop_generation(&sender_id) != drop_gen {
+                    if db.was_dropped_since(&sender_id, ping_drop_seq) {
                         return Ok(());
                     }
                     if confirm_liveness {
@@ -636,7 +652,7 @@ impl DiscoveryService {
     }
 
     async fn send_ping(&mut self, node: NodeEntry, confirm_liveness: bool) {
-        let drop_gen = self.node_db.read().drop_generation(&node.id);
+        let ping_drop_seq = self.node_db.read().current_drop_seq();
         let from_ep = self.public_endpoint.read().clone();
         let ping = DiscoveryPacket::Ping {
             version: DISCOVER_PROTOCOL_VERSION,
@@ -651,7 +667,7 @@ impl DiscoveryService {
                     PingRequest {
                         sent_at: Instant::now(),
                         sent_system_time: SystemTime::now(),
-                        drop_gen,
+                        ping_drop_seq,
                         node,
                         echo_hash: hash,
                         confirm_liveness,
@@ -683,11 +699,15 @@ impl DiscoveryService {
 
     async fn round(&mut self) {
         let now = Instant::now();
-        let mut expired: Vec<(NodeId, SocketAddr)> = Vec::new();
+        let mut expired: Vec<(NodeId, SocketAddr, SystemTime)> = Vec::new();
         let ping_timeout = self.config.ping_timeout;
         self.in_flight_pings.retain(|node_id, req| {
             if now.duration_since(req.sent_at) > ping_timeout {
-                expired.push((*node_id, req.node.endpoint.udp_address()));
+                expired.push((
+                    *node_id,
+                    req.node.endpoint.udp_address(),
+                    req.sent_system_time,
+                ));
                 false
             } else {
                 true
@@ -698,7 +718,7 @@ impl DiscoveryService {
         self.in_flight_find_nodes.retain(|node_id, req| {
             if now.duration_since(req.sent_at) > find_timeout {
                 if req.should_penalize_timeout() {
-                    expired.push((*node_id, req.endpoint));
+                    expired.push((*node_id, req.endpoint, req.sent_system_time));
                 } else if !req.is_completed() {
                     confirm_liveness_ids.push(*node_id);
                 }
@@ -709,14 +729,15 @@ impl DiscoveryService {
         });
         if !expired.is_empty() {
             let mut db = self.node_db.write();
-            for (id, queried_addr) in expired {
+            for (id, queried_addr, sent_system_time) in expired {
                 // Only penalize if the queried endpoint still matches the
-                // current trusted entry (avoids failing a live node due to a
-                // stale Neighbours endpoint).
-                if db
-                    .get(&id, true)
-                    .is_some_and(|n| n.endpoint.udp_address() == queried_addr)
-                {
+                // current trusted entry and no active connection or newer
+                // positive contact superseded the timed-out probe.
+                if db.get(&id, true).is_some_and(|n| {
+                    canonical_socket_addr(n.endpoint.udp_address())
+                        == canonical_socket_addr(queried_addr)
+                        && !has_active_or_newer_success(n, sent_system_time)
+                }) {
                     db.note_failure(
                         &id, false, /* by_connection */ true, /* trusted_only */
                     );
@@ -823,24 +844,22 @@ impl DiscoveryService {
         let sampled: Vec<NodeEntry> = self
             .node_db
             .read()
-            .sample_trusted_nodes(
+            .sample_trusted_nodes_excluding(
                 self.config.discover_node_count,
                 &self.ip_filter,
-            )
-            .into_iter()
-            .filter(|n| {
-                if self.general_discovery_nodes.contains(&n.id) {
-                    return false;
-                }
-                if self.in_flight_find_nodes.contains_key(&n.id)
-                    || self.has_pending_or_in_flight_ping(&n.id)
-                {
-                    skipped_in_flight = true;
-                    return false;
-                }
-                true
-            })
-            .collect();
+                |id| {
+                    if self.general_discovery_nodes.contains(id) {
+                        return true;
+                    }
+                    if self.in_flight_find_nodes.contains_key(id)
+                        || self.has_pending_or_in_flight_ping(id)
+                    {
+                        skipped_in_flight = true;
+                        return true;
+                    }
+                    false
+                },
+            );
         let sent = self.send_find_nodes(sampled, None, None).await;
         (sent, sent == 0 && skipped_in_flight)
     }
@@ -851,30 +870,48 @@ impl DiscoveryService {
         let mut skipped_in_flight = false;
         let sampled_nodes = {
             let db = self.node_db.read();
-            let tagged = db.sample_trusted_node_ids_with_tag(
+            let tagged = db.sample_trusted_node_ids_with_tag_excluding(
                 self.config.discover_node_count / 2,
                 &key,
                 &value,
-            );
-            let rem = self.config.discover_node_count - tagged.len() as u32;
-            let random = db.sample_trusted_node_ids(rem, &self.ip_filter);
-            let ids: HashSet<NodeId> = tagged
-                .into_iter()
-                .chain(random)
-                .filter(|id| {
+                |id| {
                     if self.archive_discovery_nodes.contains(id) {
-                        return false;
+                        return true;
                     }
                     if self.in_flight_find_nodes.contains_key(id)
                         || self.has_pending_or_in_flight_ping(id)
                     {
                         skipped_in_flight = true;
-                        return false;
+                        return true;
                     }
-                    true
-                })
-                .collect();
-            db.get_nodes(ids, true)
+                    false
+                },
+            );
+            let rem = self
+                .config
+                .discover_node_count
+                .saturating_sub(tagged.len() as u32);
+            let random = db.sample_trusted_nodes_excluding(
+                rem,
+                &self.ip_filter,
+                |id| {
+                    if self.archive_discovery_nodes.contains(id)
+                        || tagged.contains(id)
+                    {
+                        return true;
+                    }
+                    if self.in_flight_find_nodes.contains_key(id)
+                        || self.has_pending_or_in_flight_ping(id)
+                    {
+                        skipped_in_flight = true;
+                        return true;
+                    }
+                    false
+                },
+            );
+            let mut nodes = db.get_nodes(tagged, true);
+            nodes.extend(random);
+            nodes
         };
         let sent = self
             .send_find_nodes(sampled_nodes, Some(key), Some(value))
@@ -1127,7 +1164,7 @@ mod tests {
             PingRequest {
                 sent_at: Instant::now(),
                 sent_system_time: SystemTime::now(),
-                drop_gen: 0,
+                ping_drop_seq: 0,
                 node: peer_entry,
                 echo_hash: H256::zero(),
                 confirm_liveness: false,
@@ -1190,7 +1227,7 @@ mod tests {
             PingRequest {
                 sent_at: Instant::now(),
                 sent_system_time,
-                drop_gen: 0,
+                ping_drop_seq: 0,
                 node: NodeEntry {
                     id: peer_id,
                     endpoint: old_ep.clone(),
@@ -1231,7 +1268,7 @@ mod tests {
             PingRequest {
                 sent_at: Instant::now(),
                 sent_system_time,
-                drop_gen: 0,
+                ping_drop_seq: 0,
                 node: NodeEntry {
                     id: peer_id,
                     endpoint: old_ep.clone(),
@@ -1281,7 +1318,7 @@ mod tests {
             PingRequest {
                 sent_at: Instant::now(),
                 sent_system_time,
-                drop_gen: 0,
+                ping_drop_seq: 0,
                 node: NodeEntry {
                     id: peer2_id,
                     endpoint: p2_old.clone(),
@@ -1463,7 +1500,7 @@ mod tests {
             PingRequest {
                 sent_at: Instant::now(),
                 sent_system_time,
-                drop_gen: 0,
+                ping_drop_seq: 0,
                 node: NodeEntry {
                     id: peer1_id,
                     endpoint: p1_new.clone(),
@@ -1509,7 +1546,7 @@ mod tests {
             PingRequest {
                 sent_at: Instant::now(),
                 sent_system_time,
-                drop_gen: 0,
+                ping_drop_seq: 0,
                 node: NodeEntry {
                     id: peer2_id,
                     endpoint: p2_old.clone(),
@@ -1559,14 +1596,14 @@ mod tests {
         let mut svc =
             DiscoveryService::new(&local_keys, local_ep.clone(), &net_cfg, db.clone(), udp);
 
-        let initial_gen = db.read().drop_generation(&peer_id);
+        let initial_seq = db.read().current_drop_seq();
         let echo_hash = H256::from_low_u64_be(99);
         svc.in_flight_pings.insert(
             peer_id,
             PingRequest {
                 sent_at: Instant::now(),
                 sent_system_time: SystemTime::now(),
-                drop_gen: initial_gen,
+                ping_drop_seq: initial_seq,
                 node: peer_entry.clone(),
                 echo_hash,
                 confirm_liveness: false,
@@ -1588,14 +1625,14 @@ mod tests {
         assert!(!svc.general_discovery_nodes.contains(&peer_id));
         assert!(!svc.archive_discovery_nodes.contains(&peer_id));
 
-        // Even if a pre-drop Ping remained in flight, advancing drop_gen must
+        // Even if a pre-drop Ping remained in flight, advancing drop_seq must
         // prevent its Pong from re-inserting the dropped peer.
         svc.in_flight_pings.insert(
             peer_id,
             PingRequest {
                 sent_at: Instant::now(),
                 sent_system_time: SystemTime::now(),
-                drop_gen: initial_gen,
+                ping_drop_seq: initial_seq,
                 node: peer_entry,
                 echo_hash,
                 confirm_liveness: false,
@@ -1611,5 +1648,181 @@ mod tests {
         svc.on_datagram(&raw, peer_ep.udp_address()).await.unwrap();
         assert!(db.read().get(&peer_id, true).is_none());
         assert!(db.read().get(&peer_id, false).is_none());
+    }
+
+    #[tokio::test]
+    async fn expired_ping_and_find_node_skip_failure_after_newer_success() {
+        use cfxkey::{Generator, Random};
+        use std::time::Duration;
+        let local_keys = Random.generate().unwrap();
+        let peer_keys = Random.generate().unwrap();
+        let peer_id = *peer_keys.public();
+        let peer_ep = NodeEndpoint {
+            address: "10.77.0.1:32323".parse().unwrap(),
+            udp_port: 32323,
+        };
+        let peer_entry = NodeEntry {
+            id: peer_id,
+            endpoint: peer_ep.clone(),
+        };
+        let db = Arc::new(RwLock::new(NodeDatabase::new(None, 0)));
+        db.write().insert_trusted(peer_entry.clone());
+
+        let mut net_cfg =
+            NetworkConfiguration::new(1, DiscoveryConfiguration::default());
+        net_cfg.discovery_config.ping_timeout = Duration::from_millis(10);
+        net_cfg.discovery_config.find_node_timeout = Duration::from_millis(10);
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let local_ep = Arc::new(RwLock::new(NodeEndpoint {
+            address: udp.local_addr().unwrap(),
+            udp_port: udp.local_addr().unwrap().port(),
+        }));
+        let mut svc =
+            DiscoveryService::new(&local_keys, local_ep, &net_cfg, db.clone(), udp);
+
+        let sent_sys = SystemTime::now() - Duration::from_secs(5);
+        let sent_inst = Instant::now() - Duration::from_secs(1);
+
+        // Case 1: Active TCP stream_token after Ping was sent.
+        db.write().insert_with_token(peer_entry.clone(), 1);
+        svc.in_flight_pings.insert(
+            peer_id,
+            PingRequest {
+                sent_at: sent_inst,
+                sent_system_time: sent_sys,
+                ping_drop_seq: db.read().current_drop_seq(),
+                node: peer_entry.clone(),
+                echo_hash: H256::from_low_u64_be(1),
+                confirm_liveness: false,
+            },
+        );
+        svc.round().await;
+        assert!(matches!(
+            db.read().get(&peer_id, true).unwrap().last_contact,
+            Some(NodeContact::Success(_))
+        ));
+
+        // Case 2: Stream closed, but last_connected/last_contact is newer than
+        // the timed-out FindNode.
+        db.write().clear_stream_token(&peer_id, 1);
+        svc.in_flight_find_nodes.insert(
+            peer_id,
+            FindNodeRequest {
+                sent_at: sent_inst,
+                sent_system_time: sent_sys,
+                endpoint: peer_ep.udp_address(),
+                num_chunks: 0,
+                received_chunks: HashSet::new(),
+            },
+        );
+        svc.round().await;
+        assert!(matches!(
+            db.read().get(&peer_id, true).unwrap().last_contact,
+            Some(NodeContact::Success(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn discovery_finds_remaining_unqueried_general_and_archive_peers() {
+        use cfxkey::{Generator, Random};
+        let local_keys = Random.generate().unwrap();
+        let db = Arc::new(RwLock::new(NodeDatabase::new(None, 0)));
+        let mut all_ids = Vec::new();
+        for i in 0..20u16 {
+            let id = NodeId::from_low_u64_be(500 + i as u64);
+            let addr: SocketAddr = format!("127.0.0.1:{}", 41000 + i)
+                .parse()
+                .unwrap();
+            db.write().insert_trusted(NodeEntry {
+                id,
+                endpoint: NodeEndpoint {
+                    address: addr,
+                    udp_port: addr.port(),
+                },
+            });
+            db.write().set_tag(id, NODE_TAG_NODE_TYPE, NODE_TAG_ARCHIVE);
+            all_ids.push(id);
+        }
+        let remaining = all_ids.pop().unwrap();
+
+        let mut net_cfg =
+            NetworkConfiguration::new(1, DiscoveryConfiguration::default());
+        net_cfg.discovery_config.discover_node_count = 1;
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let local_ep = Arc::new(RwLock::new(NodeEndpoint {
+            address: udp.local_addr().unwrap(),
+            udp_port: udp.local_addr().unwrap().port(),
+        }));
+        let mut svc =
+            DiscoveryService::new(&local_keys, local_ep, &net_cfg, db, udp);
+
+        for id in &all_ids {
+            svc.general_discovery_nodes.insert(*id);
+            svc.archive_discovery_nodes.insert(*id);
+        }
+
+        let (gen_sent, _) = svc.discover_general().await;
+        assert_eq!(gen_sent, 1);
+        assert!(svc.in_flight_find_nodes.contains_key(&remaining));
+
+        svc.in_flight_find_nodes.clear();
+        let (arch_sent, _) = svc.discover_archive().await;
+        assert_eq!(arch_sent, 1);
+        assert!(svc.in_flight_find_nodes.contains_key(&remaining));
+    }
+
+    #[tokio::test]
+    async fn pong_for_never_dropped_peer_accepted_after_4096_unrelated_drops() {
+        use cfxkey::{Generator, Random};
+        let local_keys = Random.generate().unwrap();
+        let peer_keys = Random.generate().unwrap();
+        let peer_id = *peer_keys.public();
+        let peer_ep = NodeEndpoint {
+            address: "10.99.0.1:32323".parse().unwrap(),
+            udp_port: 32323,
+        };
+        let peer_entry = NodeEntry {
+            id: peer_id,
+            endpoint: peer_ep.clone(),
+        };
+        let db = Arc::new(RwLock::new(NodeDatabase::new(None, 0)));
+        for i in 0..4100u64 {
+            db.write().remove_dropped(&NodeId::from_low_u64_be(10_000 + i));
+        }
+
+        let net_cfg =
+            NetworkConfiguration::new(1, DiscoveryConfiguration::default());
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let local_ep = Arc::new(RwLock::new(NodeEndpoint {
+            address: udp.local_addr().unwrap(),
+            udp_port: udp.local_addr().unwrap().port(),
+        }));
+        let mut svc =
+            DiscoveryService::new(&local_keys, local_ep.clone(), &net_cfg, db.clone(), udp);
+
+        let echo_hash = H256::from_low_u64_be(77);
+        let ping_drop_seq = db.read().current_drop_seq();
+        svc.in_flight_pings.insert(
+            peer_id,
+            PingRequest {
+                sent_at: Instant::now(),
+                sent_system_time: SystemTime::now(),
+                ping_drop_seq,
+                node: peer_entry,
+                echo_hash,
+                confirm_liveness: false,
+            },
+        );
+        // Drop yet another unrelated peer while the Ping is in flight.
+        db.write().remove_dropped(&NodeId::from_low_u64_be(99_999));
+
+        let pong = DiscoveryPacket::Pong {
+            to: local_ep.read().clone(),
+            echo_hash,
+            expire_timestamp: svc.config.expire_timestamp(),
+        };
+        let (raw, _) = encode_discovery_packet(&pong, peer_keys.secret()).unwrap();
+        svc.on_datagram(&raw, peer_ep.udp_address()).await.unwrap();
+        assert!(db.read().get(&peer_id, true).is_some());
     }
 }

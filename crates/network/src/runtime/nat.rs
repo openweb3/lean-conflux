@@ -3,7 +3,10 @@
 // See http://www.gnu.org/licenses/
 
 use crate::{
-    ip_utils::{map_external_address, select_public_address},
+    ip_utils::{
+        map_external_address_cancellable, select_public_address,
+        MappedExternalAddress, NatMappingControl,
+    },
     node_table::NodeEndpoint,
     NatType, NetworkConfiguration,
 };
@@ -25,6 +28,16 @@ async fn wait_shutdown(shutdown_rx: &mut watch::Receiver<bool>) {
         if shutdown_rx.changed().await.is_err() {
             return;
         }
+    }
+}
+
+fn spawn_nat_cleanup(mapped: MappedExternalAddress) {
+    if std::thread::Builder::new()
+        .name("p2p-nat-unmap".into())
+        .spawn(move || mapped.cleanup())
+        .is_err()
+    {
+        warn!("Failed to spawn p2p-nat-unmap thread; skipping NAT cleanup");
     }
 }
 
@@ -56,8 +69,9 @@ pub fn resolve_initial_public_endpoint(
 ///
 /// The blocking UPnP/NAT-PMP probe runs on a dedicated OS thread rather than
 /// Tokio's blocking pool so an unresponsive gateway cannot stall
-/// `Runtime::shutdown_timeout`, and late results arriving after timeout or
-/// shutdown are discarded without mutating `public_endpoint`.
+/// `Runtime::shutdown_timeout`, receives cancellation/deadline state to avoid
+/// creating unowned leases after timeout or shutdown, and cleans up any
+/// mappings that are discarded or active at shutdown.
 pub fn spawn_nat_mapping(
     rt: &Handle, config: &NetworkConfiguration, local_endpoint: NodeEndpoint,
     public_endpoint: Arc<RwLock<NodeEndpoint>>,
@@ -70,7 +84,7 @@ pub fn spawn_nat_mapping(
         public_endpoint,
         shutdown_rx,
         NAT_MAPPING_TIMEOUT,
-        |ep| map_external_address(&ep, &NatType::Any),
+        |ep, ctrl| map_external_address_cancellable(&ep, &NatType::Any, &ctrl),
     )
 }
 
@@ -80,7 +94,9 @@ fn spawn_nat_mapping_with_mapper<F>(
     mut shutdown_rx: watch::Receiver<bool>, timeout: Duration, mapper: F,
 ) -> watch::Receiver<bool>
 where
-    F: FnOnce(NodeEndpoint) -> Option<NodeEndpoint> + Send + 'static,
+    F: FnOnce(NodeEndpoint, Arc<NatMappingControl>) -> Option<MappedExternalAddress>
+        + Send
+        + 'static,
 {
     if !config.nat_enabled
         || config.public_address.is_some()
@@ -91,12 +107,24 @@ where
     }
 
     let deadline = tokio::time::Instant::now() + timeout;
+    let control = Arc::new(NatMappingControl::new(
+        std::time::Instant::now() + timeout,
+    ));
+    let control_for_thread = control.clone();
     let (ready_tx, ready_rx) = watch::channel(false);
-    let (result_tx, result_rx) = oneshot::channel();
+    let (result_tx, mut result_rx) = oneshot::channel();
     if let Err(e) = std::thread::Builder::new()
         .name("p2p-nat-map".into())
         .spawn(move || {
-            let _ = result_tx.send(mapper(local_endpoint));
+            if let Some(mapped) =
+                mapper(local_endpoint, control_for_thread.clone())
+            {
+                if control_for_thread.is_cancelled() {
+                    mapped.cleanup();
+                } else if let Err(dropped) = result_tx.send(mapped) {
+                    dropped.cleanup();
+                }
+            }
         })
     {
         warn!("Failed to spawn p2p-nat-map thread ({:?}); skipping NAT mapping", e);
@@ -105,26 +133,49 @@ where
     }
 
     rt.spawn(async move {
-        tokio::select! {
+        let active_mapping = tokio::select! {
             biased;
             _ = wait_shutdown(&mut shutdown_rx) => {
                 debug!("NAT mapping aborted due to shutdown");
+                control.cancel();
+                result_rx.close();
+                if let Ok(late) = result_rx.try_recv() {
+                    spawn_nat_cleanup(late);
+                }
+                None
             }
-            res = result_rx => {
-                if !*shutdown_rx.borrow()
-                    && tokio::time::Instant::now() < deadline
+            res = &mut result_rx => {
+                if *shutdown_rx.borrow()
+                    || tokio::time::Instant::now() >= deadline
                 {
-                    if let Ok(Some(endpoint)) = res {
-                        info!("NAT mapped to external address {}", endpoint.address);
-                        *public_endpoint.write() = endpoint;
+                    control.cancel();
+                    if let Ok(mapped) = res {
+                        spawn_nat_cleanup(mapped);
                     }
+                    None
+                } else if let Ok(mapped) = res {
+                    info!("NAT mapped to external address {}", mapped.endpoint.address);
+                    *public_endpoint.write() = mapped.endpoint.clone();
+                    Some(mapped)
+                } else {
+                    None
                 }
             }
             _ = tokio::time::sleep_until(deadline) => {
                 debug!("NAT mapping timed out after {:?}", timeout);
+                control.cancel();
+                result_rx.close();
+                if let Ok(late) = result_rx.try_recv() {
+                    spawn_nat_cleanup(late);
+                }
+                None
             }
-        }
+        };
         let _ = ready_tx.send(true);
+        if let Some(mapped) = active_mapping {
+            wait_shutdown(&mut shutdown_rx).await;
+            spawn_nat_cleanup(mapped);
+        }
     });
     ready_rx
 }
@@ -133,6 +184,7 @@ where
 mod tests {
     use super::*;
     use crate::DiscoveryConfiguration;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     fn test_nat_config() -> NetworkConfiguration {
         let mut cfg =
@@ -143,7 +195,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn nat_mapping_timeout_marks_ready_and_ignores_late_result() {
+    async fn nat_mapping_timeout_marks_ready_cancels_and_cleans_up_late_result() {
         let cfg = test_nat_config();
         let initial = NodeEndpoint {
             address: "127.0.0.1:32323".parse().unwrap(),
@@ -155,6 +207,10 @@ mod tests {
         };
         let public_endpoint = Arc::new(RwLock::new(initial.clone()));
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let saw_cancelled = Arc::new(AtomicBool::new(false));
+        let cleanup_calls = Arc::new(AtomicUsize::new(0));
+        let saw_cancelled_t = saw_cancelled.clone();
+        let cleanup_calls_t = cleanup_calls.clone();
 
         let mut ready_rx = spawn_nat_mapping_with_mapper(
             &Handle::current(),
@@ -163,9 +219,12 @@ mod tests {
             public_endpoint.clone(),
             shutdown_rx,
             Duration::from_millis(50),
-            move |_| {
+            move |_, ctrl| {
                 std::thread::sleep(Duration::from_millis(150));
-                Some(mapped)
+                saw_cancelled_t.store(ctrl.is_cancelled(), Ordering::Release);
+                Some(MappedExternalAddress::with_cleanup(mapped, move || {
+                    cleanup_calls_t.fetch_add(1, Ordering::SeqCst);
+                }))
             },
         );
 
@@ -177,12 +236,14 @@ mod tests {
         .await
         .expect("ready_rx should flip true on timeout");
 
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(public_endpoint.read().address, initial.address);
+        assert!(saw_cancelled.load(Ordering::Acquire));
+        assert_eq!(cleanup_calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
-    async fn nat_mapping_shutdown_marks_ready_and_suppresses_update() {
+    async fn nat_mapping_shutdown_marks_ready_cancels_and_cleans_up() {
         let cfg = test_nat_config();
         let initial = NodeEndpoint {
             address: "127.0.0.1:32323".parse().unwrap(),
@@ -195,6 +256,10 @@ mod tests {
         let public_endpoint = Arc::new(RwLock::new(initial.clone()));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (gate_tx, gate_rx) = std::sync::mpsc::sync_channel(0);
+        let saw_cancelled = Arc::new(AtomicBool::new(false));
+        let cleanup_calls = Arc::new(AtomicUsize::new(0));
+        let saw_cancelled_t = saw_cancelled.clone();
+        let cleanup_calls_t = cleanup_calls.clone();
 
         let mut ready_rx = spawn_nat_mapping_with_mapper(
             &Handle::current(),
@@ -203,9 +268,12 @@ mod tests {
             public_endpoint.clone(),
             shutdown_rx,
             Duration::from_secs(5),
-            move |_| {
+            move |_, ctrl| {
                 let _ = gate_rx.recv();
-                Some(mapped)
+                saw_cancelled_t.store(ctrl.is_cancelled(), Ordering::Release);
+                Some(MappedExternalAddress::with_cleanup(mapped, move || {
+                    cleanup_calls_t.fetch_add(1, Ordering::SeqCst);
+                }))
             },
         );
 
@@ -219,12 +287,14 @@ mod tests {
         .expect("ready_rx should flip true on shutdown");
 
         let _ = gate_tx.send(());
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
         assert_eq!(public_endpoint.read().address, initial.address);
+        assert!(saw_cancelled.load(Ordering::Acquire));
+        assert_eq!(cleanup_calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
-    async fn nat_mapping_discards_result_ready_past_deadline() {
+    async fn nat_mapping_discards_and_cleans_up_result_ready_past_deadline() {
         let cfg = test_nat_config();
         let initial = NodeEndpoint {
             address: "127.0.0.1:32323".parse().unwrap(),
@@ -236,6 +306,8 @@ mod tests {
         };
         let public_endpoint = Arc::new(RwLock::new(initial.clone()));
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let cleanup_calls = Arc::new(AtomicUsize::new(0));
+        let cleanup_calls_t = cleanup_calls.clone();
 
         let mut ready_rx = spawn_nat_mapping_with_mapper(
             &Handle::current(),
@@ -244,7 +316,11 @@ mod tests {
             public_endpoint.clone(),
             shutdown_rx,
             Duration::ZERO,
-            move |_| Some(mapped),
+            move |_, _| {
+                Some(MappedExternalAddress::with_cleanup(mapped, move || {
+                    cleanup_calls_t.fetch_add(1, Ordering::SeqCst);
+                }))
+            },
         );
 
         tokio::time::timeout(Duration::from_secs(1), async {
@@ -255,6 +331,56 @@ mod tests {
         .await
         .expect("ready_rx should flip true immediately");
 
+        tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(public_endpoint.read().address, initial.address);
+        assert_eq!(cleanup_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn nat_mapping_cleans_up_active_mapping_on_shutdown() {
+        let cfg = test_nat_config();
+        let initial = NodeEndpoint {
+            address: "127.0.0.1:32323".parse().unwrap(),
+            udp_port: 32323,
+        };
+        let mapped = NodeEndpoint {
+            address: "203.0.113.13:32323".parse().unwrap(),
+            udp_port: 32323,
+        };
+        let public_endpoint = Arc::new(RwLock::new(initial));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let cleanup_calls = Arc::new(AtomicUsize::new(0));
+        let cleanup_calls_t = cleanup_calls.clone();
+
+        let mut ready_rx = spawn_nat_mapping_with_mapper(
+            &Handle::current(),
+            &cfg,
+            mapped.clone(),
+            public_endpoint.clone(),
+            shutdown_rx,
+            Duration::from_secs(5),
+            move |_, _| {
+                Some(MappedExternalAddress::with_cleanup(mapped, move || {
+                    cleanup_calls_t.fetch_add(1, Ordering::SeqCst);
+                }))
+            },
+        );
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !*ready_rx.borrow() {
+                ready_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            public_endpoint.read().address,
+            "203.0.113.13:32323".parse::<std::net::SocketAddr>().unwrap()
+        );
+        assert_eq!(cleanup_calls.load(Ordering::SeqCst), 0);
+
+        let _ = shutdown_tx.send(true);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(cleanup_calls.load(Ordering::SeqCst), 1);
     }
 }

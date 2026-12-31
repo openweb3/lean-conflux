@@ -101,6 +101,7 @@ struct GeneralQueueState {
     ready_order: VecDeque<ProtocolId>,
     in_flight: HashSet<ProtocolId>,
     pending_timeouts: HashSet<(ProtocolId, TimerToken, u64)>,
+    draining: bool,
     closed: bool,
     aborted: bool,
 }
@@ -148,7 +149,8 @@ impl Drop for ProtocolLease {
             self.queue.inner.1.notify_one();
         } else {
             state.per_protocol.remove(&self.protocol);
-            if state.closed && state.is_drained() {
+            if (state.closed || state.draining) && state.is_drained() {
+                state.closed = true;
                 drop(state);
                 self.queue.inner.1.notify_all();
                 self.queue.idle_notify.notify_waiters();
@@ -166,6 +168,7 @@ impl GeneralQueue {
                     ready_order: VecDeque::new(),
                     in_flight: HashSet::new(),
                     pending_timeouts: HashSet::new(),
+                    draining: false,
                     closed: false,
                     aborted: false,
                 }),
@@ -177,7 +180,13 @@ impl GeneralQueue {
 
     fn push(&self, cb: GeneralCallback) -> bool {
         let mut state = self.inner.0.lock();
-        if state.closed {
+        if state.closed || state.aborted {
+            return false;
+        }
+        // While draining, allow in-flight callbacks to enqueue follow-up Work,
+        // but reject external Initialize/Timeout submissions so draining can
+        // converge deterministically.
+        if state.draining && !matches!(cb, GeneralCallback::Work { .. }) {
             return false;
         }
         // Only coalesce timer ticks; Work callbacks are counting notifications
@@ -244,15 +253,34 @@ impl GeneralQueue {
                     },
                 ));
             }
-            if state.closed && state.in_flight.is_empty() {
+            if (state.closed || state.draining) && state.in_flight.is_empty() {
+                state.closed = true;
+                drop(state);
+                self.inner.1.notify_all();
+                self.idle_notify.notify_waiters();
                 return None;
             }
             self.inner.1.wait(&mut state);
         }
     }
 
+    fn begin_drain(&self) {
+        let mut state = self.inner.0.lock();
+        if state.closed {
+            return;
+        }
+        state.draining = true;
+        if state.is_drained() {
+            state.closed = true;
+            drop(state);
+            self.inner.1.notify_all();
+            self.idle_notify.notify_waiters();
+        }
+    }
+
     fn close(&self) {
         let mut state = self.inner.0.lock();
+        state.draining = true;
         state.closed = true;
         let drained = state.is_drained();
         drop(state);
@@ -328,7 +356,7 @@ pub enum GeneralCallback {
         protocol: ProtocolId,
         handler: Arc<dyn NetworkProtocolHandler + Sync>,
         reg: Arc<HandlerRegistration>,
-        ack: std::sync::mpsc::SyncSender<Result<(), String>>,
+        ack: std::sync::mpsc::SyncSender<Result<crate::ProtocolVersion, String>>,
     },
     Timeout {
         protocol: ProtocolId,
@@ -544,53 +572,71 @@ impl DispatchPool {
         self.general_queue.push(cb)
     }
 
-    /// Wait until every dispatch shard finishes all callbacks queued before
-    /// this call (bounded by `timeout`).
-    pub async fn wait_shards_barrier(&self, timeout: Duration) {
-        let senders: Vec<ShardHandle> = {
-            let guard = self.shard_senders.lock();
-            match guard.as_ref() {
-                Some(s) => s.clone(),
-                None => return,
-            }
+    /// Stop accepting new shard callbacks and wait until every dispatch shard
+    /// finishes all callbacks queued before shutdown (bounded by `timeout`).
+    /// Returns `true` if all shards drained before the deadline.
+    pub async fn wait_shards_barrier(&self, timeout: Duration) -> bool {
+        let senders: Vec<ShardHandle> = match self.shard_senders.lock().take() {
+            Some(s) => s,
+            None => return true,
         };
         let mut rxs = Vec::with_capacity(senders.len());
         let deadline = tokio::time::Instant::now() + timeout;
+        let mut timed_out = false;
         for shard in senders {
             let (tx, rx) = tokio::sync::oneshot::channel();
-            if tokio::time::timeout_at(
+            match tokio::time::timeout_at(
                 deadline,
                 shard.tx.send(SessionCallback::Barrier(tx)),
             )
             .await
-            .is_ok_and(|r| r.is_ok())
             {
-                rxs.push(rx);
+                Ok(Ok(())) => rxs.push(rx),
+                Ok(Err(_)) => {}
+                Err(_) => {
+                    timed_out = true;
+                    break;
+                }
             }
+        }
+        if timed_out {
+            return false;
         }
         for rx in rxs {
             if tokio::time::timeout_at(deadline, rx).await.is_err() {
-                break;
+                return false;
             }
         }
+        true
     }
 
-    /// Stop accepting new general callbacks and wait until all queued and
-    /// in-flight general worker callbacks finish (bounded by `timeout`).
-    pub async fn close_and_wait_general(&self, timeout: Duration) {
+    /// Transition the general queue into draining mode (still accepting
+    /// follow-up `Work` from in-flight callbacks, rejecting external
+    /// `Initialize`/`Timeout`) and wait until all queued and in-flight general
+    /// worker callbacks finish (bounded by `timeout`). Returns `true` if the
+    /// queue closed and drained cleanly before the deadline.
+    pub async fn close_and_wait_general(&self, timeout: Duration) -> bool {
         let deadline = tokio::time::Instant::now() + timeout;
-        self.general_queue.close();
+        self.general_queue.begin_drain();
         loop {
             let notified = self.general_queue.idle_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             if self.general_queue.is_closed_and_drained() {
-                return;
+                return true;
             }
             if tokio::time::timeout_at(deadline, notified).await.is_err() {
-                return;
+                return self.general_queue.is_closed_and_drained();
             }
         }
+    }
+
+    /// Force-stop all dispatch shards and general workers and abort queued
+    /// callbacks after a shutdown drain timeout.
+    pub fn force_stop_callbacks(&self) {
+        self.force_stop.store(true, Ordering::Release);
+        self.shard_senders.lock().take();
+        self.general_queue.force_abort();
     }
 
     pub fn is_pool_thread(&self) -> bool {
@@ -856,16 +902,16 @@ fn handle_general_callback(state: &Arc<TokioSharedState>, cb: GeneralCallback) {
                 let _ = ack.try_send(Err("registration cancelled".into()));
                 return;
             }
-            let ctx = TokioNetworkContext::new_with_registration(
-                state,
-                handler.clone(),
-                protocol,
-                None,
-                None,
-                None,
-                Some(reg.clone()),
-            );
-            let res = catch_unwind(AssertUnwindSafe(|| {
+            let init_res = catch_unwind(AssertUnwindSafe(|| {
+                let ctx = TokioNetworkContext::new_with_registration(
+                    state,
+                    handler.clone(),
+                    protocol,
+                    None,
+                    None,
+                    None,
+                    Some(reg.clone()),
+                );
                 handler.initialize(&ctx);
             }))
             .map_err(|payload| {
@@ -878,14 +924,41 @@ fn handle_general_callback(state: &Arc<TokioSharedState>, cb: GeneralCallback) {
                     .unwrap_or("non-string panic payload")
                     .to_string()
             });
-            if let Err(ref msg) = res {
+            if let Err(msg) = init_res {
                 reg.cancel();
                 error!(
                     "Protocol {:?} initialize panicked: {}",
                     protocol, msg
                 );
+                let _ = ack.try_send(Err(format!("initialize panicked: {}", msg)));
+                return;
             }
-            let _ = ack.try_send(res);
+            let min_ver_res = catch_unwind(AssertUnwindSafe(|| {
+                handler.minimum_supported_version()
+            }))
+            .map_err(|payload| {
+                payload
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| {
+                        payload.downcast_ref::<String>().map(|s| s.as_str())
+                    })
+                    .unwrap_or("non-string panic payload")
+                    .to_string()
+            });
+            if let Err(msg) = min_ver_res {
+                reg.cancel();
+                error!(
+                    "Protocol {:?} minimum_supported_version panicked: {}",
+                    protocol, msg
+                );
+                let _ = ack.try_send(Err(format!(
+                    "minimum_supported_version panicked: {}",
+                    msg
+                )));
+                return;
+            }
+            let _ = ack.try_send(min_ver_res);
         }
         GeneralCallback::Timeout {
             protocol,
@@ -2158,5 +2231,46 @@ mod tests {
         let (cb2, lease2) = q.pop().expect("timeout after lease drop");
         assert!(matches!(cb2, GeneralCallback::Timeout { token: 42, .. }));
         drop(lease2);
+    }
+
+    #[test]
+    fn general_queue_drain_allows_follow_up_work_and_rejects_external_items() {
+        let q = GeneralQueue::new();
+        let proto = *b"drn";
+        let reg = Arc::new(HandlerRegistration::new(1));
+
+        assert!(q.push(GeneralCallback::Work {
+            protocol: proto,
+            work_type: 1,
+            reg: Some(reg.clone()),
+        }));
+        let (cb, lease) = q.pop().expect("first work popped");
+        assert!(matches!(cb, GeneralCallback::Work { work_type: 1, .. }));
+
+        // Transition into draining while callback 1 is in flight.
+        q.begin_drain();
+        assert!(!q.is_closed_and_drained());
+
+        // External Timeout must be rejected during drain.
+        assert!(!q.push(GeneralCallback::Timeout {
+            protocol: proto,
+            token: 99,
+            reg: Some(reg.clone()),
+        }));
+
+        // Follow-up Work from the in-flight callback must still be accepted.
+        assert!(q.push(GeneralCallback::Work {
+            protocol: proto,
+            work_type: 2,
+            reg: Some(reg),
+        }));
+        drop(lease);
+        assert!(!q.is_closed_and_drained());
+
+        let (cb2, lease2) = q.pop().expect("follow-up work must still run");
+        assert!(matches!(cb2, GeneralCallback::Work { work_type: 2, .. }));
+        drop(lease2);
+        assert!(q.is_closed_and_drained());
+        assert!(q.pop().is_none());
     }
 }

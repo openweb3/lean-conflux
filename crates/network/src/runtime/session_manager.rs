@@ -51,6 +51,7 @@ pub struct PendingProgress {
     pub started_at: Instant,
     pub last_read_ms: AtomicU64,
     pub last_write_ms: AtomicU64,
+    remote_id: std::sync::OnceLock<NodeId>,
 }
 
 impl Default for PendingProgress {
@@ -59,6 +60,7 @@ impl Default for PendingProgress {
             started_at: Instant::now(),
             last_read_ms: AtomicU64::new(0),
             last_write_ms: AtomicU64::new(0),
+            remote_id: std::sync::OnceLock::new(),
         }
     }
 }
@@ -73,6 +75,12 @@ impl PendingProgress {
         self.last_write_ms
             .store(self.started_at.elapsed().as_millis() as u64, Ordering::Relaxed);
     }
+
+    pub fn set_remote_id(&self, id: NodeId) {
+        let _ = self.remote_id.set(id);
+    }
+
+    pub fn remote_id(&self) -> Option<NodeId> { self.remote_id.get().copied() }
 }
 
 pub struct PendingRecord {
@@ -190,8 +198,12 @@ impl RuntimeSessionManager {
     ) -> Vec<SessionDetails> {
         self.pending_by_conn
             .iter()
-            .filter(|(_, rec)| node_id.is_none() || rec.remote_id == node_id)
-            .map(|(conn_id, rec)| {
+            .filter_map(|(conn_id, rec)| {
+                let effective_id =
+                    rec.remote_id.or_else(|| rec.progress.remote_id());
+                if node_id.is_some() && effective_id != node_id {
+                    return None;
+                }
                 let elapsed = rec.progress.started_at.elapsed();
                 let last_read = Duration::from_millis(
                     rec.progress.last_read_ms.load(Ordering::Relaxed),
@@ -199,9 +211,9 @@ impl RuntimeSessionManager {
                 let last_write = Duration::from_millis(
                     rec.progress.last_write_ms.load(Ordering::Relaxed),
                 );
-                SessionDetails {
+                Some(SessionDetails {
                     originated: rec.originated,
-                    node_id: rec.remote_id,
+                    node_id: effective_id,
                     address: rec.remote_addr,
                     connection: ConnectionDetails {
                         token: *conn_id,
@@ -219,7 +231,7 @@ impl RuntimeSessionManager {
                         elapsed.saturating_sub(last_write)
                     ),
                     last_write_status: "Complete".to_string(),
-                }
+                })
             })
             .collect()
     }
@@ -1297,5 +1309,31 @@ mod tests {
         assert!(!mgr.is_ip_allowed(&ip));
         mgr.on_session_closed(in_conn);
         assert!(mgr.is_ip_allowed(&ip));
+    }
+
+    #[test]
+    fn inbound_pending_progress_remote_id_visible_in_detailed_sessions() {
+        let own = NodeId::from_low_u64_be(1);
+        let remote = NodeId::from_low_u64_be(42);
+        let ip_cfg = SessionIpLimitConfig::default();
+        let mut mgr = RuntimeSessionManager::new(own, 4, 8, &ip_cfg);
+        let addr: SocketAddr = "10.0.8.1:32323".parse().unwrap();
+
+        let (conn_id, _cancel_rx, progress) =
+            mgr.try_begin_inbound(addr).unwrap();
+        assert!(mgr.detailed_sessions(Some(remote)).is_empty());
+        assert_eq!(mgr.detailed_sessions(None)[0].node_id, None);
+
+        // Once ECIES auth finishes, publish the authenticated NodeId via
+        // PendingProgress before HELLO completes.
+        progress.set_remote_id(remote);
+        let filtered = mgr.detailed_sessions(Some(remote));
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].connection.token, conn_id);
+        assert_eq!(filtered[0].node_id, Some(remote));
+
+        let all = mgr.detailed_sessions(None);
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].node_id, Some(remote));
     }
 }

@@ -232,6 +232,7 @@ async fn pending_inbound_inner(
     .map_err(|e| (e, Some(UpdateNodeOperation::Failure)))?;
 
     *observed_id = Some(remote_id);
+    progress.set_remote_id(remote_id);
     progress.record_read();
     progress.record_write();
 
@@ -458,5 +459,118 @@ mod tests {
             hello_codec.peek_frame_len(&hdr[..DATA_LEN_BYTES]).unwrap(),
             Some(MAX_HELLO_FRAME_SIZE)
         );
+    }
+
+    #[tokio::test]
+    async fn inbound_pending_publishes_remote_id_before_hello() {
+        use crate::{
+            node_database::NodeDatabase,
+            node_table::NodeEndpoint,
+            runtime::{
+                nat::resolve_initial_public_endpoint,
+                session_manager::PendingProgress,
+                session_router::SessionRouter,
+                TokioSharedState,
+            },
+            DiscoveryConfiguration, NetworkConfiguration,
+        };
+        use cfxkey::{Generator, Random};
+        use std::collections::{HashMap, HashSet};
+        use std::sync::atomic::AtomicU64;
+        use tokio::sync::{mpsc, watch};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client_keys = Random.generate().unwrap();
+        let client_id = *client_keys.public();
+        let server_keys = Random.generate().unwrap();
+        let server_id = *server_keys.public();
+
+        let cfg = NetworkConfiguration::new_with_port(
+            1,
+            addr.port(),
+            DiscoveryConfiguration::default(),
+        );
+        let local_ep = NodeEndpoint {
+            address: addr,
+            udp_port: addr.port(),
+        };
+        let pub_ep = resolve_initial_public_endpoint(&cfg, &local_ep);
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (swarm_tx, _swarm_rx) = mpsc::unbounded_channel();
+        let (_nat_tx, nat_ready) = watch::channel(true);
+        let shared = Arc::new(TokioSharedState {
+            network_id: 1,
+            keys: server_keys,
+            config: cfg,
+            local_address: addr,
+            public_endpoint: Arc::new(parking_lot::RwLock::new(pub_ep)),
+            protocols: parking_lot::RwLock::new(vec![]),
+            minimum_peer_protocol_version: parking_lot::RwLock::new(vec![]),
+            handlers: parking_lot::RwLock::new(HashMap::new()),
+            handler_regs: parking_lot::RwLock::new(HashMap::new()),
+            next_handler_reg_id: AtomicU64::new(1),
+            router: SessionRouter::new(),
+            node_db: Arc::new(parking_lot::RwLock::new(
+                NodeDatabase::new(None, 0),
+            )),
+            reserved_nodes: parking_lot::RwLock::new(HashSet::new()),
+            pos_public_key: None,
+            delay: None,
+            swarm_tx,
+            dispatch: std::sync::OnceLock::new(),
+            rt_handle: tokio::runtime::Handle::current(),
+            shutdown_rx,
+            nat_ready,
+        });
+
+        let client_task = tokio::spawn(async move {
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            let mut read_buf = BytesMut::new();
+            let codec = ConfluxFrameCodec::new(
+                DATA_LEN_BYTES,
+                Some(DATA_LEN_BYTES + AUTH_PACKET_SIZE),
+            );
+            let _ = run_handshake(
+                &mut client,
+                &mut read_buf,
+                &codec,
+                HandshakeRole::Outbound {
+                    remote_id: server_id,
+                },
+                *client_keys.public(),
+                client_keys.secret(),
+            )
+            .await
+            .unwrap();
+            // Hold the socket open without sending HELLO.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        });
+
+        let (server_stream, peer_addr) = listener.accept().await.unwrap();
+        let progress = Arc::new(PendingProgress::default());
+        let progress_task = progress.clone();
+        let _task = tokio::spawn(async move {
+            let mut observed_id = None;
+            let _ = pending_inbound_inner(
+                1,
+                server_stream,
+                peer_addr,
+                &shared,
+                &mut observed_id,
+                &progress_task,
+            )
+            .await;
+        });
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while progress.remote_id().is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("inbound pending must publish authenticated NodeId before HELLO");
+        assert_eq!(progress.remote_id(), Some(client_id));
+        client_task.abort();
     }
 }
