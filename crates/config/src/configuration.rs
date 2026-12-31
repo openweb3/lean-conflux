@@ -513,13 +513,144 @@ impl Configuration {
             .set(raw_conf.rpc_address_simple_mode)
             .expect("called once");
 
-        Ok(Configuration { raw_conf })
+        let conf = Configuration { raw_conf };
+        conf.validate()?;
+        Ok(conf)
     }
 
     pub fn from_file(config_path: &str) -> Result<Configuration, String> {
-        Ok(Configuration {
+        let conf = Configuration {
             raw_conf: RawConfiguration::from_file(config_path)?,
-        })
+        };
+        conf.validate()?;
+        Ok(conf)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        let profile = match self.raw_conf.storage_profile.as_deref() {
+            None => None,
+            Some(raw) => match raw.to_ascii_lowercase().as_str() {
+                "minimal" => Some("minimal"),
+                "full" => Some("full"),
+                "archive" => Some("archive"),
+                other => {
+                    return Err(format!(
+                        "invalid storage_profile {:?}; expected one of: minimal, full, archive",
+                        other
+                    ));
+                }
+            },
+        };
+
+        self.raw_conf
+            .storage_engine
+            .parse::<StorageEngine>()
+            .map_err(|e| format!("invalid storage_engine configuration: {}", e))?;
+
+        if self.raw_conf.v2_staged_sync_window {
+            return Err(
+                "v2_staged_sync_window is unsupported and has been removed; \
+                 set v2_staged_sync_window = false"
+                    .into(),
+            );
+        }
+
+        if self.raw_conf.era_epoch_count == 0 {
+            return Err("era_epoch_count must be > 0".into());
+        }
+
+        let any_ws = self.raw_conf.weak_subjectivity_era_epoch.is_some()
+            || self.raw_conf.weak_subjectivity_era_hash.is_some()
+            || self.raw_conf.weak_subjectivity_stable_hash.is_some()
+            || self.raw_conf.weak_subjectivity_trusted_blame_block.is_some();
+        if any_ws {
+            let era_epoch =
+                self.raw_conf.weak_subjectivity_era_epoch.ok_or_else(|| {
+                    "weak_subjectivity_era_epoch must be set when any weak_subjectivity_* option is configured"
+                        .to_string()
+                })?;
+            let era_hash_str = self
+                .raw_conf
+                .weak_subjectivity_era_hash
+                .as_deref()
+                .ok_or_else(|| {
+                    "weak_subjectivity_era_hash must be set when any weak_subjectivity_* option is configured"
+                        .to_string()
+                })?;
+            let stable_hash_str = self
+                .raw_conf
+                .weak_subjectivity_stable_hash
+                .as_deref()
+                .ok_or_else(|| {
+                    "weak_subjectivity_stable_hash must be set when any weak_subjectivity_* option is configured"
+                        .to_string()
+                })?;
+            let era_pivot_hash = parse_hex_string(era_hash_str).map_err(|_| {
+                "weak_subjectivity_era_hash should be 64-digit hex string"
+                    .to_string()
+            })?;
+            let stable_hash = parse_hex_string(stable_hash_str).map_err(|_| {
+                "weak_subjectivity_stable_hash should be 64-digit hex string"
+                    .to_string()
+            })?;
+            let trusted_blame_block =
+                match self.raw_conf.weak_subjectivity_trusted_blame_block.as_deref() {
+                    Some(s) => Some(parse_hex_string(s).map_err(|_| {
+                        "weak_subjectivity_trusted_blame_block should be 64-digit hex string"
+                            .to_string()
+                    })?),
+                    None => None,
+                };
+            let ckpt = cfxcore::sync::EraCheckpointConfig {
+                era_epoch,
+                era_pivot_hash,
+                stable_hash,
+                trusted_blame_block,
+            };
+            ckpt.validate(self.raw_conf.era_epoch_count)?;
+        }
+
+        let effective_static_files =
+            self.raw_conf.enable_static_files || profile == Some("archive");
+        if effective_static_files {
+            let era_epoch_count = self.raw_conf.era_epoch_count as usize;
+            let checks = [
+                (
+                    "additional_maintained_block_body_epoch_count",
+                    self.raw_conf.additional_maintained_block_body_epoch_count,
+                ),
+                (
+                    "additional_maintained_execution_result_epoch_count",
+                    self.raw_conf
+                        .additional_maintained_execution_result_epoch_count,
+                ),
+                (
+                    "additional_maintained_reward_epoch_count",
+                    self.raw_conf.additional_maintained_reward_epoch_count,
+                ),
+                (
+                    "additional_maintained_trace_epoch_count",
+                    self.raw_conf.additional_maintained_trace_epoch_count,
+                ),
+                (
+                    "additional_maintained_transaction_index_epoch_count",
+                    self.raw_conf
+                        .additional_maintained_transaction_index_epoch_count,
+                ),
+            ];
+            for (name, val) in checks {
+                if let Some(epochs) = val {
+                    if epochs < era_epoch_count {
+                        return Err(format!(
+                            "{} ({}) must be >= era_epoch_count ({}) when enable_static_files is enabled",
+                            name, epochs, era_epoch_count
+                        ));
+                    }
+                }
+            }
+        }
+
+        Ok(())
     }
 
     fn network_id(&self) -> u64 {
@@ -833,13 +964,13 @@ impl Configuration {
             .storage_engine
             .parse()
             .expect("invalid storage_engine configuration");
-        if profile.is_some() && self.raw_conf.storage_engine == "v1" {
+        if profile.is_some() && storage_engine == StorageEngine::V1 {
             storage_engine = StorageEngine::V2;
         }
         let mut additional_maintained_snapshot_count = self
             .raw_conf
             .additional_maintained_snapshot_count;
-        let mut v2_staged_sync_window = self.raw_conf.v2_staged_sync_window;
+        let v2_staged_sync_window = self.raw_conf.v2_staged_sync_window;
         let mut v2_archive_history = self.raw_conf.v2_archive_history
             || (storage_engine == StorageEngine::V2
                 && matches!(node_type, NodeType::Archive)
@@ -854,7 +985,6 @@ impl Configuration {
                 if additional_maintained_snapshot_count == 1 {
                     additional_maintained_snapshot_count = 0;
                 }
-                v2_staged_sync_window = true;
                 v2_archive_history = false;
                 keep_era_genesis_snapshot = false;
                 keep_snapshot_before_stable_checkpoint = false;
@@ -1210,32 +1340,42 @@ impl Configuration {
 
         // By default, we do not keep the block data for additional period,
         // but `node_type = "archive"` (or `storage_profile = "archive"`) is a
-        // shortcut for keeping all them.
+        // shortcut for keeping all them. When static files are enabled on a
+        // non-archive node, default omitted retention windows to one era so
+        // cold archival completes before hot DB GC runs.
         if !matches!(self.raw_conf.node_type, Some(NodeType::Archive))
             && profile != Some("archive")
         {
+            let default_retention = if conf.enable_static_files {
+                Some(conf.static_files_era_epoch_count as usize)
+            } else {
+                Some(0)
+            };
             if conf.additional_maintained_block_body_epoch_count.is_none() {
-                conf.additional_maintained_block_body_epoch_count = Some(0);
+                conf.additional_maintained_block_body_epoch_count =
+                    default_retention;
             }
             if conf
                 .additional_maintained_execution_result_epoch_count
                 .is_none()
             {
                 conf.additional_maintained_execution_result_epoch_count =
-                    Some(0);
+                    default_retention;
             }
             if conf
                 .additional_maintained_transaction_index_epoch_count
                 .is_none()
             {
                 conf.additional_maintained_transaction_index_epoch_count =
-                    Some(0);
+                    default_retention;
             }
             if conf.additional_maintained_reward_epoch_count.is_none() {
-                conf.additional_maintained_reward_epoch_count = Some(0);
+                conf.additional_maintained_reward_epoch_count =
+                    default_retention;
             }
             if conf.additional_maintained_trace_epoch_count.is_none() {
-                conf.additional_maintained_trace_epoch_count = Some(0);
+                conf.additional_maintained_trace_epoch_count =
+                    default_retention;
             }
         }
         if profile == Some("minimal") {
@@ -1910,7 +2050,7 @@ mod tests {
         let minimal_storage = minimal_conf.storage_config(&NodeType::Full);
         assert_eq!(minimal_storage.storage_engine, StorageEngine::V2);
         assert_eq!(minimal_storage.additional_maintained_snapshot_count, 0);
-        assert!(minimal_storage.v2_staged_sync_window);
+        assert!(!minimal_storage.v2_staged_sync_window);
         assert!(!minimal_storage.v2_archive_history);
         assert!(!minimal_storage.keep_era_genesis_snapshot);
         assert!(!minimal_storage.keep_snapshot_before_stable_checkpoint);
@@ -1954,6 +2094,69 @@ mod tests {
         );
         assert_eq!(archive_dm.additional_maintained_reward_epoch_count, None);
         assert_eq!(archive_dm.additional_maintained_trace_epoch_count, None);
+    }
+
+    #[test]
+    fn test_invalid_configuration_validation() {
+        let mut conf = super::Configuration::default();
+        conf.raw_conf.storage_profile = Some("ultra_invalid".to_string());
+        assert!(conf.validate().is_err());
+
+        let mut conf = super::Configuration::default();
+        conf.raw_conf.storage_engine = "v99".to_string();
+        assert!(conf.validate().is_err());
+
+        let mut conf = super::Configuration::default();
+        conf.raw_conf.v2_staged_sync_window = true;
+        assert!(conf.validate().is_err());
+
+        // Partial weak_subjectivity config must fail.
+        let mut conf = super::Configuration::default();
+        conf.raw_conf.weak_subjectivity_era_epoch = Some(20_000);
+        assert!(conf.validate().is_err());
+
+        // era_epoch_count = 0 must fail even without weak_subjectivity config.
+        let mut conf = super::Configuration::default();
+        conf.raw_conf.era_epoch_count = 0;
+        assert!(conf.validate().is_err());
+
+        // Case-insensitive "V1" with storage_profile still promotes to V2.
+        let mut conf = super::Configuration::default();
+        conf.raw_conf.storage_profile = Some("full".to_string());
+        conf.raw_conf.storage_engine = "V1".to_string();
+        assert!(conf.validate().is_ok());
+        assert_eq!(
+            conf.storage_config(&cfxcore::NodeType::Full).storage_engine,
+            cfx_storage::StorageEngine::V2
+        );
+
+        // Incompatible static-file retention must fail.
+        let mut conf = super::Configuration::default();
+        conf.raw_conf.enable_static_files = true;
+        conf.raw_conf.additional_maintained_block_body_epoch_count = Some(0);
+        assert!(conf.validate().is_err());
+
+        // Non-archive profiles with static files enabled default omitted
+        // retention counts to one era.
+        for profile in ["minimal", "full"] {
+            let mut conf = super::Configuration::default();
+            conf.raw_conf.storage_profile = Some(profile.to_string());
+            conf.raw_conf.enable_static_files = true;
+            conf.raw_conf.era_epoch_count = 1000;
+            assert!(conf.validate().is_ok());
+            let dm = conf.data_mananger_config();
+            assert_eq!(dm.additional_maintained_block_body_epoch_count, Some(1000));
+            assert_eq!(
+                dm.additional_maintained_execution_result_epoch_count,
+                Some(1000)
+            );
+            assert_eq!(
+                dm.additional_maintained_transaction_index_epoch_count,
+                Some(1000)
+            );
+            assert_eq!(dm.additional_maintained_reward_epoch_count, Some(1000));
+            assert_eq!(dm.additional_maintained_trace_epoch_count, Some(1000));
+        }
     }
 
     #[test]

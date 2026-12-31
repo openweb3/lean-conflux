@@ -7,6 +7,7 @@ use crate::{
     block_data_manager::{BlockDataManager, BlockStatus, LocalBlockInfo},
     channel::Channel,
     consensus::{
+        anticone_cache::AnticoneCacheEntry,
         consensus_inner::{
             confirmation_meter::ConfirmationMeter,
             consensus_executor::{ConsensusExecutor, EpochExecutionTask},
@@ -316,6 +317,9 @@ impl ConsensusNewBlockHandler {
         inner
             .data_man
             .new_checkpoint(new_era_height, inner.best_epoch_number());
+        inner
+            .data_man
+            .schedule_freeze_completed_eras(new_era_height);
     }
 
     pub fn compute_anticone_bruteforce(
@@ -454,6 +458,55 @@ impl ConsensusNewBlockHandler {
         ret
     }
 
+    fn compute_anticone_barrier_full(
+        inner: &ConsensusGraphInner, anticone: &BitSet,
+    ) -> BitSet {
+        let mut anticone_barrier = BitSet::new();
+        for index in anticone.iter() {
+            let parent = inner.arena[index as usize].parent;
+            if parent == NULL || !anticone.contains(parent as u32) {
+                anticone_barrier.add(index);
+            }
+        }
+        anticone_barrier
+    }
+
+    fn collect_my_past_in_anticone(
+        inner: &ConsensusGraphInner, me: usize, parent: usize,
+        anticone: &BitSet,
+    ) -> BitSet {
+        let mut my_past = BitSet::new();
+        let mut queue: VecDeque<usize> = VecDeque::new();
+        queue.push_back(me);
+        while let Some(index) = queue.pop_front() {
+            if my_past.contains(index as u32) {
+                continue;
+            }
+
+            debug_assert!(index != parent);
+            if index != me {
+                my_past.add(index as u32);
+            }
+
+            let idx_parent = inner.arena[index].parent;
+            if idx_parent != NULL
+                && (anticone.contains(idx_parent as u32)
+                    || inner.arena[idx_parent].era_block == NULL)
+            {
+                queue.push_back(idx_parent);
+            }
+
+            for referee in &inner.arena[index].referees {
+                if anticone.contains(*referee as u32)
+                    || inner.arena[*referee].era_block == NULL
+                {
+                    queue.push_back(*referee);
+                }
+            }
+        }
+        my_past
+    }
+
     /// Note that this function is not a pure computation function. It has the
     /// sideeffect of updating all existing anticone set in the anticone
     /// cache
@@ -462,76 +515,126 @@ impl ConsensusNewBlockHandler {
     ) -> (BitSet, BitSet) {
         let parent = inner.arena[me].parent;
 
-        // If we do not have the anticone of its parent, we compute it with
-        // brute force!
-        let parent_anticone_opt = inner.anticone_cache.get(parent);
-        let mut anticone;
-        if parent_anticone_opt.is_none() {
-            anticone = ConsensusNewBlockHandler::compute_anticone_bruteforce(
-                inner, me,
+        let (anticone, anticone_barrier) = match inner.anticone_cache.get(parent)
+        {
+            None => {
+                // If we do not have the anticone of its parent, compute it with
+                // brute force.
+                let anticone =
+                    ConsensusNewBlockHandler::compute_anticone_bruteforce(
+                        inner, me,
+                    );
+                let anticone_barrier =
+                    Self::compute_anticone_barrier_full(inner, &anticone);
+                (anticone, anticone_barrier)
+            }
+            Some(AnticoneCacheEntry::Small(parent_anticone)) => {
+                // anticone = parent_anticone + non_legacy(parent_future \ {me}) - my_past
+                let mut anticone = inner.compute_future_bitset(parent);
+                anticone.remove(me as u32);
+                let legacy_future: Vec<u32> = (&anticone)
+                    .iter()
+                    .filter(|&index| inner.arena[index as usize].era_block == NULL)
+                    .collect();
+                for index in legacy_future {
+                    anticone.remove(index);
+                }
+                for &index in parent_anticone {
+                    anticone.add(index as u32);
+                }
+                let mut my_past = Self::collect_my_past_in_anticone(
+                    inner, me, parent, &anticone,
+                );
+                for index in my_past.drain() {
+                    anticone.remove(index);
+                }
+                let anticone_barrier =
+                    Self::compute_anticone_barrier_full(inner, &anticone);
+                (anticone, anticone_barrier)
+            }
+            Some(AnticoneCacheEntry::Large {
+                anticone: parent_anticone,
+                barrier: parent_barrier,
+            }) => {
+                let mut anticone = parent_anticone.clone();
+                let mut anticone_barrier = parent_barrier.clone();
+                let parent_future = inner.compute_future_bitset(parent);
+                let mut added_from_future = Vec::new();
+                for index in parent_future.iter() {
+                    if index as usize != me
+                        && inner.arena[index as usize].era_block != NULL
+                        && !anticone.add(index)
+                    {
+                        added_from_future.push(index);
+                    }
+                }
+
+                let mut my_past = Self::collect_my_past_in_anticone(
+                    inner, me, parent, &anticone,
+                );
+                let mut removed = Vec::new();
+                for index in my_past.drain() {
+                    if anticone.remove(index) {
+                        removed.push(index);
+                    }
+                }
+
+                for &v in &removed {
+                    anticone_barrier.remove(v);
+                    for &child in &inner.arena[v as usize].children {
+                        if anticone.contains(child as u32) {
+                            anticone_barrier.add(child as u32);
+                        }
+                    }
+                }
+                for &u in &added_from_future {
+                    if anticone.contains(u) {
+                        for &child in &inner.arena[u as usize].children {
+                            anticone_barrier.remove(child as u32);
+                        }
+                        let u_parent = inner.arena[u as usize].parent;
+                        if u_parent == NULL
+                            || !anticone.contains(u_parent as u32)
+                        {
+                            anticone_barrier.add(u);
+                        }
+                    }
+                }
+                (anticone, anticone_barrier)
+            }
+        };
+
+        #[cfg(debug_assertions)]
+        {
+            debug_assert!(
+                (&anticone)
+                    .iter()
+                    .all(|index| inner.arena[index as usize].era_block != NULL),
+                "anticone contains legacy block for {}",
+                me
             );
-        } else {
-            // anticone = parent_anticone + parent_future - my_past
-            // Compute future set of parent
-            anticone = inner.compute_future_bitset(parent);
-            anticone.remove(me as u32);
-
-            for index in parent_anticone_opt.unwrap() {
-                anticone.add(*index as u32);
-            }
-            let mut my_past = BitSet::new();
-            let mut queue: VecDeque<usize> = VecDeque::new();
-            queue.push_back(me);
-            while let Some(index) = queue.pop_front() {
-                if my_past.contains(index as u32) {
-                    continue;
-                }
-
-                debug_assert!(index != parent);
-                if index != me {
-                    my_past.add(index as u32);
-                }
-
-                let idx_parent = inner.arena[index].parent;
-                if idx_parent != NULL {
-                    if anticone.contains(idx_parent as u32)
-                        || inner.arena[idx_parent].era_block == NULL
-                    {
-                        queue.push_back(idx_parent);
-                    }
-                }
-
-                for referee in &inner.arena[index].referees {
-                    if anticone.contains(*referee as u32)
-                        || inner.arena[*referee].era_block == NULL
-                    {
-                        queue.push_back(*referee);
-                    }
-                }
-            }
-            for index in my_past.drain() {
-                anticone.remove(index);
-            }
-
-            // We only consider non-lagacy blocks when computing anticone.
-            let legacy_blocks: Vec<u32> = (&anticone)
-                .iter()
-                .filter(|&index| inner.arena[index as usize].era_block == NULL)
-                .collect();
-            for index in legacy_blocks {
-                anticone.remove(index);
-            }
+            let expected_barrier =
+                Self::compute_anticone_barrier_full(inner, &anticone);
+            // `BitSetXor::is_empty()` only inspects `layer3`, which is always
+            // non-zero for non-empty inputs because `BitSetNot::layer3()` is
+            // `!0`.
+            debug_assert!(
+                anticone_barrier.len() == expected_barrier.len()
+                    && (&anticone_barrier ^ &expected_barrier)
+                        .iter()
+                        .next()
+                        .is_none(),
+                "incremental anticone_barrier mismatch for block {}",
+                me
+            );
         }
 
-        inner.anticone_cache.update(me, &anticone);
-
-        let mut anticone_barrier = BitSet::new();
-        for index in (&anticone).iter() {
-            let parent = inner.arena[index as usize].parent as u32;
-            if !anticone.contains(parent) {
-                anticone_barrier.add(index);
-            }
-        }
+        inner.anticone_cache.update(
+            me,
+            &anticone,
+            &anticone_barrier,
+            (parent != NULL).then_some(parent),
+        );
 
         debug!(
             "Block {} anticone size {}",
@@ -1632,6 +1735,8 @@ impl ConsensusNewBlockHandler {
                     inner,
                     new_checkpoint_era_genesis,
                 );
+                self.executor
+                    .prune_state_valid_cache(inner.cur_era_genesis_height);
                 let stable_era_genesis_arena_index =
                     inner.ancestor_at(me, inner.cur_era_stable_height);
                 meter.reset_for_checkpoint(
@@ -2259,16 +2364,11 @@ impl ConsensusNewBlockHandler {
                 if self
                     .data_man
                     .storage_manager
-                    .get_state_no_commit_inner(
-                        StateIndex::new_for_readonly(
-                            &pivot_hash,
-                            &commitment.state_root_with_aux_info,
-                        ),
-                        /* try_open = */ false,
-                        false,
-                    )
+                    .has_live_state(StateIndex::new_for_readonly(
+                        &pivot_hash,
+                        &commitment.state_root_with_aux_info,
+                    ))
                     .expect("DB Error")
-                    .is_some()
                 {
                     epoch_count += 1;
 
@@ -3021,4 +3121,190 @@ fn indexed_anticone_and_adaptive_weight_match_bruteforce_across_forks_and_checkp
         idx_c6_side,
     );
     let _ = c6;
+}
+
+#[test]
+fn large_anticone_frontier_bitset_and_incremental_barrier_match_bruteforce() {
+    use crate::{
+        block_data_manager::DbType,
+        sync::utils::initialize_synchronization_graph,
+    };
+    use primitives::BlockHeaderBuilder;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (_sync, consensus, data_man, genesis) = initialize_synchronization_graph(
+        dir.path().to_str().unwrap(),
+        10,
+        1,
+        1,
+        3,
+        2,
+        DbType::Rocksdb,
+    );
+    let mut inner = consensus.inner.write();
+
+    let insert_and_preactivate =
+        |inner: &mut ConsensusGraphInner,
+         parent_hash: H256,
+         height: u64,
+         nonce: u64,
+         difficulty: u64,
+         referees: Vec<H256>|
+         -> (H256, usize) {
+            let mut header = BlockHeaderBuilder::new()
+                .with_parent_hash(parent_hash)
+                .with_height(height)
+                .with_nonce(nonce.into())
+                .with_difficulty(difficulty.into())
+                .with_referee_hashes(referees)
+                .build();
+            header.pow_hash = Some(crate::pow::pow_quality_to_hash(
+                &cfx_types::U256::from(difficulty),
+                &header.nonce(),
+            ));
+            let hash = header.hash();
+            data_man.insert_block_header(hash, Arc::new(header.clone()), false);
+            let (idx, _) = inner.insert(&header);
+            consensus.new_block_handler.update_lcts_initial(inner, idx);
+            consensus.new_block_handler.preactivate_block(inner, idx);
+            (hash, idx)
+        };
+
+    let insert_and_activate =
+        |inner: &mut ConsensusGraphInner,
+         parent_hash: H256,
+         height: u64,
+         nonce: u64,
+         difficulty: u64,
+         referees: Vec<H256>|
+         -> (H256, usize) {
+            let (hash, idx) = insert_and_preactivate(
+                inner,
+                parent_hash,
+                height,
+                nonce,
+                difficulty,
+                referees,
+            );
+            let mut ready = VecDeque::new();
+            consensus.new_block_handler.activate_block(
+                inner,
+                idx,
+                &consensus.confirmation_meter,
+                &mut ready,
+            );
+            (hash, idx)
+        };
+
+    let assert_logical_eq = |actual: &BitSet, expected: &BitSet, label: &str| {
+        assert_eq!(actual.len(), expected.len(), "{} len mismatch", label);
+        assert!(
+            (actual ^ expected).iter().next().is_none(),
+            "{} contents mismatch",
+            label
+        );
+    };
+
+    // Build a main chain branch and a wide fork (> MAX_ANTICONE_SIZE = 2048).
+    let (h1, _idx1) =
+        insert_and_activate(&mut inner, genesis.hash(), 1, 0, 10_000, vec![]);
+    let (m2, idx_m2) =
+        insert_and_activate(&mut inner, h1, 2, 0, 10_000, vec![]);
+
+    // Fork root with two children so removing the root via referee promotes its
+    // remaining child into the incremental anticone_barrier.
+    let (f_root, f_root_idx) =
+        insert_and_activate(&mut inner, h1, 2, 1, 1, vec![]);
+    let (f_child_keep, f_child_keep_idx) =
+        insert_and_activate(&mut inner, f_root, 3, 1, 1, vec![]);
+    let (f_child_ref, f_child_ref_idx) =
+        insert_and_activate(&mut inner, f_root, 3, 2, 1, vec![]);
+
+    // Add 2050 wide siblings off h1 so m2's future blocks exceed 2048 anticone.
+    for nonce in 2u64..=2051 {
+        insert_and_activate(&mut inner, h1, 2, nonce, 1, vec![]);
+    }
+
+    // m3 is the first block on the main chain whose anticone >= 2048; it
+    // populates AnticoneCacheEntry::Large.
+    let (m3, idx_m3) =
+        insert_and_activate(&mut inner, m2, 3, 0, 10_000, vec![]);
+    let _ = idx_m2;
+    assert!(matches!(
+        inner.anticone_cache.get(idx_m3),
+        Some(AnticoneCacheEntry::Large { .. })
+    ));
+
+    // Add a late sibling in parent_future(m3) AFTER m3 is cached so m4
+    // exercises `added_from_future` on the Large hit path as well.
+    let (late_sibling, late_sibling_idx) =
+        insert_and_activate(&mut inner, m3, 4, 9999, 1, vec![]);
+    let (_late_sibling_child, late_sibling_child_idx) =
+        insert_and_activate(&mut inner, late_sibling, 5, 1, 1, vec![]);
+    // Also add a child of f_child_ref so removing f_child_ref promotes it.
+    let (_f_grandchild, f_grandchild_idx) =
+        insert_and_activate(&mut inner, f_child_ref, 4, 1, 1, vec![]);
+
+    // Verify incremental `AnticoneCache::update` kept m3's Large entry exact.
+    let expected_anticone_m3 =
+        ConsensusNewBlockHandler::compute_anticone_bruteforce(&inner, idx_m3);
+    let expected_barrier_m3 =
+        ConsensusNewBlockHandler::compute_anticone_barrier_full(
+            &inner,
+            &expected_anticone_m3,
+        );
+    match inner.anticone_cache.get(idx_m3) {
+        Some(AnticoneCacheEntry::Large { anticone, barrier }) => {
+            assert_logical_eq(anticone, &expected_anticone_m3, "m3 anticone");
+            assert_logical_eq(barrier, &expected_barrier_m3, "m3 barrier");
+        }
+        _ => panic!("expected Large cache entry for m3"),
+    }
+
+    // m4 extends m3 while referencing f_root and f_child_ref.
+    // Call `compute_and_update_anticone` once (before activation) so it hits
+    // m3's Large entry cleanly without double-updating m3 with m4.
+    let mut m4_header = BlockHeaderBuilder::new()
+        .with_parent_hash(m3)
+        .with_height(4)
+        .with_nonce(0.into())
+        .with_difficulty(10_000.into())
+        .with_referee_hashes(vec![f_root, f_child_ref])
+        .build();
+    m4_header.pow_hash = Some(crate::pow::pow_quality_to_hash(
+        &cfx_types::U256::from(10_000u64),
+        &m4_header.nonce(),
+    ));
+    let m4_hash = m4_header.hash();
+    data_man.insert_block_header(m4_hash, Arc::new(m4_header.clone()), false);
+    let (idx_m4, _) = inner.insert(&m4_header);
+    consensus
+        .new_block_handler
+        .update_lcts_initial(&mut inner, idx_m4);
+    let (anticone_m4, barrier_m4) =
+        ConsensusNewBlockHandler::compute_and_update_anticone(
+            &mut inner, idx_m4,
+        );
+    let expected_anticone_m4 =
+        ConsensusNewBlockHandler::compute_anticone_bruteforce(&inner, idx_m4);
+    let expected_barrier_m4 =
+        ConsensusNewBlockHandler::compute_anticone_barrier_full(
+            &inner,
+            &expected_anticone_m4,
+        );
+    assert_logical_eq(&anticone_m4, &expected_anticone_m4, "m4 anticone");
+    assert_logical_eq(&barrier_m4, &expected_barrier_m4, "m4 barrier");
+    assert!(!anticone_m4.contains(f_root_idx as u32));
+    assert!(!anticone_m4.contains(f_child_ref_idx as u32));
+    assert!(anticone_m4.contains(late_sibling_idx as u32));
+    assert!(barrier_m4.contains(late_sibling_idx as u32));
+    assert!(anticone_m4.contains(late_sibling_child_idx as u32));
+    assert!(!barrier_m4.contains(late_sibling_child_idx as u32));
+    assert!(barrier_m4.contains(f_child_keep_idx as u32));
+    assert!(barrier_m4.contains(f_grandchild_idx as u32));
+    assert!(matches!(
+        inner.anticone_cache.get(idx_m4),
+        Some(AnticoneCacheEntry::Large { .. })
+    ));
+    let _ = f_child_keep;
 }

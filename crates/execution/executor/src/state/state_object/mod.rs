@@ -179,9 +179,8 @@ impl State {
         }
 
         if !loaded_storage.is_empty() {
-            self.db.insert_prefetched(
-                loaded_storage.into_iter().flatten().collect(),
-            );
+            self.db
+                .insert_prefetched(loaded_storage.into_iter().flatten());
         }
         Ok(())
     }

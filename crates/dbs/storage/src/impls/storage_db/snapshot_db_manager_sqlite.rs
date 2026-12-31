@@ -303,6 +303,24 @@ impl SnapshotDbManagerSqlite {
     fn open_kv_snapshot_readonly(
         &self, snapshot_path: PathBuf, try_open: bool,
     ) -> Result<Option<Arc<SnapshotKvDbSqlite>>> {
+        enum OpenLookup {
+            Missing,
+            ExclusiveWrite,
+            Closing,
+            Open(Arc<SnapshotKvDbSqlite>),
+        }
+        let lookup_open = |path: &PathBuf| -> OpenLookup {
+            let map = self.already_open_snapshots.read();
+            match map.get(path) {
+                None => OpenLookup::Missing,
+                Some(None) => OpenLookup::ExclusiveWrite,
+                Some(Some(weak)) => match Weak::upgrade(weak) {
+                    None => OpenLookup::Closing,
+                    Some(db) => OpenLookup::Open(db),
+                },
+            }
+        };
+
         if let Some((pinned_path, pinned_db)) =
             self.pinned_readonly_snapshot.read().as_ref()
         {
@@ -310,27 +328,19 @@ impl SnapshotDbManagerSqlite {
                 return Ok(Some(pinned_db.clone()));
             }
         }
-        if let Some(already_open) =
-            self.already_open_snapshots.read().get(&snapshot_path)
-        {
-            match already_open {
-                None => {
-                    // Already open for exclusive write
-                    return Ok(None);
-                }
-                Some(open_shared_weak) => {
-                    match Weak::upgrade(open_shared_weak) {
-                        None => {}
-                        Some(already_open) => {
-                            self.pin_readonly_snapshot(
-                                snapshot_path.as_path(),
-                                &already_open,
-                            );
-                            return Ok(Some(already_open));
-                        }
-                    }
-                }
+        match lookup_open(&snapshot_path) {
+            OpenLookup::ExclusiveWrite => {
+                // Already open for exclusive write
+                return Ok(None);
             }
+            OpenLookup::Open(already_open) => {
+                self.pin_readonly_snapshot(
+                    snapshot_path.as_path(),
+                    &already_open,
+                );
+                return Ok(Some(already_open));
+            }
+            OpenLookup::Missing | OpenLookup::Closing => {}
         }
         let file_exists = snapshot_path.exists();
         if file_exists {
@@ -349,40 +359,24 @@ impl SnapshotDbManagerSqlite {
             };
 
             // If it's not in already_open_snapshots, the sqlite db must have
-            // been closed.
-            while let Some(already_open) =
-                self.already_open_snapshots.read().get(&snapshot_path)
-            {
-                match already_open {
-                    None => {
+            // been closed. Release the map read lock before waiting or pinning
+            // so closing threads can acquire the write lock in `on_close`.
+            loop {
+                match lookup_open(&snapshot_path) {
+                    OpenLookup::Missing => break,
+                    OpenLookup::ExclusiveWrite => {
                         // Already open for exclusive write
                         return Ok(None);
                     }
-                    Some(open_shared_weak) => {
-                        match Weak::upgrade(open_shared_weak) {
-                            None => {
-                                // All `Arc` of the sqlite db have been dropped,
-                                // but the inner
-                                // struct (sqlite db itself) drop is called
-                                // after decreasing
-                                // the strong_ref count, so it may still be open
-                                // at this time,
-                                // and after it's closed it will be removed from
-                                // `already_open_snapshots`.
-                                // Thus, here we wait for it to be removed to
-                                // ensure that when we try
-                                // to open it, it's guaranteed to be closed.
-                                thread::sleep(Duration::from_millis(5));
-                                continue;
-                            }
-                            Some(already_open) => {
-                                self.pin_readonly_snapshot(
-                                    snapshot_path.as_path(),
-                                    &already_open,
-                                );
-                                return Ok(Some(already_open));
-                            }
-                        }
+                    OpenLookup::Closing => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    OpenLookup::Open(already_open) => {
+                        self.pin_readonly_snapshot(
+                            snapshot_path.as_path(),
+                            &already_open,
+                        );
+                        return Ok(Some(already_open));
                     }
                 }
             }

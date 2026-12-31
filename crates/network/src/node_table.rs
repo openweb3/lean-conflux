@@ -6,8 +6,10 @@ use crate::{ip_utils::*, AllowIP, Error, IpFilter};
 use cfx_types::H512;
 use cfx_util_macros::bail;
 use enum_map::{Enum, EnumMap};
-use io::StreamToken;
+use crate::StreamToken;
+use lazy_static::lazy_static;
 use log::{debug, warn};
+use parking_lot::Mutex;
 use rand::{self, prelude::SliceRandom, Rng};
 use rlp::{Decodable, DecoderError, Encodable, Rlp, RlpStream};
 use serde::Deserialize;
@@ -22,9 +24,10 @@ use std::{
         Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6,
         ToSocketAddrs,
     },
-    path::{Path, PathBuf},
+    path::PathBuf,
     slice,
     str::FromStr,
+    sync::atomic::{AtomicU64, Ordering},
     time::{self, Duration, SystemTime},
 };
 use strum::IntoEnumIterator;
@@ -33,7 +36,7 @@ use strum_macros::EnumIter;
 /// Node public key
 pub type NodeId = H512;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 /// Node address info
 pub struct NodeEndpoint {
@@ -164,7 +167,7 @@ impl FromStr for NodeEndpoint {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NodeEntry {
     pub id: NodeId,
     pub endpoint: NodeEndpoint,
@@ -373,6 +376,7 @@ pub struct NodeTable {
     node_index: HashMap<NodeId, NodeReputationIndex>,
     useless_nodes: HashSet<NodeId>,
     path: Option<PathBuf>,
+    save_on_drop: bool,
 }
 
 impl NodeTable {
@@ -388,10 +392,15 @@ impl NodeTable {
             node_index: HashMap::new(),
             path,
             useless_nodes: HashSet::new(),
+            save_on_drop: true,
         };
 
         node_table.load_from_file();
         node_table
+    }
+
+    pub fn set_save_on_drop(&mut self, enabled: bool) {
+        self.save_on_drop = enabled;
     }
 
     fn node_reputation(contact: &Option<NodeContact>) -> NodeReputation {
@@ -828,18 +837,14 @@ impl NodeTable {
 
     /// Save the (un)trusted_nodes.json file.
     pub fn save(&self) {
-        let path = match self.path {
-            Some(ref path) => Path::new(path),
-            None => return,
-        };
-
-        if let Some(dir) = path.parent() {
-            if let Err(e) = fs::create_dir_all(dir) {
-                warn!("Error creating node table directory: {:?}", e);
-                return;
-            }
+        if let Some(snapshot) = self.snapshot_for_save() {
+            snapshot.write();
         }
+    }
 
+    /// Snapshot the table in memory for asynchronous serialization/persistence.
+    pub fn snapshot_for_save(&self) -> Option<NodeTableSaveSnapshot> {
+        let path = self.path.clone()?;
         let node_ids = self.nodes(&IpFilter::default());
         let nodes = node_ids
             .into_iter()
@@ -850,18 +855,10 @@ impl NodeTable {
             .take(MAX_NODES)
             .map(Into::into)
             .collect();
-        let table = json::NodeTable { nodes };
-
-        match fs::File::create(path) {
-            Ok(file) => {
-                if let Err(e) = serde_json::to_writer_pretty(file, &table) {
-                    warn!("Error writing node table file: {:?}", e);
-                }
-            }
-            Err(e) => {
-                warn!("Error creating node table file: {:?}", e);
-            }
-        }
+        Some(NodeTableSaveSnapshot {
+            path,
+            table: json::NodeTable { nodes },
+        })
     }
 
     pub fn all(&self) -> Vec<NodeId> {
@@ -869,8 +866,72 @@ impl NodeTable {
     }
 }
 
+pub struct NodeTableSaveSnapshot {
+    path: PathBuf,
+    table: json::NodeTable,
+}
+
+lazy_static! {
+    /// Serializes all node-table disk writes across periodic background
+    /// snapshots, explicit `save_node_db()` calls, and `NodeTable::drop`.
+    static ref NODE_TABLE_IO_LOCK: Mutex<()> = Mutex::new(());
+}
+static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+impl NodeTableSaveSnapshot {
+    pub fn write(self) {
+        let _guard = NODE_TABLE_IO_LOCK.lock();
+        if let Some(dir) = self.path.parent() {
+            if !dir.as_os_str().is_empty() {
+                if let Err(e) = fs::create_dir_all(dir) {
+                    warn!("Error creating node table directory: {:?}", e);
+                    return;
+                }
+            }
+        }
+        let Some(file_name) = self.path.file_name() else {
+            warn!("Invalid node table path without file name: {:?}", self.path);
+            return;
+        };
+        let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(
+            "{}.tmp.{}.{}",
+            file_name.to_string_lossy(),
+            std::process::id(),
+            seq
+        );
+        let tmp_path = self.path.with_file_name(tmp_name);
+
+        let write_result = (|| -> std::io::Result<()> {
+            let file = fs::File::create(&tmp_path)?;
+            {
+                use std::io::{BufWriter, Write};
+                let mut writer = BufWriter::new(&file);
+                serde_json::to_writer_pretty(&mut writer, &self.table)
+                    .map_err(|e| {
+                        std::io::Error::new(std::io::ErrorKind::Other, e)
+                    })?;
+                writer.flush()?;
+            }
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp_path, &self.path)?;
+            Ok(())
+        })();
+
+        if let Err(e) = write_result {
+            warn!("Error writing node table file {:?}: {:?}", self.path, e);
+            let _ = fs::remove_file(&tmp_path);
+        }
+    }
+}
+
 impl Drop for NodeTable {
-    fn drop(&mut self) { self.save(); }
+    fn drop(&mut self) {
+        if self.save_on_drop {
+            self.save();
+        }
+    }
 }
 
 /// Check if node url is valid

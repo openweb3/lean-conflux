@@ -296,14 +296,13 @@ pub struct Database {
     block_opts: BlockBasedOptions,
     // Dirty values added with `write_buffered`. Cleaned on `flush`.
     overlay: RwLock<Vec<HashMap<DBKey, KeyState>>>,
-    // Fast-path flag so unbuffered `write()`/`get()` skip locking `overlay`.
-    #[ignore_malloc_size_of = "insignificant"]
-    has_overlay: AtomicBool,
     // Values currently being flushed. Cleared when `flush` completes.
     flushing: RwLock<Vec<HashMap<DBKey, KeyState>>>,
     // Prevents concurrent flushes.
     // Value indicates if a flush is in progress.
     flushing_lock: Mutex<bool>,
+    // Fast-path flag: true while `overlay` or `flushing` may contain entries.
+    has_buffered: AtomicBool,
 }
 
 #[inline]
@@ -460,11 +459,11 @@ impl Database {
             overlay: RwLock::new(
                 (0..=num_cols).map(|_| HashMap::new()).collect(),
             ),
-            has_overlay: AtomicBool::new(false),
             flushing: RwLock::new(
                 (0..=num_cols).map(|_| HashMap::new()).collect(),
             ),
             flushing_lock: Mutex::new(false),
+            has_buffered: AtomicBool::new(false),
             path: path.to_owned(),
             read_opts,
             write_opts,
@@ -481,7 +480,6 @@ impl Database {
             return;
         }
         let mut overlay = self.overlay.write();
-        self.has_overlay.store(true, Ordering::Release);
         let ops = tr.ops;
         for op in ops {
             match op {
@@ -496,6 +494,7 @@ impl Database {
                 }
             }
         }
+        self.has_buffered.store(true, Ordering::Release);
     }
 
     /// Commit buffered changes to database. Must be called under `flush_lock`
@@ -507,8 +506,23 @@ impl Database {
                 let batch = WriteBatch::default();
                 {
                     let mut overlay = self.overlay.write();
-                    mem::swap(&mut *overlay, &mut *self.flushing.write());
-                    self.has_overlay.store(false, Ordering::Release);
+                    let mut flushing = self.flushing.write();
+                    if flushing.iter().all(|c| c.is_empty()) {
+                        mem::swap(&mut *overlay, &mut *flushing);
+                    } else {
+                        // A previous flush failed and left pending ops in
+                        // `flushing`. Merge newer `overlay` ops on top so no
+                        // previously queued updates are lost or hidden.
+                        for (col, col_overlay) in
+                            overlay.iter_mut().enumerate()
+                        {
+                            if let Some(col_flushing) = flushing.get_mut(col) {
+                                for (key, state) in col_overlay.drain() {
+                                    col_flushing.insert(key, state);
+                                }
+                            }
+                        }
+                    }
                 }
                 {
                     for (c, column) in self.flushing.read().iter().enumerate() {
@@ -536,9 +550,16 @@ impl Database {
                     cfs.db.write_opt(&batch, &self.write_opts),
                 )?;
 
-                for column in self.flushing.write().iter_mut() {
-                    column.clear();
-                    column.shrink_to_fit();
+                {
+                    let overlay = self.overlay.read();
+                    let mut flushing = self.flushing.write();
+                    for column in flushing.iter_mut() {
+                        column.clear();
+                        column.shrink_to_fit();
+                    }
+                    if overlay.iter().all(|c| c.is_empty()) {
+                        self.has_buffered.store(false, Ordering::Release);
+                    }
                 }
                 Ok(())
             }
@@ -578,70 +599,81 @@ impl Database {
         result
     }
 
-    /// Commit transaction to database.
-    pub fn write(&self, tr: DBTransaction) -> io::Result<()> {
+    /// Commit transaction to database, borrowing its operations so callers can
+    /// retry the same transaction if writing fails.
+    pub fn write_ref(&self, tr: &DBTransaction) -> io::Result<()> {
+        // Follow flush()'s exact lock order:
+        // `flushing_lock` -> `db.read()` -> `overlay.write()` -> `flushing.write()`.
+        // Holding `overlay.write()` and `flushing.write()` across the direct
+        // RocksDB write prevents concurrent `write_buffered` from racing with
+        // path selection or inserting newer entries that invalidation would drop.
+        let _flush_lock = self.flushing_lock.lock();
+        if *_flush_lock {
+            return Err(other_io_err(
+                "Database write failure. Running low on memory perhaps?",
+            ));
+        }
         match *self.db.read() {
             Some(ref cfs) => {
                 let batch = WriteBatch::default();
-                let ops = tr.ops;
-                if self.has_overlay.load(Ordering::Acquire) {
-                    let mut overlay = self.overlay.write();
-                    for op in ops {
-                        // remove any buffered operation for this key
-                        overlay[op.col() as usize].remove(op.key());
-                        match op {
-                            DBOp::Insert { col, key, value } => batch
-                                .put_cf(cfs.get_cf(col as usize), &key, &value)
-                                .map_err(other_io_err)?,
-                            DBOp::Delete { col, key } => batch
-                                .delete_cf(cfs.get_cf(col as usize), &key)
-                                .map_err(other_io_err)?,
-                            DBOp::DeletePrefix { .. } => {
-                                unimplemented!("DeletePrefix is not supported")
-                            }
-                        }
-                    }
-                } else {
-                    for op in ops {
-                        match op {
-                            DBOp::Insert { col, key, value } => batch
-                                .put_cf(cfs.get_cf(col as usize), &key, &value)
-                                .map_err(other_io_err)?,
-                            DBOp::Delete { col, key } => batch
-                                .delete_cf(cfs.get_cf(col as usize), &key)
-                                .map_err(other_io_err)?,
-                            DBOp::DeletePrefix { .. } => {
-                                unimplemented!("DeletePrefix is not supported")
-                            }
+                for op in &tr.ops {
+                    match op {
+                        DBOp::Insert { col, key, value } => batch
+                            .put_cf(cfs.get_cf(*col as usize), key, value)
+                            .map_err(other_io_err)?,
+                        DBOp::Delete { col, key } => batch
+                            .delete_cf(cfs.get_cf(*col as usize), key)
+                            .map_err(other_io_err)?,
+                        DBOp::DeletePrefix { .. } => {
+                            unimplemented!("DeletePrefix is not supported")
                         }
                     }
                 }
 
+                let mut overlay = self.overlay.write();
+                let mut flushing = self.flushing.write();
                 check_for_corruption(
                     &self.path,
                     cfs.db.write_opt(&batch, &self.write_opts),
-                )
+                )?;
+
+                if self.has_buffered.load(Ordering::Relaxed) {
+                    for op in &tr.ops {
+                        overlay[op.col() as usize].remove(op.key());
+                        flushing[op.col() as usize].remove(op.key());
+                    }
+                    if overlay.iter().all(|c| c.is_empty())
+                        && flushing.iter().all(|c| c.is_empty())
+                    {
+                        self.has_buffered.store(false, Ordering::Release);
+                    }
+                }
+                Ok(())
             }
             None => Err(other_io_err("Database is closed")),
         }
+    }
+
+    /// Commit transaction to database.
+    pub fn write(&self, tr: DBTransaction) -> io::Result<()> {
+        self.write_ref(&tr)
     }
 
     /// Get value by key.
     pub fn get(&self, col: u32, key: &[u8]) -> io::Result<Option<DBValue>> {
         match *self.db.read() {
             Some(ref cfs) => {
-                if self.has_overlay.load(Ordering::Acquire) {
-                    let overlay = &self.overlay.read()[col as usize];
-                    match overlay.get(key) {
-                        Some(&KeyState::Insert(ref value)) => {
-                            return Ok(Some(value.clone()));
-                        }
-                        Some(&KeyState::Delete) => return Ok(None),
-                        None => {}
+                let overlay = self.overlay.read();
+                match overlay[col as usize].get(key) {
+                    Some(&KeyState::Insert(ref value)) => {
+                        return Ok(Some(value.clone()));
                     }
+                    Some(&KeyState::Delete) => return Ok(None),
+                    None => {}
                 }
-                let flushing = &self.flushing.read()[col as usize];
-                match flushing.get(key) {
+                let flushing = self.flushing.read();
+                drop(overlay);
+                match flushing[col as usize].get(key) {
                     Some(&KeyState::Insert(ref value)) => {
                         Ok(Some(value.clone()))
                     }
@@ -665,8 +697,8 @@ impl Database {
     fn close(&self) {
         *self.db.write() = None;
         self.overlay.write().clear();
-        self.has_overlay.store(false, Ordering::Release);
         self.flushing.write().clear();
+        self.has_buffered.store(false, Ordering::Release);
     }
 
     /// Restore the database from a copy at given path.
@@ -702,7 +734,6 @@ impl Database {
         *self.db.write() = mem::replace(&mut *db.db.write(), None);
         *self.overlay.write() =
             mem::replace(&mut *db.overlay.write(), Vec::new());
-        self.has_overlay.store(false, Ordering::Release);
         *self.flushing.write() =
             mem::replace(&mut *db.flushing.write(), Vec::new());
         Ok(())
@@ -1054,5 +1085,97 @@ mod tests {
             db.get(0, b"cold_key").unwrap().as_deref(),
             Some(&b"cold_val"[..])
         );
+    }
+
+    #[test]
+    fn write_ref_borrows_and_flush_merges_pending_flushing() {
+        let tempdir = tempdir().unwrap();
+        let db = Database::open(
+            &DatabaseConfig::default(),
+            tempdir.path().to_str().unwrap(),
+        )
+        .unwrap();
+
+        let mut tx = db.transaction();
+        tx.put(0, b"k1", b"v1");
+        db.write_ref(&tx).unwrap();
+        // Original transaction ops remain intact for retry.
+        assert_eq!(tx.ops.len(), 1);
+        assert_eq!(db.get(0, b"k1").unwrap().as_deref(), Some(&b"v1"[..]));
+
+        // Simulate a failed flush leaving ops in `flushing`, then buffer a
+        // newer update to `k2`, an unrelated `k3`, and overwrite `k4` directly.
+        db.flushing.write()[0]
+            .insert(DBKey::from_slice(b"k2"), KeyState::Insert(b"old".to_vec()));
+        db.flushing.write()[0]
+            .insert(DBKey::from_slice(b"k3"), KeyState::Insert(b"keep".to_vec()));
+        db.flushing.write()[0]
+            .insert(DBKey::from_slice(b"k4"), KeyState::Insert(b"old".to_vec()));
+        db.has_buffered.store(true, Ordering::Release);
+
+        let mut direct = db.transaction();
+        direct.put(0, b"k4", b"direct_new");
+        db.write_ref(&direct).unwrap();
+        assert_eq!(db.get(0, b"k4").unwrap().as_deref(), Some(&b"direct_new"[..]));
+
+        let mut newer = db.transaction();
+        newer.put(0, b"k2", b"new");
+        db.write_buffered(newer);
+
+        db.flush().unwrap();
+        assert_eq!(db.get(0, b"k2").unwrap().as_deref(), Some(&b"new"[..]));
+        assert_eq!(db.get(0, b"k3").unwrap().as_deref(), Some(&b"keep"[..]));
+        assert_eq!(db.get(0, b"k4").unwrap().as_deref(), Some(&b"direct_new"[..]));
+    }
+
+    #[test]
+    fn write_ref_and_write_buffered_concurrent_ordering() {
+        use std::sync::Arc;
+        let tempdir = tempdir().unwrap();
+        let db = Arc::new(
+            Database::open(
+                &DatabaseConfig::default(),
+                tempdir.path().to_str().unwrap(),
+            )
+            .unwrap(),
+        );
+
+        let rounds = 200u32;
+        let db_buf = db.clone();
+        let buf_thread = std::thread::spawn(move || {
+            for i in 0..rounds {
+                let mut tx = db_buf.transaction();
+                tx.put(0, format!("shared_{}", i).as_bytes(), b"buffered");
+                db_buf.write_buffered(tx);
+            }
+        });
+        let db_dir = db.clone();
+        let dir_thread = std::thread::spawn(move || {
+            for i in 0..rounds {
+                let mut tx = db_dir.transaction();
+                tx.put(0, format!("shared_{}", i).as_bytes(), b"direct");
+                db_dir.write_ref(&tx).unwrap();
+            }
+        });
+        buf_thread.join().unwrap();
+        dir_thread.join().unwrap();
+
+        // After flush, every key must match what get() observed before flush
+        // (no newer buffered entry lost by a racing direct write invalidation).
+        let before_flush: Vec<_> = (0..rounds)
+            .map(|i| {
+                db.get(0, format!("shared_{}", i).as_bytes())
+                    .unwrap()
+                    .expect("key must exist")
+            })
+            .collect();
+        db.flush().unwrap();
+        for (i, expected) in before_flush.into_iter().enumerate() {
+            let after = db
+                .get(0, format!("shared_{}", i).as_bytes())
+                .unwrap()
+                .expect("key must exist after flush");
+            assert_eq!(after, expected);
+        }
     }
 }

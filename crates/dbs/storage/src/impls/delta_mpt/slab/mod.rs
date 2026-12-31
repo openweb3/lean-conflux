@@ -113,8 +113,12 @@ use super::super::{
 use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
 use parking_lot::Mutex;
 use std::{
-    cell::UnsafeCell, fmt, iter::IntoIterator, marker::PhantomData, ops, ptr,
-    slice,
+    cell::UnsafeCell,
+    fmt,
+    iter::IntoIterator,
+    marker::PhantomData,
+    ops, ptr, slice,
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
 /// Pre-allocated storage for a uniform data type.
@@ -141,6 +145,9 @@ pub struct Slab<T, E: EntryTrait<EntryType = T> = Entry<T>> {
 
     /// Fields which are modified when allocate / delete an entry.
     alloc_fields: Mutex<AllocRelatedFields>,
+
+    /// Lock-free mirror of `alloc_fields.used` for fast `len()` checks.
+    used_atomic: AtomicUsize,
 
     value_type: PhantomData<T>,
 }
@@ -382,6 +389,7 @@ impl<T, E: EntryTrait<EntryType = T>> Default for Slab<T, E> {
         Self {
             entries: Default::default(),
             alloc_fields: Default::default(),
+            used_atomic: AtomicUsize::new(0),
             value_type: PhantomData,
         }
     }
@@ -595,7 +603,7 @@ impl<T, E: EntryTrait<EntryType = T>> Slab<T, E> {
     /// }
     ///
     /// assert_eq!(3, slab.len());
-    pub fn len(&self) -> usize { self.alloc_fields.lock().used }
+    pub fn len(&self) -> usize { self.used_atomic.load(Ordering::Relaxed) }
 
     /// Return `true` if there are no values stored in the slab.
     ///
@@ -772,6 +780,8 @@ impl<T, E: EntryTrait<EntryType = T>> Slab<T, E> {
             Err(Error::OutOfMem)
         } else {
             alloc_fields.used += 1;
+            self.used_atomic
+                .store(alloc_fields.used, Ordering::Relaxed);
             if key == alloc_fields.size_initialized {
                 alloc_fields.next = key + 1;
                 alloc_fields.size_initialized = alloc_fields.next;
@@ -858,6 +868,8 @@ impl<T, E: EntryTrait<EntryType = T>> Slab<T, E> {
             Err(Error::SlabKeyError)
         } else {
             alloc_fields.used -= 1;
+            self.used_atomic
+                .store(alloc_fields.used, Ordering::Relaxed);
             alloc_fields.next = key;
             Ok(entry.take_occupied_and_replace_with_vacant_index(next))
         }

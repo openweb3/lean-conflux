@@ -265,7 +265,7 @@ pub fn handle(
                 op = Some(UpdateNodeOperation::Remove)
             }
 
-            network::Error::SocketIo(_) | network::Error::Msg(_) => {
+            network::Error::Msg(_) => {
                 op = Some(UpdateNodeOperation::Failure)
             }
         },

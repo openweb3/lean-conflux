@@ -41,8 +41,9 @@ impl SystemDB {
             return Ok(());
         }
         let mut tx = self.key_value.transaction();
+        tx.ops.reserve(ops.len());
         for (col, key, value) in ops {
-            tx.put(col, &key, &value);
+            tx.put_vec(col, &key, value);
         }
         self.key_value.write(tx)
     }

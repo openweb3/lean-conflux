@@ -35,6 +35,7 @@ use cfx_types::{
     AddressSpaceUtil, AllChainID, BigEndianHash, Space, H160, H256,
     KECCAK_EMPTY_BLOOM, U256, U512,
 };
+use hibitset::{BitSet, BitSetLike};
 use metrics::{register_meter_with_group, Meter, MeterTimer};
 use primitives::{
     compute_block_number, receipt::BlockReceipts, Block, BlockHeader,
@@ -47,6 +48,7 @@ use crate::{
         PosRewardInfo,
     },
     consensus::{
+        anticone_cache::AnticoneCacheEntry,
         consensus_inner::{
             consensus_new_block_handler::ConsensusNewBlockHandler,
             StateBlameInfo,
@@ -124,6 +126,7 @@ pub struct PendingStateValidEntry {
     pub block_hash: H256,
     pub parent_hash: H256,
     pub deferred_state_hash: H256,
+    pub height: u64,
 }
 
 #[derive(Debug)]
@@ -146,6 +149,7 @@ pub struct DeferredRewardExecutionInfo {
     pub epoch_blocks: Vec<Arc<Block>>,
     pub epoch_block_anticone_difficulties: Vec<U512>,
     pub anchor_hash: H256,
+    pub anchor_height: u64,
     /// `Some((valid, blame_info))` when anchored in `ConsensusGraphInner`;
     /// `None` when anchored in `ConsensusExecutionHandler`'s cache from an
     /// earlier enqueued task.
@@ -164,9 +168,25 @@ pub enum EpochRewardInfo {
 enum ExecutionTask {
     ExecuteEpoch(EpochExecutionTask),
     GetResult(GetExecutionResultTask),
+    PruneStateValidCache(u64),
+    ResetStateValidCache,
 
     /// Stop task is used to stop the execution thread
     Stop,
+}
+
+#[derive(Debug)]
+struct PendingEpochCounter(Arc<AtomicUsize>);
+
+impl PendingEpochCounter {
+    fn new(counter: Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Relaxed);
+        Self(counter)
+    }
+}
+
+impl Drop for PendingEpochCounter {
+    fn drop(&mut self) { self.0.fetch_sub(1, Relaxed); }
 }
 
 /// The EpochExecutionTask struct includes all the information needed to execute
@@ -182,7 +202,7 @@ pub struct EpochExecutionTask {
     //  epoch execution, not to be set from task.
     on_local_pivot: bool,
     force_recompute: bool,
-    counted_in_queue: bool,
+    pending_counter: Option<PendingEpochCounter>,
 }
 
 impl EpochExecutionTask {
@@ -213,7 +233,7 @@ impl EpochExecutionTask {
             reward_info,
             on_local_pivot,
             force_recompute,
-            counted_in_queue: false,
+            pending_counter: None,
         }
     }
 }
@@ -248,9 +268,9 @@ pub struct ConsensusExecutor {
     pub handler: Arc<ConsensusExecutionHandler>,
 
     /// Tracks pivot block hashes already enqueued for deferred `state_valid`
-    /// resolution on the execution worker thread so each task only carries the
-    /// delta chain.
-    enqueued_state_valid: Mutex<HashSet<H256>>,
+    /// resolution on the execution worker thread (mapped to height for
+    /// checkpoint pruning) so each task only carries the delta chain.
+    enqueued_state_valid: Mutex<HashMap<H256, u64>>,
 
     /// Number of epoch execution tasks currently queued or executing.
     pending_execution_epochs: Arc<AtomicUsize>,
@@ -275,7 +295,6 @@ impl ConsensusExecutor {
             verification_config,
             machine,
             pos_verifier,
-            pending_execution_epochs.clone(),
         ));
         let (sender, receiver) = channel();
 
@@ -287,7 +306,7 @@ impl ConsensusExecutor {
             stopped: stopped.clone(),
             in_flight_lookahead: in_flight_lookahead.clone(),
             handler: handler.clone(),
-            enqueued_state_valid: Mutex::new(HashSet::new()),
+            enqueued_state_valid: Mutex::new(HashMap::new()),
             pending_execution_epochs,
             consensus_graph_bench_mode: bench_mode,
         };
@@ -356,7 +375,7 @@ impl ConsensusExecutor {
                         if let Some(pool) =
                             handler.execution_state_prefetcher.as_ref()
                         {
-                            if in_flight_lookahead.load(Relaxed) < 2
+                            if in_flight_lookahead.load(Relaxed) < 1
                                 && !pending_tasks.is_empty()
                             {
                                 if lookahead_submitted.len() > 2048 {
@@ -384,12 +403,24 @@ impl ConsensusExecutor {
                                     }
                                 }
                                 if !upcoming_blocks.is_empty() {
-                                    if let Some(base_parent_hash) = handler
+                                    let base_state_hash = if handler
                                         .data_man
-                                        .block_header_by_hash(
+                                        .get_epoch_execution_commitment(
                                             &cur_task.epoch_hash,
                                         )
-                                        .map(|h| *h.parent_hash())
+                                        .is_some()
+                                    {
+                                        Some(cur_task.epoch_hash)
+                                    } else {
+                                        handler
+                                            .data_man
+                                            .block_header_by_hash(
+                                                &cur_task.epoch_hash,
+                                            )
+                                            .map(|h| *h.parent_hash())
+                                    };
+                                    if let Some(base_parent_hash) =
+                                        base_state_hash
                                     {
                                         let data_man = handler.data_man.clone();
                                         let stopped = stopped.clone();
@@ -679,15 +710,10 @@ impl ConsensusExecutor {
 
                 let epoch_difficulty =
                     inner.arena[pivot_arena_index].difficulty;
-                let anticone_cutoff_epoch_anticone_set_ref_opt = inner
-                    .anticone_cache
-                    .get(anticone_penalty_cutoff_epoch_arena_index);
-                let anticone_cutoff_epoch_anticone_set;
-                if let Some(r) = anticone_cutoff_epoch_anticone_set_ref_opt {
-                    anticone_cutoff_epoch_anticone_set = r.clone();
-                } else {
-                    anticone_cutoff_epoch_anticone_set = ConsensusNewBlockHandler::compute_anticone_hashset_bruteforce(inner, anticone_penalty_cutoff_epoch_arena_index);
-                }
+                let anticone_cutoff_epoch_anticone_set = get_owned_anticone(
+                    inner,
+                    anticone_penalty_cutoff_epoch_arena_index,
+                );
                 let ordered_epoch_blocks = inner.get_ordered_executable_epoch_blocks(pivot_arena_index).clone();
                 for index in ordered_epoch_blocks.iter() {
                     let block_consensus_node = &inner.arena[*index];
@@ -712,22 +738,12 @@ impl ConsensusExecutor {
                     // it to 0.
                     let mut anticone_difficulty: U512 = 0.into();
                     if !no_reward {
-                        let block_consensus_node_anticone_opt =
-                            inner.anticone_cache.get(*index);
-                        let block_consensus_node_anticone = if let Some(r) = block_consensus_node_anticone_opt {
-                            r.clone()
-                        } else {
-                            ConsensusNewBlockHandler::compute_anticone_hashset_bruteforce(inner, *index)
-                        };
-
-                        for idx in block_consensus_node_anticone {
-                            if inner.is_same_era(idx, pivot_arena_index) && !anticone_cutoff_epoch_anticone_set.contains(&idx) {
-                                anticone_difficulty +=
-                                    U512::from(U256::from(inner.block_weight(
-                                        idx
-                                    )));
-                            }
-                        }
+                        anticone_difficulty = compute_anticone_difficulty(
+                            inner,
+                            pivot_arena_index,
+                            *index,
+                            &anticone_cutoff_epoch_anticone_set,
+                        );
 
                         // TODO: check the clear definition of anticone penalty,
                         // normally and around the time of difficulty
@@ -788,22 +804,32 @@ impl ConsensusExecutor {
                 .map(EpochRewardInfo::Ready);
         }
 
-        let (anchor_hash, anchor_state_valid, pending_state_valid_chain) = {
+        let (
+            anchor_hash,
+            anchor_height,
+            anchor_state_valid,
+            pending_state_valid_chain,
+        ) = {
             let enqueued = self.enqueued_state_valid.lock();
             let mut chain = Vec::new();
             let mut cur = pivot_arena_index;
             let anchor = loop {
                 let cur_hash = inner.arena[cur].hash;
-                if enqueued.contains(&cur_hash) {
-                    break Some((cur_hash, None));
+                let cur_height = inner.arena[cur].height;
+                if enqueued.contains_key(&cur_hash) {
+                    break Some((cur_hash, cur_height, None));
                 }
                 if let Some(valid) = inner.arena[cur].data.state_valid {
                     let blame_info = inner.arena[cur].data.blame_info;
                     if valid || blame_info.is_some() {
-                        break Some((cur_hash, Some((valid, blame_info))));
+                        break Some((
+                            cur_hash,
+                            cur_height,
+                            Some((valid, blame_info)),
+                        ));
                     }
                 }
-                if inner.arena[cur].height == inner.cur_era_genesis_height {
+                if cur_height == inner.cur_era_genesis_height {
                     break None;
                 }
                 let deferred_idx = match inner.get_deferred_state_arena_index(cur) {
@@ -818,14 +844,20 @@ impl ConsensusExecutor {
                     block_hash: cur_hash,
                     parent_hash: inner.arena[parent].hash,
                     deferred_state_hash: inner.arena[deferred_idx].hash,
+                    height: cur_height,
                 });
                 cur = parent;
             };
             drop(enqueued);
             match anchor {
-                Some((anchor_hash, anchor_state_valid)) => {
+                Some((anchor_hash, anchor_height, anchor_state_valid)) => {
                     chain.reverse();
-                    (anchor_hash, anchor_state_valid, chain)
+                    (
+                        anchor_hash,
+                        anchor_height,
+                        anchor_state_valid,
+                        chain,
+                    )
                 }
                 None => {
                     return self
@@ -843,18 +875,10 @@ impl ConsensusExecutor {
             .get_ordered_executable_epoch_blocks(pivot_arena_index)
             .clone();
         let epoch_difficulty = inner.arena[pivot_arena_index].difficulty;
-        let anticone_cutoff_epoch_anticone_set =
-            if let Some(r) = inner
-                .anticone_cache
-                .get(anticone_penalty_cutoff_epoch_arena_index)
-            {
-                r.clone()
-            } else {
-                ConsensusNewBlockHandler::compute_anticone_hashset_bruteforce(
-                    inner,
-                    anticone_penalty_cutoff_epoch_arena_index,
-                )
-            };
+        let anticone_cutoff_epoch_anticone_set = get_owned_anticone(
+            inner,
+            anticone_penalty_cutoff_epoch_arena_index,
+        );
 
         let mut pending_hashes: HashSet<H256> = pending_state_valid_chain
             .iter()
@@ -864,7 +888,7 @@ impl ConsensusExecutor {
 
         let enqueued_snapshot = self.enqueued_state_valid.lock();
         let is_covered = |h: &H256| {
-            pending_hashes.contains(h) || enqueued_snapshot.contains(h)
+            pending_hashes.contains(h) || enqueued_snapshot.contains_key(h)
         };
 
         let mut epoch_block_anticone_difficulties =
@@ -878,22 +902,12 @@ impl ConsensusExecutor {
             let mut anticone_difficulty: U512 = 0.into();
             let mut penalized = partial_invalid;
             if !partial_invalid {
-                let block_consensus_node_anticone =
-                    if let Some(r) = inner.anticone_cache.get(*index) {
-                        r.clone()
-                    } else {
-                        ConsensusNewBlockHandler::compute_anticone_hashset_bruteforce(
-                            inner, *index,
-                        )
-                    };
-                for idx in block_consensus_node_anticone {
-                    if inner.is_same_era(idx, pivot_arena_index)
-                        && !anticone_cutoff_epoch_anticone_set.contains(&idx)
-                    {
-                        anticone_difficulty +=
-                            U512::from(U256::from(inner.block_weight(idx)));
-                    }
-                }
+                anticone_difficulty = compute_anticone_difficulty(
+                    inner,
+                    pivot_arena_index,
+                    *index,
+                    &anticone_cutoff_epoch_anticone_set,
+                );
                 if anticone_difficulty / U512::from(epoch_difficulty)
                     >= anticone_penalty_ratio
                 {
@@ -1016,20 +1030,14 @@ impl ConsensusExecutor {
         }
         drop(enqueued_snapshot);
 
-        // Record the newly enqueued chain entries only after all fallbacks
-        // have passed so future tasks can anchor directly on them.
-        if !pending_state_valid_chain.is_empty() {
-            let mut enqueued = self.enqueued_state_valid.lock();
-            for entry in &pending_state_valid_chain {
-                enqueued.insert(entry.block_hash);
-            }
-        }
-
+        // Do not insert into `enqueued_state_valid` until `enqueue_epoch`
+        // successfully sends this task to the worker thread.
         Some(EpochRewardInfo::Deferred(DeferredRewardExecutionInfo {
             past_block_count: inner.arena[pivot_arena_index].past_num_blocks,
             epoch_blocks,
             epoch_block_anticone_difficulties,
             anchor_hash,
+            anchor_height,
             anchor_state_valid,
             pending_state_valid_chain,
             block_votes,
@@ -1154,22 +1162,61 @@ impl ConsensusExecutor {
     /// holding inner lock.
     pub fn enqueue_epoch(&self, mut task: EpochExecutionTask) -> bool {
         if !self.consensus_graph_bench_mode {
-            task.counted_in_queue = true;
-            self.pending_execution_epochs.fetch_add(1, Relaxed);
+            let newly_enqueued: Vec<(H256, u64)> = match task.reward_info {
+                Some(EpochRewardInfo::Deferred(ref d)) => {
+                    let mut items = Vec::with_capacity(
+                        d.pending_state_valid_chain.len()
+                            + usize::from(d.anchor_state_valid.is_some()),
+                    );
+                    if d.anchor_state_valid.is_some() {
+                        items.push((d.anchor_hash, d.anchor_height));
+                    }
+                    for entry in &d.pending_state_valid_chain {
+                        items.push((entry.block_hash, entry.height));
+                    }
+                    items
+                }
+                _ => Vec::new(),
+            };
+            task.pending_counter =
+                Some(PendingEpochCounter::new(self.pending_execution_epochs.clone()));
             if self
                 .sender
                 .lock()
                 .send(ExecutionTask::ExecuteEpoch(task))
                 .is_ok()
             {
+                if !newly_enqueued.is_empty() {
+                    let mut enqueued = self.enqueued_state_valid.lock();
+                    for (hash, height) in newly_enqueued {
+                        enqueued.insert(hash, height);
+                    }
+                }
                 true
             } else {
-                self.pending_execution_epochs.fetch_sub(1, Relaxed);
                 false
             }
         } else {
             true
         }
+    }
+
+    pub fn prune_state_valid_cache(&self, min_height: u64) {
+        self.enqueued_state_valid
+            .lock()
+            .retain(|_, height| *height >= min_height);
+        let _ = self
+            .sender
+            .lock()
+            .send(ExecutionTask::PruneStateValidCache(min_height));
+    }
+
+    pub fn reset_state_valid_cache(&self) {
+        self.enqueued_state_valid.lock().clear();
+        let _ = self
+            .sender
+            .lock()
+            .send(ExecutionTask::ResetStateValidCache);
     }
 
     /// Execute the epoch synchronously
@@ -1247,6 +1294,8 @@ impl ConsensusExecutor {
         {
             std::thread::yield_now();
         }
+        self.enqueued_state_valid.lock().clear();
+        self.handler.state_valid_cache.lock().clear();
     }
 
     /// Binary search to find the starting point so we can execute to the end of
@@ -1411,8 +1460,9 @@ pub struct ConsensusExecutionHandler {
     execution_state_prefetcher: Option<ThreadPool>,
     txpool_notify_sender: Mutex<Option<Sender<Vec<primitives::Account>>>>,
     txpool_notify_thread: Mutex<Option<JoinHandle<()>>>,
-    state_valid_cache: Mutex<HashMap<H256, (bool, Option<StateBlameInfo>)>>,
-    pending_execution_epochs: Arc<AtomicUsize>,
+    state_valid_cache:
+        Mutex<HashMap<H256, (u64, bool, Option<StateBlameInfo>)>>,
+    pub txpool_handoff_lock: Arc<Mutex<()>>,
 }
 
 impl Drop for ConsensusExecutionHandler {
@@ -1430,7 +1480,6 @@ impl ConsensusExecutionHandler {
         config: ConsensusExecutionConfiguration,
         verification_config: VerificationConfig, machine: Arc<Machine>,
         pos_verifier: Arc<PosVerifier>,
-        pending_execution_epochs: Arc<AtomicUsize>,
     ) -> Self {
         let (txpool_tx, txpool_rx) = channel::<Vec<primitives::Account>>();
         let txpool_clone = tx_pool.clone();
@@ -1464,7 +1513,7 @@ impl ConsensusExecutionHandler {
             txpool_notify_sender: Mutex::new(Some(txpool_tx)),
             txpool_notify_thread: Mutex::new(Some(txpool_notify_thread)),
             state_valid_cache: Mutex::new(HashMap::new()),
-            pending_execution_epochs,
+            txpool_handoff_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -1507,8 +1556,10 @@ impl ConsensusExecutionHandler {
         &self, deferred: DeferredRewardExecutionInfo,
     ) -> RewardExecutionInfo {
         let mut cache = self.state_valid_cache.lock();
-        if let Some(anchor_val) = deferred.anchor_state_valid {
-            cache.entry(deferred.anchor_hash).or_insert(anchor_val);
+        if let Some((valid, blame)) = deferred.anchor_state_valid {
+            cache
+                .entry(deferred.anchor_hash)
+                .or_insert((deferred.anchor_height, valid, blame));
         }
 
         for entry in deferred.pending_state_valid_chain {
@@ -1526,7 +1577,7 @@ impl ConsensusExecutionHandler {
             let r0 = exec_commitment.receipts_root;
             let b0 = exec_commitment.logs_bloom_hash;
 
-            let &(parent_valid, parent_blame_info) = cache
+            let &(_, parent_valid, parent_blame_info) = cache
                 .get(&entry.parent_hash)
                 .expect("parent state_valid cached");
             let state_blame_info = Self::compute_blame_info_from_parent(
@@ -1550,6 +1601,7 @@ impl ConsensusExecutionHandler {
             cache.insert(
                 entry.block_hash,
                 (
+                    entry.height,
                     state_valid,
                     if state_valid {
                         None
@@ -1568,17 +1620,19 @@ impl ConsensusExecutionHandler {
             let no_reward = match vote {
                 DeferredBlockRewardVote::Decided { no_reward } => no_reward,
                 DeferredBlockRewardVote::Pivot { pivot_hash } => {
-                    !cache.get(&pivot_hash).expect("pivot cached").0
+                    !cache.get(&pivot_hash).expect("pivot cached").1
                 }
                 DeferredBlockRewardVote::NonPivot {
                     valid_ancestor_hash,
                     invalid_ancestor_hashes,
                 } => {
                     !(valid_ancestor_hash
-                        .map_or(true, |h| cache.get(&h).expect("ancestor cached").0)
+                        .map_or(true, |h| {
+                            cache.get(&h).expect("ancestor cached").1
+                        })
                         && invalid_ancestor_hashes
                             .iter()
-                            .all(|h| !cache.get(h).expect("ancestor cached").0))
+                            .all(|h| !cache.get(h).expect("ancestor cached").1))
                 }
             };
             if no_reward {
@@ -1603,6 +1657,14 @@ impl ConsensusExecutionHandler {
                 self.handle_epoch_execution(task, None, false)
             }
             ExecutionTask::GetResult(task) => self.handle_get_result_task(task),
+            ExecutionTask::PruneStateValidCache(min_height) => {
+                self.state_valid_cache
+                    .lock()
+                    .retain(|_, (height, _, _)| *height >= min_height);
+            }
+            ExecutionTask::ResetStateValidCache => {
+                self.state_valid_cache.lock().clear();
+            }
             ExecutionTask::Stop => return false,
         }
         true
@@ -1614,7 +1676,7 @@ impl ConsensusExecutionHandler {
         recover_mpt_during_construct_pivot_state: bool,
     ) {
         let _timer = MeterTimer::time_func(CONSENSIS_EXECUTION_TIMER.as_ref());
-        let counted_in_queue = task.counted_in_queue;
+        let _pending_counter = task.pending_counter;
         let resolved_reward_info = task.reward_info.map(|info| match info {
             EpochRewardInfo::Ready(r) => r,
             EpochRewardInfo::Deferred(d) => {
@@ -1631,9 +1693,6 @@ impl ConsensusExecutionHandler {
             task.force_recompute,
             recover_mpt_during_construct_pivot_state,
         );
-        if counted_in_queue {
-            self.pending_execution_epochs.fetch_sub(1, Relaxed);
-        }
     }
 
     fn handle_get_result_task(&self, task: GetExecutionResultTask) {
@@ -1870,13 +1929,6 @@ impl ConsensusExecutionHandler {
                 .expect(&concat!(file!(), ":", line!(), ":", column!()))
         };
 
-        if on_local_pivot {
-            let _profile = cfx_internal_common::sync_profiler::scope(
-                cfx_internal_common::sync_profiler::Stage::ExecNotifyTxpool,
-            );
-            self.notify_txpool(&commit_result, epoch_hash);
-        };
-
         {
             let _profile = cfx_internal_common::sync_profiler::scope(
                 cfx_internal_common::sync_profiler::Stage::ExecCommitmentDb,
@@ -1905,6 +1957,17 @@ impl ConsensusExecutionHandler {
             .state_availability_boundary
             .write()
             .adjust_upper_bound(&pivot_block.block_header);
+
+        if on_local_pivot {
+            let _profile = cfx_internal_common::sync_profiler::scope(
+                cfx_internal_common::sync_profiler::Stage::ExecNotifyTxpool,
+            );
+            self.notify_txpool(
+                &commit_result,
+                pivot_block.block_header.height(),
+                epoch_hash,
+            );
+        };
 
         if cfx_internal_common::sync_profiler::is_enabled() {
             static START: std::sync::OnceLock<std::time::Instant> =
@@ -1945,34 +2008,45 @@ impl ConsensusExecutionHandler {
         &self, epoch_hash: &H256, pivot_block_header: &BlockHeader,
         on_local_pivot: bool,
     ) {
-        if on_local_pivot && self.tx_pool.ready_for_mining() {
-            // Unwrap is safe here because it's guaranteed by outer if.
-            let state_root = &self
-                .data_man
-                .get_epoch_execution_commitment(epoch_hash)
-                .unwrap()
-                .state_root_with_aux_info;
-            // When the state have expired, don't inform TransactionPool.
-            // TransactionPool doesn't require a precise best_executed_state
-            // when pivot chain oscillates.
-            if self
-                .data_man
-                .state_availability_boundary
-                .read()
-                .check_availability(pivot_block_header.height(), epoch_hash)
-            {
-                self.tx_pool
-                    .set_best_executed_state_by_epoch(
-                        StateIndex::new_for_readonly(epoch_hash, &state_root),
-                    )
-                    // FIXME: propogate error.
-                    .expect(&concat!(file!(), ":", line!(), ":", column!()));
-            }
-        }
         self.data_man
             .state_availability_boundary
             .write()
             .adjust_upper_bound(pivot_block_header);
+        if on_local_pivot {
+            let _handoff = self.txpool_handoff_lock.lock();
+            if self.tx_pool.ready_for_mining() {
+                // Unwrap is safe here because it's guaranteed by outer if.
+                let state_root = &self
+                    .data_man
+                    .get_epoch_execution_commitment(epoch_hash)
+                    .unwrap()
+                    .state_root_with_aux_info;
+                // When the state have expired, don't inform TransactionPool.
+                // Only update if the candidate matches the current boundary
+                // upper bound so an older skipped deferred task cannot rewind
+                // txpool's best state while reorgs still work.
+                let is_upper_pivot = {
+                    let boundary =
+                        self.data_man.state_availability_boundary.read();
+                    pivot_block_header.height() == boundary.upper_bound
+                        && boundary.check_availability(
+                            pivot_block_header.height(),
+                            epoch_hash,
+                        )
+                };
+                if is_upper_pivot {
+                    self.tx_pool
+                        .set_best_executed_state_by_epoch(
+                            StateIndex::new_for_readonly(
+                                epoch_hash,
+                                &state_root,
+                            ),
+                        )
+                        // FIXME: propogate error.
+                        .expect(&concat!(file!(), ":", line!(), ":", column!()));
+                }
+            }
+        }
         debug!("Skip execution in prefix {:?}", epoch_hash);
     }
 
@@ -2031,12 +2105,29 @@ impl ConsensusExecutionHandler {
     }
 
     fn notify_txpool(
-        &self, commit_result: &StateCommitResult, epoch_hash: &H256,
+        &self, commit_result: &StateCommitResult, pivot_height: u64,
+        epoch_hash: &H256,
     ) {
+        // Hold `txpool_handoff_lock` across the readiness check and best state
+        // update so `enter_normal_phase()` cannot miss a concurrent commit or
+        // get overwritten by a stale epoch.
+        let _handoff = self.txpool_handoff_lock.lock();
         // Skip per-epoch txpool state rebuilds and notifications during
         // catch-up; `ConsensusGraph::enter_normal_phase()` syncs txpool once
         // the node reaches the tip.
         if !self.tx_pool.ready_for_mining() {
+            return;
+        }
+        let is_upper_pivot = {
+            let boundary = self.data_man.state_availability_boundary.read();
+            pivot_height == boundary.upper_bound
+                && boundary.check_availability(pivot_height, epoch_hash)
+        };
+        if !is_upper_pivot {
+            debug!(
+                "Skip notifying txpool for unavailable or stale epoch {} at height {}",
+                epoch_hash, pivot_height
+            );
             return;
         }
 
@@ -2668,5 +2759,164 @@ mod tests {
                 info1.logs_bloom_vec_root
             )
         );
+    }
+
+    #[test]
+    fn anticone_diff_difficulty_matches_hashset_reference() {
+        let mut small_a = HashSet::new();
+        let mut small_b = HashSet::new();
+        let mut large_a = BitSet::new();
+        let mut large_b = BitSet::new();
+        for idx in [1usize, 3, 5, 7, 100, 2500] {
+            small_a.insert(idx);
+            large_a.add(idx as u32);
+        }
+        for idx in [3usize, 7, 9, 2500, 4096] {
+            small_b.insert(idx);
+            large_b.add(idx as u32);
+        }
+        let weight_of = |idx: usize| U512::from((idx as u64 + 1) * 10);
+        let in_era = |idx: usize| idx != 100;
+
+        let expected: U512 = small_a
+            .iter()
+            .copied()
+            .filter(|&idx| in_era(idx) && !small_b.contains(&idx))
+            .fold(U512::zero(), |acc, idx| acc + weight_of(idx));
+
+        let owned_small = OwnedAnticone::Small(small_b);
+        let owned_large = OwnedAnticone::Large(large_b);
+
+        for block_entry in [
+            AnticoneCacheEntry::Small(&small_a),
+            AnticoneCacheEntry::Large {
+                anticone: &large_a,
+                barrier: &large_a,
+            },
+        ] {
+            for cutoff in [&owned_small, &owned_large] {
+                let got = sum_anticone_diff_difficulty(
+                    &block_entry,
+                    cutoff,
+                    in_era,
+                    weight_of,
+                );
+                assert_eq!(got, expected);
+            }
+        }
+    }
+}
+
+enum OwnedAnticone {
+    Small(HashSet<usize>),
+    Large(BitSet),
+}
+
+impl OwnedAnticone {
+    fn contains(&self, idx: usize) -> bool {
+        match self {
+            OwnedAnticone::Small(s) => s.contains(&idx),
+            OwnedAnticone::Large(bs) => bs.contains(idx as u32),
+        }
+    }
+}
+
+fn get_owned_anticone(
+    inner: &ConsensusGraphInner, arena_index: usize,
+) -> OwnedAnticone {
+    match inner.anticone_cache.get(arena_index) {
+        Some(AnticoneCacheEntry::Small(s)) => OwnedAnticone::Small(s.clone()),
+        Some(AnticoneCacheEntry::Large { anticone, .. }) => {
+            OwnedAnticone::Large(anticone.clone())
+        }
+        None => OwnedAnticone::Large(
+            ConsensusNewBlockHandler::compute_anticone_bruteforce(
+                inner,
+                arena_index,
+            ),
+        ),
+    }
+}
+
+fn sum_anticone_bitset_diff<FInclude, FWeight>(
+    block_bs: &BitSet, cutoff_anticone: &OwnedAnticone, mut include: FInclude,
+    mut weight_of: FWeight,
+) -> U512
+where
+    FInclude: FnMut(usize) -> bool,
+    FWeight: FnMut(usize) -> U512,
+{
+    let mut difficulty: U512 = 0.into();
+    match cutoff_anticone {
+        OwnedAnticone::Large(cutoff_bs) => {
+            for idx in (block_bs & !cutoff_bs).iter() {
+                let idx_usize = idx as usize;
+                if include(idx_usize) {
+                    difficulty += weight_of(idx_usize);
+                }
+            }
+        }
+        OwnedAnticone::Small(cutoff_set) => {
+            for idx in block_bs.iter() {
+                let idx_usize = idx as usize;
+                if include(idx_usize) && !cutoff_set.contains(&idx_usize) {
+                    difficulty += weight_of(idx_usize);
+                }
+            }
+        }
+    }
+    difficulty
+}
+
+fn sum_anticone_diff_difficulty<FInclude, FWeight>(
+    block_anticone: &AnticoneCacheEntry<'_>, cutoff_anticone: &OwnedAnticone,
+    mut include: FInclude, mut weight_of: FWeight,
+) -> U512
+where
+    FInclude: FnMut(usize) -> bool,
+    FWeight: FnMut(usize) -> U512,
+{
+    match block_anticone {
+        AnticoneCacheEntry::Small(block_set) => {
+            let mut difficulty: U512 = 0.into();
+            for &idx in *block_set {
+                if include(idx) && !cutoff_anticone.contains(idx) {
+                    difficulty += weight_of(idx);
+                }
+            }
+            difficulty
+        }
+        AnticoneCacheEntry::Large { anticone, .. } => sum_anticone_bitset_diff(
+            anticone,
+            cutoff_anticone,
+            include,
+            weight_of,
+        ),
+    }
+}
+
+fn compute_anticone_difficulty(
+    inner: &ConsensusGraphInner, pivot_arena_index: usize, block_index: usize,
+    cutoff_anticone: &OwnedAnticone,
+) -> U512 {
+    let include = |idx| inner.is_same_era(idx, pivot_arena_index);
+    let weight_of = |idx| U512::from(U256::from(inner.block_weight(idx)));
+    match inner.anticone_cache.get(block_index) {
+        Some(entry) => {
+            sum_anticone_diff_difficulty(&entry, cutoff_anticone, include, weight_of)
+        }
+        None => {
+            let block_bs =
+                ConsensusNewBlockHandler::compute_anticone_bruteforce(
+                    inner,
+                    block_index,
+                );
+            sum_anticone_bitset_diff(
+                &block_bs,
+                cutoff_anticone,
+                include,
+                weight_of,
+            )
+        }
     }
 }

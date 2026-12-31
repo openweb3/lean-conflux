@@ -74,7 +74,7 @@ fn test_slice_verifier_zero_or_one_chunk() {
         .unwrap()
         .restore(
             &mpt_kv_iter.kv.iter().map(|kv| &*kv.0).collect(),
-            &mpt_kv_iter.kv.iter().map(|kv| kv.1.to_vec()).collect(),
+            &mpt_kv_iter.kv.iter().map(|kv| kv.1.to_vec()).collect::<Vec<_>>(),
         )
         .map(|result| result.is_valid)
         .unwrap_or(false));
@@ -177,7 +177,7 @@ fn test_slice_verifier() {
             &mpt_kv_iter.kv[chunk_start_offset..chunk_bound]
                 .iter()
                 .map(|kv| kv.1.to_vec())
-                .collect(),
+                .collect::<Vec<_>>(),
         )
         .map(|result| result.is_valid)
         .unwrap_or(false));
@@ -605,7 +605,7 @@ fn test_full_sync_rejects_deletion_marker() {
     .unwrap();
 
     assert!(!verifier
-        .restore_chunk(&None, &vec![vec![1]], vec![vec![]])
+        .restore_chunk(&None, &vec![vec![1]], &[vec![]])
         .unwrap());
     assert!(!verifier.is_completed());
     assert!(db.temp_snapshot.lock().kv.is_empty());
@@ -648,11 +648,13 @@ fn test_full_sync_verifier_one_chunk() {
     )
     .unwrap();
 
+    let chunk_values: Vec<Vec<u8>> =
+        mpt_kv_iter.kv.iter().map(|kv| kv.1.to_vec()).collect();
     let chunk_restored = full_sync_verifier
         .restore_chunk(
             &None,
             &mpt_kv_iter.kv.iter().map(|kv| kv.0.clone()).collect(),
-            mpt_kv_iter.kv.iter().map(|kv| kv.1.to_vec()).collect(),
+            &chunk_values,
         )
         .unwrap();
     assert!(chunk_restored);
@@ -771,6 +773,11 @@ fn check_full_sync(mpt_kv_iter: DumpedMptKvIterator) {
         } else {
             None
         };
+        let chunk_values: Vec<Vec<u8>> = mpt_kv_iter.kv
+            [chunk_start_offset..right_bounds[i]]
+            .iter()
+            .map(|kv| kv.1.to_vec())
+            .collect();
         let chunk_restored = full_sync_verifier
             .restore_chunk(
                 &upper_key,
@@ -778,10 +785,7 @@ fn check_full_sync(mpt_kv_iter: DumpedMptKvIterator) {
                     .iter()
                     .map(|kv| kv.0.clone())
                     .collect(),
-                mpt_kv_iter.kv[chunk_start_offset..right_bounds[i]]
-                    .iter()
-                    .map(|kv| kv.1.to_vec())
-                    .collect(),
+                &chunk_values,
             )
             .unwrap();
         chunk_start_offset = right_bounds[i];

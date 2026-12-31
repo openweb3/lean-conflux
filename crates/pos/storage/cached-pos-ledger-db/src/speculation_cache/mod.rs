@@ -79,6 +79,8 @@ impl SpeculationBlock {
         self.children.push(child)
     }
 
+    pub fn children(&self) -> &[Arc<Mutex<SpeculationBlock>>] { &self.children }
+
     pub fn output(&self) -> &ProcessedVMOutput { &self.output }
 
     pub fn replace(

@@ -369,6 +369,8 @@ pub struct SynchronizationProtocolHandler {
     /// The latest `(requested_epoch_number, request_time, old_best_epoch,
     /// retry_count)`
     pub latest_epoch_requested: Mutex<(u64, Instant, u64, u64)>,
+    #[ignore_malloc_size_of = "transient catch-up replay buffer"]
+    pub pending_catchup_replay_headers: Mutex<Vec<BlockHeader>>,
     #[ignore_malloc_size_of = "only stores reference to others"]
     pub phase_manager: SynchronizationPhaseManager,
     pub phase_manager_lock: Mutex<u32>,
@@ -471,29 +473,6 @@ impl SynchronizationProtocolHandler {
             sync_graph.data_man.clone(),
         ));
 
-        if let Some(ref ckpt) = protocol_config.era_checkpoint {
-            let era_epoch_count = sync_graph
-                .data_man
-                .storage_manager
-                .get_storage_manager()
-                .storage_conf
-                .consensus_param
-                .era_epoch_count;
-            match ckpt.apply_to_fresh_db(&sync_graph.data_man, era_epoch_count) {
-                Ok(true) => info!(
-                    "Anchored fresh DB to weak-subjectivity era checkpoint epoch={} hash={:?}",
-                    ckpt.era_epoch, ckpt.era_pivot_hash
-                ),
-                Ok(false) => debug!(
-                    "Skipped weak-subjectivity era checkpoint: DB already anchored"
-                ),
-                Err(e) => error!(
-                    "Invalid weak-subjectivity era checkpoint config: {}",
-                    e
-                ),
-            }
-        }
-
         let state_sync = Arc::new(SnapshotChunkSync::new(state_sync_config));
 
         Self {
@@ -503,6 +482,7 @@ impl SynchronizationProtocolHandler {
             syn: sync_state.clone(),
             request_manager,
             latest_epoch_requested: Mutex::new((0, Instant::now(), 0, 0)),
+            pending_catchup_replay_headers: Mutex::new(Vec::new()),
             phase_manager: SynchronizationPhaseManager::new(
                 initial_sync_phase,
                 sync_state.clone(),
@@ -732,9 +712,6 @@ impl SynchronizationProtocolHandler {
                 network::Error::OversizedPacket => disconnect = false,
                 network::Error::Io(_) => disconnect = false,
                 network::Error::Throttling(_) => disconnect = false,
-                network::Error::SocketIo(_) => {
-                    op = Some(UpdateNodeOperation::Failure)
-                }
                 network::Error::Msg(_) => {
                     op = Some(UpdateNodeOperation::Failure)
                 }
@@ -1149,6 +1126,7 @@ impl SynchronizationProtocolHandler {
                     if matches!(
                         insert_result,
                         BlockHeaderInsertionResult::TemporarySkipped
+                            | BlockHeaderInsertionResult::BufferFull
                     ) {
                         continue;
                     }
@@ -1230,11 +1208,7 @@ impl SynchronizationProtocolHandler {
         self.request_manager
             .remove_net_inflight_blocks(task.requested.iter());
         let res = self.on_blocks_inner(io, task);
-        if !self.is_block_queue_full() {
-            if let Some(buffered) = self.recover_public_overflow.lock().pop_front() {
-                self.recover_public_queue.dispatch(io, buffered);
-            }
-        }
+        self.drain_recover_public_overflow(io);
         res
     }
 
@@ -1651,6 +1625,67 @@ impl SynchronizationProtocolHandler {
             .ok();
     }
 
+    /// Replay headers that were buffered while `locked_for_catchup` was set,
+    /// running dependency header requests, block body requests, and relay
+    /// follow-up identically to normal header responses.
+    pub fn replay_buffered_catchup_headers(
+        &self, io: &dyn NetworkContext, headers: Vec<BlockHeader>,
+    ) {
+        let mut missing_headers = HashSet::new();
+        let mut missing_body_hashes = Vec::new();
+        let mut need_to_relay = HashSet::new();
+        let insert_to_consensus = self.insert_header_to_consensus();
+
+        for mut header in headers {
+            let hash = header.hash();
+            if self.graph.contains_block_header(&hash) {
+                continue;
+            }
+            let (insert_result, to_relay) = self.graph.insert_block_header(
+                &mut header,
+                true,  /* need_to_verify */
+                false, /* bench_mode */
+                insert_to_consensus,
+                true, /* persistent */
+            );
+            if !insert_result.is_new_valid() {
+                continue;
+            }
+            missing_headers.extend(
+                std::iter::once(header.parent_hash())
+                    .chain(header.referee_hashes())
+                    .filter(|h| !self.graph.contains_block_header(h))
+                    .copied(),
+            );
+            need_to_relay.extend(to_relay);
+            if !self.graph.contains_block(&hash) {
+                missing_body_hashes.push(hash);
+            }
+        }
+
+        if !missing_headers.is_empty() {
+            self.request_block_headers(
+                io,
+                None,
+                missing_headers.into_iter().collect(),
+                false, /* ignore_db */
+            );
+        }
+        if self.need_requesting_blocks() {
+            if !missing_body_hashes.is_empty() {
+                for chunk in
+                    missing_body_hashes.chunks(MAX_BLOCKS_TO_SEND as usize)
+                {
+                    self.request_missing_blocks(io, None, chunk.to_vec());
+                }
+            }
+            if !need_to_relay.is_empty() {
+                self.relay_blocks(io, need_to_relay.into_iter().collect())
+                    .ok();
+            }
+        }
+    }
+
     /// If we are in `SyncHeaders` or `CatchUpCheckpoint` phase, we should
     /// insert graph-ready block headers to sync graph directly.
     /// For `CatchUpCheckpoint`, this is needed to move the target checkpoint,
@@ -1712,6 +1747,7 @@ impl SynchronizationProtocolHandler {
     }
 
     fn gc(&self) {
+        self.graph.clear_old_era_blocks();
         self.graph.data_man.cache_gc();
         self.graph
             .data_man
@@ -1959,9 +1995,22 @@ impl SynchronizationProtocolHandler {
             || self.graph.consensus.pending_execution_epoch_count() >= 768
     }
 
+    /// Drain buffered `RecoverPublicTask`s whenever the primary queue and
+    /// execution backlog have headroom.
+    pub fn drain_recover_public_overflow(&self, io: &dyn NetworkContext) {
+        while !self.is_block_queue_full() {
+            let Some(buffered) = self.recover_public_overflow.lock().pop_front()
+            else {
+                break;
+            };
+            self.recover_public_queue.dispatch(io, buffered);
+        }
+    }
+
     /// Enqueue a `RecoverPublicTask` immediately when below capacity, or hold
     /// it in a bounded overflow buffer instead of dropping the response.
-    /// Returns `false` only when even the overflow buffer is full.
+    /// When even the overflow buffer is full, releases inflight tracking and
+    /// schedules a delayed retry instead of leaking inflight hashes.
     pub fn enqueue_recover_public_task(
         &self, io: &dyn NetworkContext, task: RecoverPublicTask,
     ) -> bool {
@@ -1969,21 +2018,31 @@ impl SynchronizationProtocolHandler {
             self.recover_public_queue.dispatch(io, task);
             return true;
         }
-        let mut overflow = self.recover_public_overflow.lock();
-        if overflow.len() < MAX_RECOVER_PUBLIC_OVERFLOW_TASKS {
-            overflow.push_back(task);
-            debug!(
-                "recover_public_queue full; buffered task in overflow (len={})",
-                overflow.len()
-            );
-            true
-        } else {
-            warn!(
-                "recover_public_queue and overflow buffer ({}) both full; dropping task",
-                MAX_RECOVER_PUBLIC_OVERFLOW_TASKS
-            );
-            false
+        {
+            let mut overflow = self.recover_public_overflow.lock();
+            if overflow.len() < MAX_RECOVER_PUBLIC_OVERFLOW_TASKS {
+                overflow.push_back(task);
+                debug!(
+                    "recover_public_queue full; buffered task in overflow (len={})",
+                    overflow.len()
+                );
+                return true;
+            }
         }
+        warn!(
+            "recover_public_queue and overflow buffer ({}) both full; releasing inflight blocks for retry",
+            MAX_RECOVER_PUBLIC_OVERFLOW_TASKS
+        );
+        self.blocks_received(
+            io,
+            task.requested,
+            HashSet::new(),
+            true,
+            None,
+            Some(Duration::from_secs(1)),
+            None,
+        );
+        false
     }
 }
 
@@ -2132,6 +2191,7 @@ impl NetworkProtocolHandler for SynchronizationProtocolHandler {
                 );
             }
             CHECK_REQUEST_TIMER => {
+                self.drain_recover_public_overflow(io);
                 self.remove_expired_flying_request(io);
             }
             HEARTBEAT_TIMER => {

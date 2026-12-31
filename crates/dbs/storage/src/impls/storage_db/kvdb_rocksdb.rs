@@ -79,10 +79,11 @@ impl KeyValueDbTransactionTrait for KvdbRocksDbTransaction {
         random_crash_if_enabled("rocksdb commit");
         match db.downcast_ref::<KvdbRocksdb>() {
             Some(as_kvdb_rocksdb) => {
-                let ops = std::mem::take(&mut self.pending.ops);
-                let wrapped_ops = DBTransaction { ops };
-                match as_kvdb_rocksdb.kvdb.write(wrapped_ops) {
-                    Ok(_) => Ok(()),
+                match as_kvdb_rocksdb.kvdb.write_ref(&self.pending) {
+                    Ok(_) => {
+                        self.pending.ops.clear();
+                        Ok(())
+                    }
                     Err(e) => bail!(e),
                 }
             }

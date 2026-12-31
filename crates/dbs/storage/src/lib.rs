@@ -207,7 +207,9 @@ impl StorageConfiguration {
     }
 
     pub fn full_state_start_height(&self) -> Option<u64> {
-        if self.enable_single_mpt_storage {
+        if self.storage_engine == StorageEngine::V2 && self.v2_archive_history {
+            Some(0)
+        } else if self.enable_single_mpt_storage {
             let height = if self.single_mpt_space == Some(Space::Ethereum) {
                 // The eSpace state is only available after cip90 is
                 // enabled.
@@ -246,7 +248,8 @@ pub use self::{
             snapshot_db_manager_sqlite::SnapshotDbManagerSqlite,
             sqlite::SqliteConnection,
         },
-        v2::{V2ArchiveState, V2SnapshotRestorer, V2State, V2StateManager},
+        state_manager::AnyState,
+        v2::{V2ArchiveState, V2ReadOnlyState, V2SnapshotRestorer, V2State, V2StateManager},
     },
     replicated_state::ReplicatedState,
     state::{

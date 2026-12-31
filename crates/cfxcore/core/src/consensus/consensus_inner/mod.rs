@@ -17,7 +17,7 @@ use crate::{
         EpochExecutionContext,
     },
     consensus::{
-        anticone_cache::AnticoneCache,
+        anticone_cache::{AnticoneCache, AnticoneCacheEntry},
         consensus_inner::consensus_executor::ConsensusExecutor,
         debug_recompute::log_invalid_state_root, pastset_cache::PastSetCache,
         pos_handler::PosVerifier,
@@ -734,9 +734,13 @@ impl ConsensusGraphInner {
         inner.best_timer_chain_difficulty =
             inner.get_timer_difficulty(inner.cur_era_genesis_block_arena_index);
 
-        inner
-            .anticone_cache
-            .update(inner.cur_era_genesis_block_arena_index, &BitSet::new());
+        let empty = BitSet::new();
+        inner.anticone_cache.update(
+            inner.cur_era_genesis_block_arena_index,
+            &empty,
+            &empty,
+            None,
+        );
 
         inner
     }
@@ -1244,21 +1248,35 @@ impl ConsensusGraphInner {
         difficulty: U256, pos_reference: Option<PosBlockId>,
     ) -> bool {
         // We first compute anticone barrier for newly mined block
-        let parent_anticone_opt = self.anticone_cache.get(parent_arena_index);
-        let mut anticone;
-        if parent_anticone_opt.is_none() {
-            anticone = consensus_new_block_handler::ConsensusNewBlockHandler::compute_anticone_bruteforce(
-                self, parent_arena_index,
-            );
-            for i in self.compute_future_bitset(parent_arena_index) {
-                anticone.add(i);
+        let mut anticone = match self.anticone_cache.get(parent_arena_index) {
+            Some(AnticoneCacheEntry::Small(parent_anticone)) => {
+                let mut anticone =
+                    self.compute_future_bitset(parent_arena_index);
+                for &index in parent_anticone {
+                    anticone.add(index as u32);
+                }
+                anticone
             }
-        } else {
-            anticone = self.compute_future_bitset(parent_arena_index);
-            for index in parent_anticone_opt.unwrap() {
-                anticone.add(*index as u32);
+            Some(AnticoneCacheEntry::Large {
+                anticone: parent_anticone,
+                ..
+            }) => {
+                let mut anticone = parent_anticone.clone();
+                for i in self.compute_future_bitset(parent_arena_index) {
+                    anticone.add(i);
+                }
+                anticone
             }
-        }
+            None => {
+                let mut anticone = consensus_new_block_handler::ConsensusNewBlockHandler::compute_anticone_bruteforce(
+                    self, parent_arena_index,
+                );
+                for i in self.compute_future_bitset(parent_arena_index) {
+                    anticone.add(i);
+                }
+                anticone
+            }
+        };
         let mut my_past = BitSet::new();
         let mut queue: VecDeque<usize> = VecDeque::new();
         for index in &referee_indices {
@@ -3990,21 +4008,35 @@ impl ConsensusGraphInner {
         pos_reference: Option<PosBlockId>,
     ) -> usize {
         // We first compute anticone barrier for newly mined block
-        let parent_anticone_opt = self.anticone_cache.get(parent_arena_index);
-        let mut anticone;
-        if parent_anticone_opt.is_none() {
-            anticone = consensus_new_block_handler::ConsensusNewBlockHandler::compute_anticone_bruteforce(
-                self, parent_arena_index,
-            );
-            for i in self.compute_future_bitset(parent_arena_index) {
-                anticone.add(i);
+        let mut anticone = match self.anticone_cache.get(parent_arena_index) {
+            Some(AnticoneCacheEntry::Small(parent_anticone)) => {
+                let mut anticone =
+                    self.compute_future_bitset(parent_arena_index);
+                for &index in parent_anticone {
+                    anticone.add(index as u32);
+                }
+                anticone
             }
-        } else {
-            anticone = self.compute_future_bitset(parent_arena_index);
-            for index in parent_anticone_opt.unwrap() {
-                anticone.add(*index as u32);
+            Some(AnticoneCacheEntry::Large {
+                anticone: parent_anticone,
+                ..
+            }) => {
+                let mut anticone = parent_anticone.clone();
+                for i in self.compute_future_bitset(parent_arena_index) {
+                    anticone.add(i);
+                }
+                anticone
             }
-        }
+            None => {
+                let mut anticone = consensus_new_block_handler::ConsensusNewBlockHandler::compute_anticone_bruteforce(
+                    self, parent_arena_index,
+                );
+                for i in self.compute_future_bitset(parent_arena_index) {
+                    anticone.add(i);
+                }
+                anticone
+            }
+        };
         let mut my_past = BitSet::new();
         let mut queue: VecDeque<usize> = VecDeque::new();
         for index in &referee_indices {
