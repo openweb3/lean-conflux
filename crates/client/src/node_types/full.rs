@@ -3,7 +3,9 @@
 // See http://www.gnu.org/licenses/
 
 use crate::{
-    common::{initialize_not_light_node_modules, ClientComponents},
+    common::{
+        initialize_not_light_node_modules, ClientComponents, ClientFatalError,
+    },
     configuration::Configuration,
 };
 use blockgen::BlockGenerator;
@@ -37,6 +39,12 @@ pub struct FullClientExtraComponents {
         Option<crate::checkpoint_sync::CheckpointSyncServerHandle>,
     pub tokio_runtime: Arc<TokioRuntime>,
     pub task_manager: TaskManager,
+}
+
+impl ClientFatalError for FullClientExtraComponents {
+    fn fatal_shutdown_error(&self) -> Option<String> {
+        self.sync.get_synchronization_graph().catchup_fatal_error()
+    }
 }
 
 impl MallocSizeOf for FullClientExtraComponents {

@@ -18,6 +18,8 @@ impl BlockGeneratorTestApi {
         BlockGeneratorTestApi(bg)
     }
 
+    pub fn is_running(&self) -> bool { self.0.is_running() }
+
     pub fn auto_block_generation(&self, interval_ms: u64) {
         let interval = Duration::from_millis(interval_ms);
         while self.is_running() {

@@ -616,7 +616,10 @@ impl Database {
                             .delete_cf(cfs.get_cf(*col as usize), key)
                             .map_err(other_io_err)?,
                         DBOp::DeletePrefix { .. } => {
-                            unimplemented!("DeletePrefix is not supported")
+                            return Err(io::Error::new(
+                                io::ErrorKind::Unsupported,
+                                "DeletePrefix is not supported",
+                            ));
                         }
                     }
                 }
@@ -695,9 +698,9 @@ impl Database {
             Some(ref cfs) => {
                 let mut shadowed = std::collections::HashSet::new();
                 // Hold both buffered-layer read locks in canonical order
-                // (`db -> overlay -> flushing`) while reading them and taking
-                // the RocksDB iterator snapshot so mutations cannot slip past
-                // one layer before the next is observed.
+                // (`db -> overlay -> flushing`) through iterator seek and scan
+                // so concurrent mutations cannot slip between buffered layers
+                // and the RocksDB view.
                 let overlay = self.overlay.read();
                 let flushing = self.flushing.read();
                 for (key, state) in &overlay[col as usize] {
@@ -721,8 +724,6 @@ impl Database {
                 }
                 let cf = cfs.get_cf(col as usize);
                 let mut iter = cfs.db.iter_cf(cf);
-                drop(flushing);
-                drop(overlay);
                 let mut valid =
                     iter.seek(SeekKey::Start).map_err(other_io_err)?;
                 while valid {
@@ -1248,5 +1249,31 @@ mod tests {
         assert!(!db.any_key_matching(0, |k| k == b"deleted_in_overlay").unwrap());
         assert!(!db.any_key_matching(0, |k| k == b"deleted_in_flushing").unwrap());
         assert!(!db.any_key_matching(0, |k| k == b"missing").unwrap());
+    }
+
+    #[test]
+    fn write_durable_rejects_delete_prefix_without_committing_batch() {
+        let tempdir = tempdir().unwrap();
+        let db = Database::open(
+            &DatabaseConfig::default(),
+            tempdir.path().to_str().unwrap(),
+        )
+        .unwrap();
+
+        let mut buf_tx = db.transaction();
+        buf_tx.put(0, b"existing", b"buffered");
+        db.write_buffered(buf_tx);
+
+        let mut tx = db.transaction();
+        tx.put(0, b"should_not_commit", b"val");
+        tx.delete_prefix(0, b"pre");
+        let err = db.write_durable(tx).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+
+        assert_eq!(db.get(0, b"should_not_commit").unwrap(), None);
+        assert_eq!(
+            db.get(0, b"existing").unwrap().as_deref(),
+            Some(&b"buffered"[..])
+        );
     }
 }

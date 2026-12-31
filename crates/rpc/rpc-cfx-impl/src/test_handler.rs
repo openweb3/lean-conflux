@@ -208,7 +208,11 @@ impl TestRpcServer for TestHandler {
                 None::<()>,
             )),
             Some(direct_txgen) => {
-                let mut direct_txgen = direct_txgen.lock();
+                let Some(mut direct_txgen) = direct_txgen.try_lock() else {
+                    return Err(internal_error_with_data(
+                        "Direct transaction generator is busy; retry later",
+                    ));
+                };
                 let (generated_transactions, rollback) =
                     direct_txgen.generate_transactions_staged(
                         &mut block_size_limit,

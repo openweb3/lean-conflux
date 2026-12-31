@@ -259,6 +259,22 @@ impl ConfirmationMeter {
         Self::confirmation_risk_from_m_n(m, n)
     }
 
+    /// Invalidate cached confirmation risks at or above `fork_at` and bound
+    /// confirmed height strictly below `fork_at` when a pivot switch occurs
+    /// while target difficulty is deferred.
+    pub fn invalidate_from_epoch(&self, fork_at: u64) {
+        let finality = &mut self.inner.write().finality_manager;
+        if fork_at <= finality.lowest_epoch_num {
+            finality.lowest_epoch_num = fork_at;
+            finality.risks_less_than.clear();
+        } else {
+            let keep = (fork_at - finality.lowest_epoch_num) as usize;
+            if finality.risks_less_than.len() > keep {
+                finality.risks_less_than.truncate(keep);
+            }
+        }
+    }
+
     /// `ConsensusGraphInner` invokes this function to recompute confirmation
     /// risk of all epochs periodically
     pub fn update_confirmation_risks(&self, g_inner: &ConsensusGraphInner) {
@@ -401,5 +417,31 @@ mod tests {
             ConfirmationMeter::confirmation_risk_from_m_n(500, 198),
             0.00000001,
         );
+    }
+
+    #[test]
+    fn invalidate_from_epoch_truncates_and_bounds_confirmed_height() {
+        let meter = ConfirmationMeter::new();
+        {
+            let finality = &mut meter.inner.write().finality_manager;
+            finality.lowest_epoch_num = 10;
+            finality.risks_less_than =
+                vec![0.0001, 0.001, 0.01, 0.1].into_iter().collect();
+        }
+        meter.invalidate_from_epoch(12);
+        {
+            let finality = &meter.inner.read().finality_manager;
+            assert_eq!(finality.lowest_epoch_num, 10);
+            assert_eq!(finality.risks_less_than.len(), 2);
+        }
+        assert_eq!(meter.get_confirmed_epoch_num(), 9);
+
+        meter.invalidate_from_epoch(8);
+        {
+            let finality = &meter.inner.read().finality_manager;
+            assert_eq!(finality.lowest_epoch_num, 8);
+            assert!(finality.risks_less_than.is_empty());
+        }
+        assert_eq!(meter.get_confirmed_epoch_num(), 7);
     }
 }

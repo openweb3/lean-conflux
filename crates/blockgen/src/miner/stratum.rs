@@ -233,13 +233,6 @@ impl StratumJobDispatcher {
         }
     }
 
-    fn pause_payload(&self) -> String {
-        // Zero target boundary is not inserted into `recent_problems`, so
-        // connected workers drop obsolete work and any share submitted against
-        // this placeholder hash is rejected as stale.
-        self.payload(0, H256::zero(), U256::zero())
-    }
-
     /// Serializes payload for stratum service
     fn payload(
         &self, block_height: u64, pow_hash: H256, boundary: U256,
@@ -295,11 +288,9 @@ impl MineWorker for Stratum {
     fn clear_problem(&self) {
         trace!(target: "stratum", "Pause/cancel work");
         self.dispatcher.clear_active_problem();
-        self.service
-            .push_work_all(self.dispatcher.pause_payload())
-            .unwrap_or_else(|e| {
-                warn!(target: "stratum", "Error while pushing pause work: {:?}", e)
-            });
+        self.service.pause_work_all().unwrap_or_else(|e| {
+            warn!(target: "stratum", "Error while pausing stratum work: {:?}", e)
+        });
     }
 }
 
@@ -447,5 +438,100 @@ mod tests {
             .lock()
             .iter()
             .all(|(p, _, _)| p.block_hash != prob2.block_hash));
+    }
+
+    #[test]
+    fn clear_problem_pauses_capable_worker_without_zero_boundary_notify() {
+        use std::{
+            io::{Read, Write},
+            net::{Shutdown, TcpStream},
+            thread,
+        };
+
+        let (solution_sender, _solution_receiver) = mpsc::channel();
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let options = Options {
+            listen_addr: "127.0.0.1".into(),
+            port,
+            secret: None,
+        };
+        let stratum = Stratum::start(
+            &options,
+            Arc::new(PowComputer::new(false)),
+            4,
+            solution_sender,
+        )
+        .expect("start stratum");
+        let addr: SocketAddr = format!("127.0.0.1:{}", port).parse().unwrap();
+
+        let mut legacy = TcpStream::connect(addr).unwrap();
+        let mut capable = TcpStream::connect(addr).unwrap();
+        legacy
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        capable
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        legacy
+            .write_all(
+                br#"{"jsonrpc": "2.0", "method": "mining.subscribe", "params": ["legacy", ""], "id": 1}
+"#,
+            )
+            .unwrap();
+        capable
+            .write_all(
+                br#"{"jsonrpc": "2.0", "method": "mining.subscribe", "params": ["capable", "", ["mining.pause"]], "id": 2}
+"#,
+            )
+            .unwrap();
+
+        let mut ack = [0u8; 256];
+        let n1 = legacy.read(&mut ack).unwrap();
+        assert!(String::from_utf8_lossy(&ack[..n1]).contains("\"result\":true"));
+        let n2 = capable.read(&mut ack).unwrap();
+        assert!(String::from_utf8_lossy(&ack[..n2]).contains("\"result\":true"));
+
+        thread::sleep(Duration::from_millis(50));
+
+        let prob1 = ProofOfWorkProblem {
+            block_height: 10,
+            block_hash: H256::from_low_u64_be(0x1111),
+            difficulty: U256::one(),
+            boundary: U256::MAX,
+        };
+        let prob2 = ProofOfWorkProblem {
+            block_height: 11,
+            block_hash: H256::from_low_u64_be(0x2222),
+            difficulty: U256::one(),
+            boundary: U256::MAX,
+        };
+        stratum.receive_problem(prob1);
+        stratum.clear_problem();
+        stratum.receive_problem(prob2);
+
+        thread::sleep(Duration::from_millis(100));
+        legacy.shutdown(Shutdown::Write).unwrap();
+        capable.shutdown(Shutdown::Write).unwrap();
+
+        let mut legacy_out = Vec::new();
+        legacy.read_to_end(&mut legacy_out).unwrap();
+        let legacy_text = String::from_utf8(legacy_out).unwrap();
+        assert!(!legacy_text.contains("\"0x0\""));
+        assert!(!legacy_text.contains("mining.pause"));
+        assert!(legacy_text.contains("1111"));
+        assert!(legacy_text.contains("2222"));
+
+        let mut capable_out = Vec::new();
+        capable.read_to_end(&mut capable_out).unwrap();
+        let capable_text = String::from_utf8(capable_out).unwrap();
+        assert!(!capable_text.contains("\"0x0\""));
+        assert!(capable_text.contains("mining.pause"));
+        let pause_pos = capable_text.find("mining.pause").unwrap();
+        let resume_pos = capable_text.find("2222").unwrap();
+        assert!(pause_pos < resume_pos);
     }
 }

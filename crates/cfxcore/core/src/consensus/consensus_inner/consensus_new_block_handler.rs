@@ -1470,6 +1470,9 @@ impl ConsensusNewBlockHandler {
         {
             self.persist_terminals(inner);
             if pivot_changed {
+                if inner.has_deferred_difficulty() {
+                    meter.invalidate_from_epoch(fork_at);
+                }
                 // If we switch to a chain without stable block,
                 // we should avoid execute unavailable states.
                 // TODO It is handled by processing
@@ -1493,7 +1496,10 @@ impl ConsensusNewBlockHandler {
         let capped_fork_at = max(inner.cur_era_stable_height + 1, fork_at);
 
         inner.adjust_difficulty(*inner.pivot_chain.last().expect("not empty"));
-        if me % CONFIRMATION_METER_UPDATE_FREQUENCY == 0 || pivot_changed {
+        if pivot_changed && inner.has_deferred_difficulty() {
+            meter.invalidate_from_epoch(fork_at);
+        } else if me % CONFIRMATION_METER_UPDATE_FREQUENCY == 0 || pivot_changed
+        {
             meter.update_confirmation_risks(inner);
         }
 
@@ -1927,7 +1933,7 @@ impl ConsensusNewBlockHandler {
         // synchronous `make_checkpoint_at` during activation cannot leave
         // stale or reused slab indices in the local retry queue.
         let mut ready_entries = Vec::new();
-        for (parent, mut children) in deferred {
+        for (_parent, mut children) in deferred {
             children.retain(|&idx| {
                 inner.arena.contains(idx)
                     && !inner.arena[idx].data.activated
@@ -1935,14 +1941,6 @@ impl ConsensusNewBlockHandler {
                     && inner.arena[idx].data.inactive_dependency_cnt == 0
             });
             if children.is_empty() {
-                continue;
-            }
-            if inner.arena.contains(parent)
-                && failed_difficulty_parents.contains(&inner.arena[parent].hash)
-            {
-                inner
-                    .deferred_preactivation_by_parent
-                    .insert(parent, children);
                 continue;
             }
             for idx in children {
@@ -1966,14 +1964,6 @@ impl ConsensusNewBlockHandler {
                 || inner.arena[idx].data.partial_invalid
                 || inner.arena[idx].data.inactive_dependency_cnt != 0
             {
-                continue;
-            }
-            let parent = inner.arena[idx].parent;
-            if parent != NULL
-                && inner.arena.contains(parent)
-                && failed_difficulty_parents.contains(&inner.arena[parent].hash)
-            {
-                inner.enqueue_deferred_preactivation(idx);
                 continue;
             }
             let mut ready_queue = VecDeque::from([idx]);

@@ -1908,12 +1908,21 @@ impl SynchronizationGraph {
         self.inner.write().catchup_fatal_error = None;
     }
 
+    pub fn set_catchup_fatal_error_if_empty(&self, msg: String) {
+        let mut inner = self.inner.write();
+        if inner.catchup_fatal_error.is_none() {
+            inner.catchup_fatal_error = Some(msg);
+        }
+    }
+
     fn record_catchup_fatal_error(
-        &self, hash: H256, msg: String,
+        &self, hash: H256, msg: String, invalidate: bool,
     ) -> BlockInsertionResult {
         error!("{}", msg);
         let mut inner = self.inner.write();
-        self.data_man.invalidate_block(hash);
+        if invalidate {
+            self.data_man.invalidate_block(hash);
+        }
         inner.block_to_fill_set.remove(&hash);
         if inner.catchup_fatal_error.is_none() {
             inner.catchup_fatal_error = Some(msg);
@@ -1968,6 +1977,7 @@ impl SynchronizationGraph {
                             "permanent basic verification failure for catch-up imported block {:?}: {:?}",
                             hash, e
                         ),
+                        true,
                     );
                 }
             }
@@ -1983,6 +1993,7 @@ impl SynchronizationGraph {
                         block.block_header.parent_hash(),
                         hash
                     ),
+                    false,
                 );
             };
 
@@ -1996,6 +2007,7 @@ impl SynchronizationGraph {
                         "ready-block verification failed for catch-up imported block {:?}: {:?}",
                         hash, e
                     ),
+                    true,
                 );
             }
         }

@@ -49,6 +49,15 @@ type RpcResult = Result<jsonrpc_core::Value, jsonrpc_core::Error>;
 
 const NOTIFY_COUNTER_INITIAL: u32 = 16;
 
+/// Capability advertised in `mining.subscribe` params `[worker, secret, caps]`
+/// indicating that the worker understands `mining.pause` notifications.
+pub const PAUSE_CAPABILITY: &str = "mining.pause";
+
+struct WorkerInfo {
+    worker_id: String,
+    supports_pause: bool,
+}
+
 /// Container which owns rpc server and stratum implementation
 pub struct Stratum {
     /// RPC server
@@ -125,6 +134,12 @@ impl PushWorkHandler for Stratum {
         self.implementation
             .push_work_all(payload, &self.tcp_dispatcher)
     }
+
+    fn pause_work_all(&self) -> Result<(), Error> {
+        debug!("Pausing pause-capable miners");
+
+        self.implementation.pause_work_all(&self.tcp_dispatcher)
+    }
 }
 
 impl Drop for Stratum {
@@ -139,8 +154,8 @@ impl Drop for Stratum {
 struct StratumImpl {
     /// Payload manager
     dispatcher: Arc<dyn JobDispatcher>,
-    /// Authorized workers (socket - worker_id)
-    workers: Arc<RwLock<HashMap<SocketAddr, String>>>,
+    /// Authorized workers (socket - worker metadata)
+    workers: Arc<RwLock<HashMap<SocketAddr, WorkerInfo>>>,
     /// Secret if any
     secret: Option<H256>,
     /// Dispatch notify couinter
@@ -152,17 +167,44 @@ impl StratumImpl {
     async fn subscribe(
         &self, params: Params, meta: SocketMetadata,
     ) -> RpcResult {
-        params.parse::<(String, String)>().map(|(worker_id, secret)|{
-            if let Some(valid_secret) = self.secret {
-                let hash = keccak(secret);
-                if hash != valid_secret {
-                    return to_value(false);
-                }
+        let (worker_id, secret, supports_pause) = match params
+            .clone()
+            .parse::<(String, String, Vec<String>)>()
+        {
+            Ok((worker_id, secret, caps)) => (
+                worker_id,
+                secret,
+                caps.iter().any(|c| c == PAUSE_CAPABILITY),
+            ),
+            Err(_) => {
+                let (worker_id, secret) =
+                    params.parse::<(String, String)>()?;
+                (worker_id, secret, false)
             }
-            debug!(target: "stratum", "New worker #{} registered", worker_id);
-            self.workers.write().insert(*meta.addr(), worker_id);
-            to_value(true)
-        }).map(|v| v.expect("Only true/false is returned and it's always serializable; qed"))
+        };
+        if let Some(valid_secret) = self.secret {
+            let hash = keccak(secret);
+            if hash != valid_secret {
+                return Ok(to_value(false).expect(
+                    "Only true/false is returned and it's always serializable; qed",
+                ));
+            }
+        }
+        debug!(
+            target: "stratum",
+            "New worker #{} registered (supports_pause={})",
+            worker_id, supports_pause
+        );
+        self.workers.write().insert(
+            *meta.addr(),
+            WorkerInfo {
+                worker_id,
+                supports_pause,
+            },
+        );
+        Ok(to_value(true).expect(
+            "Only true/false is returned and it's always serializable; qed",
+        ))
     }
 
     /// rpc method `mining.submit`
@@ -201,29 +243,72 @@ impl StratumImpl {
         }))
     }
 
+    fn next_notify_id(&self) -> u32 {
+        let mut counter = self.notify_counter.write();
+        if *counter == u32::MAX {
+            *counter = NOTIFY_COUNTER_INITIAL;
+        } else {
+            *counter += 1
+        }
+        *counter
+    }
+
     fn push_work_all(
         &self, payload: String, tcp_dispatcher: &Dispatcher,
     ) -> Result<(), Error> {
         let hup_peers = {
             let workers = self.workers.read();
-            let next_request_id = {
-                let mut counter = self.notify_counter.write();
-                if *counter == u32::MAX {
-                    *counter = NOTIFY_COUNTER_INITIAL;
-                } else {
-                    *counter += 1
-                }
-                *counter
-            };
+            let next_request_id = self.next_notify_id();
 
             let mut hup_peers = HashSet::with_capacity(0); // most of the cases won't be needed, hence avoid allocation
             let workers_msg = format!("{{ \"id\": {}, \"method\": \"mining.notify\", \"params\": {} }}", next_request_id, payload);
             trace!(target: "stratum", "Pushing work for {} workers (payload: '{}')", workers.len(), &workers_msg);
-            for (ref addr, worker_id) in workers.iter() {
-                trace!(target: "stratum", "Pushing work to {} at addr {}", &worker_id, &addr);
+            for (ref addr, worker) in workers.iter() {
+                trace!(target: "stratum", "Pushing work to {} at addr {}", &worker.worker_id, &addr);
                 match tcp_dispatcher.push_message(addr, workers_msg.clone()) {
                     Err(PushMessageError::NoSuchPeer) => {
-                        debug!(target: "stratum", "Worker no longer connected: {} addr {}", &worker_id, &addr);
+                        debug!(target: "stratum", "Worker no longer connected: {} addr {}", &worker.worker_id, &addr);
+                        hup_peers.insert(**addr);
+                    }
+                    Err(PushMessageError::Send(e)) => {
+                        warn!(target: "stratum", "Unexpected transport error: {:?}", e);
+                        if e.is_disconnected() {
+                            hup_peers.insert(**addr);
+                        }
+                    }
+                    Ok(_) => {}
+                }
+            }
+            hup_peers
+        };
+
+        if !hup_peers.is_empty() {
+            let mut workers = self.workers.write();
+            for hup_peer in hup_peers {
+                workers.remove(&hup_peer);
+            }
+        }
+
+        Ok(())
+    }
+
+    fn pause_work_all(&self, tcp_dispatcher: &Dispatcher) -> Result<(), Error> {
+        let hup_peers = {
+            let workers = self.workers.read();
+            let next_request_id = self.next_notify_id();
+            let pause_msg = format!(
+                "{{ \"id\": {}, \"method\": \"mining.pause\", \"params\": [] }}",
+                next_request_id
+            );
+            let mut hup_peers = HashSet::with_capacity(0);
+            for (ref addr, worker) in workers.iter() {
+                if !worker.supports_pause {
+                    continue;
+                }
+                trace!(target: "stratum", "Pausing worker {} at addr {}", &worker.worker_id, &addr);
+                match tcp_dispatcher.push_message(addr, pause_msg.clone()) {
+                    Err(PushMessageError::NoSuchPeer) => {
+                        debug!(target: "stratum", "Worker no longer connected: {} addr {}", &worker.worker_id, &addr);
                         hup_peers.insert(**addr);
                     }
                     Err(PushMessageError::Send(e)) => {
@@ -587,5 +672,93 @@ mod tests {
         );
 
         assert_eq!(1, stratum.implementation.workers.read().len());
+    }
+
+    #[test]
+    fn test_pause_work_all_only_notifies_pause_capable_workers() {
+        let addr: SocketAddr = "127.0.0.1:19974".parse().unwrap();
+        let stratum = Stratum::start(&addr, Arc::new(VoidManager), None)
+            .expect("Should start stratum");
+
+        let runtime = Runtime::new().expect("tokio runtime");
+        runtime.block_on(async {
+            let mut legacy = TcpStream::connect(addr).await.unwrap();
+            let mut capable = TcpStream::connect(addr).await.unwrap();
+
+            legacy
+                .write_all(
+                    br#"{"jsonrpc": "2.0", "method": "mining.subscribe", "params": ["legacy", ""], "id": 1}
+"#,
+                )
+                .await
+                .unwrap();
+            capable
+                .write_all(
+                    br#"{"jsonrpc": "2.0", "method": "mining.subscribe", "params": ["capable", "", ["mining.pause"]], "id": 2}
+"#,
+                )
+                .await
+                .unwrap();
+
+            let mut ack_buf = [0u8; 256];
+            let n1 = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                legacy.read(&mut ack_buf),
+            )
+            .await
+            .expect("legacy subscribe ack timeout")
+            .unwrap();
+            assert!(String::from_utf8_lossy(&ack_buf[..n1]).contains("\"result\":true"));
+            let n2 = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                capable.read(&mut ack_buf),
+            )
+            .await
+            .expect("capable subscribe ack timeout")
+            .unwrap();
+            assert!(String::from_utf8_lossy(&ack_buf[..n2]).contains("\"result\":true"));
+
+            sleep(std::time::Duration::from_millis(50)).await;
+            stratum
+                .push_work_all(r#"["0x1", "1", "0x1", "0xff"]"#.to_owned())
+                .unwrap();
+            stratum.pause_work_all().unwrap();
+            stratum
+                .push_work_all(r#"["0x2", "2", "0x2", "0xff"]"#.to_owned())
+                .unwrap();
+
+            sleep(std::time::Duration::from_millis(100)).await;
+            legacy.shutdown().await.unwrap();
+            capable.shutdown().await.unwrap();
+
+            let mut legacy_out = Vec::new();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                legacy.read_to_end(&mut legacy_out),
+            )
+            .await
+            .expect("legacy read_to_end timeout")
+            .unwrap();
+            let legacy_text = String::from_utf8(legacy_out).unwrap();
+            assert!(legacy_text.contains("\"0x1\""));
+            assert!(legacy_text.contains("\"0x2\""));
+            assert!(!legacy_text.contains("mining.pause"));
+
+            let mut capable_out = Vec::new();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                capable.read_to_end(&mut capable_out),
+            )
+            .await
+            .expect("capable read_to_end timeout")
+            .unwrap();
+            let capable_text = String::from_utf8(capable_out).unwrap();
+            assert!(capable_text.contains("\"0x1\""));
+            assert!(capable_text.contains("\"method\": \"mining.pause\""));
+            assert!(capable_text.contains("\"0x2\""));
+            let pause_pos = capable_text.find("mining.pause").unwrap();
+            let resume_pos = capable_text.find("\"0x2\"").unwrap();
+            assert!(pause_pos < resume_pos);
+        });
     }
 }

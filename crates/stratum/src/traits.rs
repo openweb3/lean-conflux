@@ -52,6 +52,9 @@ pub trait PushWorkHandler: Send + Sync {
     /// push the same work package for all workers (`payload`: json of
     /// pow-specific set of work specification)
     fn push_work_all(&self, payload: String) -> Result<(), Error>;
+
+    /// Notify pause-capable workers to stop hashing until a new job arrives.
+    fn pause_work_all(&self) -> Result<(), Error>;
 }
 
 pub struct ServiceConfiguration {

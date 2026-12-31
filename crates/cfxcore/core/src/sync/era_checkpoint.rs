@@ -1177,6 +1177,86 @@ impl EraCheckpointBundle {
             past_of_prev.insert(pivot_hash);
         }
 
+        // Explicitly include the direct parent header of every executed
+        // reward-window member (regardless of its height relative to
+        // `boundary_start`) because `get_blocks_needing_bodies` fetches every
+        // reward-window member and catch-up body verification requires its
+        // parent header.
+        for (epoch, hashes) in &executed_epoch_sets {
+            if *epoch < required_reward_start {
+                continue;
+            }
+            check_cancelled_str(cancel)?;
+            for h in hashes {
+                let hdr = if *h == era_pivot_hash {
+                    era_genesis_header.clone()
+                } else {
+                    data_man.block_header_by_hash(h).ok_or_else(|| {
+                        format!(
+                            "missing header {:?} for reward-window epoch {}",
+                            h, epoch
+                        )
+                    })?
+                };
+                let parent_hash = *hdr.parent_hash();
+                if parent_hash == true_genesis_hash
+                    || !seen_hashes.insert(parent_hash)
+                {
+                    continue;
+                }
+                if boundary_headers.len() >= MAX_BOUNDARY_HEADERS {
+                    return Err(format!(
+                        "boundary_headers exceeded MAX_BOUNDARY_HEADERS ({}) while capturing reward-window parent headers",
+                        MAX_BOUNDARY_HEADERS
+                    ));
+                }
+                let p_hdr = data_man
+                    .block_header_by_hash(&parent_hash)
+                    .ok_or_else(|| {
+                        format!(
+                            "missing parent header {:?} for reward-window epoch {} member {:?}",
+                            parent_hash, epoch, h
+                        )
+                    })?;
+                let p_info = data_man
+                    .local_block_info_by_hash(&parent_hash)
+                    .ok_or_else(|| {
+                        format!(
+                            "missing parent local_info {:?} for reward-window epoch {} member {:?}",
+                            parent_hash, epoch, h
+                        )
+                    })?;
+                if !matches!(
+                    p_info.get_status(),
+                    BlockStatus::Valid | BlockStatus::PartialInvalid
+                ) || p_info.get_seq_num() >= era_seq_num
+                {
+                    return Err(format!(
+                        "parent header {:?} for reward-window epoch {} member {:?} is ineligible (status={}, seq_num={}, era_seq_num={})",
+                        parent_hash,
+                        epoch,
+                        h,
+                        p_info.get_status().to_db_status(),
+                        p_info.get_seq_num(),
+                        era_seq_num
+                    ));
+                }
+                let header_rlp = encode_checked_checkpoint_header(
+                    p_hdr.as_ref(),
+                    "boundary_headers.header_rlp",
+                    &mut total_header_bytes,
+                )?;
+                boundary_headers.push(CheckpointBoundaryHeader {
+                    hash: parent_hash,
+                    header_rlp,
+                    local_info: CheckpointLocalBlockInfo::from(p_info),
+                });
+                if p_hdr.height() >= boundary_start || p_hdr.height() == 1 {
+                    bfs_queue.push_back(p_hdr);
+                }
+            }
+        }
+
         // Collect additional referee/DAG boundary headers strictly reachable in
         // `Past(era_genesis)` within `boundary_start..=era_epoch`.
         // Parent edges within `(boundary_start, era_epoch]` (and all
@@ -2350,6 +2430,28 @@ impl EraCheckpointBundle {
                         epoch,
                         epoch.saturating_sub(1)
                     ));
+                }
+            }
+            if epoch >= required_reward_start {
+                for h in supplied {
+                    let hdr = get_header(h).ok_or_else(|| {
+                        format!(
+                            "missing header {:?} for reward-window epoch {}",
+                            h, epoch
+                        )
+                    })?;
+                    let parent_hash = *hdr.parent_hash();
+                    if parent_hash != expected_true_genesis
+                        && get_header(&parent_hash).is_none()
+                    {
+                        return Err(format!(
+                            "reward-window epoch {} member {:?} at height {} omits parent header {:?} required for catch-up body verification",
+                            epoch,
+                            h,
+                            hdr.height(),
+                            parent_hash
+                        ));
+                    }
                 }
             }
 
@@ -7584,30 +7686,48 @@ mod tests {
                 false,
             )
             .expect("apply bundle"));
+        let (sync, consensus) =
+            initialize_synchronization_graph_with_data_manager(
+                dst_dm.clone(),
+                50,
+                20000,
+                500,
+                50,
+                era_epoch_count,
+                make_pow(),
+                VmFactory::new(1024 * 32),
+            );
+        let chain_id = consensus.best_chain_id().in_native_space();
         let target_hash = bundle.boundary_headers[0].hash;
         let target_header = dst_dm.block_header_by_hash(&target_hash).unwrap();
         let kp = cfxkey::Generator::generate(&mut cfxkey::Random).unwrap();
-        let raw_tx: primitives::Transaction =
-            primitives::transaction::native_transaction::NativeTransaction {
-                nonce: U256::zero(),
-                gas_price: U256::one(),
-                gas: *target_header.gas_limit() + 1,
-                value: U256::zero(),
-                action: primitives::Action::Call(cfx_types::Address::zero()),
-                storage_limit: 0,
-                epoch_height: target_header.height(),
-                chain_id: 0,
-                data: vec![],
-            }
-            .into();
-        let txs = vec![Arc::new(raw_tx.sign(kp.secret()))];
+        // Use two individually valid 21,000-gas transactions with a 30,000-gas
+        // block limit so basic verification passes and ready-block verification
+        // rejects with `InvalidPackedGasLimit`.
+        let make_tx = |nonce: u64, data: Vec<u8>| {
+            let raw_tx: primitives::Transaction =
+                primitives::transaction::native_transaction::NativeTransaction {
+                    nonce: U256::from(nonce),
+                    gas_price: U256::one(),
+                    gas: 21_000.into(),
+                    value: U256::zero(),
+                    action: primitives::Action::Call(cfx_types::Address::zero()),
+                    storage_limit: 0,
+                    epoch_height: target_header.height(),
+                    chain_id,
+                    data,
+                }
+                .into();
+            Arc::new(raw_tx.sign(kp.secret()))
+        };
+        let txs = vec![make_tx(0, vec![]), make_tx(1, vec![])];
         let tx_root = crate::verification::compute_transaction_root(&txs);
         let mut bad_header = primitives::BlockHeaderBuilder::new()
             .with_parent_hash(*target_header.parent_hash())
             .with_height(target_header.height())
             .with_timestamp(target_header.timestamp())
             .with_difficulty(*target_header.difficulty())
-            .with_gas_limit(*target_header.gas_limit())
+            .with_gas_limit(30_000.into())
             .with_transactions_root(tx_root)
             .build();
         bad_header.compute_hash();
@@ -7619,17 +7739,6 @@ mod tests {
         );
         let bad_block = primitives::Block::new(bad_header, txs);
 
-        let (sync, _consensus) =
-            initialize_synchronization_graph_with_data_manager(
-                dst_dm.clone(),
-                50,
-                20000,
-                500,
-                50,
-                era_epoch_count,
-                make_pow(),
-                VmFactory::new(1024 * 32),
-            );
         {
             let mut inner = sync.inner.write();
             inner.locked_for_catchup = true;
@@ -7638,7 +7747,13 @@ mod tests {
         let res = sync.insert_catchup_imported_block_body(bad_block, true, true);
         assert!(res.is_invalid());
         assert!(dst_dm.block_by_hash(&bad_hash, false).is_none());
-        assert!(sync.catchup_fatal_error().is_some());
+        let err1 = sync.catchup_fatal_error().expect("fatal error set");
+        assert!(
+            err1.contains("ready-block verification failed")
+                && err1.contains("InvalidPackedGasLimit"),
+            "unexpected error for case 1: {}",
+            err1
+        );
         assert!(sync.complete_filling_block_bodies().is_err());
 
         // Case 2: permanent basic verification failure (InvalidBlockSize with
@@ -7656,16 +7771,17 @@ mod tests {
                 false,
             )
             .expect("apply bundle"));
-        let (sync2, _consensus2) =
-            initialize_synchronization_graph_with_data_manager(
+        let (sync2, consensus2) =
+            crate::sync::utils::initialize_synchronization_graph_with_data_manager_and_block_size(
                 dst_dm2.clone(),
                 50,
-                1, // max_block_size_in_bytes = 1 to trigger InvalidBlockSize
+                20000,
                 500,
                 50,
                 era_epoch_count,
                 make_pow(),
                 VmFactory::new(1024 * 32),
+                1, // max_block_size_in_bytes = 1 to trigger InvalidBlockSize
             );
         let era_hdr = dst_dm2.block_header_by_hash(&era_hash).unwrap();
         let kp2 = cfxkey::Generator::generate(&mut cfxkey::Random).unwrap();
@@ -7673,12 +7789,12 @@ mod tests {
             primitives::transaction::native_transaction::NativeTransaction {
                 nonce: U256::zero(),
                 gas_price: U256::one(),
-                gas: 21_000.into(),
+                gas: 25_000.into(),
                 value: U256::zero(),
                 action: primitives::Action::Call(cfx_types::Address::zero()),
                 storage_limit: 0,
                 epoch_height: era_hdr.height(),
-                chain_id: 0,
+                chain_id: consensus2.best_chain_id().in_native_space(),
                 data: vec![0u8; 64],
             }
             .into();
@@ -7711,8 +7827,92 @@ mod tests {
             true,
         );
         assert!(res2.is_invalid());
-        assert!(sync2.catchup_fatal_error().is_some());
+        let err2 = sync2.catchup_fatal_error().expect("fatal error set");
+        assert!(
+            err2.contains("permanent basic verification failure")
+                && err2.contains("InvalidBlockSize"),
+            "unexpected error for case 2: {}",
+            err2
+        );
         assert!(dst_dm2.block_by_hash(&oversized_hash, false).is_none());
+
+        // Case 3: missing parent header records a fatal catch-up error without
+        // overwriting the child's persisted `LocalBlockInfo` as Invalid.
+        let dst_dir3 = TempDir::new();
+        let dst_dm3 = make_data_man(dst_dir3.path());
+        assert!(bundle
+            .apply_to_fresh_db(
+                &dst_dm3,
+                era_epoch_count,
+                bundle.checkpoint_commitment,
+                &vc,
+                &pow_cfg,
+                &pow,
+                false,
+            )
+            .expect("apply bundle"));
+        let (sync3, _consensus3) =
+            initialize_synchronization_graph_with_data_manager(
+                dst_dm3.clone(),
+                50,
+                20000,
+                500,
+                50,
+                era_epoch_count,
+                make_pow(),
+                VmFactory::new(1024 * 32),
+            );
+        let missing_parent_hash = H256::from_low_u64_be(0xdead_beef);
+        let mut orphan_hdr = primitives::BlockHeaderBuilder::new()
+            .with_parent_hash(missing_parent_hash)
+            .with_height(era_hdr.height())
+            .with_timestamp(era_hdr.timestamp())
+            .with_difficulty(*era_hdr.difficulty())
+            .with_gas_limit(*era_hdr.gas_limit())
+            .with_transactions_root(primitives::MERKLE_NULL_NODE)
+            .build();
+        orphan_hdr.compute_hash();
+        let orphan_hash = orphan_hdr.hash();
+        dst_dm3.insert_block_header(
+            orphan_hash,
+            Arc::new(orphan_hdr.clone()),
+            true,
+        );
+        dst_dm3.insert_local_block_info(
+            &orphan_hash,
+            LocalBlockInfo::new(
+                BlockStatus::Valid,
+                42,
+                dst_dm3.get_instance_id(),
+            ),
+        );
+        let orphan_block = primitives::Block::new(orphan_hdr, vec![]);
+        {
+            let mut inner = sync3.inner.write();
+            inner.locked_for_catchup = true;
+            inner.block_to_fill_set.insert(orphan_hash);
+        }
+        let res3 = sync3.insert_catchup_imported_block_body(
+            orphan_block,
+            true,
+            true,
+        );
+        assert!(res3.is_invalid());
+        let err3 = sync3.catchup_fatal_error().expect("fatal error set");
+        assert!(
+            err3.contains("missing parent header"),
+            "unexpected error for case 3: {}",
+            err3
+        );
+        assert!(dst_dm3.block_by_hash(&orphan_hash, false).is_none());
+        let preserved = dst_dm3
+            .local_block_info_by_hash(&orphan_hash)
+            .expect("child local_block_info preserved");
+        assert_eq!(
+            preserved.get_status().to_db_status(),
+            BlockStatus::Valid.to_db_status()
+        );
+        assert_eq!(preserved.get_seq_num(), 42);
     }
 
     #[test]
@@ -7810,5 +8010,316 @@ mod tests {
         // Refreshing clears deferred_difficulty_tip when history is available.
         assert!(inner.try_refresh_deferred_difficulty());
         assert!(!inner.has_deferred_difficulty());
+    }
+
+    #[test]
+    fn test_reward_window_low_height_member_includes_and_requires_parent_header()
+    {
+        let pow = make_pow();
+        let pow_cfg = make_pow_config();
+        let vc = make_verification_config();
+        let era_epoch = 80u64; // > DEFAULT_BOUNDARY_HEADER_WINDOW (64)
+        let dir = TempDir::new();
+        let dm = make_data_man(dir.path());
+        let genesis_hash = dm.true_genesis.hash();
+
+        let mut pivots: HashMap<u64, H256> = HashMap::new();
+        pivots.insert(0, genesis_hash);
+        let mut parent = genesis_hash;
+        let mut seq = 1u64;
+        let mut late_parent_hash = H256::zero();
+        let mut late_child_hash = H256::zero();
+
+        for height in 1..=era_epoch * 2 {
+            let mut refs = vec![];
+            if height == 59 {
+                let (lp_hash, lp_block) = mine_simple_block(
+                    &pow,
+                    &vc,
+                    pivots[&9],
+                    vec![],
+                    10,
+                    900_010,
+                    U256::from(10),
+                );
+                late_parent_hash = lp_hash;
+                dm.insert_block_header(
+                    lp_hash,
+                    Arc::new(lp_block.block_header.clone()),
+                    true,
+                );
+                dm.insert_local_block_info(
+                    &lp_hash,
+                    LocalBlockInfo::new(
+                        BlockStatus::Valid,
+                        seq,
+                        dm.get_instance_id(),
+                    ),
+                );
+                seq += 1;
+                refs.push(lp_hash);
+            } else if height == 75 {
+                let (lc_hash, lc_block) = mine_simple_block(
+                    &pow,
+                    &vc,
+                    late_parent_hash,
+                    vec![],
+                    11,
+                    900_011,
+                    U256::from(10),
+                );
+                late_child_hash = lc_hash;
+                dm.insert_block_header(
+                    lc_hash,
+                    Arc::new(lc_block.block_header.clone()),
+                    true,
+                );
+                dm.insert_local_block_info(
+                    &lc_hash,
+                    LocalBlockInfo::new(
+                        BlockStatus::Valid,
+                        seq,
+                        dm.get_instance_id(),
+                    ),
+                );
+                seq += 1;
+                refs.push(lc_hash);
+            }
+
+            let (hash, block) = mine_simple_block(
+                &pow,
+                &vc,
+                parent,
+                refs,
+                height,
+                height * 1000,
+                U256::from(10),
+            );
+            dm.insert_block_header(
+                hash,
+                Arc::new(block.block_header.clone()),
+                true,
+            );
+            dm.insert_local_block_info(
+                &hash,
+                LocalBlockInfo::new(
+                    BlockStatus::Valid,
+                    seq,
+                    dm.get_instance_id(),
+                ),
+            );
+            seq += 1;
+            let epoch_set = if height == 59 {
+                vec![late_parent_hash, hash]
+            } else if height == 75 {
+                vec![late_child_hash, hash]
+            } else {
+                vec![hash]
+            };
+            dm.insert_executed_epoch_set_hashes_to_db(height, &epoch_set);
+            if height == era_epoch {
+                dm.insert_epoch_execution_context(
+                    hash,
+                    EpochExecutionContext {
+                        start_block_number: era_epoch + 2,
+                    },
+                    true,
+                );
+            }
+            pivots.insert(height, hash);
+            parent = hash;
+        }
+
+        let era_hash = pivots[&era_epoch];
+        let stable_hash = pivots[&(era_epoch * 2)];
+        dm.set_cur_consensus_era_genesis_hash(&era_hash, &stable_hash);
+
+        let bundle = EraCheckpointBundle::extract_from_data_manager(
+            &dm,
+            era_epoch,
+            &pow_cfg,
+            None,
+            None,
+        )
+        .expect("extract bundle with low-height reward-window member");
+
+        assert!(
+            bundle
+                .boundary_headers
+                .iter()
+                .any(|h| h.hash == late_child_hash),
+            "expected late_child in boundary_headers"
+        );
+        assert!(
+            bundle
+                .boundary_headers
+                .iter()
+                .any(|h| h.hash == late_parent_hash),
+            "expected direct parent of low-height reward-window member in boundary_headers"
+        );
+        bundle
+            .validate_and_verify(
+                genesis_hash,
+                era_epoch,
+                bundle.checkpoint_commitment,
+                &vc,
+                &pow_cfg,
+                &pow,
+                false,
+            )
+            .expect("bundle with reward-window parent must verify");
+
+        // Removing the direct parent must fail verification even though
+        // `late_child.height() <= boundary_floor`.
+        let mut bad = bundle.clone();
+        bad.boundary_headers
+            .retain(|h| h.hash != late_parent_hash);
+        bad.checkpoint_commitment = bad.checkpoint_commitment_hash();
+        let err = bad
+            .validate_and_verify(
+                genesis_hash,
+                era_epoch,
+                bad.checkpoint_commitment,
+                &vc,
+                &pow_cfg,
+                &pow,
+                false,
+            )
+            .err()
+            .expect("missing reward-window parent must fail verification");
+        assert!(
+            err.contains("omits parent header"),
+            "unexpected error: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_retry_deferred_preactivations_activates_pending_sibling_despite_failed_sibling()
+    {
+        let pow = make_pow();
+        let pow_cfg = make_pow_config();
+        let vc = make_verification_config();
+        let era_epoch = 20u64;
+        let src_dir = TempDir::new();
+        let (_, bundle) =
+            build_sample_checkpoint_source(src_dir.path(), era_epoch);
+        let era_hash = bundle.era_pivot_hash;
+
+        let dst_dir = TempDir::new();
+        let dst_dm = make_data_man(dst_dir.path());
+        assert!(bundle
+            .apply_to_fresh_db(
+                &dst_dm,
+                era_epoch,
+                bundle.checkpoint_commitment,
+                &vc,
+                &pow_cfg,
+                &pow,
+                false,
+            )
+            .expect("apply bundle"));
+
+        let (_sync, consensus) =
+            initialize_synchronization_graph_with_data_manager(
+                dst_dm.clone(),
+                50,
+                20000,
+                500,
+                50,
+                era_epoch,
+                pow.clone(),
+                VmFactory::new(1024 * 32),
+            );
+
+        // Extend pivot chain to height 45 so a non-pivot height-40 sibling
+        // (`side40`) never has its target difficulty cached by
+        // `target_difficulty_manager`, and a child referencing height 45 stays
+        // non-pending when stable height advances to 45.
+        let mut prev = era_hash;
+        let mut b30_hash = H256::zero();
+        let mut b39_hash = H256::zero();
+        for height in (era_epoch + 1)..=45 {
+            let (hash, block) = mine_simple_block(
+                &pow,
+                &vc,
+                prev,
+                vec![],
+                height,
+                height * 1000,
+                U256::from(10),
+            );
+            dst_dm.insert_block(Arc::new(block), true);
+            consensus.on_new_block(&hash);
+            if height == 30 {
+                b30_hash = hash;
+            } else if height == 39 {
+                b39_hash = hash;
+            }
+            prev = hash;
+        }
+        let b45_hash = prev;
+
+        let (side40_hash, side40) = mine_simple_block(
+            &pow,
+            &vc,
+            b39_hash,
+            vec![],
+            40,
+            40_999,
+            U256::from(10),
+        );
+        dst_dm.insert_block(Arc::new(side40), true);
+        consensus.on_new_block(&side40_hash);
+
+        // Remove an earlier header from the adjustment period so
+        // `try_expected_difficulty(&side40_hash)` fails.
+        dst_dm.remove_block_header(&b30_hash, true);
+        assert!(consensus.try_expected_difficulty(&side40_hash).is_none());
+
+        // Enqueue non-pending sibling first (smaller sequence_number at height
+        // 41), then pending sibling sharing the same parent `side40_hash`.
+        let (sib_non_pending_hash, sib_non_pending) = mine_simple_block(
+            &pow,
+            &vc,
+            side40_hash,
+            vec![b45_hash],
+            41,
+            41_001,
+            U256::from(10),
+        );
+        let (sib_pending_hash, sib_pending) = mine_simple_block(
+            &pow,
+            &vc,
+            side40_hash,
+            vec![],
+            41,
+            41_002,
+            U256::from(10),
+        );
+        dst_dm.insert_block(Arc::new(sib_non_pending.clone()), true);
+        dst_dm.insert_block(Arc::new(sib_pending.clone()), true);
+        let idx_non_pending = consensus
+            .test_enqueue_deferred_preactivation(&sib_non_pending.block_header);
+        let idx_pending = consensus
+            .test_enqueue_deferred_preactivation(&sib_pending.block_header);
+        let _ = (sib_non_pending_hash, sib_pending_hash);
+
+        consensus
+            .inner
+            .write()
+            .test_advance_stable_height_for_deferred_retry(45);
+        consensus.retry_deferred_preactivations();
+
+        let inner = consensus.inner.read();
+        assert!(
+            !inner.test_is_activated(idx_non_pending),
+            "non-pending sibling must remain deferred while difficulty history is missing"
+        );
+        assert!(
+            inner.test_is_activated(idx_pending),
+            "pending sibling must activate even though an earlier sibling failed difficulty lookup"
+        );
+        assert!(inner.test_is_pending(idx_pending));
     }
 }

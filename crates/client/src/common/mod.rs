@@ -96,7 +96,11 @@ impl<BlockGenT, Rest: MallocSizeOf> MallocSizeOf
     }
 }
 
-impl<BlockGenT: 'static + Stopable, Rest> ClientTrait
+pub trait ClientFatalError {
+    fn fatal_shutdown_error(&self) -> Option<String> { None }
+}
+
+impl<BlockGenT: 'static + Stopable, Rest: ClientFatalError> ClientTrait
     for ClientComponents<BlockGenT, Rest>
 {
     fn take_out_components_for_shutdown(
@@ -115,6 +119,10 @@ impl<BlockGenT: 'static + Stopable, Rest> ClientTrait
 
         (data_manager_weak_ptr, self.pos_handler.clone(), blockgen)
     }
+
+    fn fatal_shutdown_error(&self) -> Option<String> {
+        self.other_components.fatal_shutdown_error()
+    }
 }
 
 pub trait ClientTrait {
@@ -125,6 +133,8 @@ pub trait ClientTrait {
         Option<Arc<PosVerifier>>,
         Option<Arc<dyn Stopable>>,
     );
+
+    fn fatal_shutdown_error(&self) -> Option<String> { None }
 }
 
 pub fn initialize_common_modules(

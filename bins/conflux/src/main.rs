@@ -130,9 +130,9 @@ Current Version: {}
         NodeType::Unknown => return Err("Unknown node type".into()),
     };
     info!("Conflux client started");
-    let graceful = shutdown_handler::run(client_handle, exit);
+    let outcome = shutdown_handler::run(client_handle, exit);
 
-    if !graceful {
+    if !outcome.graceful {
         eprintln!("Unclean shutdown, force exiting to avoid static destructor issues.");
         // Use _exit() to skip C++ static destructors (e.g. RocksDB's
         // PeriodicWorkScheduler) which may have already been invalidated
@@ -140,6 +140,10 @@ Current Version: {}
         unsafe {
             libc::_exit(1);
         }
+    }
+
+    if let Some(err) = outcome.fatal_error {
+        return Err(format!("Node exited due to fatal error: {}", err));
     }
 
     Ok(())

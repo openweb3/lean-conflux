@@ -189,6 +189,25 @@ pub fn initialize_synchronization_graph_with_data_manager(
     data_man: Arc<BlockDataManager>, beta: u64, h: u64, tcr: u64, tcb: u64,
     era_epoch_count: u64, pow: Arc<PowComputer>, vm: VmFactory,
 ) -> (Arc<SynchronizationGraph>, Arc<ConsensusGraph>) {
+    initialize_synchronization_graph_with_data_manager_and_block_size(
+        data_man,
+        beta,
+        h,
+        tcr,
+        tcb,
+        era_epoch_count,
+        pow,
+        vm,
+        MAX_BLOCK_SIZE_IN_BYTES,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn initialize_synchronization_graph_with_data_manager_and_block_size(
+    data_man: Arc<BlockDataManager>, beta: u64, h: u64, tcr: u64, tcb: u64,
+    era_epoch_count: u64, pow: Arc<PowComputer>, vm: VmFactory,
+    max_block_size_in_bytes: usize,
+) -> (Arc<SynchronizationGraph>, Arc<ConsensusGraph>) {
     let mut params = CommonParams::default();
     params.transition_heights.cip1559 = u64::MAX;
     let machine = Arc::new(Machine::new_with_builtin(params.clone(), vm));
@@ -222,7 +241,7 @@ pub fn initialize_synchronization_graph_with_data_manager(
     let verification_config = VerificationConfig::new(
         true, /* test_mode */
         REFEREE_DEFAULT_BOUND,
-        MAX_BLOCK_SIZE_IN_BYTES,
+        max_block_size_in_bytes,
         TRANSACTION_DEFAULT_EPOCH_BOUND,
         TXPOOL_DEFAULT_NONCE_BITS,
         pos_verifier.enable_height(),

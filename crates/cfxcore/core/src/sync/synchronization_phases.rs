@@ -449,6 +449,7 @@ impl SynchronizationPhaseTrait for CatchUpFillBlockBodyPhase {
                 }
                 Err(err) => {
                     self.reset_failed.store(true, AtomicOrdering::Release);
+                    self.graph.set_catchup_fatal_error_if_empty(err.clone());
                     error!(
                         "CatchUpFillBlockBodyPhase: fatal error resetting consensus graph ({}). \
                          Required persisted reset data is missing or corrupt; requesting graceful node shutdown. \

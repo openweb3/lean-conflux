@@ -12,7 +12,7 @@ use tokio::runtime::Runtime as TokioRuntime;
 use cfx_rpc_builder::RpcServerHandle;
 
 use crate::{
-    common::{initialize_common_modules, ClientComponents},
+    common::{initialize_common_modules, ClientComponents, ClientFatalError},
     configuration::Configuration,
     rpc_starter::launch_cfx_light_async_rpc_servers,
 };
@@ -42,6 +42,8 @@ pub struct LightClientExtraComponents {
     /// (e.g. async RPC handlers, pubsub) are not shut down prematurely.
     pub task_manager: TaskManager,
 }
+
+impl ClientFatalError for LightClientExtraComponents {}
 
 impl MallocSizeOf for LightClientExtraComponents {
     fn size_of(&self, _ops: &mut MallocSizeOfOps) -> usize { unimplemented!() }
