@@ -5,6 +5,7 @@
 pub mod cpu;
 pub mod stratum;
 
+use cfx_types::H256;
 use cfxcore::pow::{
     nonce_has_non_zero_high_128_bits, ProofOfWorkProblem, ProofOfWorkSolution,
 };
@@ -12,6 +13,12 @@ use std::sync::Arc;
 use stratum::Stratum;
 
 use crate::{BlockGenerator, SolutionReceiver};
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SubmittedSolution {
+    pub job_hash: Option<H256>,
+    pub solution: ProofOfWorkSolution,
+}
 
 pub(crate) fn has_zero_high_nonce(solution: &ProofOfWorkSolution) -> bool {
     !nonce_has_non_zero_high_128_bits(&solution.nonce)

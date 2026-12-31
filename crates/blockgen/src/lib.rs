@@ -9,7 +9,9 @@ mod test_api;
 pub use crate::test_api::BlockGeneratorTestApi;
 
 use crate::{
-    assembler::BlockAssembler, mine_session::MiningSession, miner::MineWorker,
+    assembler::BlockAssembler,
+    mine_session::MiningSession,
+    miner::{MineWorker, SubmittedSolution},
 };
 
 use cfx_types::Address;
@@ -28,7 +30,7 @@ enum MiningStatus {
     Stop,
 }
 
-type SolutionReceiver = mpsc::Receiver<ProofOfWorkSolution>;
+type SolutionReceiver = mpsc::Receiver<SubmittedSolution>;
 
 /// The interface for a conflux block generator
 pub struct BlockGenerator {

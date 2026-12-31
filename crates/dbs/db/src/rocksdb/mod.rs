@@ -68,7 +68,7 @@ impl SystemDB {
         }
         let mut tx = self.key_value.transaction();
         for (col, key, value) in puts {
-            tx.put(col, &key, &value);
+            tx.put_vec(col, &key, value);
         }
         for (col, key) in deletes {
             tx.delete(col, &key);

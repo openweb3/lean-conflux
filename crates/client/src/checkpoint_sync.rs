@@ -62,6 +62,12 @@ struct CachedSnapshot {
 
 enum CachedSnapshotEntry {
     Ready(CachedSnapshot),
+    Oversized {
+        era_pivot_hash: H256,
+        stable_hash: H256,
+        status: CheckpointStatus,
+        err: String,
+    },
     Failed {
         era_pivot_hash: H256,
         stable_hash: H256,
@@ -72,7 +78,11 @@ enum CachedSnapshotEntry {
 }
 
 enum BundleBuildError {
-    Oversized(String),
+    Oversized {
+        era_pivot_hash: H256,
+        stable_hash: H256,
+        err: String,
+    },
     ExtractFailed(String),
     Transient(String),
     Cancelled,
@@ -916,10 +926,14 @@ fn extract_and_serialize_latest_bundle_with_cancel(
                     if err.io_error_kind()
                         == Some(std::io::ErrorKind::InvalidData)
                     {
-                        return Err(BundleBuildError::Oversized(format!(
-                            "serialized checkpoint bundle exceeds maximum allowed size ({} bytes)",
-                            max_bundle_bytes
-                        )));
+                        return Err(BundleBuildError::Oversized {
+                            era_pivot_hash: bundle.era_pivot_hash,
+                            stable_hash: bundle.stable_hash,
+                            err: format!(
+                                "serialized checkpoint bundle exceeds maximum allowed size ({} bytes)",
+                                max_bundle_bytes
+                            ),
+                        });
                     }
                     return Err(BundleBuildError::ExtractFailed(format!(
                         "failed to serialize checkpoint bundle: {}",
@@ -1050,6 +1064,18 @@ fn try_get_cached_snapshot(
                 None
             }
         }
+        CachedSnapshotEntry::Oversized {
+            era_pivot_hash,
+            stable_hash,
+            status,
+            err,
+        } => {
+            if *era_pivot_hash == cur_era && *stable_hash == cur_stable {
+                Some(Err((status.clone(), err.clone())))
+            } else {
+                None
+            }
+        }
         CachedSnapshotEntry::Failed {
             era_pivot_hash,
             stable_hash,
@@ -1142,10 +1168,23 @@ async fn get_or_build_snapshot(
                     }));
                 Ok((status, payload))
             }
-            Err(
-                BundleBuildError::Oversized(err)
-                | BundleBuildError::ExtractFailed(err),
-            ) => {
+            Err(BundleBuildError::Oversized {
+                era_pivot_hash,
+                stable_hash,
+                err,
+            }) => {
+                let status =
+                    CheckpointStatus::unavailable(&data_man, era_epoch_count);
+                *snapshot_cache.write() =
+                    Some(CachedSnapshotEntry::Oversized {
+                        era_pivot_hash,
+                        stable_hash,
+                        status: status.clone(),
+                        err: err.clone(),
+                    });
+                Err(SnapshotFetchError::Unavailable(status, err))
+            }
+            Err(BundleBuildError::ExtractFailed(err)) => {
                 let status =
                     CheckpointStatus::unavailable(&data_man, era_epoch_count);
                 *snapshot_cache.write() =
@@ -1402,17 +1441,35 @@ async fn start_checkpoint_sync_server_with_options(
         blocking_permits.close();
         drop(listener);
         let _ = conn_shutdown_tx.send(true);
-        let deadline = tokio::time::Instant::now() + shutdown_timeout;
-        let _ = tokio::time::timeout_at(deadline, async {
+        let now = tokio::time::Instant::now();
+        let final_deadline = now + shutdown_timeout;
+        let drain_timeout = shutdown_timeout - shutdown_timeout / 4;
+        let drain_deadline = now + drain_timeout;
+        let drained = tokio::time::timeout_at(drain_deadline, async {
             while conn_tasks.join_next().await.is_some() {}
         })
         .await;
-        conn_tasks.abort_all();
+        if drained.is_err() {
+            conn_tasks.abort_all();
+            if tokio::time::timeout_at(final_deadline, async {
+                while conn_tasks.join_next().await.is_some() {}
+            })
+            .await
+            .is_err()
+            {
+                return Err(
+                    "checkpoint sync HTTP server shutdown timed out waiting for connection tasks to terminate"
+                        .into(),
+                );
+            }
+        }
 
         let pending_builds: Vec<_> = active_builds.lock().drain(..).collect();
         for build_handle in pending_builds {
             if !build_handle.is_finished() {
-                match tokio::time::timeout_at(deadline, build_handle).await {
+                match tokio::time::timeout_at(final_deadline, build_handle)
+                    .await
+                {
                     Ok(_) => {}
                     Err(_) => {
                         return Err(
@@ -2642,7 +2699,7 @@ mod tests {
                 );
             }
             Ok(_) => panic!("expected pending PoS decision Transient error"),
-            Err(BundleBuildError::Oversized(msg)) => {
+            Err(BundleBuildError::Oversized { err: msg, .. }) => {
                 panic!("expected Transient error, got Oversized: {}", msg)
             }
             Err(BundleBuildError::ExtractFailed(msg)) => {
@@ -3068,22 +3125,20 @@ mod tests {
         runtime.block_on(async {
             let e1 = get_or_build_snapshot(&state).await;
             assert!(matches!(e1, Err(SnapshotFetchError::Unavailable(_, _))));
-            let cached_time = match state.snapshot_cache.read().as_ref() {
-                Some(CachedSnapshotEntry::Failed {
+            match state.snapshot_cache.read().as_ref() {
+                Some(CachedSnapshotEntry::Oversized {
                     era_pivot_hash,
                     stable_hash: cached_stable,
-                    fetched_at,
                     ..
                 }) => {
                     assert_eq!(*era_pivot_hash, era_hash);
                     assert_eq!(*cached_stable, stable_hash);
-                    *fetched_at
                 }
-                _ => panic!("expected oversized failure to be cached"),
-            };
+                _ => panic!("expected oversized failure to be cached as Oversized"),
+            }
 
             // Even with zero blocking permits available, repeat callers hit
-            // the cached failure without re-extracting.
+            // the cached oversized failure without re-extracting.
             let _held = state
                 .blocking_permits
                 .clone()
@@ -3096,15 +3151,17 @@ mod tests {
             )
             .await
             .expect(
-                "second lookup should hit failure cache without waiting on blocking_permits",
+                "second lookup should hit oversized cache without waiting on blocking_permits",
             );
             assert!(matches!(e2, Err(SnapshotFetchError::Unavailable(_, _))));
-            match state.snapshot_cache.read().as_ref() {
-                Some(CachedSnapshotEntry::Failed { fetched_at, .. }) => {
-                    assert_eq!(*fetched_at, cached_time);
-                }
-                _ => panic!("expected cached failure entry"),
-            }
+            assert!(matches!(
+                state.snapshot_cache.read().as_ref(),
+                Some(CachedSnapshotEntry::Oversized {
+                    era_pivot_hash,
+                    stable_hash: cached_stable,
+                    ..
+                }) if *era_pivot_hash == era_hash && *cached_stable == stable_hash
+            ));
         });
     }
 
@@ -3601,7 +3658,7 @@ mod tests {
                 );
             }
             Ok(_) => panic!("expected Transient error"),
-            Err(BundleBuildError::Oversized(msg)) => {
+            Err(BundleBuildError::Oversized { err: msg, .. }) => {
                 panic!("expected Transient error, got Oversized: {}", msg)
             }
             Err(BundleBuildError::ExtractFailed(msg)) => {
@@ -3642,7 +3699,7 @@ mod tests {
             Err(BundleBuildError::Transient(msg)) => {
                 panic!("expected Cancelled error, got Transient: {}", msg)
             }
-            Err(BundleBuildError::Oversized(msg)) => {
+            Err(BundleBuildError::Oversized { err: msg, .. }) => {
                 panic!("expected Cancelled error, got Oversized: {}", msg)
             }
             Err(BundleBuildError::ExtractFailed(msg)) => {

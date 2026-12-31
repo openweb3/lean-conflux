@@ -26,7 +26,7 @@
 
 use crate::{BlockGenerator, SolutionReceiver};
 
-use super::{has_zero_high_nonce, MineWorker};
+use super::{has_zero_high_nonce, MineWorker, SubmittedSolution};
 use cfx_stratum::{
     Error as StratumServiceError, JobDispatcher, PushWorkHandler,
     Stratum as StratumService,
@@ -43,7 +43,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-const IN_FLIGHT_SOLUTION_GRACE_PERIOD: Duration = Duration::from_secs(2);
+pub(crate) const IN_FLIGHT_SOLUTION_GRACE_PERIOD: Duration =
+    Duration::from_secs(2);
 
 /// Configures stratum server options.
 #[derive(Debug, PartialEq, Clone)]
@@ -114,7 +115,7 @@ impl fmt::Display for PayloadError {
 pub struct StratumJobDispatcher {
     recent_problems:
         Mutex<Vec<(ProofOfWorkProblem, HashSet<U256>, Option<Instant>)>>,
-    solution_sender: Mutex<mpsc::Sender<ProofOfWorkSolution>>,
+    solution_sender: Mutex<mpsc::Sender<SubmittedSolution>>,
     pow: Arc<PowComputer>,
     window_size: usize,
 }
@@ -175,7 +176,10 @@ impl JobDispatcher for StratumJobDispatcher {
                 )));
             }
 
-            match self.solution_sender.lock().send(sol) {
+            match self.solution_sender.lock().send(SubmittedSolution {
+                job_hash: Some(payload.pow_hash),
+                solution: sol,
+            }) {
                 Ok(_) => {}
                 Err(e) => {
                     warn!("{}", e);
@@ -190,7 +194,7 @@ impl JobDispatcher for StratumJobDispatcher {
 impl StratumJobDispatcher {
     /// New stratum job dispatcher given the miner and client
     fn new(
-        solution_sender: mpsc::Sender<ProofOfWorkSolution>,
+        solution_sender: mpsc::Sender<SubmittedSolution>,
         pow: Arc<PowComputer>, pow_window_size: usize,
     ) -> StratumJobDispatcher {
         StratumJobDispatcher {
@@ -353,7 +357,7 @@ impl Stratum {
     /// stratum service
     pub fn start(
         options: &Options, pow: Arc<PowComputer>, pow_window_size: usize,
-        solution_sender: mpsc::Sender<ProofOfWorkSolution>,
+        solution_sender: mpsc::Sender<SubmittedSolution>,
     ) -> Result<Stratum, Error> {
         use std::net::IpAddr;
 
@@ -484,24 +488,48 @@ mod tests {
         };
 
         let (solution_sender, _solution_receiver) = mpsc::channel();
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let options = Options {
-            listen_addr: "127.0.0.1".into(),
-            port,
-            secret: None,
+        static PORT_BIND_LOCK: parking_lot::Mutex<()> =
+            parking_lot::Mutex::new(());
+        let (stratum, addr) = {
+            let _guard = PORT_BIND_LOCK.lock();
+            let mut started = None;
+            let mut last_err = None;
+            for _ in 0..32 {
+                let port = std::net::TcpListener::bind("127.0.0.1:0")
+                    .unwrap()
+                    .local_addr()
+                    .unwrap()
+                    .port();
+                let options = Options {
+                    listen_addr: "127.0.0.1".into(),
+                    port,
+                    secret: None,
+                };
+                match Stratum::start(
+                    &options,
+                    Arc::new(PowComputer::new(false)),
+                    4,
+                    solution_sender.clone(),
+                ) {
+                    Ok(stratum) => {
+                        let addr: SocketAddr =
+                            format!("127.0.0.1:{}", port).parse().unwrap();
+                        started = Some((stratum, addr));
+                        break;
+                    }
+                    Err(err @ Error::Service(StratumServiceError::Io(_))) => {
+                        last_err = Some(err);
+                    }
+                    Err(err) => panic!("start stratum: {:?}", err),
+                }
+            }
+            started.unwrap_or_else(|| {
+                panic!(
+                    "failed to start stratum on ephemeral port after retries: {:?}",
+                    last_err
+                )
+            })
         };
-        let stratum = Stratum::start(
-            &options,
-            Arc::new(PowComputer::new(false)),
-            4,
-            solution_sender,
-        )
-        .expect("start stratum");
-        let addr: SocketAddr = format!("127.0.0.1:{}", port).parse().unwrap();
 
         let legacy_stream = TcpStream::connect(addr).unwrap();
         let capable_stream = TcpStream::connect(addr).unwrap();

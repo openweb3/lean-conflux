@@ -53,6 +53,7 @@ const EPOCH_SKIPPED_BLOCK_SET_SUFFIX_BYTE: u8 = 7;
 const BLOCK_REWARD_RESULT_SUFFIX_BYTE: u8 = 8;
 const BLOCK_TERMINAL_KEY: &[u8] = b"block_terminals";
 const GC_PROGRESS_KEY: &[u8] = b"gc_progress";
+const METADATA_GC_PROGRESS_KEY: &[u8] = b"metadata_gc_progress";
 const CHECKPOINT_SYNC_IN_PROGRESS_KEY: &[u8] = b"checkpoint_sync_in_progress";
 const CHECKPOINT_BOOTSTRAP_RANGE_KEY: &[u8] = b"checkpoint_bootstrap_range";
 
@@ -317,6 +318,13 @@ impl DBManager {
 }
 
 impl DBManager {
+    pub fn has_any_sqlite_table_file(db_path: &Path) -> bool {
+        DBTable::iter().any(|table| {
+            let table_str = sqlite_db_table(table);
+            db_path.join(table_str.as_str()).is_file()
+        })
+    }
+
     pub fn try_new_from_sqlite(
         db_path: &Path, pow: Arc<PowComputer>,
     ) -> Result<Self, String> {
@@ -955,6 +963,44 @@ impl DBManager {
         );
     }
 
+    pub fn insert_metadata_gc_progress_to_db(
+        &self, next_metadata_prune_epoch: u64,
+    ) {
+        self.insert_encodable_val(
+            DBTable::Misc,
+            METADATA_GC_PROGRESS_KEY,
+            &next_metadata_prune_epoch,
+        );
+    }
+
+    pub fn try_metadata_gc_progress_from_db(
+        &self,
+    ) -> Result<Option<u64>, String> {
+        let _guard = self.bootstrap_write_lock.read();
+        let Some(raw) = self
+            .table_db
+            .get(&DBTable::Misc)
+            .unwrap()
+            .get(METADATA_GC_PROGRESS_KEY)
+            .map_err(|e| format!("failed to read metadata_gc_progress: {}", e))?
+        else {
+            return Ok(None);
+        };
+        <u64 as DatabaseDecodable>::db_decode(&raw)
+            .map(Some)
+            .map_err(|e| format!("failed to decode metadata_gc_progress: {}", e))
+    }
+
+    pub fn batch_insert_metadata_gc_progress(
+        &self, batch: &mut EpochDbBatch, next_metadata_prune_epoch: u64,
+    ) {
+        batch.push_encodable(
+            DBTable::Misc,
+            METADATA_GC_PROGRESS_KEY.to_vec(),
+            &next_metadata_prune_epoch,
+        );
+    }
+
     pub fn batch_insert_checkpoint_bootstrap_range(
         &self, batch: &mut EpochDbBatch, start_epoch: u64, end_epoch: u64,
     ) {
@@ -1332,7 +1378,11 @@ impl DBManager {
             let db = self.table_db.get(&table).unwrap();
             let has_extra = match table {
                 DBTable::Misc => db
-                    .try_any_key(|k| k != b"instance" && k != GC_PROGRESS_KEY)?,
+                    .try_any_key(|k| {
+                        k != b"instance"
+                            && k != GC_PROGRESS_KEY
+                            && k != METADATA_GC_PROGRESS_KEY
+                    })?,
                 DBTable::Blocks => db.try_any_key(|k| {
                     !allowed_block_keys.iter().any(|allowed| allowed == k)
                 })?,
@@ -1473,12 +1523,43 @@ impl DBManager {
         };
         let (era_pivot_hash, boundary_hashes, epochs, prev_gc_progress) =
             decode_journal(&raw)?;
+        let first_epoch = *epochs.first().ok_or_else(|| {
+            "refusing checkpoint bootstrap recovery: journal has empty epochs"
+                .to_string()
+        })?;
+        let last_epoch = *epochs.last().expect("epochs non-empty");
+        if let Some((db_era, _)) = self.try_checkpoint_hashes_locked()? {
+            if db_era != true_genesis_hash && db_era != era_pivot_hash {
+                return Err(format!(
+                    "refusing checkpoint bootstrap recovery: persisted checkpoint era {:?} does not match journal era {:?}",
+                    db_era, era_pivot_hash
+                ));
+            }
+        }
+        if let Some((db_first, db_last)) =
+            self.checkpoint_bootstrap_range_from_db()?
+        {
+            if (db_first, db_last) != (first_epoch, last_epoch) {
+                return Err(format!(
+                    "refusing checkpoint bootstrap recovery: persisted bootstrap range ({}, {}) does not match journal range ({}, {})",
+                    db_first, db_last, first_epoch, last_epoch
+                ));
+            }
+        }
         let filtered_boundary: Vec<H256> = boundary_hashes
             .into_iter()
             .filter(|h| *h != true_genesis_hash)
             .collect();
         let era_opt = (era_pivot_hash != true_genesis_hash)
             .then_some(era_pivot_hash);
+        for hash in era_opt.iter().chain(filtered_boundary.iter()) {
+            if self.block_body_from_db(hash).is_some() {
+                return Err(format!(
+                    "refusing checkpoint bootstrap recovery: block {:?} already has a persisted block body",
+                    hash
+                ));
+            }
+        }
 
         self.try_rollback_checkpoint_bootstrap_keys_locked(
             &filtered_boundary,
@@ -1535,6 +1616,7 @@ impl DBManager {
             b"checkpoint".to_vec(),
             CHECKPOINT_BOOTSTRAP_RANGE_KEY.to_vec(),
             CHECKPOINT_SYNC_IN_PROGRESS_KEY.to_vec(),
+            METADATA_GC_PROGRESS_KEY.to_vec(),
         ];
         if let Some(prev) = prev_gc_progress {
             misc_puts.push((GC_PROGRESS_KEY.to_vec(), prev.to_vec()));

@@ -18,7 +18,7 @@ const FETCH_PROBLEM_INTERVAL: Duration = Duration::from_millis(100);
 
 use crate::{BlockGenerator, SolutionReceiver};
 
-use super::MineWorker;
+use super::{MineWorker, SubmittedSolution};
 
 pub struct CpuMinerCoordinator {
     problem_txs: Vec<mpsc::Sender<Option<ProofOfWorkProblem>>>,
@@ -60,14 +60,14 @@ impl MineWorker for CpuMinerCoordinator {
 
 pub struct CpuMiner {
     bg: Arc<BlockGenerator>,
-    solution_tx: mpsc::Sender<ProofOfWorkSolution>,
+    solution_tx: mpsc::Sender<SubmittedSolution>,
     problem_rx: mpsc::Receiver<Option<ProofOfWorkProblem>>,
 }
 
 impl CpuMiner {
     pub fn spawn(
         bg: Arc<BlockGenerator>,
-        solution_tx: mpsc::Sender<ProofOfWorkSolution>,
+        solution_tx: mpsc::Sender<SubmittedSolution>,
         problem_rx: mpsc::Receiver<Option<ProofOfWorkProblem>>,
     ) {
         let worker = CpuMiner {
@@ -118,8 +118,10 @@ impl CpuMiner {
                 .next();
 
             if let Some(nonce) = maybe_solution {
-                let send_res =
-                    self.solution_tx.send(ProofOfWorkSolution { nonce });
+                let send_res = self.solution_tx.send(SubmittedSolution {
+                    job_hash: Some(block_hash),
+                    solution: ProofOfWorkSolution { nonce },
+                });
                 if let Err(e) = send_res {
                     warn!("Proof of work send error {}", e);
                 } else {

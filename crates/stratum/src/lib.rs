@@ -395,6 +395,33 @@ mod tests {
         fn submit(&self, _payload: Vec<String>) -> Result<(), Error> { Ok(()) }
     }
 
+    fn start_stratum_ephemeral(
+        dispatcher: Arc<dyn JobDispatcher>, secret: Option<H256>,
+    ) -> (Arc<Stratum>, SocketAddr) {
+        static PORT_BIND_LOCK: parking_lot::Mutex<()> =
+            parking_lot::Mutex::new(());
+        let _guard = PORT_BIND_LOCK.lock();
+        let mut last_err = None;
+        for _ in 0..32 {
+            let port = std::net::TcpListener::bind("127.0.0.1:0")
+                .expect("bind ephemeral port")
+                .local_addr()
+                .expect("local_addr")
+                .port();
+            let addr: SocketAddr =
+                format!("127.0.0.1:{}", port).parse().unwrap();
+            match Stratum::start(&addr, dispatcher.clone(), secret) {
+                Ok(stratum) => return (stratum, addr),
+                Err(err @ Error::Io(_)) => last_err = Some(err),
+                Err(err) => panic!("Should start stratum: {:?}", err),
+            }
+        }
+        panic!(
+            "Failed to start stratum on ephemeral port after retries: {:?}",
+            last_err
+        );
+    }
+
     fn dummy_request(addr: &SocketAddr, data: &str) -> Vec<u8> {
         let runtime = Runtime::new()
             .expect("Tokio Runtime should be created with no errors");
@@ -678,9 +705,8 @@ mod tests {
     fn test_pause_work_all_only_notifies_pause_capable_workers() {
         use tokio::io::{AsyncBufReadExt, BufReader};
 
-        let addr: SocketAddr = "127.0.0.1:19974".parse().unwrap();
-        let stratum = Stratum::start(&addr, Arc::new(VoidManager), None)
-            .expect("Should start stratum");
+        let (stratum, addr) =
+            start_stratum_ephemeral(Arc::new(VoidManager), None);
 
         let runtime = Runtime::new().expect("tokio runtime");
         runtime.block_on(async {

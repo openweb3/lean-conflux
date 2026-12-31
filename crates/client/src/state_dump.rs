@@ -113,6 +113,13 @@ fn prepare_state_db(
     while sync_service.catch_up_mode() {
         let mut exit = exit_cond_var.0.lock();
         if *exit {
+            drop(exit);
+            if let Some(err) = sync_service
+                .get_synchronization_graph()
+                .catchup_fatal_error()
+            {
+                return Err(format!("State dump catch-up failed: {}", err));
+            }
             return Err(
                 "Node shutdown requested while waiting for catch-up during state dump"
                     .into(),

@@ -13,6 +13,11 @@ pub struct GCProgress {
     // This is the only field that we persist to disk as the GC progress.
     pub next_to_process: u64,
 
+    // The earliest epoch whose old-era metadata/headers have not yet been
+    // pruned (so epochs temporarily skipped for difficulty history are
+    // revisited once the era genesis advances).
+    pub next_metadata_prune_epoch: u64,
+
     // The last epoch that we are allowed to garbage collect.
     pub gc_end: u64,
 

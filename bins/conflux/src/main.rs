@@ -133,7 +133,11 @@ Current Version: {}
     let outcome = shutdown_handler::run(client_handle, exit);
 
     if !outcome.graceful {
-        eprintln!("Unclean shutdown, force exiting to avoid static destructor issues.");
+        let msg =
+            format_unclean_shutdown_message(outcome.fatal_error.as_deref());
+        log::error!("{}", msg);
+        eprintln!("{}", msg);
+        let _ = std::io::Write::flush(&mut std::io::stderr());
         // Use _exit() to skip C++ static destructors (e.g. RocksDB's
         // PeriodicWorkScheduler) which may have already been invalidated
         // by background threads during shutdown.
@@ -265,4 +269,30 @@ fn setup_logger(conf: &Configuration) -> Result<(), String> {
     };
 
     Ok(())
+}
+
+fn format_unclean_shutdown_message(fatal_error: Option<&str>) -> String {
+    match fatal_error {
+        Some(err) => format!(
+            "Node exited due to fatal error: {}. Unclean shutdown, force exiting to avoid static destructor issues.",
+            err
+        ),
+        None => "Unclean shutdown, force exiting to avoid static destructor issues."
+            .to_string(),
+    }
+}
+
+#[cfg(test)]
+mod main_tests {
+    use super::format_unclean_shutdown_message;
+
+    #[test]
+    fn unclean_shutdown_message_preserves_fatal_error() {
+        let msg = format_unclean_shutdown_message(Some("catch-up boom"));
+        assert!(msg.contains("Node exited due to fatal error: catch-up boom"));
+        assert!(msg.contains("Unclean shutdown"));
+        let plain = format_unclean_shutdown_message(None);
+        assert!(plain.contains("Unclean shutdown"));
+        assert!(!plain.contains("fatal error"));
+    }
 }

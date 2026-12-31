@@ -247,6 +247,90 @@ where
     })
 }
 
+fn prune_stale_unpacked_txs<P>(
+    state: &Mutex<DevPackRetryState>, is_tx_pending_in_pool: &mut P,
+) where
+    P: FnMut(&H256) -> bool,
+{
+    let tracked_snapshot: Vec<H256> = {
+        let st = state.lock();
+        st.unpacked_txs.iter().copied().collect()
+    };
+    if tracked_snapshot.is_empty() {
+        return;
+    }
+    let stale: Vec<H256> = tracked_snapshot
+        .into_iter()
+        .filter(|tx_hash| !is_tx_pending_in_pool(tx_hash))
+        .collect();
+    if !stale.is_empty() {
+        let mut st = state.lock();
+        for tx_hash in stale {
+            st.unpacked_txs.remove(&tx_hash);
+        }
+    }
+}
+
+fn run_dev_immediate_pack_loop<G, W, R, B, P, S>(
+    accepted_tx_hash: Option<H256>, deferred_epochs: u64,
+    max_unpacked_extensions: usize, mut is_running: R,
+    mut generate_one_block: G, mut wait_for_block: W,
+    mut packed_txs_in_block: B, mut is_tx_pending_in_pool: P,
+    mut schedule_retry: S,
+) where
+    R: FnMut() -> bool,
+    G: FnMut() -> Result<H256, String>,
+    W: FnMut(H256) -> bool,
+    B: FnMut(H256) -> Vec<H256>,
+    P: FnMut(&H256) -> bool,
+    S: FnMut(u64, Option<H256>),
+{
+    let mut remaining = deferred_epochs;
+    let mut tx_packed = accepted_tx_hash.is_none();
+    let mut extra_attempts = 0usize;
+    while remaining > 0 && is_running() {
+        let generated = match generate_one_block() {
+            Ok(hash) => hash,
+            Err(err) => {
+                warn!(
+                    "Failed to immediately pack dev-mode transaction {:?}: {}; scheduling background retry for {} remaining epoch(s)",
+                    accepted_tx_hash, err, remaining
+                );
+                let unpacked_tx =
+                    (!tx_packed).then_some(accepted_tx_hash).flatten();
+                schedule_retry(remaining, unpacked_tx);
+                break;
+            }
+        };
+        if wait_for_block(generated) {
+            if !tx_packed {
+                let target = accepted_tx_hash.expect("checked above");
+                let packed = packed_txs_in_block(generated);
+                if packed.contains(&target) {
+                    tx_packed = true;
+                    remaining = deferred_epochs.saturating_sub(1);
+                } else if packed.is_empty()
+                    || !is_tx_pending_in_pool(&target)
+                    || extra_attempts >= max_unpacked_extensions
+                {
+                    remaining -= 1;
+                } else {
+                    extra_attempts += 1;
+                }
+            } else {
+                remaining -= 1;
+            }
+        } else {
+            if is_running() {
+                let unpacked_tx =
+                    (!tx_packed).then_some(accepted_tx_hash).flatten();
+                schedule_retry(remaining, unpacked_tx);
+            }
+            break;
+        }
+    }
+}
+
 fn run_dev_pack_retry_loop<G, W, R, B, P>(
     state: &Mutex<DevPackRetryState>, initial_backoff: Duration,
     max_backoff: Duration, deferred_epochs: u64, mut generate_block: G,
@@ -271,9 +355,10 @@ fn run_dev_pack_retry_loop<G, W, R, B, P>(
             guard.finish(true);
             return;
         }
-        // Reserve one epoch before assembling so concurrent requests arriving
-        // during assembly/wait are never consumed when this epoch finishes.
-        let pre_reservation_pending = {
+        // Reserve one epoch and snapshot tracked unpacked txs before
+        // assembling so concurrent requests arriving during assembly/wait are
+        // never consumed or wiped when this epoch finishes.
+        let (pre_reservation_pending, tracked_snapshot) = {
             let mut st = guard.state.lock();
             if st.pending_epochs == 0 {
                 st.unpacked_txs.clear();
@@ -283,16 +368,13 @@ fn run_dev_pack_retry_loop<G, W, R, B, P>(
             }
             let prev = st.pending_epochs;
             st.pending_epochs -= 1;
-            prev
+            let snapshot: Vec<H256> = st.unpacked_txs.iter().copied().collect();
+            (prev, snapshot)
         };
         match generate_block() {
             Ok(hash) => {
                 if wait_for_block(hash) {
                     backoff = initial_backoff;
-                    let tracked_snapshot: Vec<H256> = {
-                        let st = guard.state.lock();
-                        st.unpacked_txs.iter().copied().collect()
-                    };
                     let mut packed_set = std::collections::HashSet::new();
                     let mut still_pending_in_pool =
                         std::collections::HashSet::new();
@@ -322,10 +404,13 @@ fn run_dev_pack_retry_loop<G, W, R, B, P>(
                             }
                         }
                         if packed_set.is_empty() {
-                            // Empty block means remaining tracked txs are not
-                            // currently packable (e.g. nonce gap); avoid an
-                            // infinite empty-block loop.
-                            st.unpacked_txs.clear();
+                            // Empty block means the snapshotted tracked txs are
+                            // not currently packable (e.g. nonce gap); remove
+                            // only the snapshot so concurrently queued txs are
+                            // preserved.
+                            for tx_hash in &tracked_snapshot {
+                                st.unpacked_txs.remove(tx_hash);
+                            }
                         } else if !st.unpacked_txs.is_empty()
                             && unpacked_extensions
                                 < MAX_DEV_PACK_UNPACKED_EXTENSIONS
@@ -359,6 +444,10 @@ fn run_dev_pack_retry_loop<G, W, R, B, P>(
                     st.pending_epochs =
                         st.pending_epochs.max(pre_reservation_pending);
                 }
+                prune_stale_unpacked_txs(
+                    guard.state,
+                    &mut is_tx_pending_in_pool,
+                );
                 debug!(
                     "Deferred dev-mode generated block {:?} is not on the pivot chain; retrying (backoff={:?})",
                     hash, backoff
@@ -375,6 +464,10 @@ fn run_dev_pack_retry_loop<G, W, R, B, P>(
                     st.pending_epochs =
                         st.pending_epochs.max(pre_reservation_pending);
                 }
+                prune_stale_unpacked_txs(
+                    guard.state,
+                    &mut is_tx_pending_in_pool,
+                );
                 debug!(
                     "Deferred dev-mode block generation retry failed (backoff={:?}): {}",
                     backoff, err
@@ -1432,47 +1525,46 @@ impl CfxRpcServer for CfxHandler {
 
         if r.is_ok() && self.config.dev_pack_tx_immediately {
             let accepted_tx_hash = r.as_ref().ok().copied();
+            let max_block_size = self
+                .sync
+                .get_synchronization_graph()
+                .verification_config
+                .max_block_size_in_bytes;
             // Try to pack and execute this new tx.
-            let mut remaining = DEFERRED_STATE_EPOCH_COUNT;
-            while remaining > 0 && self.block_gen.is_running() {
-                let generated = match self.generate_one_block(
-                    1, /* num_txs */
-                    self.sync
-                        .get_synchronization_graph()
-                        .verification_config
-                        .max_block_size_in_bytes,
-                ) {
-                    Ok(hash) => hash,
-                    Err(err) => {
-                        warn!(
-                            "Failed to immediately pack dev-mode transaction {:?}: {:?}; scheduling background retry for {} remaining epoch(s)",
-                            r, err, remaining
-                        );
-                        let unpacked_tx = (remaining
-                            == DEFERRED_STATE_EPOCH_COUNT)
-                            .then_some(accepted_tx_hash)
-                            .flatten();
-                        self.schedule_dev_pack_retry(remaining, unpacked_tx);
-                        break;
-                    }
-                };
-                if wait_for_generated_block_on_pivot(
-                    &self.consensus,
-                    &self.block_gen,
-                    generated,
-                ) {
-                    remaining -= 1;
-                } else {
-                    if self.block_gen.is_running() {
-                        let unpacked_tx = (remaining
-                            == DEFERRED_STATE_EPOCH_COUNT)
-                            .then_some(accepted_tx_hash)
-                            .flatten();
-                        self.schedule_dev_pack_retry(remaining, unpacked_tx);
-                    }
-                    break;
-                }
-            }
+            run_dev_immediate_pack_loop(
+                accepted_tx_hash,
+                DEFERRED_STATE_EPOCH_COUNT,
+                MAX_DEV_PACK_UNPACKED_EXTENSIONS,
+                || self.block_gen.is_running(),
+                || {
+                    self.generate_one_block(1, /* num_txs */ max_block_size)
+                        .map_err(|err| format!("{:?}", err))
+                },
+                |generated| {
+                    wait_for_generated_block_on_pivot(
+                        &self.consensus,
+                        &self.block_gen,
+                        generated,
+                    )
+                },
+                |hash| {
+                    self.consensus
+                        .data_manager()
+                        .block_by_hash(&hash, false)
+                        .map(|block| {
+                            block
+                                .transactions
+                                .iter()
+                                .map(|tx| tx.hash())
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                },
+                |tx_hash| self.tx_pool.get_transaction(tx_hash).is_some(),
+                |remaining, unpacked_tx| {
+                    self.schedule_dev_pack_retry(remaining, unpacked_tx);
+                },
+            );
         }
 
         r
@@ -2944,5 +3036,170 @@ mod tests {
         let st = state.lock();
         assert_eq!(st.pending_epochs, 1);
         assert!(st.worker_active);
+    }
+
+    #[test]
+    fn dev_immediate_pack_loop_extends_for_unpacked_and_hands_off_on_failure() {
+        let target = H256::from_low_u64_be(0xabc);
+        let other = H256::from_low_u64_be(0xdef);
+        let gen = AtomicUsize::new(0);
+        let mut scheduled = Vec::new();
+        run_dev_immediate_pack_loop(
+            Some(target),
+            3,
+            2,
+            || true,
+            || {
+                let n = gen.fetch_add(1, Ordering::SeqCst);
+                Ok(H256::from_low_u64_be(n as u64 + 1))
+            },
+            |_| true,
+            |hash| {
+                if hash == H256::from_low_u64_be(1) {
+                    vec![other]
+                } else if hash == H256::from_low_u64_be(2) {
+                    vec![target]
+                } else {
+                    vec![]
+                }
+            },
+            |tx| *tx == target,
+            |rem, unpacked| scheduled.push((rem, unpacked)),
+        );
+        // Block 1 packs other (extra_attempt=1), block 2 packs target
+        // (remaining=2), blocks 3 & 4 execute target.
+        assert_eq!(gen.load(Ordering::SeqCst), 4);
+        assert!(scheduled.is_empty());
+
+        // Failure after unpacked block still hands off target as unpacked_tx.
+        let gen2 = AtomicUsize::new(0);
+        let mut scheduled2 = Vec::new();
+        run_dev_immediate_pack_loop(
+            Some(target),
+            3,
+            2,
+            || true,
+            || {
+                let n = gen2.fetch_add(1, Ordering::SeqCst);
+                if n == 1 {
+                    Err("temp error".into())
+                } else {
+                    Ok(H256::from_low_u64_be(n as u64 + 1))
+                }
+            },
+            |_| true,
+            |_| vec![other],
+            |tx| *tx == target,
+            |rem, unpacked| scheduled2.push((rem, unpacked)),
+        );
+        assert_eq!(scheduled2, vec![(3, Some(target))]);
+    }
+
+    #[test]
+    fn dev_pack_retry_empty_block_preserves_concurrently_queued_tx() {
+        let old_tx = H256::from_low_u64_be(0x111);
+        let new_tx = H256::from_low_u64_be(0x222);
+        let state = Mutex::new(DevPackRetryState {
+            pending_epochs: 1,
+            worker_active: true,
+            unpacked_txs: [old_tx].into_iter().collect(),
+        });
+        let gen = AtomicUsize::new(0);
+        run_dev_pack_retry_loop(
+            &state,
+            Duration::from_millis(1),
+            Duration::from_millis(5),
+            2,
+            || {
+                let n = gen.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // Simulate concurrent enqueue while block 1 is assembled.
+                    let mut st = state.lock();
+                    st.unpacked_txs.insert(new_tx);
+                    st.pending_epochs = st.pending_epochs.max(1);
+                }
+                Ok(H256::from_low_u64_be(n as u64 + 1))
+            },
+            |_| true,
+            || true,
+            |hash| {
+                if hash == H256::from_low_u64_be(1) {
+                    vec![]
+                } else {
+                    vec![new_tx]
+                }
+            },
+            |tx| *tx == old_tx || *tx == new_tx,
+        );
+        // Block 1 was empty -> removes only old_tx; new_tx survives and is
+        // packed in block 2, followed by deferred execution in block 3.
+        assert_eq!(gen.load(Ordering::SeqCst), 3);
+        assert!(state.lock().unpacked_txs.is_empty());
+    }
+
+    #[test]
+    fn dev_pack_retry_prunes_stale_unpacked_txs_on_backoff() {
+        let stale_tx = H256::from_low_u64_be(0xaaa);
+        let live_tx = H256::from_low_u64_be(0xbbb);
+        let state = Mutex::new(DevPackRetryState {
+            pending_epochs: 1,
+            worker_active: true,
+            unpacked_txs: [stale_tx, live_tx].into_iter().collect(),
+        });
+        let gen = AtomicUsize::new(0);
+        let mut saw_pruned_on_err_retry = false;
+        run_dev_pack_retry_loop(
+            &state,
+            Duration::from_millis(1),
+            Duration::from_millis(2),
+            1,
+            || {
+                let n = gen.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    Err("fail once".into())
+                } else {
+                    let st = state.lock();
+                    saw_pruned_on_err_retry =
+                        !st.unpacked_txs.contains(&stale_tx)
+                            && st.unpacked_txs.contains(&live_tx);
+                    Ok(H256::from_low_u64_be(1))
+                }
+            },
+            |_| true,
+            || true,
+            |_| vec![live_tx],
+            |tx| *tx == live_tx,
+        );
+        assert!(saw_pruned_on_err_retry);
+
+        // Also verify pruning on the !wait_for_block backoff path.
+        let state2 = Mutex::new(DevPackRetryState {
+            pending_epochs: 1,
+            worker_active: true,
+            unpacked_txs: [stale_tx, live_tx].into_iter().collect(),
+        });
+        let gen2 = AtomicUsize::new(0);
+        let mut saw_pruned_on_pivot_loss_retry = false;
+        run_dev_pack_retry_loop(
+            &state2,
+            Duration::from_millis(1),
+            Duration::from_millis(2),
+            1,
+            || {
+                let n = gen2.fetch_add(1, Ordering::SeqCst);
+                if n == 1 {
+                    let st = state2.lock();
+                    saw_pruned_on_pivot_loss_retry =
+                        !st.unpacked_txs.contains(&stale_tx)
+                            && st.unpacked_txs.contains(&live_tx);
+                }
+                Ok(H256::from_low_u64_be(n as u64 + 1))
+            },
+            |hash| hash != H256::from_low_u64_be(1),
+            || true,
+            |_| vec![live_tx],
+            |tx| *tx == live_tx,
+        );
+        assert!(saw_pruned_on_pivot_loss_retry);
     }
 }

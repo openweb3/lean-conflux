@@ -696,34 +696,41 @@ impl Database {
     where F: FnMut(&[u8]) -> bool {
         match *self.db.read() {
             Some(ref cfs) => {
-                let mut shadowed = std::collections::HashSet::new();
-                // Hold both buffered-layer read locks in canonical order
-                // (`db -> overlay -> flushing`) through iterator seek and scan
-                // so concurrent mutations cannot slip between buffered layers
-                // and the RocksDB view.
-                let overlay = self.overlay.read();
-                let flushing = self.flushing.read();
-                for (key, state) in &overlay[col as usize] {
-                    shadowed.insert(key.to_vec());
-                    if let KeyState::Insert(_) = state {
-                        if pred(key) {
-                            return Ok(true);
+                // Snapshot buffered-layer keys and create the RocksDB iterator
+                // while holding `overlay -> flushing` briefly, then release
+                // both locks before invoking caller-provided `pred` or
+                // scanning the full column.
+                let (buffered_inserts, shadowed, mut iter) = {
+                    let mut shadowed = std::collections::HashSet::new();
+                    let mut buffered_inserts = Vec::new();
+                    let overlay = self.overlay.read();
+                    let flushing = self.flushing.read();
+                    for (key, state) in &overlay[col as usize] {
+                        let key_vec = key.to_vec();
+                        shadowed.insert(key_vec.clone());
+                        if let KeyState::Insert(_) = state {
+                            buffered_inserts.push(key_vec);
                         }
                     }
-                }
-                for (key, state) in &flushing[col as usize] {
-                    if shadowed.contains(key.as_ref()) {
-                        continue;
-                    }
-                    shadowed.insert(key.to_vec());
-                    if let KeyState::Insert(_) = state {
-                        if pred(key) {
-                            return Ok(true);
+                    for (key, state) in &flushing[col as usize] {
+                        if shadowed.contains(key.as_ref()) {
+                            continue;
+                        }
+                        let key_vec = key.to_vec();
+                        shadowed.insert(key_vec.clone());
+                        if let KeyState::Insert(_) = state {
+                            buffered_inserts.push(key_vec);
                         }
                     }
+                    let cf = cfs.get_cf(col as usize);
+                    let iter = cfs.db.iter_cf(cf);
+                    (buffered_inserts, shadowed, iter)
+                };
+                for key in &buffered_inserts {
+                    if pred(key) {
+                        return Ok(true);
+                    }
                 }
-                let cf = cfs.get_cf(col as usize);
-                let mut iter = cfs.db.iter_cf(cf);
                 let mut valid =
                     iter.seek(SeekKey::Start).map_err(other_io_err)?;
                 while valid {
@@ -1339,5 +1346,37 @@ mod tests {
         tx2.put(2, b"fresh_key", b"fresh_val");
         db.write_durable(tx2).unwrap();
         assert!(db.any_key_matching(2, |k| k == b"fresh_key").unwrap());
+    }
+
+    #[test]
+    fn any_key_matching_predicate_can_call_write_buffered_without_deadlock() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(
+            &DatabaseConfig::with_columns(1),
+            dir.path().to_str().unwrap(),
+        )
+        .unwrap();
+        let mut init = db.transaction();
+        init.put(0, b"seed", b"1");
+        db.write_buffered(init);
+
+        let mut reentered = false;
+        let matched = db
+            .any_key_matching(0, |k| {
+                if !reentered {
+                    reentered = true;
+                    let mut tx = db.transaction();
+                    tx.put(0, b"nested", b"2");
+                    db.write_buffered(tx);
+                }
+                k == b"seed"
+            })
+            .unwrap();
+        assert!(matched);
+        assert!(reentered);
+        assert_eq!(
+            db.get(0, b"nested").unwrap().as_deref(),
+            Some(&b"2"[..])
+        );
     }
 }

@@ -1097,7 +1097,26 @@ impl SynchronizationProtocolHandler {
         for block in task.blocks {
             let hash = block.hash();
             let catchup_imported_header =
-                self.graph.catchup_body_fill_header(&hash);
+                match self.graph.catchup_body_fill_header(&hash) {
+                    crate::sync::synchronization_graph::CatchupBodyFillHeader::Header(h) => {
+                        Some(h)
+                    }
+                    crate::sync::synchronization_graph::CatchupBodyFillHeader::NotApplicable => {
+                        None
+                    }
+                    crate::sync::synchronization_graph::CatchupBodyFillHeader::MissingLocalHeader => {
+                        self.graph.record_catchup_fatal_error(
+                            hash,
+                            format!(
+                                "missing local header for catch-up body fill block {:?}",
+                                hash
+                            ),
+                            false,
+                        );
+                        received_blocks.insert(hash);
+                        continue;
+                    }
+                };
             if catchup_imported_header.is_none()
                 && self.graph.contains_block(&hash)
             {
@@ -1137,6 +1156,26 @@ impl SynchronizationProtocolHandler {
                 .zip(recover_results.into_iter())
         {
             if let Err(e) = recover_res {
+                if is_catchup_imported {
+                    if let Some(header) = known_header.as_ref() {
+                        let body_tx_root =
+                            crate::verification::compute_transaction_root(
+                                &block.transactions,
+                            );
+                        if body_tx_root == *header.transactions_root() {
+                            self.graph.record_catchup_fatal_error(
+                                hash,
+                                format!(
+                                    "deterministic transaction recovery failure for catch-up imported block {:?}: {:?}",
+                                    hash, e
+                                ),
+                                true,
+                            );
+                            received_blocks.insert(hash);
+                            continue;
+                        }
+                    }
+                }
                 warn!("Recover block {:?} with error {:?}", hash, e);
                 continue;
             }

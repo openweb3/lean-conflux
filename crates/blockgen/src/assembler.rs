@@ -366,10 +366,6 @@ impl BlockAssembler {
             maybe_pos_reference,
             maybe_base_price,
         )
-        .map_err(|mut err| {
-            err.best_block_hash = best_block_hash;
-            err
-        })
     }
 
     pub fn try_assemble_new_mining_block(
@@ -440,10 +436,6 @@ impl BlockAssembler {
             self.get_pos_reference(&best_block_hash),
             maybe_base_price,
         )
-        .map_err(|mut err| {
-            err.best_block_hash = best_block_hash;
-            err
-        })
     }
 
     pub fn assemble_custom_block(
@@ -503,10 +495,6 @@ impl BlockAssembler {
             self.get_pos_reference(&best_block_hash),
             maybe_base_price,
         )
-        .map_err(|mut err| {
-            err.best_block_hash = best_block_hash;
-            err
-        })
     }
 
     pub fn assemble_custom_block_with_parent(
@@ -612,5 +600,29 @@ impl BlockAssembler {
         } else {
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn assemble_block_error_preserves_selected_parent_hash() {
+        let selected_parent = H256::from_low_u64_be(0x42);
+        let pre_selection_tip = H256::from_low_u64_be(0x01);
+        let err = AssembleBlockError::new(
+            selected_parent,
+            AssembleBlockErrorKind::MissingDifficultyHistory,
+            "missing difficulty history",
+        );
+        let res: Result<(), AssembleBlockError> = Err(err);
+        let propagated = res.unwrap_err();
+        assert_eq!(propagated.best_block_hash, selected_parent);
+        assert_ne!(propagated.best_block_hash, pre_selection_tip);
+        assert_eq!(
+            propagated.kind,
+            AssembleBlockErrorKind::MissingDifficultyHistory
+        );
     }
 }

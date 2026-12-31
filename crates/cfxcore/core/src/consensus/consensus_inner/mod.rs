@@ -2278,6 +2278,16 @@ impl ConsensusGraphInner {
         self.get_pivot_block_arena_index(self.best_state_epoch_number())
     }
 
+    pub fn try_best_state_block_hash(&self) -> Option<H256> {
+        let state_epoch = self.best_state_epoch_number();
+        if state_epoch < self.cur_era_genesis_height {
+            return None;
+        }
+        let pivot_index = (state_epoch - self.cur_era_genesis_height) as usize;
+        let arena_idx = *self.pivot_chain.get(pivot_index)?;
+        Some(self.arena[arena_idx].hash)
+    }
+
     pub fn best_state_block_hash(&self) -> H256 {
         self.arena[self.best_state_arena_index()].hash
     }
@@ -4485,5 +4495,57 @@ mod blame_underflow_tests {
             ConsensusGraphInner::blame_covered_start_height(3, u32::MAX),
             None
         );
+    }
+
+    #[test]
+    fn try_best_state_block_hash_handles_nonzero_era_genesis() {
+        use crate::block_data_manager::DbType;
+        use crate::sync::utils::initialize_synchronization_graph;
+        use primitives::BlockHeaderBuilder;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (_sync, consensus, _, _genesis) = initialize_synchronization_graph(
+            dir.path().to_str().unwrap(),
+            1,
+            1,
+            1,
+            1,
+            50_000,
+            DbType::Rocksdb,
+        );
+        let mut inner = consensus.inner.write();
+        // True genesis height 0 with 1 pivot still resolves to genesis.
+        assert_eq!(
+            inner.try_best_state_block_hash(),
+            Some(inner.arena[inner.cur_era_genesis_block_arena_index].hash)
+        );
+
+        // Simulate restart at nonzero era genesis with only 1 pivot (< 5).
+        let era_hdr = BlockHeaderBuilder::new().with_height(100).build();
+        let era_hash = era_hdr.hash();
+        let (era_idx, _) = inner.insert_impl(&era_hdr, true);
+        inner.cur_era_genesis_height = 100;
+        inner.cur_era_genesis_block_arena_index = era_idx;
+        inner.pivot_chain = vec![era_idx];
+        assert_eq!(inner.try_best_state_block_hash(), None);
+
+        // Once 5 pivots exist (100..=104), best_state_epoch_number() == 100.
+        let mut cur_idx = era_idx;
+        let mut prev_hash = era_hash;
+        for h in 101..=104 {
+            let hdr = BlockHeaderBuilder::new()
+                .with_parent_hash(prev_hash)
+                .with_height(h)
+                .build();
+            prev_hash = hdr.hash();
+            let (idx, _) = inner.insert_impl(&hdr, true);
+            inner.pivot_chain.push(idx);
+            cur_idx = idx;
+            if inner.pivot_chain.len() < 5 {
+                assert_eq!(inner.try_best_state_block_hash(), None);
+            }
+        }
+        let _ = cur_idx;
+        assert_eq!(inner.try_best_state_block_hash(), Some(era_hash));
     }
 }

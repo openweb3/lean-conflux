@@ -1,3 +1,4 @@
+use crate::miner::SubmittedSolution;
 use cfx_types::H256;
 use cfxcore::pow::{ProofOfWorkProblem, ProofOfWorkSolution};
 use primitives::Block;
@@ -17,16 +18,17 @@ pub(crate) struct MineJob {
 pub(crate) struct AssembleFailureMeta {
     pub txpool_tip: H256,
     pub consensus_tip: H256,
-    pub consensus_state_tip: H256,
+    pub consensus_state_tip: Option<H256>,
     pub missing_difficulty_history: bool,
 }
 
 pub(crate) struct MineState {
-    job_history: VecDeque<MineJob>,
+    job_history: VecDeque<(MineJob, Option<Instant>)>,
     mining_job: Option<MineJob>,
     last_notify_at: Instant,
     last_assemble_at: Instant,
     last_failed_assemble: Option<(AssembleFailureMeta, Instant)>,
+    last_difficulty_probe_at: Option<Instant>,
     history_capacity: usize,
 }
 
@@ -39,6 +41,7 @@ impl MineState {
             last_notify_at: Instant::now(),
             last_assemble_at: Instant::now(),
             last_failed_assemble: None,
+            last_difficulty_probe_at: None,
             history_capacity: capacity,
         }
     }
@@ -53,6 +56,18 @@ impl MineState {
 
     pub fn last_failed_assemble(&self) -> Option<(AssembleFailureMeta, Instant)> {
         self.last_failed_assemble
+    }
+
+    pub fn should_probe_difficulty(
+        &mut self, now: Instant, interval: Duration,
+    ) -> bool {
+        let should_probe = self
+            .last_difficulty_probe_at
+            .is_none_or(|t| now.saturating_duration_since(t) >= interval);
+        if should_probe {
+            self.last_difficulty_probe_at = Some(now);
+        }
+        should_probe
     }
 
     /// Clear the active mining job if its parent differs from the live
@@ -74,9 +89,24 @@ impl MineState {
         false
     }
 
+    pub fn mark_active_jobs_for_grace(&mut self, grace: Duration) {
+        let now = Instant::now();
+        self.job_history.retain(|(_, expires_at)| {
+            expires_at.is_none_or(|deadline| now < deadline)
+        });
+        let deadline = now + grace;
+        for (_, expires_at) in self.job_history.iter_mut() {
+            if expires_at.is_none() {
+                *expires_at = Some(deadline);
+            }
+        }
+    }
+
     pub fn record_failed_assemble(&mut self, meta: AssembleFailureMeta) -> bool {
+        let now = Instant::now();
         let current_consensus_tip = meta.consensus_tip;
-        self.last_failed_assemble = Some((meta, Instant::now()));
+        self.last_failed_assemble = Some((meta, now));
+        self.last_difficulty_probe_at = Some(now);
         // Invalidate the active job against the live consensus tip rather than
         // a potentially lagging txpool snapshot, keeping `job_history` intact
         // for in-flight solutions and leaving `last_assemble_at` unchanged.
@@ -98,6 +128,12 @@ impl MineState {
         &mut self, meta: AssembleFailureMeta, at: Instant,
     ) {
         self.last_failed_assemble = Some((meta, at));
+        self.last_difficulty_probe_at = Some(at);
+    }
+
+    #[cfg(test)]
+    pub fn set_last_difficulty_probe_at_for_test(&mut self, at: Instant) {
+        self.last_difficulty_probe_at = Some(at);
     }
 
     pub fn touch_last_assemble(&mut self) {
@@ -112,35 +148,102 @@ impl MineState {
     ///
     /// This should be called whenever a new block template is created.
     pub fn update_job(&mut self, block: Block, problem: ProofOfWorkProblem) {
-        if self.job_history.len() == self.history_capacity {
-            self.job_history.pop_front();
-        }
-        let new_job = MineJob { block, problem };
-        self.job_history.push_back(new_job.clone());
-        self.mining_job = Some(new_job);
-        self.last_failed_assemble = None;
-        self.last_assemble_at = Instant::now();
-    }
-
-    /// Validates a proof-of-work solution against the job history.
-    ///
-    /// If the solution is valid for any recent job, this method returns the
-    /// corresponding block and clears the current job.
-    pub fn validate_and_claim_solution(
-        &mut self, solution: &ProofOfWorkSolution,
-        validate: impl Fn(&ProofOfWorkProblem, &ProofOfWorkSolution) -> bool,
-    ) -> Option<Block> {
-        let result = self
+        let now = Instant::now();
+        self.job_history.retain(|(_, expires_at)| {
+            expires_at.is_none_or(|deadline| now < deadline)
+        });
+        // Coalesce duplicate problem hashes so active updates don't leave
+        // duplicate templates behind.
+        if let Some(pos) = self
             .job_history
             .iter()
-            .find(|job| validate(&job.problem, solution))
-            .map(|job| job.block.clone());
-
-        if result.is_some() {
-            // Clear current mining info after a solution is found
-            self.mining_job = None;
+            .position(|(j, _)| j.problem.block_hash == problem.block_hash)
+        {
+            self.job_history.remove(pos);
         }
-        result
+        // Only count active (non-grace) entries against `history_capacity` so
+        // unexpired grace templates remain available for late Stratum shares.
+        let mut active_count = self
+            .job_history
+            .iter()
+            .filter(|(_, exp)| exp.is_none())
+            .count();
+        while active_count >= self.history_capacity && self.history_capacity > 0
+        {
+            if let Some(pos) =
+                self.job_history.iter().position(|(_, exp)| exp.is_none())
+            {
+                self.job_history.remove(pos);
+                active_count -= 1;
+            } else {
+                break;
+            }
+        }
+        if self.history_capacity > 0 {
+            let max_grace = self.history_capacity.max(1).saturating_mul(8);
+            let mut grace_count = self
+                .job_history
+                .iter()
+                .filter(|(_, exp)| exp.is_some())
+                .count();
+            while grace_count > max_grace {
+                if let Some(pos) =
+                    self.job_history.iter().position(|(_, exp)| exp.is_some())
+                {
+                    self.job_history.remove(pos);
+                    grace_count -= 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        let new_job = MineJob { block, problem };
+        if self.history_capacity > 0 {
+            self.job_history.push_back((new_job.clone(), None));
+        }
+        self.mining_job = Some(new_job);
+        self.last_failed_assemble = None;
+        self.last_difficulty_probe_at = None;
+        self.last_assemble_at = now;
+    }
+
+    /// Validates a proof-of-work solution against the unexpired job history.
+    ///
+    /// When `submitted.job_hash` is present, only the matching job template is
+    /// considered. If the claimed job is the current `mining_job`, clears
+    /// `mining_job`; claiming a late grace template leaves any newer active job
+    /// intact.
+    pub fn validate_and_claim_solution(
+        &mut self, submitted: &SubmittedSolution,
+        validate: impl Fn(&ProofOfWorkProblem, &ProofOfWorkSolution) -> bool,
+    ) -> Option<Block> {
+        let now = Instant::now();
+        self.job_history.retain(|(_, expires_at)| {
+            expires_at.is_none_or(|deadline| now < deadline)
+        });
+        let matched = self
+            .job_history
+            .iter()
+            .find(|(job, _)| {
+                submitted
+                    .job_hash
+                    .is_none_or(|h| job.problem.block_hash == h)
+                    && validate(&job.problem, &submitted.solution)
+            })
+            .map(|(job, _)| (job.problem.block_hash, job.block.clone()));
+
+        if let Some((claimed_hash, block)) = matched {
+            if self
+                .mining_job
+                .as_ref()
+                .is_some_and(|job| job.problem.block_hash == claimed_hash)
+            {
+                self.mining_job = None;
+            }
+            Some(block)
+        } else {
+            None
+        }
     }
 
     /// Checks if it's time to re-notify miners of the current proof-of-work

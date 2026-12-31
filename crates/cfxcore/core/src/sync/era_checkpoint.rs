@@ -637,15 +637,32 @@ impl EraCheckpointBundle {
     /// `era_genesis_start_block_number`, the exact ordered
     /// `executed_epoch_sets`, and every boundary header's local status in
     /// canonical hash order.
-    pub fn checkpoint_commitment_hash(&self) -> H256 {
-        let map: BTreeMap<u64, Vec<H256>> =
-            self.executed_epoch_sets.iter().cloned().collect();
-        let boundary_statuses: BTreeMap<H256, u8> = self
-            .boundary_headers
-            .iter()
-            .map(|entry| (entry.hash, entry.local_info.status))
-            .collect();
-        compute_checkpoint_commitment(
+    ///
+    /// Rejects duplicate `executed_epoch_sets` epochs or duplicate
+    /// `boundary_headers` hashes instead of silently overwriting entries.
+    pub fn checkpoint_commitment_hash(&self) -> Result<H256, String> {
+        let mut map: BTreeMap<u64, Vec<H256>> = BTreeMap::new();
+        for (epoch, hashes) in &self.executed_epoch_sets {
+            if map.insert(*epoch, hashes.clone()).is_some() {
+                return Err(format!(
+                    "duplicate epoch {} in executed_epoch_sets",
+                    epoch
+                ));
+            }
+        }
+        let mut boundary_statuses: BTreeMap<H256, u8> = BTreeMap::new();
+        for entry in &self.boundary_headers {
+            if boundary_statuses
+                .insert(entry.hash, entry.local_info.status)
+                .is_some()
+            {
+                return Err(format!(
+                    "duplicate boundary header hash {:?}",
+                    entry.hash
+                ));
+            }
+        }
+        Ok(compute_checkpoint_commitment(
             self.version,
             self.true_genesis_hash,
             self.era_epoch_count,
@@ -660,7 +677,7 @@ impl EraCheckpointBundle {
             self.stable_local_info.status,
             &map,
             &boundary_statuses,
-        )
+        ))
     }
 
     /// Extract the current era checkpoint bundle from a synced node's database.
@@ -975,8 +992,6 @@ impl EraCheckpointBundle {
             era_epoch,
             &epoch_sets_map,
         )?;
-        let executed_epoch_sets: Vec<(u64, Vec<H256>)> =
-            epoch_sets_map.into_iter().collect();
 
         // Ensure every member of `executed_epoch_sets` (and any intermediate
         // DAG connectors needed to reach it from its epoch pivot without
@@ -990,7 +1005,7 @@ impl EraCheckpointBundle {
                 past_of_prev.insert(*prev_pivot);
             }
         }
-        for (epoch, hashes) in &executed_epoch_sets {
+        for (epoch, hashes) in &epoch_sets_map {
             check_cancelled_str(cancel)?;
             let pivot_hash = parent_pivot_chain[epoch];
             let pivot_hdr = data_man
@@ -1182,7 +1197,7 @@ impl EraCheckpointBundle {
         // `boundary_start`) because `get_blocks_needing_bodies` fetches every
         // reward-window member and catch-up body verification requires its
         // parent header.
-        for (epoch, hashes) in &executed_epoch_sets {
+        for (epoch, hashes) in &epoch_sets_map {
             if *epoch < required_reward_start {
                 continue;
             }
@@ -1460,8 +1475,6 @@ impl EraCheckpointBundle {
 
         let stable_local_info =
             CheckpointLocalBlockInfo::from(stable_local_info);
-        let epoch_sets_for_commitment: BTreeMap<u64, Vec<H256>> =
-            executed_epoch_sets.iter().cloned().collect();
         let boundary_statuses: BTreeMap<H256, u8> = boundary_headers
             .iter()
             .map(|entry| (entry.hash, entry.local_info.status))
@@ -1479,9 +1492,11 @@ impl EraCheckpointBundle {
             trusted_blame_block,
             &stable_header_rlp,
             stable_local_info.status,
-            &epoch_sets_for_commitment,
+            &epoch_sets_map,
             &boundary_statuses,
         );
+        let executed_epoch_sets: Vec<(u64, Vec<H256>)> =
+            epoch_sets_map.into_iter().collect();
 
         Ok(Self {
             version: CHECKPOINT_BUNDLE_VERSION,
@@ -1704,7 +1719,7 @@ impl EraCheckpointBundle {
                 total_header_bytes, MAX_CHECKPOINT_BUNDLE_HEADER_BYTES
             ));
         }
-        let computed_commitment = self.checkpoint_commitment_hash();
+        let computed_commitment = self.checkpoint_commitment_hash()?;
         if self.checkpoint_commitment != computed_commitment {
             return Err(format!(
                 "checkpoint_commitment mismatch: bundle claims {:?}, computed {:?}",
@@ -3105,7 +3120,7 @@ mod tests {
             );
             assert_eq!(
                 bundle.checkpoint_commitment,
-                bundle.checkpoint_commitment_hash()
+                bundle.checkpoint_commitment_hash().unwrap()
             );
 
             // JSON serialization roundtrip.
@@ -3404,7 +3419,7 @@ mod tests {
         let mut bad = bundle.clone();
         bad.executed_epoch_sets
             .retain(|(epoch, _)| *epoch != bundle.era_epoch);
-        bad.checkpoint_commitment = bad.checkpoint_commitment_hash();
+        bad.checkpoint_commitment = bad.checkpoint_commitment_hash().unwrap();
         let bad_trusted = bad.checkpoint_commitment;
         assert!(bad
             .validate_and_verify(
@@ -3442,7 +3457,7 @@ mod tests {
         {
             hashes.push(H256::from_low_u64_be(0x1234));
         }
-        bad.checkpoint_commitment = bad.checkpoint_commitment_hash();
+        bad.checkpoint_commitment = bad.checkpoint_commitment_hash().unwrap();
         let bad_trusted = bad.checkpoint_commitment;
         assert!(bad
             .validate_and_verify(
@@ -3465,7 +3480,7 @@ mod tests {
         {
             hashes.insert(0, H256::from_low_u64_be(0xbad1));
         }
-        bad.checkpoint_commitment = bad.checkpoint_commitment_hash();
+        bad.checkpoint_commitment = bad.checkpoint_commitment_hash().unwrap();
         let bad_trusted = bad.checkpoint_commitment;
         assert!(bad
             .validate_and_verify(
@@ -3494,7 +3509,7 @@ mod tests {
         {
             hashes.insert(0, earlier_hash);
         }
-        bad.checkpoint_commitment = bad.checkpoint_commitment_hash();
+        bad.checkpoint_commitment = bad.checkpoint_commitment_hash().unwrap();
         let bad_trusted = bad.checkpoint_commitment;
         assert!(bad
             .validate_and_verify(
@@ -3538,7 +3553,7 @@ mod tests {
             )
             .is_err());
         pi_bundle.checkpoint_commitment =
-            pi_bundle.checkpoint_commitment_hash();
+            pi_bundle.checkpoint_commitment_hash().unwrap();
         let pi_trusted = pi_bundle.checkpoint_commitment;
         assert!(pi_bundle
             .validate_and_verify(
@@ -3557,7 +3572,7 @@ mod tests {
         let mid_epoch = required_reward_start_epoch(bundle.era_epoch) + 1;
         bad.executed_epoch_sets
             .retain(|(epoch, _)| *epoch != mid_epoch);
-        bad.checkpoint_commitment = bad.checkpoint_commitment_hash();
+        bad.checkpoint_commitment = bad.checkpoint_commitment_hash().unwrap();
         let bad_trusted = bad.checkpoint_commitment;
         assert!(bad
             .validate_and_verify(
@@ -3575,7 +3590,7 @@ mod tests {
         let mut bad = bundle.clone();
         bad.executed_epoch_sets
             .push((bundle.era_epoch + 1, vec![H256::from_low_u64_be(0x5678)]));
-        bad.checkpoint_commitment = bad.checkpoint_commitment_hash();
+        bad.checkpoint_commitment = bad.checkpoint_commitment_hash().unwrap();
         let bad_trusted = bad.checkpoint_commitment;
         assert!(bad
             .validate_and_verify(
@@ -3595,7 +3610,7 @@ mod tests {
         let missing_epoch = 1u64;
         bad.executed_epoch_sets
             .retain(|(epoch, _)| *epoch != missing_epoch);
-        bad.checkpoint_commitment = bad.checkpoint_commitment_hash();
+        bad.checkpoint_commitment = bad.checkpoint_commitment_hash().unwrap();
         let bad_trusted = bad.checkpoint_commitment;
         assert!(bad
             .validate_and_verify(
@@ -3629,7 +3644,7 @@ mod tests {
                 instance_id: 0,
             },
         });
-        bad.checkpoint_commitment = bad.checkpoint_commitment_hash();
+        bad.checkpoint_commitment = bad.checkpoint_commitment_hash().unwrap();
         let bad_trusted = bad.checkpoint_commitment;
         let reach_err = match bad.validate_and_verify(
             true_genesis,
@@ -3668,7 +3683,7 @@ mod tests {
         // Invalid era_genesis_start_block_number (< era_epoch and overflow).
         let mut bad = bundle.clone();
         bad.era_genesis_start_block_number = 0;
-        bad.checkpoint_commitment = bad.checkpoint_commitment_hash();
+        bad.checkpoint_commitment = bad.checkpoint_commitment_hash().unwrap();
         let bad_trusted = bad.checkpoint_commitment;
         assert!(bad
             .validate_and_verify(
@@ -3684,7 +3699,7 @@ mod tests {
 
         let mut bad = bundle.clone();
         bad.era_genesis_start_block_number = u64::MAX;
-        bad.checkpoint_commitment = bad.checkpoint_commitment_hash();
+        bad.checkpoint_commitment = bad.checkpoint_commitment_hash().unwrap();
         let bad_trusted = bad.checkpoint_commitment;
         assert!(bad
             .validate_and_verify(
@@ -4080,7 +4095,7 @@ mod tests {
         {
             *hashes = vec![era_hash];
         }
-        omitted.checkpoint_commitment = omitted.checkpoint_commitment_hash();
+        omitted.checkpoint_commitment = omitted.checkpoint_commitment_hash().unwrap();
         assert!(omitted
             .validate_and_verify(
                 genesis_hash,
@@ -4103,7 +4118,7 @@ mod tests {
             *hashes = vec![ref_hi, ref_lo, era_hash];
         }
         reordered.checkpoint_commitment =
-            reordered.checkpoint_commitment_hash();
+            reordered.checkpoint_commitment_hash().unwrap();
         assert!(reordered
             .validate_and_verify(
                 genesis_hash,
@@ -4286,7 +4301,7 @@ mod tests {
             );
             crash_dm.db_manager.insert_gc_progress_to_db(era_epoch_count);
             let mut range_rlp = rlp::RlpStream::new_list(2);
-            range_rlp.append(&1u64).append(&era_epoch_count);
+            range_rlp.append(&era_epoch_count).append(&era_epoch_count);
             crash_dm
                 .db_manager
                 .insert_raw_checkpoint_bootstrap_range_for_test(
@@ -4987,7 +5002,7 @@ mod tests {
         {
             *hashes = vec![late_ref_era0, era_hash];
         }
-        bad.checkpoint_commitment = bad.checkpoint_commitment_hash();
+        bad.checkpoint_commitment = bad.checkpoint_commitment_hash().unwrap();
         let err = match bad.validate_and_verify(
             genesis_hash,
             era_epoch_count,
@@ -5126,7 +5141,7 @@ mod tests {
             let hdr: BlockHeader = rlp::decode(&entry.header_rlp).unwrap();
             hdr.height() >= 96
         });
-        bundle.checkpoint_commitment = bundle.checkpoint_commitment_hash();
+        bundle.checkpoint_commitment = bundle.checkpoint_commitment_hash().unwrap();
         assert!(bundle
             .validate_and_verify(
                 genesis_hash,
@@ -5149,7 +5164,7 @@ mod tests {
         {
             *hashes = vec![era_hash];
         }
-        omitted.checkpoint_commitment = omitted.checkpoint_commitment_hash();
+        omitted.checkpoint_commitment = omitted.checkpoint_commitment_hash().unwrap();
         let err = match omitted.validate_and_verify(
             genesis_hash,
             era_epoch_count,
@@ -5463,7 +5478,7 @@ mod tests {
             .find(|(e, _)| *e == era_epoch_count)
             .unwrap();
         epoch_entry.1 = tampered_set;
-        tampered.checkpoint_commitment = tampered.checkpoint_commitment_hash();
+        tampered.checkpoint_commitment = tampered.checkpoint_commitment_hash().unwrap();
 
         let dst_bad = TempDir::new();
         let dst_bad_dm = make_data_man(dst_bad.path());
@@ -6093,9 +6108,17 @@ mod tests {
         // sync arena) and all reward-window boundary headers (absent from sync
         // arena) clears `block_to_fill_set` and allows body catch-up to finish.
         for hash in &needed {
-            let header = sync
-                .catchup_body_fill_header(hash)
-                .expect("imported header must be returned for body fill");
+            let header = match sync.catchup_body_fill_header(hash) {
+                crate::sync::synchronization_graph::CatchupBodyFillHeader::Header(h) => h,
+                other => panic!(
+                    "imported header must be returned for body fill, got {:?}",
+                    match other {
+                        crate::sync::synchronization_graph::CatchupBodyFillHeader::NotApplicable => "NotApplicable",
+                        crate::sync::synchronization_graph::CatchupBodyFillHeader::MissingLocalHeader => "MissingLocalHeader",
+                        crate::sync::synchronization_graph::CatchupBodyFillHeader::Header(_) => unreachable!(),
+                    }
+                ),
+            };
             let full_block = primitives::Block::new(header, vec![]);
             let res = sync.insert_catchup_imported_block_body(
                 full_block, true, true,
@@ -6281,23 +6304,23 @@ mod tests {
         let src_dir = TempDir::new();
         let (_, base) =
             build_sample_checkpoint_source(src_dir.path(), era_epoch_count);
-        let base_hash = base.checkpoint_commitment_hash();
+        let base_hash = base.checkpoint_commitment_hash().unwrap();
 
         let mut b_state = base.clone();
         b_state.stable_state_root = Some(H256::repeat_byte(0xab));
-        assert_ne!(b_state.checkpoint_commitment_hash(), base_hash);
+        assert_ne!(b_state.checkpoint_commitment_hash().unwrap(), base_hash);
 
         let mut b_blame = base.clone();
         b_blame.trusted_blame_block = Some(H256::repeat_byte(0xcd));
-        assert_ne!(b_blame.checkpoint_commitment_hash(), base_hash);
+        assert_ne!(b_blame.checkpoint_commitment_hash().unwrap(), base_hash);
 
         let mut b_hdr = base.clone();
         b_hdr.stable_header_rlp.push(0x01);
-        assert_ne!(b_hdr.checkpoint_commitment_hash(), base_hash);
+        assert_ne!(b_hdr.checkpoint_commitment_hash().unwrap(), base_hash);
 
         let mut b_status = base.clone();
         b_status.stable_local_info.status = BlockStatus::Pending.to_db_status();
-        assert_ne!(b_status.checkpoint_commitment_hash(), base_hash);
+        assert_ne!(b_status.checkpoint_commitment_hash().unwrap(), base_hash);
     }
 
     #[test]
@@ -6357,7 +6380,7 @@ mod tests {
             .unwrap()
             .1
             .push(child_hash);
-        forged.checkpoint_commitment = forged.checkpoint_commitment_hash();
+        forged.checkpoint_commitment = forged.checkpoint_commitment_hash().unwrap();
         let err = match forged.validate_and_verify(
             true_genesis,
             era_epoch_count,
@@ -6434,7 +6457,7 @@ mod tests {
             .1
             .push(new_era_hash);
         forged_parent.checkpoint_commitment =
-            forged_parent.checkpoint_commitment_hash();
+            forged_parent.checkpoint_commitment_hash().unwrap();
         let err = match forged_parent.validate_and_verify(
             true_genesis,
             era_epoch_count,
@@ -7212,7 +7235,7 @@ mod tests {
             boundary_headers: vec![],
             checkpoint_commitment: H256::zero(),
         };
-        bundle.checkpoint_commitment = bundle.checkpoint_commitment_hash();
+        bundle.checkpoint_commitment = bundle.checkpoint_commitment_hash().unwrap();
 
         let err = bundle
             .validate_and_verify(
@@ -8174,7 +8197,7 @@ mod tests {
         let mut bad = bundle.clone();
         bad.boundary_headers
             .retain(|h| h.hash != late_parent_hash);
-        bad.checkpoint_commitment = bad.checkpoint_commitment_hash();
+        bad.checkpoint_commitment = bad.checkpoint_commitment_hash().unwrap();
         let err = bad
             .validate_and_verify(
                 genesis_hash,
@@ -8321,5 +8344,60 @@ mod tests {
             "pending sibling must activate even though an earlier sibling failed difficulty lookup"
         );
         assert!(inner.test_is_pending(idx_pending));
+    }
+
+    #[test]
+    fn test_checkpoint_commitment_hash_rejects_duplicates() {
+        let mut bundle = EraCheckpointBundle {
+            version: CHECKPOINT_BUNDLE_VERSION,
+            true_genesis_hash: H256::from_low_u64_be(1),
+            era_epoch_count: 10,
+            era_epoch: 10,
+            era_pivot_hash: H256::from_low_u64_be(10),
+            checkpoint_commitment: H256::zero(),
+            stable_epoch: 10,
+            stable_hash: H256::from_low_u64_be(10),
+            trusted_blame_block: None,
+            era_genesis_header_rlp: vec![],
+            era_genesis_local_info: CheckpointLocalBlockInfo {
+                status: 0,
+                seq_num: 1,
+                instance_id: 0,
+            },
+            era_genesis_start_block_number: 1,
+            stable_header_rlp: vec![],
+            stable_local_info: CheckpointLocalBlockInfo {
+                status: 0,
+                seq_num: 1,
+                instance_id: 0,
+            },
+            stable_state_root: None,
+            executed_epoch_sets: vec![
+                (10, vec![H256::from_low_u64_be(10)]),
+                (10, vec![H256::from_low_u64_be(11)]),
+            ],
+            boundary_headers: vec![],
+        };
+        assert!(bundle
+            .checkpoint_commitment_hash()
+            .unwrap_err()
+            .contains("duplicate epoch"));
+
+        bundle.executed_epoch_sets =
+            vec![(10, vec![H256::from_low_u64_be(10)])];
+        let entry = CheckpointBoundaryHeader {
+            hash: H256::from_low_u64_be(5),
+            header_rlp: vec![],
+            local_info: CheckpointLocalBlockInfo {
+                status: 0,
+                seq_num: 1,
+                instance_id: 0,
+            },
+        };
+        bundle.boundary_headers = vec![entry.clone(), entry];
+        assert!(bundle
+            .checkpoint_commitment_hash()
+            .unwrap_err()
+            .contains("duplicate boundary header"));
     }
 }

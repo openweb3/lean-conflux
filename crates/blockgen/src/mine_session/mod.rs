@@ -1,7 +1,8 @@
 mod state;
 
 use crate::{
-    assembler::AssembleBlockErrorKind, miner::has_zero_high_nonce,
+    assembler::AssembleBlockErrorKind,
+    miner::{has_zero_high_nonce, stratum::IN_FLIGHT_SOLUTION_GRACE_PERIOD},
     BlockGenerator, MineWorker, SolutionReceiver,
 };
 use cfxcore::pow::ProofOfWorkProblem;
@@ -9,13 +10,15 @@ use log::{debug, trace, warn};
 use std::{
     ops::Deref,
     thread,
-    time::{self, Duration},
+    time::{self, Duration, Instant},
 };
 
 use state::{AssembleFailureMeta, MineState};
 
 // A maximum interval to update the mining block
 const BLOCK_FORCE_UPDATE_INTERVAL: Duration = Duration::from_secs(10);
+// Throttle missing-difficulty readiness probes during assembly backoff.
+const DIFFICULTY_PROBE_INTERVAL: Duration = Duration::from_secs(1);
 // Avoid busy loop: sleep for 30ms if the current loop iteration does nothing
 const BLOCKGEN_LOOP_SLEEP_DURATION: Duration = time::Duration::from_millis(30);
 
@@ -71,14 +74,25 @@ impl<'a> MiningSession<'a> {
 
         let consensus_tip = self.consensus.best_block_hash();
         let consensus_state_tip =
-            self.consensus.inner.read_recursive().best_state_block_hash();
+            self.consensus.inner.read_recursive().try_best_state_block_hash();
+        if consensus_state_tip.is_none() {
+            Self::sync_worker_during_backoff(
+                &mut self.state,
+                &mut self.worker_has_problem,
+                self.miner,
+                consensus_tip,
+            );
+            return false;
+        }
         let txpool_tip = self.assembler.txpool_best_block_hash();
+        let consensus = &self.bg.consensus;
         if Self::should_backoff_failed_assemble(
-            &self.state,
+            &mut self.state,
             txpool_tip,
             consensus_tip,
             consensus_state_tip,
-            |parent| self.consensus.try_expected_difficulty(&parent).is_some(),
+            Instant::now(),
+            |parent| consensus.try_expected_difficulty(&parent).is_some(),
         ) {
             Self::sync_worker_during_backoff(
                 &mut self.state,
@@ -112,6 +126,7 @@ impl<'a> MiningSession<'a> {
     ) {
         state.invalidate_stale_job(consensus_tip);
         if state.mining_block().is_none() && *worker_has_problem {
+            state.mark_active_jobs_for_grace(IN_FLIGHT_SOLUTION_GRACE_PERIOD);
             miner.clear_problem();
             *worker_has_problem = false;
         }
@@ -119,14 +134,17 @@ impl<'a> MiningSession<'a> {
 
     fn clear_miner_problem(&mut self) {
         if self.worker_has_problem {
+            self.state
+                .mark_active_jobs_for_grace(IN_FLIGHT_SOLUTION_GRACE_PERIOD);
             self.miner.clear_problem();
             self.worker_has_problem = false;
         }
     }
 
     fn should_backoff_failed_assemble<F>(
-        state: &MineState, txpool_tip: cfx_types::H256,
-        consensus_tip: cfx_types::H256, consensus_state_tip: cfx_types::H256,
+        state: &mut MineState, txpool_tip: cfx_types::H256,
+        consensus_tip: cfx_types::H256,
+        consensus_state_tip: Option<cfx_types::H256>, now: Instant,
         is_difficulty_ready: F,
     ) -> bool
     where
@@ -136,9 +154,14 @@ impl<'a> MiningSession<'a> {
             if failed.txpool_tip == txpool_tip
                 && failed.consensus_tip == consensus_tip
                 && failed.consensus_state_tip == consensus_state_tip
-                && failed_at.elapsed() < BLOCK_FORCE_UPDATE_INTERVAL
+                && now.saturating_duration_since(failed_at)
+                    < BLOCK_FORCE_UPDATE_INTERVAL
             {
                 if failed.missing_difficulty_history
+                    && state.should_probe_difficulty(
+                        now,
+                        DIFFICULTY_PROBE_INTERVAL,
+                    )
                     && is_difficulty_ready(failed.txpool_tip)
                 {
                     return false;
@@ -162,7 +185,7 @@ impl<'a> MiningSession<'a> {
                     .consensus
                     .inner
                     .read_recursive()
-                    .best_state_block_hash();
+                    .try_best_state_block_hash();
                 self.state.record_failed_assemble(AssembleFailureMeta {
                     txpool_tip: e.best_block_hash,
                     consensus_tip,
@@ -189,15 +212,15 @@ impl<'a> MiningSession<'a> {
     /// Pull mining solution from the workers, returns whether a valid solution
     /// is found
     fn process_pending_solutions(&mut self) {
-        while let Ok(solution) = self.solution_rx.try_recv() {
-            debug!("new solution: {:?}", solution);
+        while let Ok(submitted) = self.solution_rx.try_recv() {
+            debug!("new solution: {:?}", submitted);
 
             if let Some(mut mined_block) =
-                self.state.validate_and_claim_solution(&solution, |p, s| {
+                self.state.validate_and_claim_solution(&submitted, |p, s| {
                     has_zero_high_nonce(s) && self.bg.pow.validate(p, s)
                 })
             {
-                mined_block.block_header.set_nonce(solution.nonce);
+                mined_block.block_header.set_nonce(submitted.solution.nonce);
                 mined_block.block_header.compute_hash();
 
                 self.on_mined_block(mined_block);
@@ -205,7 +228,7 @@ impl<'a> MiningSession<'a> {
             } else {
                 warn!(
                     "Received invalid solution from miner: nonce = {}!",
-                    &solution.nonce
+                    &submitted.solution.nonce
                 );
             }
         }
@@ -247,6 +270,7 @@ impl<'a> Deref for MiningSession<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::miner::SubmittedSolution;
     use cfx_types::H256;
     use std::time::Instant;
 
@@ -255,14 +279,16 @@ mod tests {
         let mut state = MineState::with_capacity(4);
         let tip_a = H256::from_low_u64_be(1);
         let tip_b = H256::from_low_u64_be(2);
-        let state_a = H256::from_low_u64_be(10);
-        let state_b = H256::from_low_u64_be(20);
+        let state_a = Some(H256::from_low_u64_be(10));
+        let state_b = Some(H256::from_low_u64_be(20));
+        let now = Instant::now();
 
         assert!(!MiningSession::should_backoff_failed_assemble(
-            &state,
+            &mut state,
             tip_a,
             tip_b,
             state_a,
+            now,
             |_| false,
         ));
 
@@ -274,59 +300,132 @@ mod tests {
         };
         // Failure backs off while txpool, consensus tip, consensus state tip,
         // and missing difficulty prerequisite are unchanged.
-        state.record_failed_assemble(meta);
+        state.record_failed_assemble_at(meta, now);
         assert!(MiningSession::should_backoff_failed_assemble(
-            &state,
+            &mut state,
             tip_a,
             tip_b,
             state_a,
-            |_| false,
+            now + Duration::from_millis(30),
+            |_| panic!("should not probe difficulty within throttle interval"),
         ));
         // Stops backing off immediately when txpool, consensus tip, or state
         // tip advances.
         assert!(!MiningSession::should_backoff_failed_assemble(
-            &state,
+            &mut state,
             tip_b,
             tip_b,
             state_a,
+            now + Duration::from_millis(60),
             |_| false,
         ));
         assert!(!MiningSession::should_backoff_failed_assemble(
-            &state,
+            &mut state,
             tip_a,
             tip_a,
             state_a,
+            now + Duration::from_millis(60),
             |_| false,
         ));
         assert!(!MiningSession::should_backoff_failed_assemble(
-            &state,
+            &mut state,
             tip_a,
             tip_b,
             state_b,
+            now + Duration::from_millis(60),
             |_| false,
         ));
-        // Stops backing off immediately when missing difficulty history becomes
-        // available even if tips are unchanged.
+        // Once the probe throttle interval elapses, missing difficulty history
+        // is probed and clears backoff immediately when ready.
+        let mut probed = 0usize;
         assert!(!MiningSession::should_backoff_failed_assemble(
-            &state,
+            &mut state,
             tip_a,
             tip_b,
             state_a,
-            |_| true,
+            now + DIFFICULTY_PROBE_INTERVAL,
+            |_| {
+                probed += 1;
+                true
+            },
         ));
+        assert_eq!(probed, 1);
 
         // After backoff interval elapses, retry is allowed on the same tips.
-        state.record_failed_assemble_at(
-            meta,
-            Instant::now() - BLOCK_FORCE_UPDATE_INTERVAL - Duration::from_secs(1),
-        );
         assert!(!MiningSession::should_backoff_failed_assemble(
-            &state,
+            &mut state,
             tip_a,
             tip_b,
             state_a,
+            now + BLOCK_FORCE_UPDATE_INTERVAL + Duration::from_secs(1),
             |_| false,
         ));
+    }
+
+    #[test]
+    fn test_grace_template_preserved_for_late_solution_with_capacity_one() {
+        let mut state = MineState::with_capacity(1);
+        let parent_a = H256::from_low_u64_be(1);
+        let parent_b = H256::from_low_u64_be(2);
+        let block_a = primitives::Block::new(
+            primitives::BlockHeaderBuilder::new()
+                .with_parent_hash(parent_a)
+                .with_height(1)
+                .with_difficulty(1.into())
+                .build(),
+            vec![],
+        );
+        let block_b = primitives::Block::new(
+            primitives::BlockHeaderBuilder::new()
+                .with_parent_hash(parent_b)
+                .with_height(2)
+                .with_difficulty(1.into())
+                .build(),
+            vec![],
+        );
+        let problem_a =
+            ProofOfWorkProblem::from_block_header(&block_a.block_header);
+        let problem_b =
+            ProofOfWorkProblem::from_block_header(&block_b.block_header);
+
+        state.update_job(block_a, problem_a);
+        state.mark_active_jobs_for_grace(IN_FLIGHT_SOLUTION_GRACE_PERIOD);
+        state.update_job(block_b, problem_b);
+
+        // Claiming a late solution for job A returns A's template and leaves
+        // active job B untouched.
+        let claimed_a = state
+            .validate_and_claim_solution(
+                &SubmittedSolution {
+                    job_hash: Some(problem_a.block_hash),
+                    solution: cfxcore::pow::ProofOfWorkSolution {
+                        nonce: 1.into(),
+                    },
+                },
+                |p, _| p.block_hash == problem_a.block_hash,
+            )
+            .expect("grace template A must remain claimable");
+        assert_eq!(claimed_a.block_header.height(), 1);
+        assert_eq!(
+            state
+                .mining_block()
+                .expect("active job B must stay intact")
+                .block_header
+                .height(),
+            2
+        );
+        // Mismatched job_hash must not match job B.
+        assert!(state
+            .validate_and_claim_solution(
+                &SubmittedSolution {
+                    job_hash: Some(H256::from_low_u64_be(0x9999)),
+                    solution: cfxcore::pow::ProofOfWorkSolution {
+                        nonce: 2.into(),
+                    },
+                },
+                |_, _| true,
+            )
+            .is_none());
     }
 
     #[test]
@@ -334,7 +433,7 @@ mod tests {
         let mut state = MineState::with_capacity(4);
         let tip_a = H256::from_low_u64_be(1);
         let tip_b = H256::from_low_u64_be(2);
-        let state_a = H256::from_low_u64_be(10);
+        let state_a = Some(H256::from_low_u64_be(10));
         let block_a = primitives::Block::new(
             primitives::BlockHeaderBuilder::new()
                 .with_parent_hash(tip_a)
@@ -376,8 +475,11 @@ mod tests {
         assert!(state.check_for_renotification().is_none());
         assert!(state.last_assemble_elapsed() >= Duration::from_secs(30));
         let claimed = state.validate_and_claim_solution(
-            &cfxcore::pow::ProofOfWorkSolution {
-                nonce: 0.into(),
+            &SubmittedSolution {
+                job_hash: Some(problem_a.block_hash),
+                solution: cfxcore::pow::ProofOfWorkSolution {
+                    nonce: 0.into(),
+                },
             },
             |p, _| p.block_hash == problem_a.block_hash,
         );
@@ -402,7 +504,7 @@ mod tests {
         let mut state = MineState::with_capacity(4);
         let tip_a = H256::from_low_u64_be(1);
         let tip_b = H256::from_low_u64_be(2);
-        let state_a = H256::from_low_u64_be(10);
+        let state_a = Some(H256::from_low_u64_be(10));
         let block_a = primitives::Block::new(
             primitives::BlockHeaderBuilder::new()
                 .with_parent_hash(tip_a)
@@ -431,7 +533,12 @@ mod tests {
         // A valid solution consumes job A while backoff stays active.
         assert!(state
             .validate_and_claim_solution(
-                &cfxcore::pow::ProofOfWorkSolution { nonce: 0.into() },
+                &SubmittedSolution {
+                    job_hash: Some(problem_a.block_hash),
+                    solution: cfxcore::pow::ProofOfWorkSolution {
+                        nonce: 0.into()
+                    },
+                },
                 |p, _| p.block_hash == problem_a.block_hash,
             )
             .is_some());

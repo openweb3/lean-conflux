@@ -56,6 +56,12 @@ lazy_static! {
         register_queue("consensus_worker_queue");
 }
 
+pub(super) enum CatchupBodyFillHeader {
+    NotApplicable,
+    Header(BlockHeader),
+    MissingLocalHeader,
+}
+
 const NULL: usize = !0;
 const BLOCK_INVALID: u8 = 0;
 const BLOCK_HEADER_ONLY: u8 = 1;
@@ -1886,18 +1892,21 @@ impl SynchronizationGraph {
 
     pub(super) fn catchup_body_fill_header(
         &self, hash: &H256,
-    ) -> Option<BlockHeader> {
+    ) -> CatchupBodyFillHeader {
         let inner = self.inner.read();
         if !inner.locked_for_catchup || !inner.block_to_fill_set.contains(hash)
         {
-            return None;
+            return CatchupBodyFillHeader::NotApplicable;
         }
         if let Some(index) = inner.hash_to_arena_indices.get(hash) {
             if !inner.arena[*index].block_ready {
-                return None;
+                return CatchupBodyFillHeader::NotApplicable;
             }
         }
-        self.data_man.block_header_by_hash(hash).map(|h| (*h).clone())
+        match self.data_man.block_header_by_hash(hash) {
+            Some(h) => CatchupBodyFillHeader::Header((*h).clone()),
+            None => CatchupBodyFillHeader::MissingLocalHeader,
+        }
     }
 
     pub fn catchup_fatal_error(&self) -> Option<String> {
@@ -1915,7 +1924,7 @@ impl SynchronizationGraph {
         }
     }
 
-    fn record_catchup_fatal_error(
+    pub(super) fn record_catchup_fatal_error(
         &self, hash: H256, msg: String, invalidate: bool,
     ) -> BlockInsertionResult {
         error!("{}", msg);

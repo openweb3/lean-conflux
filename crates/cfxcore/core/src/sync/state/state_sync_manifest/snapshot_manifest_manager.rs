@@ -430,11 +430,15 @@ impl SnapshotManifestManager {
                 .data_man
                 .block_header_by_hash(&parent_snapshot_epoch)
         };
-        let parent_snapshot_height = match &parent_snapshot_header {
-            Some(h) => h.height(),
-            None => snapshot_block_header
-                .height()
-                .saturating_sub(pivot_chain_parts.len() as u64),
+        let parent_snapshot_height = if parent_snapshot_epoch == NULL_EPOCH {
+            0
+        } else {
+            match &parent_snapshot_header {
+                Some(h) => h.height(),
+                None => snapshot_block_header
+                    .height()
+                    .saturating_sub(pivot_chain_parts.len() as u64),
+            }
         };
         let snapshot_state_root = state_root_vec[offset].clone();
         let state_root_hash = state_root_vec[offset].compute_state_root_hash();
@@ -454,9 +458,7 @@ impl SnapshotManifestManager {
             } else {
                 let grandparent_snapshot_height =
                     if grandparent_snapshot_epoch == NULL_EPOCH {
-                        parent_snapshot_height.saturating_sub(
-                            grandparent_pivot_chain_parts.len() as u64,
-                        )
+                        0
                     } else {
                         ctx.manager
                             .graph

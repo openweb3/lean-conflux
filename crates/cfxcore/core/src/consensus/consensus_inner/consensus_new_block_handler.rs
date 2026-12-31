@@ -134,7 +134,7 @@ impl ConsensusNewBlockHandler {
     /// true, it cannot become a checkpoint block
     fn make_checkpoint_at(
         inner: &mut ConsensusGraphInner, new_era_block_arena_index: usize,
-    ) {
+    ) -> Vec<usize> {
         let new_era_height = inner.arena[new_era_block_arena_index].height;
         let (outside_block_arena_indices, new_era_block_arena_index_set) =
             Self::compute_old_era_and_new_era_block_set(
@@ -305,20 +305,47 @@ impl ConsensusNewBlockHandler {
         for (_, x) in &inner.invalid_block_queue {
             assert!(new_era_block_arena_index_set.contains(x))
         }
+        let mut ready_legacy = Vec::new();
+        let mut ready_legacy_set = HashSet::new();
         inner
             .deferred_preactivation_by_parent
             .retain(|parent_hash, children| {
-                let Some(&parent_idx) =
-                    inner.hash_to_arena_indices.get(parent_hash)
-                else {
-                    return false;
-                };
-                if !new_era_block_arena_index_set.contains(&parent_idx) {
-                    return false;
-                }
-                children.retain(|x| new_era_block_arena_index_set.contains(x));
-                !children.is_empty()
+                let parent_retained = inner
+                    .hash_to_arena_indices
+                    .get(parent_hash)
+                    .is_some_and(|idx| {
+                        new_era_block_arena_index_set.contains(idx)
+                    });
+                children.retain(|&idx| {
+                    if !new_era_block_arena_index_set.contains(&idx)
+                        || !inner.arena.contains(idx)
+                        || inner.arena[idx].data.activated
+                        || inner.arena[idx].data.partial_invalid
+                    {
+                        return false;
+                    }
+                    if inner.arena[idx].era_block == NULL {
+                        // Surviving legacy/out-of-era child no longer requires
+                        // difficulty preactivation; return it to be scheduled
+                        // once its dependencies are satisfied so new-era
+                        // blocks referencing it never stall.
+                        if inner.arena[idx].data.inactive_dependency_cnt == 0
+                            && ready_legacy_set.insert(idx)
+                        {
+                            ready_legacy.push(idx);
+                        }
+                        return false;
+                    }
+                    parent_retained
+                });
+                parent_retained && !children.is_empty()
             });
+        ready_legacy.sort_by_key(|&idx| {
+            (
+                inner.arena[idx].height,
+                inner.arena[idx].data.sequence_number,
+            )
+        });
 
         inner.data_man.set_cur_consensus_era_genesis_hash(
             &cur_era_hash,
@@ -327,6 +354,7 @@ impl ConsensusNewBlockHandler {
         inner
             .data_man
             .new_checkpoint(new_era_height, inner.best_epoch_number());
+        ready_legacy
     }
 
     pub fn compute_anticone_bruteforce(
@@ -1625,10 +1653,13 @@ impl ConsensusNewBlockHandler {
                     inner.cur_era_genesis_height
                 );
 
-                ConsensusNewBlockHandler::make_checkpoint_at(
+                let ready_legacy = ConsensusNewBlockHandler::make_checkpoint_at(
                     inner,
                     new_checkpoint_era_genesis,
                 );
+                for idx in ready_legacy {
+                    queue.push_back(idx);
+                }
                 let stable_era_genesis_arena_index =
                     inner.ancestor_at(me, inner.cur_era_stable_height);
                 meter.reset_for_checkpoint(
@@ -1998,8 +2029,10 @@ impl ConsensusNewBlockHandler {
         coalesce_known_deferred_parents: bool,
     ) -> bool {
         let mut activated_any = false;
+        let mut queued: HashSet<usize> = queue.iter().copied().collect();
         while let Some(me) = queue.pop_front() {
-            if !inner.arena.contains(me) {
+            queued.remove(&me);
+            if !inner.arena.contains(me) || inner.arena[me].data.activated {
                 continue;
             }
             // For out-of-era blocks, we just fetch the results from the
@@ -2053,7 +2086,11 @@ impl ConsensusNewBlockHandler {
                         me, inner.arena[me].hash
                     );
                 }
+                let prev_len = queue.len();
                 self.activate_block(inner, me, meter, queue);
+                for &pushed in queue.iter().skip(prev_len) {
+                    queued.insert(pushed);
+                }
                 if let Some(mut deferred_children) =
                     inner.deferred_preactivation_by_parent.remove(&me_hash)
                 {
@@ -2067,7 +2104,7 @@ impl ConsensusNewBlockHandler {
                             continue;
                         }
                         if inner.arena[idx].data.inactive_dependency_cnt == 0 {
-                            if !queue.contains(&idx) {
+                            if queued.insert(idx) {
                                 unblocked.push(idx);
                             }
                         } else {
@@ -2108,7 +2145,11 @@ impl ConsensusNewBlockHandler {
                     inner.arena[x].data.inactive_dependency_cnt == NULL
                 );
                 inner.arena[x].data.inactive_dependency_cnt = 0;
+                let prev_len = queue.len();
                 self.activate_block(inner, x, meter, queue);
+                for &pushed in queue.iter().skip(prev_len) {
+                    queued.insert(pushed);
+                }
             }
         }
         activated_any
@@ -2945,7 +2986,8 @@ fn make_checkpoint_drops_pruned_parent_deferred_entries() {
         .with_nonce(9.into())
         .with_difficulty(1.into())
         .build();
-    consensus.test_enqueue_deferred_preactivation(&child_of_b1);
+    let child_hash = child_of_b1.hash();
+    let child_idx = consensus.test_enqueue_deferred_preactivation(&child_of_b1);
 
     let mut inner = consensus.inner.write();
     let b2_idx = *inner.hash_to_arena_indices.get(&b2_hash).unwrap();
@@ -2954,11 +2996,29 @@ fn make_checkpoint_drops_pruned_parent_deferred_entries() {
         .contains_key(&b1_hash));
 
     inner.test_advance_stable_height_for_deferred_retry(2);
-    ConsensusNewBlockHandler::make_checkpoint_at(&mut inner, b2_idx);
+    let ready_legacy =
+        ConsensusNewBlockHandler::make_checkpoint_at(&mut inner, b2_idx);
     assert!(!inner
         .deferred_preactivation_by_parent
         .contains_key(&b1_hash));
     assert!(!inner.has_deferred_preactivations());
+    assert!(
+        ready_legacy.contains(&child_idx),
+        "surviving legacy child of pruned parent must be scheduled for activation"
+    );
+
+    // Activate the scheduled legacy child as out-of-era and verify a new-era
+    // block referencing it activates instead of stalling on dependencies.
+    let mut ready_queue: VecDeque<usize> = ready_legacy.into_iter().collect();
+    let mut failed_parents = HashSet::new();
+    consensus.new_block_handler.process_activation_queue(
+        &mut inner,
+        &consensus.confirmation_meter,
+        &mut ready_queue,
+        &mut failed_parents,
+        false,
+    );
+    assert!(inner.test_is_activated(child_idx));
 
     // Inserting a new unrelated block that reuses the pruned arena slab index
     // must never see stale deferred children.
@@ -2971,4 +3031,24 @@ fn make_checkpoint_drops_pruned_parent_deferred_entries() {
     assert!(!inner
         .deferred_preactivation_by_parent
         .contains_key(&unrelated.hash()));
+    drop(inner);
+
+    let (_, ref_block) = create_simple_block_impl(
+        b2_hash,
+        vec![child_hash],
+        3,
+        3.into(),
+        1.into(),
+        1,
+        false,
+    );
+    let ref_hash = ref_block.hash();
+    data_man.insert_block(Arc::new(ref_block), true);
+    consensus.on_new_block(&ref_hash);
+    let inner = consensus.inner.read();
+    let ref_idx = *inner.hash_to_arena_indices.get(&ref_hash).unwrap();
+    assert!(
+        inner.test_is_activated(ref_idx),
+        "new-era block referencing surviving legacy child must activate"
+    );
 }
