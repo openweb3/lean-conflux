@@ -15,6 +15,57 @@ use std::{
 };
 
 const MAX_DROPPED_PEER_GENERATIONS: usize = 4096;
+const EVICTED_FILTER_WORDS: usize = 2048;
+const EVICTED_FILTER_BITS_MASK: usize = (EVICTED_FILTER_WORDS * 64) - 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DropCheck {
+    NotDropped,
+    Dropped,
+    Indeterminate,
+}
+
+struct EvictedDropFilter(Box<[u64; EVICTED_FILTER_WORDS]>);
+
+impl EvictedDropFilter {
+    fn new() -> Self { Self(Box::new([0u64; EVICTED_FILTER_WORDS])) }
+
+    fn hash_pair(id: &NodeId) -> (u64, u64) {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for &b in id.as_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        let mix = |mut z: u64| {
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+            z ^ (z >> 31)
+        };
+        (mix(h), mix(h ^ 0x9e3779b97f4a7c15))
+    }
+
+    fn probe_positions(id: &NodeId) -> [usize; 4] {
+        let (h1, h2) = Self::hash_pair(id);
+        [
+            (h1 as usize) & EVICTED_FILTER_BITS_MASK,
+            ((h1 >> 17) as usize) & EVICTED_FILTER_BITS_MASK,
+            (h2 as usize) & EVICTED_FILTER_BITS_MASK,
+            ((h2 >> 17) as usize) & EVICTED_FILTER_BITS_MASK,
+        ]
+    }
+
+    fn insert(&mut self, id: &NodeId) {
+        for pos in Self::probe_positions(id) {
+            self.0[pos / 64] |= 1u64 << (pos % 64);
+        }
+    }
+
+    fn might_contain(&self, id: &NodeId) -> bool {
+        Self::probe_positions(id)
+            .into_iter()
+            .all(|pos| (self.0[pos / 64] & (1u64 << (pos % 64))) != 0)
+    }
+}
 
 const TRUSTED_NODES_FILE: &str = "trusted_nodes.json";
 const UNTRUSTED_NODES_FILE: &str = "untrusted_nodes.json";
@@ -115,6 +166,7 @@ pub struct NodeDatabase {
     dropped_peers: HashMap<NodeId, u64>,
     dropped_peers_order: VecDeque<(NodeId, u64)>,
     dropped_evicted_epoch: u64,
+    evicted_dropped_filter: EvictedDropFilter,
 }
 
 impl NodeDatabase {
@@ -137,6 +189,7 @@ impl NodeDatabase {
             dropped_peers: HashMap::new(),
             dropped_peers_order: VecDeque::new(),
             dropped_evicted_epoch: 0,
+            evicted_dropped_filter: EvictedDropFilter::new(),
         };
 
         db.init(false /* trusted */);
@@ -323,12 +376,23 @@ impl NodeDatabase {
 
     pub fn current_drop_seq(&self) -> u64 { self.drop_seq }
 
-    pub fn was_dropped_since(&self, id: &NodeId, since_drop_seq: u64) -> bool {
-        self.dropped_peers
-            .get(id)
-            .copied()
-            .unwrap_or(self.dropped_evicted_epoch)
-            > since_drop_seq
+    pub fn check_dropped_since(
+        &self, id: &NodeId, since_drop_seq: u64,
+    ) -> DropCheck {
+        if let Some(&gen) = self.dropped_peers.get(id) {
+            return if gen > since_drop_seq {
+                DropCheck::Dropped
+            } else {
+                DropCheck::NotDropped
+            };
+        }
+        if self.dropped_evicted_epoch <= since_drop_seq {
+            return DropCheck::NotDropped;
+        }
+        if !self.evicted_dropped_filter.might_contain(id) {
+            return DropCheck::NotDropped;
+        }
+        DropCheck::Indeterminate
     }
 
     pub fn remove_dropped(&mut self, id: &NodeId) {
@@ -345,6 +409,7 @@ impl NodeDatabase {
                 }
                 if self.dropped_peers.get(&old_id) == Some(&old_gen) {
                     self.dropped_peers.remove(&old_id);
+                    self.evicted_dropped_filter.insert(&old_id);
                 }
             }
         }
@@ -470,21 +535,23 @@ impl NodeDatabase {
                     return selected;
                 }
                 if !entry.endpoint.is_allowed(filter)
+                    || seen.contains(&entry.id)
                     || exclude(&entry.id)
-                    || !seen.insert(entry.id)
                 {
                     continue;
                 }
+                seen.insert(entry.id);
                 selected.push(entry);
             }
-            if !selected.is_empty() {
-                break;
-            }
         }
-        if selected.is_empty() {
-            selected = self
-                .trusted_nodes
-                .collect_nodes_excluding(target, filter, &mut exclude);
+        if selected.len() < target {
+            let remaining = target - selected.len();
+            let extra = self.trusted_nodes.collect_nodes_excluding(
+                remaining,
+                filter,
+                &mut |id| seen.contains(id) || exclude(id),
+            );
+            selected.extend(extra);
         }
         selected
     }
@@ -503,20 +570,18 @@ impl NodeDatabase {
                 if selected.len() >= target {
                     return selected;
                 }
-                if !exclude(&id) {
+                if !selected.contains(&id) && !exclude(&id) {
                     selected.insert(id);
                 }
             }
-            if !selected.is_empty() {
-                break;
-            }
         }
-        if selected.is_empty() {
+        if selected.len() < target {
+            let remaining = target - selected.len();
             let entries = self.trusted_nodes.collect_nodes_with_tag_excluding(
-                target,
+                remaining,
                 key,
                 value,
-                &mut exclude,
+                &mut |id| selected.contains(id) || exclude(id),
             );
             selected.extend(entries.into_iter().map(|e| e.id));
         }
@@ -1227,7 +1292,7 @@ mod tests {
     }
 
     #[test]
-    fn was_dropped_since_avoids_false_positives_after_4096_unrelated_drops() {
+    fn check_dropped_since_avoids_false_positives_after_eviction() {
         let mut db = NodeDatabase::new(None, 0);
         let live_id = NodeId::from_low_u64_be(900_001);
 
@@ -1236,18 +1301,60 @@ mod tests {
         }
         let seq = db.current_drop_seq();
 
+        // A never-dropped peer must report NotDropped even when
+        // `since_drop_seq < dropped_evicted_epoch`.
+        assert_eq!(db.check_dropped_since(&live_id, 0), super::DropCheck::NotDropped);
+
         // Dropping another unrelated peer after the map is full must not mark
         // `live_id` as dropped since `seq`.
         db.remove_dropped(&NodeId::from_low_u64_be(800_001));
-        assert!(!db.was_dropped_since(&live_id, seq));
+        assert_eq!(db.check_dropped_since(&live_id, seq), super::DropCheck::NotDropped);
 
-        // Once `live_id` itself is dropped, it must stay invalidated both
-        // immediately and after its entry is evicted from `dropped_peers`.
+        // Once `live_id` itself is dropped, it must report Dropped immediately
+        // and Indeterminate after its entry is evicted into the Bloom filter.
         db.remove_dropped(&live_id);
-        assert!(db.was_dropped_since(&live_id, seq));
+        assert_eq!(db.check_dropped_since(&live_id, seq), super::DropCheck::Dropped);
         for i in 0..(super::MAX_DROPPED_PEER_GENERATIONS + 10) {
             db.remove_dropped(&NodeId::from_low_u64_be(1_000_000 + i as u64));
         }
-        assert!(db.was_dropped_since(&live_id, seq));
+        assert_eq!(
+            db.check_dropped_since(&live_id, seq),
+            super::DropCheck::Indeterminate
+        );
+    }
+
+    #[test]
+    fn sample_trusted_excluding_fills_full_target() {
+        let mut db = NodeDatabase::new(None, 0);
+        let key = crate::NODE_TAG_NODE_TYPE.to_string();
+        let archive = crate::NODE_TAG_ARCHIVE.to_string();
+        let mut all_ids = Vec::new();
+        for i in 0..20u32 {
+            let entry = new_entry(&format!("10.10.0.{}:32323", i + 1));
+            let id = entry.id;
+            db.insert_trusted(entry);
+            db.set_tag(id, &key, &archive);
+            all_ids.push(id);
+        }
+        let excluded: std::collections::HashSet<NodeId> =
+            all_ids.iter().take(17).copied().collect();
+        let expected: std::collections::HashSet<NodeId> =
+            all_ids.iter().skip(17).copied().collect();
+
+        let filter = crate::IpFilter::default();
+        let sampled = db.sample_trusted_nodes_excluding(3, &filter, |id| {
+            excluded.contains(id)
+        });
+        let sampled_ids: std::collections::HashSet<NodeId> =
+            sampled.into_iter().map(|e| e.id).collect();
+        assert_eq!(sampled_ids, expected);
+
+        let sampled_tagged = db.sample_trusted_node_ids_with_tag_excluding(
+            3,
+            &key,
+            &archive,
+            |id| excluded.contains(id),
+        );
+        assert_eq!(sampled_tagged, expected);
     }
 }

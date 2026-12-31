@@ -636,6 +636,25 @@ fn search_natpmp_cancellable(
                 }?;
             };
 
+            let unmap = |n: &mut Natpmp, tcp: bool, udp: bool| {
+                if tcp {
+                    let _ = n.send_port_mapping_request(
+                        Protocol::TCP,
+                        local_port,
+                        0,
+                        0,
+                    );
+                }
+                if udp {
+                    let _ = n.send_port_mapping_request(
+                        Protocol::UDP,
+                        local_udp_port,
+                        0,
+                        0,
+                    );
+                }
+            };
+
             if control.is_some_and(|c| c.is_cancelled()) {
                 return Ok(None);
             }
@@ -651,29 +670,23 @@ fn search_natpmp_cancellable(
                 Duration::from_millis(NAT_PMP_PORT_MAPPING_WAITING_DURATION),
                 control,
             ) {
-                let _ = n.send_port_mapping_request(
-                    Protocol::TCP,
-                    local_port,
-                    0,
-                    0,
-                );
+                unmap(&mut n, true, false);
                 return Ok(None);
             }
             let tcp_r = match n.read_response_or_retry() {
                 Ok(Response::TCP(tcp)) => Ok(tcp),
                 Err(e) => {
                     debug!("Port mapping for TCP error: {}", e);
+                    unmap(&mut n, true, false);
                     Err(e)
                 }
-                _ => Err(natpmp::Error::NATPMP_ERR_UNDEFINEDERROR),
+                _ => {
+                    unmap(&mut n, true, false);
+                    Err(natpmp::Error::NATPMP_ERR_UNDEFINEDERROR)
+                }
             }?;
             if control.is_some_and(|c| c.is_cancelled()) {
-                let _ = n.send_port_mapping_request(
-                    Protocol::TCP,
-                    local_port,
-                    0,
-                    0,
-                );
+                unmap(&mut n, true, false);
                 return Ok(None);
             }
 
@@ -685,67 +698,30 @@ fn search_natpmp_cancellable(
                 local_udp_port,
                 NAT_PMP_PORT_MAPPING_LIFETIME,
             ) {
-                let _ = n.send_port_mapping_request(
-                    Protocol::TCP,
-                    local_port,
-                    0,
-                    0,
-                );
+                unmap(&mut n, true, false);
                 return Err(e);
             }
             if !sleep_cancellable(
                 Duration::from_millis(NAT_PMP_PORT_MAPPING_WAITING_DURATION),
                 control,
             ) {
-                let _ = n.send_port_mapping_request(
-                    Protocol::TCP,
-                    local_port,
-                    0,
-                    0,
-                );
-                let _ = n.send_port_mapping_request(
-                    Protocol::UDP,
-                    local_udp_port,
-                    0,
-                    0,
-                );
+                unmap(&mut n, true, true);
                 return Ok(None);
             }
             let udp_r = match n.read_response_or_retry() {
                 Ok(Response::UDP(udp)) => Ok(udp),
                 Err(e) => {
                     debug!("Port mapping for UDP error: {}", e);
-                    let _ = n.send_port_mapping_request(
-                        Protocol::TCP,
-                        local_port,
-                        0,
-                        0,
-                    );
+                    unmap(&mut n, true, true);
                     Err(e)
                 }
                 _ => {
-                    let _ = n.send_port_mapping_request(
-                        Protocol::TCP,
-                        local_port,
-                        0,
-                        0,
-                    );
+                    unmap(&mut n, true, true);
                     Err(natpmp::Error::NATPMP_ERR_UNDEFINEDERROR)
                 }
             }?;
             if control.is_some_and(|c| c.is_cancelled()) {
-                let _ = n.send_port_mapping_request(
-                    Protocol::TCP,
-                    local_port,
-                    0,
-                    0,
-                );
-                let _ = n.send_port_mapping_request(
-                    Protocol::UDP,
-                    local_udp_port,
-                    0,
-                    0,
-                );
+                unmap(&mut n, true, true);
                 return Ok(None);
             }
 

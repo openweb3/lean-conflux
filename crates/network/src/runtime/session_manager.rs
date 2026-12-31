@@ -123,6 +123,7 @@ pub struct ActiveRecord {
     pub remote_addr: SocketAddr,
     pub originated: bool,
     pub holds_ip_slot: bool,
+    pub holds_ingress_slot: bool,
     pub handle: Arc<ActiveSessionHandle>,
     pub reputation_state: ReputationState,
     pub provisional_archive_since: Option<tokio::time::Instant>,
@@ -711,6 +712,7 @@ impl RuntimeSessionManager {
                 remote_addr,
                 originated,
                 holds_ip_slot: true,
+                holds_ingress_slot: !originated,
                 handle,
                 reputation_state: ReputationState::Pending,
                 provisional_archive_since: None,
@@ -770,7 +772,7 @@ impl RuntimeSessionManager {
         if self.active_node_to_peer.get(&rec.node_id) == Some(&peer_id) {
             self.active_node_to_peer.remove(&rec.node_id);
         }
-        if !rec.originated {
+        if rec.holds_ingress_slot {
             self.cur_ingress = self.cur_ingress.saturating_sub(1);
         }
         if rec.holds_ip_slot {
@@ -794,6 +796,10 @@ impl RuntimeSessionManager {
             if rec.holds_ip_slot {
                 let _ = self.ip_limit.remove(&rec.remote_addr.ip());
                 rec.holds_ip_slot = false;
+            }
+            if rec.holds_ingress_slot {
+                self.cur_ingress = self.cur_ingress.saturating_sub(1);
+                rec.holds_ingress_slot = false;
             }
             self.tag_index.remove(old_peer_id);
         }
@@ -1335,5 +1341,79 @@ mod tests {
         let all = mgr.detailed_sessions(None);
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].node_id, Some(remote));
+    }
+
+    #[test]
+    fn inbound_replacement_releases_cur_ingress_without_double_decrement() {
+        let own = NodeId::from_low_u64_be(1);
+        let peer_ab = NodeId::from_low_u64_be(42);
+        let peer_c = NodeId::from_low_u64_be(43);
+        let ip_cfg = SessionIpLimitConfig::default();
+        let mut mgr = RuntimeSessionManager::new(own, 2, 8, &ip_cfg);
+
+        let addr_a: SocketAddr = "10.0.9.1:32323".parse().unwrap();
+        let addr_b: SocketAddr = "10.0.9.2:32323".parse().unwrap();
+        let addr_c: SocketAddr = "10.0.9.3:32323".parse().unwrap();
+        let addr_d: SocketAddr = "10.0.9.4:32323".parse().unwrap();
+        let addr_e: SocketAddr = "10.0.9.5:32323".parse().unwrap();
+
+        let (conn_a, ..) = mgr.try_begin_inbound(addr_a).unwrap();
+        mgr.take_pending(conn_a).unwrap();
+        let (handle_a, ..) = ActiveSessionHandle::new(
+            conn_a,
+            SessionId::default(),
+            peer_ab,
+            addr_a,
+            false,
+            vec![],
+            0,
+        );
+        mgr.insert_active(handle_a);
+
+        // Second inbound for the same node replaces active A.
+        let (conn_b, ..) = mgr.try_begin_inbound(addr_b).unwrap();
+        mgr.take_pending(conn_b).unwrap();
+        mgr.detach_replaced_active(conn_a);
+        let (handle_b, ..) = ActiveSessionHandle::new(
+            conn_b,
+            SessionId::default(),
+            peer_ab,
+            addr_b,
+            false,
+            vec![],
+            0,
+        );
+        mgr.insert_active(handle_b);
+
+        // Replacing A must have released its ingress slot so C is admitted.
+        let (conn_c, ..) = mgr
+            .try_begin_inbound(addr_c)
+            .expect("replacement must release old inbound ingress slot");
+
+        // Closing detached A must not double-decrement cur_ingress.
+        mgr.on_session_closed(conn_a);
+        assert!(
+            mgr.try_begin_inbound(addr_d).is_err(),
+            "closing detached inbound must not double-decrement cur_ingress"
+        );
+
+        mgr.take_pending(conn_c).unwrap();
+        let (handle_c, ..) = ActiveSessionHandle::new(
+            conn_c,
+            SessionId::default(),
+            peer_c,
+            addr_c,
+            false,
+            vec![],
+            0,
+        );
+        mgr.insert_active(handle_c);
+
+        // Closing B and C frees both slots for two fresh inbounds.
+        mgr.on_session_closed(conn_b);
+        mgr.on_session_closed(conn_c);
+        assert!(mgr.try_begin_inbound(addr_d).is_ok());
+        assert!(mgr.try_begin_inbound(addr_e).is_ok());
+        assert!(mgr.try_begin_inbound("10.0.9.6:32323".parse().unwrap()).is_err());
     }
 }

@@ -3,7 +3,7 @@
 // See http://www.gnu.org/licenses/
 
 use crate::{
-    node_database::NodeDatabase,
+    node_database::{DropCheck, NodeDatabase},
     node_table::{NodeContact, NodeEndpoint, NodeEntry, NodeId},
     wire::discovery::{
         chunk_neighbors, decode_discovery_packet, encode_discovery_packet,
@@ -470,7 +470,9 @@ impl DiscoveryService {
                 )) = expected_node
                 {
                     let mut db = self.node_db.write();
-                    if db.was_dropped_since(&sender_id, ping_drop_seq) {
+                    if db.check_dropped_since(&sender_id, ping_drop_seq)
+                        != DropCheck::NotDropped
+                    {
                         return Ok(());
                     }
                     if confirm_liveness {

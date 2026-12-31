@@ -143,7 +143,12 @@ pub fn encode_discovery_packet(
         }
     };
 
-    let mut out = Vec::with_capacity(body.len() + 32 + 65 + 1 + 1);
+    let total_len = 1 + 32 + 65 + 1 + body.len();
+    if total_len > MAX_DATAGRAM_SIZE {
+        return Err(Error::OversizedPacket);
+    }
+
+    let mut out = Vec::with_capacity(total_len);
     out.push(UDP_PROTOCOL_DISCOVERY);
     out.resize(1 + 32 + 65, 0);
     out.push(packet_id);
@@ -491,5 +496,35 @@ mod tests {
                 Err(Error::BadProtocol)
             ));
         }
+    }
+
+    #[test]
+    fn encode_discovery_packet_rejects_oversized_datagrams() {
+        let keys = Random.generate().unwrap();
+        let oversized_find_node = DiscoveryPacket::FindNode {
+            tag_key: Some("k".repeat(MAX_DATAGRAM_SIZE)),
+            tag_value: Some("v".to_string()),
+            expire_timestamp: 9_999_999,
+        };
+        assert!(matches!(
+            encode_discovery_packet(&oversized_find_node, keys.secret()),
+            Err(Error::OversizedPacket)
+        ));
+
+        let neighbors: Vec<NodeEntry> = (0..(NEIGHBORS_CHUNK_SIZE * 2))
+            .map(|i| NodeEntry {
+                id: NodeId::from_low_u64_be(i as u64 + 1),
+                endpoint: ep(32323),
+            })
+            .collect();
+        let unchunked_neighbors = DiscoveryPacket::Neighbours {
+            neighbors,
+            num_chunks: 1,
+            chunk_index: 0,
+        };
+        assert!(matches!(
+            encode_discovery_packet(&unchunked_neighbors, keys.secret()),
+            Err(Error::OversizedPacket)
+        ));
     }
 }

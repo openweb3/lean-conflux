@@ -1087,7 +1087,9 @@ fn write_snapshot_in_place_with_recovery(
     })?;
     fs::rename(synced_tmp, &recovery_path)?;
     *created_tmp = false;
-    let _ = sync_parent_dir(target);
+    if let Some(err) = sync_parent_dir(target) {
+        return Err(err);
+    }
 
     // If updating the live file fails, leave `recovery_path` on disk so the
     // next startup can recover the latest synced snapshot.
