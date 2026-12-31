@@ -109,6 +109,9 @@ const MAX_CACHE_FILL_RETRIES: usize = 2;
 struct PruneGenerations {
     block_body: [AtomicU64; PRUNE_GENERATION_SHARDS],
     block_header: [AtomicU64; PRUNE_GENERATION_SHARDS],
+    block_receipts: [AtomicU64; PRUNE_GENERATION_SHARDS],
+    block_rewards: [AtomicU64; PRUNE_GENERATION_SHARDS],
+    block_traces: [AtomicU64; PRUNE_GENERATION_SHARDS],
     local_block_info: [AtomicU64; PRUNE_GENERATION_SHARDS],
     blamed_roots: [AtomicU64; PRUNE_GENERATION_SHARDS],
     tx_index: [AtomicU64; PRUNE_GENERATION_SHARDS],
@@ -121,6 +124,9 @@ impl PruneGenerations {
         Self {
             block_body: make_shards(),
             block_header: make_shards(),
+            block_receipts: make_shards(),
+            block_rewards: make_shards(),
+            block_traces: make_shards(),
             local_block_info: make_shards(),
             blamed_roots: make_shards(),
             tx_index: make_shards(),
@@ -146,6 +152,21 @@ impl PruneGenerations {
     #[inline]
     fn block_header(&self, hash: &H256) -> &AtomicU64 {
         &self.block_header[Self::shard_for_hash(hash)]
+    }
+
+    #[inline]
+    fn block_receipts(&self, hash: &H256) -> &AtomicU64 {
+        &self.block_receipts[Self::shard_for_hash(hash)]
+    }
+
+    #[inline]
+    fn block_rewards(&self, hash: &H256) -> &AtomicU64 {
+        &self.block_rewards[Self::shard_for_hash(hash)]
+    }
+
+    #[inline]
+    fn block_traces(&self, hash: &H256) -> &AtomicU64 {
+        &self.block_traces[Self::shard_for_hash(hash)]
     }
 
     #[inline]
@@ -176,6 +197,21 @@ impl PruneGenerations {
     #[inline]
     fn bump_block_header(&self, hash: &H256) {
         self.block_header(hash).fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[inline]
+    fn bump_block_receipts(&self, hash: &H256) {
+        self.block_receipts(hash).fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[inline]
+    fn bump_block_rewards(&self, hash: &H256) {
+        self.block_rewards(hash).fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[inline]
+    fn bump_block_traces(&self, hash: &H256) {
+        self.block_traces(hash).fetch_add(1, Ordering::AcqRel);
     }
 
     #[inline]
@@ -441,17 +477,13 @@ impl BlockDataManager {
             match data_man.db_manager.checkpoint_hashes_from_db() {
                 None => true_genesis.hash(),
                 Some((checkpoint_hash, stable_hash)) => {
-                    if checkpoint_hash != true_genesis.hash()
-                        && (data_man
-                            .get_epoch_execution_context(&checkpoint_hash)
-                            .is_none()
-                            || data_man
-                                .block_header_by_hash(&checkpoint_hash)
-                                .is_none())
-                    {
+                    if !data_man.has_complete_era_checkpoint_metadata(
+                        &checkpoint_hash,
+                        &stable_hash,
+                    ) {
                         warn!(
-                            "Incomplete era checkpoint anchor {:?} in DB (missing header or execution context); falling back to true genesis during startup",
-                            checkpoint_hash
+                            "Incomplete era checkpoint anchor ({:?}, {:?}) in DB (missing header, stable header, execution context, or local block info); falling back to true genesis during startup",
+                            checkpoint_hash, stable_hash
                         );
                         true_genesis.hash()
                     } else {
@@ -706,32 +738,41 @@ impl BlockDataManager {
     pub fn block_traces_by_hash(
         &self, hash: &H256,
     ) -> Option<BlockTracesWithEpoch> {
-        let maybe_traces_in_mem = {
-            let traces = self.block_traces.read();
-            traces.get(hash).and_then(|traces_info| {
-                let data = traces_info.get_current_data();
-                if data.is_some() {
-                    self.cache_man.lock().note_used(CacheId::BlockTraces(*hash));
+        let prune_gen = self.prune_generations.block_traces(hash);
+        for attempt in 0..=MAX_CACHE_FILL_RETRIES {
+            let maybe_traces_in_mem = {
+                let traces = self.block_traces.read();
+                traces.get(hash).and_then(|traces_info| {
+                    let data = traces_info.get_current_data();
+                    if data.is_some() {
+                        self.cache_man
+                            .lock()
+                            .note_used(CacheId::BlockTraces(*hash));
+                    }
+                    data
+                })
+            };
+            if let Some(traces_with_epoch) = maybe_traces_in_mem {
+                return Some(traces_with_epoch);
+            }
+            let gen_before = prune_gen.load(Ordering::Acquire);
+            let traces_with_epoch = self.db_manager.block_traces_from_db(hash)?;
+            let mut traces = self.block_traces.write();
+            if prune_gen.load(Ordering::Acquire) != gen_before {
+                drop(traces);
+                if attempt < MAX_CACHE_FILL_RETRIES {
+                    continue;
                 }
-                data
-            })
-        };
-        maybe_traces_in_mem.or_else(|| {
-            self.db_manager.block_traces_from_db(hash).map(
-                |traces_with_epoch| {
-                    let mut traces = self.block_traces.write();
-                    traces
-                        .entry(*hash)
-                        .or_insert(BlockTracesInfo::default())
-                        .insert_data(
-                            &traces_with_epoch.0,
-                            traces_with_epoch.1.clone(),
-                        );
-                    self.cache_man.lock().note_used(CacheId::BlockTraces(*hash));
-                    traces_with_epoch
-                },
-            )
-        })
+                return Some(traces_with_epoch);
+            }
+            traces
+                .entry(*hash)
+                .or_insert(BlockTracesInfo::default())
+                .insert_data(&traces_with_epoch.0, traces_with_epoch.1.clone());
+            self.cache_man.lock().note_used(CacheId::BlockTraces(*hash));
+            return Some(traces_with_epoch);
+        }
+        None
     }
 
     /// Return `(pivot_hash, tx_traces)`.
@@ -758,6 +799,7 @@ impl BlockDataManager {
                 true => Some(CacheId::BlockTraces(*hash)),
                 false => None,
             },
+            Some(self.prune_generations.block_traces(hash)),
             |key| self.db_manager.block_traces_from_db(key),
             |key, result| {
                 self.db_manager.insert_block_traces_to_db(key, result);
@@ -805,6 +847,7 @@ impl BlockDataManager {
     pub fn remove_block_traces(&self, hash: &H256, remove_db: bool) {
         if remove_db {
             self.db_manager.remove_block_trace_from_db(hash);
+            self.prune_generations.bump_block_traces(hash);
         }
         let mut block_traces = self.block_traces.write();
         block_traces.remove(hash);
@@ -908,6 +951,7 @@ impl BlockDataManager {
                 true => Some(CacheId::BlockReceipts(*hash)),
                 false => None,
             },
+            Some(self.prune_generations.block_receipts(hash)),
             |key| self.db_manager.block_execution_result_from_db(key),
             |key, result| {
                 self.db_manager
@@ -1044,6 +1088,7 @@ impl BlockDataManager {
                 true => Some(CacheId::BlockRewards(*hash)),
                 false => None,
             },
+            Some(self.prune_generations.block_rewards(hash)),
             |key| self.db_manager.block_reward_result_from_db(key),
             |key, result| {
                 self.db_manager
@@ -1052,7 +1097,23 @@ impl BlockDataManager {
         )
     }
 
+    pub fn remove_block_reward_result(&self, hash: &H256, remove_db: bool) {
+        if remove_db {
+            self.db_manager.remove_block_reward_result_from_db(hash);
+            self.prune_generations.bump_block_rewards(hash);
+        }
+        let mut block_rewards = self.block_rewards.write();
+        block_rewards.remove(hash);
+        self.cache_man
+            .lock()
+            .note_removed(&CacheId::BlockRewards(*hash));
+    }
+
     pub fn remove_block_result(&self, hash: &H256, remove_db: bool) {
+        if remove_db {
+            self.db_manager.remove_block_execution_result_from_db(hash);
+            self.prune_generations.bump_block_receipts(hash);
+        }
         {
             let mut block_receipts = self.block_receipts.write();
             block_receipts.remove(hash);
@@ -1060,17 +1121,7 @@ impl BlockDataManager {
                 .lock()
                 .note_removed(&CacheId::BlockReceipts(*hash));
         }
-        {
-            let mut block_rewards = self.block_rewards.write();
-            block_rewards.remove(hash);
-            self.cache_man
-                .lock()
-                .note_removed(&CacheId::BlockRewards(*hash));
-        }
-        if remove_db {
-            self.db_manager.remove_block_execution_result_from_db(hash);
-            self.db_manager.remove_block_reward_result_from_db(hash);
-        }
+        self.remove_block_reward_result(hash, remove_db);
     }
 
     pub fn transaction_index_by_hash(
@@ -1386,7 +1437,7 @@ impl BlockDataManager {
         &self, key: &K, version: &Ver,
         in_mem: &RwLock<HashMap<K, BlockDataWithMultiVersion<Ver, V>>>,
         update_current_version: bool, maybe_cache_id: Option<CacheId>,
-        load_f: LoadF, insert_f: InsertF,
+        prune_gen: Option<&AtomicU64>, load_f: LoadF, insert_f: InsertF,
     ) -> Option<V>
     where
         K: Eq + Hash + Clone,
@@ -1395,37 +1446,53 @@ impl BlockDataManager {
         LoadF: Fn(&K) -> Option<DataVersionTuple<Ver, V>>,
         InsertF: Fn(&K, &DataVersionTuple<Ver, V>),
     {
-        if let Some(versions) = in_mem.write().get_mut(key) {
-            if let Some((value, is_current_version)) =
-                versions.get_data_at_version(version)
-            {
-                if update_current_version && !is_current_version {
-                    versions.set_current_version(*version);
-                    insert_f(key, &DataVersionTuple(*version, value.clone()));
+        for attempt in 0..=MAX_CACHE_FILL_RETRIES {
+            if let Some(versions) = in_mem.write().get_mut(key) {
+                if let Some((value, is_current_version)) =
+                    versions.get_data_at_version(version)
+                {
+                    if update_current_version && !is_current_version {
+                        versions.set_current_version(*version);
+                        insert_f(
+                            key,
+                            &DataVersionTuple(*version, value.clone()),
+                        );
+                    }
+                    if let Some(cache_id) = maybe_cache_id {
+                        self.cache_man.lock().note_used(cache_id);
+                    }
+                    return Some(value);
                 }
-                if let Some(cache_id) = maybe_cache_id {
-                    self.cache_man.lock().note_used(cache_id);
-                }
-                return Some(value);
             }
+            let gen_before = prune_gen.map(|g| g.load(Ordering::Acquire));
+            let DataVersionTuple(version_in_db, res) = load_f(key)?;
+            if version_in_db != *version {
+                debug!(
+                    "Version from db {} does not match required {}",
+                    version_in_db, version
+                );
+                return None;
+            }
+            if let Some(cache_id) = maybe_cache_id.clone() {
+                let mut write = in_mem.write();
+                if prune_gen.zip(gen_before).is_some_and(|(g, before)| {
+                    g.load(Ordering::Acquire) != before
+                }) {
+                    drop(write);
+                    if attempt < MAX_CACHE_FILL_RETRIES {
+                        continue;
+                    }
+                    return Some(res);
+                }
+                write
+                    .entry(key.clone())
+                    .or_insert(BlockDataWithMultiVersion::default())
+                    .insert_data(version, res.clone());
+                self.cache_man.lock().note_used(cache_id);
+            }
+            return Some(res);
         }
-        let DataVersionTuple(version_in_db, res) = load_f(key)?;
-        if version_in_db != *version {
-            debug!(
-                "Version from db {} does not match required {}",
-                version_in_db, version
-            );
-            return None;
-        }
-        if let Some(cache_id) = maybe_cache_id {
-            let mut write = in_mem.write();
-            write
-                .entry(key.clone())
-                .or_insert(BlockDataWithMultiVersion::default())
-                .insert_data(version, res.clone());
-            self.cache_man.lock().note_used(cache_id);
-        }
-        Some(res)
+        None
     }
 
     pub fn insert_terminals_to_db(&self, terminals: Vec<H256>) {
@@ -2201,18 +2268,23 @@ impl BlockDataManager {
         }
     }
 
-    pub fn set_in_memory_era_checkpoint(
-        &self, cur_era_hash: &H256, next_era_hash: &H256,
-    ) {
-        let mut era_hash = self.cur_consensus_era_genesis_hash.write();
-        let mut stable_hash = self.cur_consensus_era_stable_hash.write();
-        *era_hash = *cur_era_hash;
-        *stable_hash = *next_era_hash;
+    pub fn has_complete_era_checkpoint_metadata(
+        &self, checkpoint_hash: &H256, stable_hash: &H256,
+    ) -> bool {
+        if *checkpoint_hash == self.true_genesis.hash() {
+            return *stable_hash == self.true_genesis.hash()
+                || self.block_header_by_hash(stable_hash).is_some();
+        }
+        self.get_epoch_execution_context(checkpoint_hash).is_some()
+            && self.block_header_by_hash(checkpoint_hash).is_some()
+            && self.block_header_by_hash(stable_hash).is_some()
+            && self
+                .db_manager
+                .local_block_info_from_db(checkpoint_hash)
+                .is_some()
     }
 
-    pub fn recover_era_checkpoint(
-        &self, era_epoch: u64, cur_era_hash: &H256, next_era_hash: &H256,
-    ) {
+    pub fn recover_era_checkpoint(&self, era_epoch: u64) {
         let empty_prefix = self.is_historical_prefix_empty();
         let mut gc_progress = self.gc_progress.lock();
         if !Self::update_gc_progress_for_fresh_checkpoint(
@@ -2230,9 +2302,6 @@ impl BlockDataManager {
             gc_progress.expected_end_consensus_best_epoch,
             gc_progress.pending_gc_target,
         );
-        drop(gc_progress);
-
-        self.set_in_memory_era_checkpoint(cur_era_hash, next_era_hash);
     }
 
     pub fn apply_era_checkpoint(
@@ -2255,9 +2324,6 @@ impl BlockDataManager {
                 gc_progress.expected_end_consensus_best_epoch,
                 gc_progress.pending_gc_target,
             );
-        drop(gc_progress);
-
-        self.set_in_memory_era_checkpoint(cur_era_hash, next_era_hash);
     }
 
     fn update_gc_progress_for_fresh_checkpoint(
@@ -2773,30 +2839,52 @@ impl BlockDataManager {
             let epoch_block_set: HashSet<H256> =
                 epoch_blocks.iter().copied().collect();
 
-            let should_remove = |tx_hash| {
-                if self.config.strict_tx_index_gc {
-                    // Check if this tx is actually executed in the
-                    // processed epoch.
-                    if let Some(tx_index) =
-                        self.db_manager.transaction_index_from_db(&tx_hash)
-                    {
-                        epoch_block_set.contains(&tx_index.block_hash)
+            if self.config.persist_tx_index {
+                let should_remove = |tx_hash| {
+                    if self.config.strict_tx_index_gc {
+                        // Check if this tx is actually executed in the
+                        // processed epoch.
+                        if let Some(tx_index) =
+                            self.db_manager.transaction_index_from_db(&tx_hash)
+                        {
+                            epoch_block_set.contains(&tx_index.block_hash)
+                        } else {
+                            false
+                        }
                     } else {
-                        false
+                        true
                     }
-                } else {
-                    true
+                };
+                let mut removed_any = false;
+                for tx in transaction_set {
+                    if should_remove(tx) {
+                        self.remove_transaction_index(
+                            &tx, true, /* remove_db */
+                        );
+                        removed_any = true;
+                    }
                 }
-            };
-            let mut removed_any = false;
-            for tx in transaction_set {
-                if should_remove(tx) {
-                    self.remove_transaction_index(&tx, true /* remove_db */);
-                    removed_any = true;
+                if removed_any {
+                    self.pruned_since_compaction
+                        .store(true, Ordering::Release);
                 }
-            }
-            if removed_any {
-                self.pruned_since_compaction.store(true, Ordering::Release);
+            } else {
+                let mut transaction_indices = self.transaction_indices.write();
+                for tx in transaction_set {
+                    let should_remove = if self.config.strict_tx_index_gc {
+                        transaction_indices.get(&tx).is_some_and(|tx_index| {
+                            epoch_block_set.contains(&tx_index.block_hash)
+                        })
+                    } else {
+                        transaction_indices.contains_key(&tx)
+                    };
+                    if should_remove {
+                        transaction_indices.remove(&tx);
+                        self.cache_man
+                            .lock()
+                            .note_removed(&CacheId::TransactionAddress(tx));
+                    }
+                }
             }
         };
 
@@ -2819,13 +2907,13 @@ impl BlockDataManager {
             base_epoch,
             self.config.additional_maintained_reward_epoch_count,
             epoch_cache,
-            |h| self.db_manager.remove_block_reward_result_from_db(h),
+            |h| self.remove_block_reward_result(h, true /* remove_db */),
         );
         had_work |= self.gc_epoch_with_defer(
             base_epoch,
             self.config.additional_maintained_trace_epoch_count,
             epoch_cache,
-            |h| self.db_manager.remove_block_trace_from_db(h),
+            |h| self.remove_block_traces(h, true /* remove_db */),
         );
 
         if self.config.prune_old_era_metadata {
@@ -3964,5 +4052,280 @@ mod tests {
         assert!(dm.db_manager.block_header_from_db(&block_hash).is_none());
         assert!(dm.block_by_hash(&block_hash, false).is_none());
         assert!(dm.db_manager.block_body_from_db(&block_hash).is_some());
+    }
+
+    #[test]
+    fn test_gc_evicts_memory_only_tx_index_strict() {
+        let dir = TempDir::new("cfx_gc_mem_tx_index");
+        let db_dir = dir.0.join("block_db");
+        let storage_dir = dir.0.join("storage");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        std::fs::create_dir_all(&storage_dir).unwrap();
+
+        let ledger_db = db::open_database(
+            db_dir.to_str().unwrap(),
+            &db::db_config(
+                &db_dir,
+                Some(32),
+                db::DatabaseCompactionProfile::default(),
+                crate::db::NUM_COLUMNS,
+                false,
+            ),
+        )
+        .unwrap();
+        let storage_manager = Arc::new(
+            StorageManager::new(StorageConfiguration::new_default(
+                storage_dir.to_str().unwrap(),
+                10,
+                4,
+            ))
+            .unwrap(),
+        );
+        let worker_pool = Arc::new(Mutex::new(ThreadPool::with_name(
+            "gc_mem_tx_test".into(),
+            1,
+        )));
+        let machine = Arc::new(cfx_executor::machine::Machine::new_with_builtin(
+            Default::default(),
+            cfx_executor::machine::VmFactory::default(),
+        ));
+        let genesis = Arc::new(crate::genesis_block::genesis_block(
+            &storage_manager,
+            Default::default(),
+            cfx_types::Address::zero(),
+            cfx_types::U256::from(10),
+            machine,
+            false,
+            None,
+            &Some(crate::genesis_block::GenesisPosState {
+                initial_nodes: vec![],
+                initial_committee: vec![],
+                initial_seed: Default::default(),
+            }),
+        ));
+        let mut config = DataManagerConfiguration::new(
+            false, /* persist_tx_index */
+            false,
+            Duration::from_secs(60),
+            DbType::Rocksdb,
+        );
+        config.additional_maintained_block_body_epoch_count = Some(100);
+        config.additional_maintained_transaction_index_epoch_count = Some(0);
+        config.strict_tx_index_gc = true;
+
+        let dm = BlockDataManager::new(
+            CacheConfig::default(),
+            genesis,
+            ledger_db,
+            storage_manager,
+            worker_pool,
+            config,
+            Arc::new(PowComputer::new(true)),
+        );
+
+        use cfxkey::KeyPairGenerator;
+        use primitives::transaction::native_transaction::NativeTransaction;
+        let make_tx = |nonce: u64| {
+            let keypair = cfxkey::Random.generate().unwrap();
+            Arc::new(
+                primitives::Transaction::from(NativeTransaction {
+                    nonce: nonce.into(),
+                    gas_price: 1.into(),
+                    gas: 21000.into(),
+                    action: primitives::Action::Call(cfx_types::Address::zero()),
+                    value: 0.into(),
+                    storage_limit: 0,
+                    epoch_height: 1,
+                    chain_id: 1,
+                    data: vec![],
+                })
+                .sign(keypair.secret()),
+            )
+        };
+        let tx1 = make_tx(0);
+        let tx_reexec = make_tx(1);
+        let tx1_hash = tx1.hash();
+        let tx_reexec_hash = tx_reexec.hash();
+
+        let block1 = Arc::new(Block::new(
+            BlockHeaderBuilder::new().with_height(1).build(),
+            vec![tx1, tx_reexec.clone()],
+        ));
+        let block1_hash = block1.hash();
+        let block2 = Arc::new(Block::new(
+            BlockHeaderBuilder::new().with_height(2).build(),
+            vec![tx_reexec],
+        ));
+        let block2_hash = block2.hash();
+
+        dm.insert_block(block1, true);
+        dm.insert_block(block2, true);
+        dm.db_manager
+            .insert_executed_epoch_set_hashes_to_db(1, &vec![block1_hash]);
+        dm.db_manager
+            .insert_skipped_epoch_set_hashes_to_db(1, &vec![]);
+        dm.db_manager
+            .insert_executed_epoch_set_hashes_to_db(2, &vec![block2_hash]);
+        dm.db_manager
+            .insert_skipped_epoch_set_hashes_to_db(2, &vec![]);
+
+        // `tx1` is executed in epoch 1; `tx_reexec` is re-executed in epoch 2.
+        dm.insert_transaction_index(
+            &tx1_hash,
+            &TransactionIndex {
+                block_hash: block1_hash,
+                real_index: 0,
+                is_phantom: false,
+                rpc_index: Some(0),
+            },
+        );
+        dm.insert_transaction_index(
+            &tx_reexec_hash,
+            &TransactionIndex {
+                block_hash: block2_hash,
+                real_index: 0,
+                is_phantom: false,
+                rpc_index: Some(0),
+            },
+        );
+
+        dm.pruned_since_compaction.store(false, Ordering::Release);
+        dm.gc_base_epoch(1);
+
+        assert!(dm.transaction_indices.read().get(&tx1_hash).is_none());
+        assert!(dm.transaction_indices.read().get(&tx_reexec_hash).is_some());
+        assert!(!dm.pruned_since_compaction.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn test_gc_evicts_reward_and_trace_caches_and_bumps_generations() {
+        let dir = TempDir::new("cfx_gc_reward_trace");
+        let db_dir = dir.0.join("block_db");
+        let storage_dir = dir.0.join("storage");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        std::fs::create_dir_all(&storage_dir).unwrap();
+
+        let ledger_db = db::open_database(
+            db_dir.to_str().unwrap(),
+            &db::db_config(
+                &db_dir,
+                Some(32),
+                db::DatabaseCompactionProfile::default(),
+                crate::db::NUM_COLUMNS,
+                false,
+            ),
+        )
+        .unwrap();
+        let storage_manager = Arc::new(
+            StorageManager::new(StorageConfiguration::new_default(
+                storage_dir.to_str().unwrap(),
+                10,
+                4,
+            ))
+            .unwrap(),
+        );
+        let worker_pool = Arc::new(Mutex::new(ThreadPool::with_name(
+            "gc_reward_trace_test".into(),
+            1,
+        )));
+        let machine = Arc::new(cfx_executor::machine::Machine::new_with_builtin(
+            Default::default(),
+            cfx_executor::machine::VmFactory::default(),
+        ));
+        let genesis = Arc::new(crate::genesis_block::genesis_block(
+            &storage_manager,
+            Default::default(),
+            cfx_types::Address::zero(),
+            cfx_types::U256::from(10),
+            machine,
+            false,
+            None,
+            &Some(crate::genesis_block::GenesisPosState {
+                initial_nodes: vec![],
+                initial_committee: vec![],
+                initial_seed: Default::default(),
+            }),
+        ));
+        let mut config = DataManagerConfiguration::new(
+            false,
+            false,
+            Duration::from_secs(60),
+            DbType::Rocksdb,
+        );
+        // Keep execution results longer so reward/trace GC runs independently.
+        config.additional_maintained_execution_result_epoch_count = None;
+        config.additional_maintained_reward_epoch_count = Some(1);
+        config.additional_maintained_trace_epoch_count = Some(1);
+
+        let dm = BlockDataManager::new(
+            CacheConfig::default(),
+            genesis,
+            ledger_db,
+            storage_manager,
+            worker_pool,
+            config,
+            Arc::new(PowComputer::new(true)),
+        );
+
+        let block_hash = H256::from_low_u64_be(0x777);
+        let pivot_hash = H256::from_low_u64_be(0x888);
+        dm.db_manager
+            .insert_executed_epoch_set_hashes_to_db(1, &vec![block_hash]);
+        dm.db_manager
+            .insert_skipped_epoch_set_hashes_to_db(1, &vec![]);
+
+        let reward = BlockRewardResult {
+            total_reward: 100.into(),
+            base_reward: 80.into(),
+            tx_fee: 20.into(),
+        };
+        dm.insert_block_reward_result(block_hash, &pivot_hash, reward, true);
+        dm.insert_block_traces(
+            block_hash,
+            BlockExecTraces(vec![]),
+            pivot_hash,
+            true,
+        );
+        // Warm both caches.
+        assert!(dm
+            .block_reward_result_by_hash_with_epoch(
+                &block_hash,
+                &pivot_hash,
+                false,
+                true
+            )
+            .is_some());
+        assert!(dm.block_traces_by_hash(&block_hash).is_some());
+
+        let reward_gen_before = dm
+            .prune_generations
+            .block_rewards(&block_hash)
+            .load(Ordering::Acquire);
+        let trace_gen_before = dm
+            .prune_generations
+            .block_traces(&block_hash)
+            .load(Ordering::Acquire);
+
+        dm.gc_base_epoch(2);
+
+        assert!(dm.block_rewards.read().get(&block_hash).is_none());
+        assert!(dm.block_traces.read().get(&block_hash).is_none());
+        assert!(dm
+            .db_manager
+            .block_reward_result_from_db(&block_hash)
+            .is_none());
+        assert!(dm.db_manager.block_traces_from_db(&block_hash).is_none());
+        assert!(
+            dm.prune_generations
+                .block_rewards(&block_hash)
+                .load(Ordering::Acquire)
+                > reward_gen_before
+        );
+        assert!(
+            dm.prune_generations
+                .block_traces(&block_hash)
+                .load(Ordering::Acquire)
+                > trace_gen_before
+        );
     }
 }

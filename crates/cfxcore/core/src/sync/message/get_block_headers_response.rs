@@ -9,6 +9,7 @@ use crate::{
             metrics::BLOCK_HEADER_HANDLE_TIMER, Context, GetBlockHeaders,
             Handleable,
         },
+        synchronization_graph::SynchronizationGraph,
         synchronization_state::PeerFilter,
         Error,
     },
@@ -123,27 +124,74 @@ impl Handleable for GetBlockHeadersResponse {
 }
 
 impl GetBlockHeadersResponse {
+    pub(crate) fn can_admit_future_header(
+        graph: &SynchronizationGraph, header: &mut BlockHeader,
+        preverified: Option<bool>,
+    ) -> bool {
+        let hash = header.hash();
+        if !graph.is_consortium() {
+            let valid = preverified.unwrap_or_else(|| {
+                graph
+                    .verification_config
+                    .verify_header_params(&graph.pow, header)
+                    .is_ok()
+            });
+            if !valid {
+                warn!("Rejected invalid future header {}", hash);
+                return false;
+            }
+            return true;
+        }
+        if header.referee_hashes().len()
+            > graph.verification_config.referee_bound
+        {
+            warn!(
+                "Rejected future header {} with {} referees (limit {})",
+                hash,
+                header.referee_hashes().len(),
+                graph.verification_config.referee_bound
+            );
+            return false;
+        }
+        true
+    }
+
     // FIXME Remove recursive call if block headers exist db
     fn handle_block_headers(
         ctx: &Context, mut block_headers: Vec<BlockHeader>,
         requested: HashSet<H256>, chosen_peer: Option<NodeId>,
         delay: Option<Duration>,
     ) -> Result<(), Error> {
-        // Pre-verify PoW in parallel across cores before touching
-        // `phase_manager_lock` or `sync_graph.inner.write()`. Errors are
-        // ignored here so `insert_block_header` handles invalid headers with
-        // identical consensus semantics.
-        if !ctx.manager.graph.is_consortium() && block_headers.len() >= 2 {
-            let verification_config = &ctx.manager.graph.verification_config;
-            let pow = &ctx.manager.graph.pow;
-            let graph = &ctx.manager.graph;
-            block_headers.par_iter_mut().for_each(|header| {
-                let hash = header.hash();
-                if !graph.contains_block_header(&hash) {
-                    let _ = verification_config.verify_header_params(pow, header);
-                }
-            });
-        }
+        // Pre-verify PoW and header params in parallel across cores before
+        // touching `phase_manager_lock` or `sync_graph.inner.write()`. Retain
+        // per-header outcomes so future-timestamp headers can be rejected
+        // without running PoW verification twice.
+        let preverify_results: Option<Vec<Option<bool>>> =
+            if !ctx.manager.graph.is_consortium() && block_headers.len() >= 2 {
+                let verification_config =
+                    &ctx.manager.graph.verification_config;
+                let pow = &ctx.manager.graph.pow;
+                let graph = &ctx.manager.graph;
+                Some(
+                    block_headers
+                        .par_iter_mut()
+                        .map(|header| {
+                            let hash = header.hash();
+                            if !graph.contains_block_header(&hash) {
+                                Some(
+                                    verification_config
+                                        .verify_header_params(pow, header)
+                                        .is_ok(),
+                                )
+                            } else {
+                                None
+                            }
+                        })
+                        .collect(),
+                )
+            } else {
+                None
+            };
 
         // This stores the block hashes for blocks without block body.
         let mut hashes = Vec::new();
@@ -158,7 +206,7 @@ impl GetBlockHeadersResponse {
             .unwrap()
             .as_secs();
         let mut has_invalid_header = false;
-        for mut header in block_headers {
+        for (idx, mut header) in block_headers.into_iter().enumerate() {
             let hash = header.hash();
             returned_headers.insert(hash);
             if ctx.manager.graph.contains_block_header(&hash) {
@@ -177,15 +225,13 @@ impl GetBlockHeadersResponse {
                 }
                 if header_timestamp > latest_acceptable_timestamp(now_timestamp)
                 {
-                    if header.referee_hashes().len()
-                        > ctx.manager.graph.verification_config.referee_bound
-                    {
-                        warn!(
-                            "Rejected future header {} with {} referees (limit {})",
-                            hash,
-                            header.referee_hashes().len(),
-                            ctx.manager.graph.verification_config.referee_bound
-                        );
+                    let preverified =
+                        preverify_results.as_ref().and_then(|v| v[idx]);
+                    if !Self::can_admit_future_header(
+                        &ctx.manager.graph,
+                        &mut header,
+                        preverified,
+                    ) {
                         has_invalid_header = true;
                         continue;
                     }

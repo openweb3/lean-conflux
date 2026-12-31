@@ -1623,3 +1623,119 @@ fn test_gc_pos_pivot_cache_unlocked_io_plan() {
     assert!(protected_after.contains(&H256::from_slice(refs[1].as_bytes())));
     assert!(protected_after.contains(&H256::from_slice(refs[2].as_bytes())));
 }
+
+#[test]
+fn test_future_header_admission_enforces_header_params() {
+    use crate::{
+        pow::{ProofOfWorkProblem, ProofOfWorkSolution},
+        sync::message::GetBlockHeadersResponse,
+    };
+    use primitives::BlockHeaderBuilder;
+
+    let temp_dir = std::env::temp_dir().join(format!(
+        "cfx_future_header_params_{}_{}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    let _ = fs::remove_dir_all(&temp_dir);
+    fs::create_dir_all(&temp_dir).unwrap();
+
+    let (sync, _consensus, _data_man, genesis) =
+        initialize_synchronization_graph(
+            temp_dir.to_str().unwrap(),
+            1,
+            1,
+            1,
+            1,
+            50000,
+            DbType::Rocksdb,
+        );
+    assert!(!sync.is_consortium());
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let future_ts = now + 3600;
+    let machine = sync.machine();
+    let params = machine.params();
+    let parent_hash = genesis.hash();
+    let nonce = U256::from(4);
+    let solution = ProofOfWorkSolution { nonce };
+
+    let mut valid_header = BlockHeaderBuilder::new()
+        .with_parent_hash(parent_hash)
+        .with_height(1)
+        .with_nonce(nonce)
+        .with_timestamp(future_ts)
+        .with_gas_limit(GENESIS_GAS_LIMIT.into())
+        .with_difficulty(10.into())
+        .with_custom(params.custom_prefix(1).unwrap_or_default())
+        .build();
+    let mut solved = false;
+    for ts in future_ts..future_ts + 1000 {
+        valid_header.set_timestamp(ts);
+        if sync.pow.validate(
+            &ProofOfWorkProblem::from_block_header(&valid_header),
+            &solution,
+        ) {
+            solved = true;
+            break;
+        }
+    }
+    assert!(solved);
+    // Invalid: duplicate referee equal to parent hash fails verify_header_params
+    // even with a valid PoW solution.
+    let mut invalid_header = BlockHeaderBuilder::new()
+        .with_parent_hash(parent_hash)
+        .with_referee_hashes(vec![parent_hash])
+        .with_height(1)
+        .with_nonce(nonce)
+        .with_timestamp(future_ts)
+        .with_gas_limit(GENESIS_GAS_LIMIT.into())
+        .with_difficulty(10.into())
+        .with_custom(params.custom_prefix(1).unwrap_or_default())
+        .build();
+    let mut invalid_solved = false;
+    for ts in future_ts..future_ts + 1000 {
+        invalid_header.set_timestamp(ts);
+        if sync.pow.validate(
+            &ProofOfWorkProblem::from_block_header(&invalid_header),
+            &solution,
+        ) {
+            invalid_solved = true;
+            break;
+        }
+    }
+    assert!(invalid_solved);
+    assert!(sync
+        .verification_config
+        .verify_pow(&sync.pow, &mut invalid_header)
+        .is_ok());
+
+    assert!(GetBlockHeadersResponse::can_admit_future_header(
+        &sync,
+        &mut valid_header,
+        None
+    ));
+    assert!(GetBlockHeadersResponse::can_admit_future_header(
+        &sync,
+        &mut valid_header,
+        Some(true)
+    ));
+    assert!(!GetBlockHeadersResponse::can_admit_future_header(
+        &sync,
+        &mut invalid_header,
+        None
+    ));
+    assert!(!GetBlockHeadersResponse::can_admit_future_header(
+        &sync,
+        &mut invalid_header,
+        Some(false)
+    ));
+
+    drop(sync);
+    drop(_consensus);
+    drop(_data_man);
+    let _ = fs::remove_dir_all(&temp_dir);
+}

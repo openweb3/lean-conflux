@@ -51,24 +51,29 @@ impl EraCheckpointConfig {
     ) -> Result<bool, String> {
         self.validate(era_epoch_count)?;
 
+        let validate_stored_pivot_height = || -> Result<(), String> {
+            if let Some(pivot_header) =
+                data_man.block_header_by_hash(&self.era_pivot_hash)
+            {
+                if pivot_header.height() != self.era_epoch {
+                    return Err(format!(
+                        "weak_subjectivity_era_epoch ({}) does not match stored checkpoint pivot header height ({}) for {:?}",
+                        self.era_epoch,
+                        pivot_header.height(),
+                        self.era_pivot_hash
+                    ));
+                }
+            }
+            Ok(())
+        };
+
         if let Some((prev, cur)) = data_man.db_manager.checkpoint_hashes_from_db()
         {
             if (prev, cur) == (self.era_pivot_hash, self.stable_hash) {
+                validate_stored_pivot_height()?;
                 if data_man.db_manager.gc_progress_state_from_db().is_none() {
-                    data_man.recover_era_checkpoint(
-                        self.era_epoch,
-                        &self.era_pivot_hash,
-                        &self.stable_hash,
-                    );
+                    data_man.recover_era_checkpoint(self.era_epoch);
                     return Ok(true);
-                }
-                if data_man.get_cur_consensus_era_genesis_hash()
-                    == data_man.true_genesis.hash()
-                {
-                    data_man.set_in_memory_era_checkpoint(
-                        &self.era_pivot_hash,
-                        &self.stable_hash,
-                    );
                 }
             }
             return Ok(false);
@@ -79,6 +84,7 @@ impl EraCheckpointConfig {
             return Ok(false);
         }
 
+        validate_stored_pivot_height()?;
         data_man.apply_era_checkpoint(
             self.era_epoch,
             &self.era_pivot_hash,
@@ -176,12 +182,18 @@ mod tests {
         };
         assert!(ckpt1.apply_to_fresh_db(&data_man, 20_000).unwrap());
         assert_eq!(
+            data_man.db_manager.checkpoint_hashes_from_db(),
+            Some((ckpt1.era_pivot_hash, ckpt1.stable_hash))
+        );
+        // Anchor metadata is not synced yet, so in-memory hashes must stay on
+        // true genesis to match the already-constructed graph arenas.
+        assert_eq!(
             data_man.get_cur_consensus_era_genesis_hash(),
-            ckpt1.era_pivot_hash
+            data_man.true_genesis.hash()
         );
         assert_eq!(
             data_man.get_cur_consensus_era_stable_hash(),
-            ckpt1.stable_hash
+            data_man.true_genesis.hash()
         );
         assert_eq!(data_man.db_manager.gc_progress_from_db(), Some(40_000));
         assert_eq!(
@@ -198,8 +210,12 @@ mod tests {
         };
         assert!(!ckpt2.apply_to_fresh_db(&data_man, 20_000).unwrap());
         assert_eq!(
+            data_man.db_manager.checkpoint_hashes_from_db(),
+            Some((ckpt1.era_pivot_hash, ckpt1.stable_hash))
+        );
+        assert_eq!(
             data_man.get_cur_consensus_era_genesis_hash(),
-            ckpt1.era_pivot_hash
+            data_man.true_genesis.hash()
         );
     }
 
@@ -230,6 +246,7 @@ mod tests {
 
     #[test]
     fn test_era_checkpoint_recovers_partial_anchor_without_gc_state() {
+        use crate::sync::utils::initialize_synchronization_graph_with_data_manager;
         let dir = TempDir::new();
         let ckpt = EraCheckpointConfig {
             era_epoch: 40_000,
@@ -256,22 +273,44 @@ mod tests {
             assert!(data_man.db_manager.gc_progress_from_db().is_none());
         }
 
-        // Reopening against the same DB must not panic on the incomplete anchor.
+        // Reopening against the same DB must not panic on the incomplete anchor
+        // and must keep the in-memory graph anchored on true genesis until the
+        // checkpoint metadata exists.
         {
             let reopened = make_data_man(dir.path());
             assert_eq!(
                 reopened.get_cur_consensus_era_genesis_hash(),
                 reopened.true_genesis.hash()
             );
+            let (sync_graph, consensus) =
+                initialize_synchronization_graph_with_data_manager(
+                    reopened.clone(),
+                    1,
+                    1,
+                    1,
+                    1,
+                    20_000,
+                    Arc::new(PowComputer::new(true)),
+                    VmFactory::new(1024 * 32),
+                );
             assert!(ckpt.apply_to_fresh_db(&reopened, 20_000).unwrap());
             assert_eq!(
                 reopened.get_cur_consensus_era_genesis_hash(),
-                ckpt.era_pivot_hash
+                reopened.true_genesis.hash()
             );
             assert_eq!(
                 reopened.get_cur_consensus_era_stable_hash(),
-                ckpt.stable_hash
+                reopened.true_genesis.hash()
             );
+            assert_eq!(
+                sync_graph.get_genesis_hash_and_height_in_current_era(),
+                (reopened.true_genesis.hash(), 0)
+            );
+            assert_eq!(
+                sync_graph.inner.read().get_stable_hash_and_height_in_current_era(),
+                (reopened.true_genesis.hash(), 0)
+            );
+            sync_graph.recover_graph_from_db();
             assert_eq!(reopened.db_manager.gc_progress_from_db(), Some(0));
             assert_eq!(
                 reopened.db_manager.gc_progress_state_from_db(),
@@ -279,22 +318,48 @@ mod tests {
             );
             // Subsequent call with persisted GC state is idempotent.
             assert!(!ckpt.apply_to_fresh_db(&reopened, 20_000).unwrap());
+            drop(sync_graph);
+            drop(consensus);
+            drop(reopened);
         }
 
         // Reopening a second time with full GC state but still unsynced anchor
-        // header/context must also succeed without panicking and restore the
-        // in-memory checkpoint hashes.
+        // header/context must also succeed without panicking in recovery or
+        // era-genesis lookups.
         {
             let reopened2 = make_data_man(dir.path());
+            let (sync_graph, consensus) =
+                initialize_synchronization_graph_with_data_manager(
+                    reopened2.clone(),
+                    1,
+                    1,
+                    1,
+                    1,
+                    20_000,
+                    Arc::new(PowComputer::new(true)),
+                    VmFactory::new(1024 * 32),
+                );
             assert!(!ckpt.apply_to_fresh_db(&reopened2, 20_000).unwrap());
             assert_eq!(
                 reopened2.get_cur_consensus_era_genesis_hash(),
-                ckpt.era_pivot_hash
+                reopened2.true_genesis.hash()
             );
             assert_eq!(
                 reopened2.get_cur_consensus_era_stable_hash(),
-                ckpt.stable_hash
+                reopened2.true_genesis.hash()
             );
+            assert_eq!(
+                sync_graph.get_genesis_hash_and_height_in_current_era(),
+                (reopened2.true_genesis.hash(), 0)
+            );
+            assert_eq!(
+                sync_graph.inner.read().get_stable_hash_and_height_in_current_era(),
+                (reopened2.true_genesis.hash(), 0)
+            );
+            sync_graph.recover_graph_from_db();
+            drop(sync_graph);
+            drop(consensus);
+            drop(reopened2);
         }
     }
 
@@ -331,17 +396,105 @@ mod tests {
         let reopened = make_data_man(dir.path());
         assert!(ckpt.apply_to_fresh_db(&reopened, 20_000).unwrap());
         assert_eq!(
-            reopened.get_cur_consensus_era_genesis_hash(),
-            ckpt.era_pivot_hash
+            reopened.db_manager.checkpoint_hashes_from_db(),
+            Some((ckpt.era_pivot_hash, ckpt.stable_hash))
         );
         assert_eq!(
-            reopened.get_cur_consensus_era_stable_hash(),
-            ckpt.stable_hash
+            reopened.get_cur_consensus_era_genesis_hash(),
+            reopened.true_genesis.hash()
         );
         assert_eq!(reopened.db_manager.gc_progress_from_db(), Some(123));
         assert_eq!(
             reopened.db_manager.gc_progress_state_from_db(),
             Some((123, 40_000, 0, 0, Some((40_000, 40_000))))
+        );
+    }
+
+    #[test]
+    fn test_era_checkpoint_rejects_mismatched_stored_pivot_height_and_incomplete_stable_header()
+    {
+        use crate::block_data_manager::{
+            BlockStatus, EpochExecutionContext, LocalBlockInfo,
+        };
+        use primitives::BlockHeaderBuilder;
+
+        let dir = TempDir::new();
+        let pivot_header =
+            Arc::new(BlockHeaderBuilder::new().with_height(20_000).build());
+        let pivot_hash = pivot_header.hash();
+        let stable_header =
+            Arc::new(BlockHeaderBuilder::new().with_height(19_000).build());
+        let stable_hash = stable_header.hash();
+
+        // Case A: pivot header + execution context + local_block_info exist,
+        // but stable header is missing -> startup must fall back to true genesis.
+        {
+            let data_man = make_data_man(dir.path());
+            data_man.insert_block_header(pivot_hash, pivot_header.clone(), true);
+            data_man.insert_epoch_execution_context(
+                pivot_hash,
+                EpochExecutionContext {
+                    start_block_number: 20_000,
+                },
+                true,
+            );
+            data_man.db_manager.insert_local_block_info_to_db(
+                &pivot_hash,
+                &LocalBlockInfo::new(
+                    BlockStatus::Valid,
+                    1,
+                    data_man.get_instance_id(),
+                ),
+            );
+            data_man
+                .db_manager
+                .insert_checkpoint_hashes_to_db(&pivot_hash, &stable_hash);
+            data_man.db_manager.insert_gc_progress_to_db(100);
+        }
+        {
+            let reopened = make_data_man(dir.path());
+            assert_eq!(
+                reopened.get_cur_consensus_era_genesis_hash(),
+                reopened.true_genesis.hash()
+            );
+            assert_eq!(
+                reopened.get_cur_consensus_era_stable_hash(),
+                reopened.true_genesis.hash()
+            );
+            // Complete the anchor by persisting the stable header.
+            reopened.insert_block_header(
+                stable_hash,
+                stable_header.clone(),
+                true,
+            );
+        }
+
+        // Case B: complete legacy checkpoint with mismatched configured
+        // `era_epoch` must return Err without writing GC state; matching
+        // `era_epoch` must succeed and preserve legacy cursor 100.
+        let reopened = make_data_man(dir.path());
+        assert_eq!(reopened.get_cur_consensus_era_genesis_hash(), pivot_hash);
+        assert_eq!(reopened.get_cur_consensus_era_stable_hash(), stable_hash);
+
+        let wrong_ckpt = EraCheckpointConfig {
+            era_epoch: 40_000,
+            era_pivot_hash: pivot_hash,
+            stable_hash,
+            trusted_blame_block: None,
+        };
+        assert!(wrong_ckpt.apply_to_fresh_db(&reopened, 20_000).is_err());
+        assert!(reopened.db_manager.gc_progress_state_from_db().is_none());
+
+        let right_ckpt = EraCheckpointConfig {
+            era_epoch: 20_000,
+            era_pivot_hash: pivot_hash,
+            stable_hash,
+            trusted_blame_block: None,
+        };
+        assert!(right_ckpt.apply_to_fresh_db(&reopened, 20_000).unwrap());
+        assert_eq!(
+            reopened.db_manager.gc_progress_state_from_db(),
+            Some((100, 20_000, 0, 0, Some((20_000, 20_000))))
         );
     }
 }
