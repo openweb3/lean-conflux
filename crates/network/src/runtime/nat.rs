@@ -132,12 +132,14 @@ where
         return rx;
     }
 
+    struct CancelOnDrop(Arc<NatMappingControl>);
+    impl Drop for CancelOnDrop {
+        fn drop(&mut self) { self.0.cancel(); }
+    }
+    let cancel_on_drop = CancelOnDrop(control.clone());
+
     rt.spawn(async move {
-        struct CancelOnDrop(Arc<NatMappingControl>);
-        impl Drop for CancelOnDrop {
-            fn drop(&mut self) { self.0.cancel(); }
-        }
-        let _cancel_on_drop = CancelOnDrop(control.clone());
+        let _cancel_on_drop = cancel_on_drop;
         let active_mapping = tokio::select! {
             biased;
             _ = wait_shutdown(&mut shutdown_rx) => {

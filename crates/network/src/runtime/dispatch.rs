@@ -762,6 +762,7 @@ fn retire_panicked_session(
                     node_id,
                     op: None,
                     reason: "protocol handler panic".into(),
+                    cancelled: None,
                     ack: None,
                 })
                 .is_err()

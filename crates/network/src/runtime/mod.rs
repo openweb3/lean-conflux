@@ -617,6 +617,7 @@ impl TokioNetworkService {
                         node_id: *id,
                         op,
                         reason: "disconnect requested".into(),
+                        cancelled: None,
                         ack: Some(ack_tx),
                     })
                     .is_ok()
@@ -631,23 +632,40 @@ impl TokioNetworkService {
             } else {
                 false
             }
-        } else if self
-            .shared
-            .swarm_tx
-            .send(SwarmCommand::Disconnect {
-                peer_id: None,
-                node_id: *id,
-                op,
-                reason: "disconnect requested".into(),
-                ack: Some(ack_tx),
-            })
-            .is_ok()
-        {
-            // Cover sessions admitted by Swarm whose `SessionCallback::Connected`
-            // has not yet published the handle into `shared.router`.
-            ack_rx.recv_timeout(Duration::from_secs(2)).unwrap_or(false)
         } else {
-            false
+            let cancelled = Arc::new(AtomicBool::new(false));
+            if self
+                .shared
+                .swarm_tx
+                .send(SwarmCommand::Disconnect {
+                    peer_id: None,
+                    node_id: *id,
+                    op,
+                    reason: "disconnect requested".into(),
+                    cancelled: Some(cancelled.clone()),
+                    ack: Some(ack_tx),
+                })
+                .is_ok()
+            {
+                // Cover sessions admitted by Swarm whose `SessionCallback::Connected`
+                // has not yet published the handle into `shared.router`.
+                match ack_rx.recv_timeout(Duration::from_secs(2)) {
+                    Ok(disconnected) => disconnected,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        false
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        if !cancelled.swap(true, Ordering::AcqRel) {
+                            return false;
+                        }
+                        ack_rx
+                            .recv_timeout(Duration::from_secs(2))
+                            .unwrap_or(false)
+                    }
+                }
+            } else {
+                false
+            }
         }
     }
 
@@ -786,7 +804,7 @@ impl Drop for TokioNetworkService {
                             return;
                         };
                         if let Some(rx) = handoff.swarm_done_rx {
-                            let _ = rx.recv_timeout(Duration::from_millis(3500));
+                            let _ = rx.recv_timeout(SWARM_SHUTDOWN_WAIT_TIMEOUT);
                         }
                         handoff.rt.shutdown_timeout(Duration::from_secs(2));
                         handoff.dispatch.shutdown();
@@ -1015,6 +1033,7 @@ impl<'a> NetworkContextTrait for TokioNetworkContext<'a> {
                         node_id: *node_id,
                         op,
                         reason: reason.into(),
+                        cancelled: None,
                         ack: None,
                     })
                     .is_err()
@@ -1035,6 +1054,7 @@ impl<'a> NetworkContextTrait for TokioNetworkContext<'a> {
                     node_id: *node_id,
                     op,
                     reason: reason.into(),
+                    cancelled: None,
                     ack: None,
                 });
             }
@@ -1047,6 +1067,7 @@ impl<'a> NetworkContextTrait for TokioNetworkContext<'a> {
                     node_id: *node_id,
                     op,
                     reason: reason.into(),
+                    cancelled: None,
                     ack: None,
                 });
             }
@@ -1075,6 +1096,7 @@ impl<'a> NetworkContextTrait for TokioNetworkContext<'a> {
                         node_id: *node_id,
                         op,
                         reason: reason.into(),
+                        cancelled: None,
                         ack: None,
                     })
                     .is_err()
@@ -1091,6 +1113,7 @@ impl<'a> NetworkContextTrait for TokioNetworkContext<'a> {
                     node_id: *node_id,
                     op,
                     reason: reason.into(),
+                    cancelled: None,
                     ack: None,
                 });
             }

@@ -620,18 +620,21 @@ impl DiscoveryService {
                 let mut neighbors = {
                     let db = self.node_db.read();
                     match tag_key {
-                        None => db.sample_trusted_nodes(
+                        None => db.sample_trusted_nodes_excluding(
                             self.config.discover_node_count,
                             &self.ip_filter,
+                            |_| false,
                         ),
                         Some(ref key) => {
                             let Some(ref value) = tag_value else {
                                 return Err(Error::BadProtocol);
                             };
-                            let ids = db.sample_trusted_node_ids_with_tag(
+                            let ids = db.sample_trusted_node_ids_with_tag_excluding(
                                 self.config.discover_node_count,
+                                &self.ip_filter,
                                 key,
                                 value,
+                                |_| false,
                             );
                             db.get_nodes(ids, true)
                         }
@@ -683,7 +686,8 @@ impl DiscoveryService {
     }
 
     async fn try_ping(&mut self, node: NodeEntry) {
-        if !self.is_allowed(&node)
+        if self.config.max_nodes_ping == 0
+            || !self.is_allowed(&node)
             || self.in_flight_pings.contains_key(&node.id)
             || self.in_flight_find_nodes.contains_key(&node.id)
             || self.confirm_liveness_pings.contains(&node.id)
@@ -700,7 +704,8 @@ impl DiscoveryService {
     }
 
     async fn try_confirm_liveness_ping(&mut self, node: NodeEntry) {
-        if !self.is_allowed(&node)
+        if self.config.max_nodes_ping == 0
+            || !self.is_allowed(&node)
             || self.in_flight_pings.contains_key(&node.id)
             || self.in_flight_find_nodes.contains_key(&node.id)
             || self.confirm_liveness_pings.contains(&node.id)
@@ -1453,7 +1458,7 @@ mod tests {
         let local_keys = Random.generate().unwrap();
         let mut net_cfg =
             NetworkConfiguration::new(1, DiscoveryConfiguration::default());
-        net_cfg.discovery_config.discover_node_count = 32;
+        net_cfg.discovery_config.discover_node_count = 1;
         let db = Arc::new(RwLock::new(NodeDatabase::new(None, 2)));
         let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let local_ep = Arc::new(RwLock::new(NodeEndpoint {
@@ -1776,8 +1781,8 @@ mod tests {
                 sent_at: sent_inst,
                 sent_system_time: sent_sys,
                 endpoint: peer_ep.udp_address(),
-                num_chunks: 0,
-                received_chunks: HashSet::new(),
+                num_chunks: 2,
+                received_chunks: HashSet::from([0]),
             },
         );
         svc.round().await;
@@ -1997,5 +2002,35 @@ mod tests {
             svc.in_flight_pings.contains_key(&peer_id),
             "Ping from moved UDP endpoint should trigger a separate probe"
         );
+    }
+
+    #[tokio::test]
+    async fn zero_max_nodes_ping_does_not_queue_seeds_or_starve_find_node() {
+        use cfxkey::{Generator, Random};
+
+        let local_keys = Random.generate().unwrap();
+        let net_cfg =
+            NetworkConfiguration::new(1, DiscoveryConfiguration::default());
+        assert_eq!(net_cfg.discovery_config.max_nodes_ping, 0);
+        let db = Arc::new(RwLock::new(NodeDatabase::new(None, 0)));
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let local_ep = Arc::new(RwLock::new(NodeEndpoint {
+            address: udp.local_addr().unwrap(),
+            udp_port: udp.local_addr().unwrap().port(),
+        }));
+        let mut svc =
+            DiscoveryService::new(&local_keys, local_ep, &net_cfg, db, udp);
+        let seed = NodeEntry {
+            id: NodeId::from_low_u64_be(999),
+            endpoint: NodeEndpoint {
+                address: "203.0.113.99:32323".parse().unwrap(),
+                udp_port: 32323,
+            },
+        };
+        svc.try_ping(seed.clone()).await;
+        svc.try_confirm_liveness_ping(seed).await;
+        assert!(svc.adding_nodes.is_empty());
+        assert!(svc.confirm_liveness_pings.is_empty());
+        assert!(svc.in_flight_pings.is_empty());
     }
 }

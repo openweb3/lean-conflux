@@ -155,6 +155,7 @@ pub enum SwarmCommand {
         node_id: NodeId,
         op: Option<UpdateNodeOperation>,
         reason: String,
+        cancelled: Option<Arc<AtomicBool>>,
         ack: Option<std::sync::mpsc::SyncSender<bool>>,
     },
     DropPeer {
@@ -620,8 +621,17 @@ impl Swarm {
                 node_id,
                 op,
                 reason,
+                cancelled,
                 ack,
             } => {
+                // Intentionally drop `ack` without sending when the caller
+                // timed out and set `cancelled = true`, mirroring `DropPeer`.
+                if cancelled
+                    .as_ref()
+                    .is_some_and(|c| c.swap(true, Ordering::AcqRel))
+                {
+                    return;
+                }
                 let replaced_by_newer = peer_id.is_some_and(|pid| {
                     self.sessions
                         .get_active_by_node(&node_id)
@@ -834,16 +844,27 @@ impl Swarm {
             .saturating_sub(
                 egress_count + pending_egress_count + sampled_archive_nodes.len(),
             );
-        let samples = if egress_attempt_count == 0 {
-            HashSet::new()
+        let samples: Vec<NodeId> = if egress_attempt_count == 0 {
+            Vec::new()
         } else {
-            let sample_count = egress_attempt_count
-                .saturating_add(reserved_set.len())
-                .min(u32::MAX as usize) as u32;
-            self.shared.node_db.read().sample_trusted_node_ids(
-                sample_count,
-                &self.shared.config.ip_filter,
-            )
+            self.shared
+                .node_db
+                .read()
+                .sample_trusted_nodes_excluding(
+                    egress_attempt_count as u32,
+                    &self.shared.config.ip_filter,
+                    |id| {
+                        *id == self_id
+                            || reserved_set.contains(id)
+                            || sampled_archive_nodes.contains(id)
+                            || self.sessions.contains_node(id)
+                            || self.archive_retry_backoff.contains_key(id)
+                            || self.reserved_backoff.contains_key(id)
+                    },
+                )
+                .into_iter()
+                .map(|e| e.id)
+                .collect()
         };
 
         let mut reserved_nodes: Vec<NodeId> =
@@ -974,23 +995,22 @@ impl Swarm {
             return HashSet::new();
         }
         let db = self.shared.node_db.read();
-        let mut sampled = db.sample_trusted_node_ids_with_tag(
+        db.sample_trusted_node_ids_with_tag_excluding(
             (self.shared.config.max_outgoing_peers_archive - archive_sessions)
                 as u32,
+            &self.shared.config.ip_filter,
             &key,
             &value,
-        );
-        sampled.retain(|id| {
-            *id != *self_id
-                && !self.sessions.contains_node(id)
-                && !self.reserved_backoff.contains_key(id)
-                && !self.archive_retry_backoff.contains_key(id)
-                && db.get(id, true).is_some_and(|n| {
-                    n.endpoint.is_allowed(&self.shared.config.ip_filter)
-                        && self.sessions.is_ip_allowed(&n.endpoint.address.ip())
-                })
-        });
-        sampled
+            |id| {
+                *id == *self_id
+                    || self.sessions.contains_node(id)
+                    || self.reserved_backoff.contains_key(id)
+                    || self.archive_retry_backoff.contains_key(id)
+                    || !db.get(id, true).is_some_and(|n| {
+                        self.sessions.is_ip_allowed(&n.endpoint.address.ip())
+                    })
+            },
+        )
     }
 
     fn connect_peer(&mut self, id: &NodeId, is_archive_dial: bool) -> bool {
@@ -2015,6 +2035,7 @@ mod tests {
                 node_id: target_id,
                 op: Some(UpdateNodeOperation::Remove),
                 reason: "ban".into(),
+                cancelled: None,
                 ack: None,
             })
             .unwrap();
@@ -2037,7 +2058,7 @@ mod tests {
     async fn shutdown_waits_for_dispatch_barrier_and_applies_remove_after_shutdown_cmd() {
         use crate::{
             node_table::{NodeEndpoint, NodeEntry},
-            runtime::dispatch::{DispatchPool, SessionCallback},
+            runtime::dispatch::SessionCallback,
             NetworkContext, NetworkProtocolHandler, ProtocolVersion,
             TimerToken, HandlerWorkType,
         };
@@ -2093,7 +2114,9 @@ mod tests {
 
         let (mut swarm, swarm_tx, shutdown_tx, shared) =
             make_test_swarm(1, 1).await;
-        let pool = Arc::new(DispatchPool::start(shared.clone()).unwrap());
+        let pool = Arc::new(
+            crate::runtime::DispatchPool::start(shared.clone()).unwrap(),
+        );
         let _ = shared.dispatch.set(pool.clone());
 
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 32323);
@@ -2372,6 +2395,7 @@ mod tests {
             node_id: target_id,
             op: Some(UpdateNodeOperation::Failure),
             reason: "first".into(),
+            cancelled: None,
             ack: Some(ack1_tx),
         });
         assert!(ack1_rx.recv().unwrap());
@@ -2383,6 +2407,7 @@ mod tests {
             node_id: target_id,
             op: Some(UpdateNodeOperation::Remove),
             reason: "second-unscoped".into(),
+            cancelled: None,
             ack: Some(ack2_tx),
         });
         assert!(!ack2_rx.recv().unwrap());
@@ -2395,6 +2420,7 @@ mod tests {
             node_id: target_id,
             op: Some(UpdateNodeOperation::Remove),
             reason: "explicit-ban".into(),
+            cancelled: None,
             ack: Some(ack3_tx),
         });
         assert!(!ack3_rx.recv().unwrap());
@@ -2440,7 +2466,7 @@ mod tests {
     async fn shutdown_waits_for_general_worker_reputation_mutation_before_saving() {
         use crate::{
             node_table::{NodeEndpoint, NodeEntry},
-            runtime::dispatch::{DispatchPool, GeneralCallback},
+            runtime::dispatch::GeneralCallback,
             HandlerWorkType, NetworkContext, NetworkProtocolHandler,
             ProtocolVersion, TimerToken,
         };
@@ -2495,7 +2521,9 @@ mod tests {
 
         let (mut swarm, cmd_tx, shutdown_tx, shared) =
             make_test_swarm(1, 1).await;
-        let dispatch = Arc::new(DispatchPool::start(shared.clone()).unwrap());
+        let dispatch = Arc::new(
+            crate::runtime::DispatchPool::start(shared.clone()).unwrap(),
+        );
         let _ = shared.dispatch.set(dispatch.clone());
 
         let target_id = NodeId::from_low_u64_be(91);
@@ -2565,7 +2593,7 @@ mod tests {
     async fn shutdown_drains_shard_work_into_general_worker_before_saving() {
         use crate::{
             node_table::{NodeEndpoint, NodeEntry},
-            runtime::dispatch::{DispatchPool, SessionCallback},
+            runtime::dispatch::SessionCallback,
             HandlerWorkType, NetworkContext, NetworkProtocolHandler,
             ProtocolVersion, TimerToken,
         };
@@ -2623,7 +2651,9 @@ mod tests {
 
         let (mut swarm, cmd_tx, shutdown_tx, shared) =
             make_test_swarm(1, 1).await;
-        let dispatch = Arc::new(DispatchPool::start(shared.clone()).unwrap());
+        let dispatch = Arc::new(
+            crate::runtime::DispatchPool::start(shared.clone()).unwrap(),
+        );
         let _ = shared.dispatch.set(dispatch.clone());
 
         let target_id = NodeId::from_low_u64_be(92);
@@ -2699,7 +2729,7 @@ mod tests {
     async fn shutdown_waits_past_500ms_and_drains_chained_general_work() {
         use crate::{
             node_table::{NodeEndpoint, NodeEntry},
-            runtime::dispatch::{DispatchPool, SessionCallback},
+            runtime::dispatch::SessionCallback,
             HandlerWorkType, NetworkContext, NetworkProtocolHandler,
             ProtocolVersion, TimerToken,
         };
@@ -2762,7 +2792,9 @@ mod tests {
 
         let (mut swarm, cmd_tx, shutdown_tx, shared) =
             make_test_swarm(1, 1).await;
-        let dispatch = Arc::new(DispatchPool::start(shared.clone()).unwrap());
+        let dispatch = Arc::new(
+            crate::runtime::DispatchPool::start(shared.clone()).unwrap(),
+        );
         let _ = shared.dispatch.set(dispatch.clone());
 
         let target_id = NodeId::from_low_u64_be(98);
@@ -2838,7 +2870,7 @@ mod tests {
     async fn shutdown_force_stops_queued_callbacks_after_drain_timeout() {
         use crate::{
             node_table::{NodeEndpoint, NodeEntry},
-            runtime::dispatch::{DispatchPool, SessionCallback},
+            runtime::dispatch::SessionCallback,
             HandlerWorkType, NetworkContext, NetworkProtocolHandler,
             ProtocolVersion, TimerToken,
         };
@@ -2896,7 +2928,9 @@ mod tests {
         let (mut swarm, cmd_tx, shutdown_tx, shared) =
             make_test_swarm(1, 1).await;
         swarm.set_dispatch_drain_timeout(Duration::from_millis(80));
-        let dispatch = Arc::new(DispatchPool::start(shared.clone()).unwrap());
+        let dispatch = Arc::new(
+            crate::runtime::DispatchPool::start(shared.clone()).unwrap(),
+        );
         let _ = shared.dispatch.set(dispatch.clone());
 
         let target_id = NodeId::from_low_u64_be(99);
@@ -3096,6 +3130,7 @@ mod tests {
             node_id,
             op: Some(UpdateNodeOperation::Remove),
             reason: "stale remove".into(),
+            cancelled: None,
             ack: None,
         });
         assert!(!shared.node_db.write().evaluate_blacklisted(&node_id));
@@ -3109,6 +3144,7 @@ mod tests {
             node_id,
             op: Some(UpdateNodeOperation::Remove),
             reason: "stale remove after close".into(),
+            cancelled: None,
             ack: None,
         });
         assert!(!shared.node_db.write().evaluate_blacklisted(&node_id));
@@ -3470,6 +3506,10 @@ mod tests {
         use std::net::{IpAddr, Ipv4Addr};
 
         let (mut swarm, _, _, shared) = make_test_swarm(2, 0).await;
+        let dispatch = Arc::new(
+            crate::runtime::DispatchPool::start(shared.clone()).unwrap(),
+        );
+        let _ = shared.dispatch.set(dispatch.clone());
         let peer_id = NodeId::from_low_u64_be(301);
         let addr1 =
             SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 12, 0, 1)), 32323);
@@ -3556,9 +3596,55 @@ mod tests {
             },
             pos_public_key: None,
         });
-        // DispatchPool isn't initialized in make_test_swarm so admission returns
-        // after passing the drop_seq guard; verify pending slot was consumed
-        // and not rejected as dropped by checking a fresh seq > accept_seq_1.
         assert!(accept_seq_2 > accept_seq_1);
+        assert!(
+            swarm.sessions.contains_node(&peer_id),
+            "new inbound accepted after DropPeer must be admitted"
+        );
+        assert_eq!(
+            swarm.sessions.get_active_by_node(&peer_id).map(|(pid, _)| pid),
+            Some(conn_2)
+        );
+        if let Some((_, handle)) = swarm.sessions.get_active_by_node(&peer_id) {
+            handle.trigger_disconnect(DisconnectReason::DisconnectRequested);
+        }
+        dispatch.shutdown();
+    }
+
+    #[tokio::test]
+    async fn cancelled_unscoped_disconnect_skips_disconnect_and_penalty() {
+        use std::net::{IpAddr, Ipv4Addr};
+        let (mut swarm, _, _, shared) = make_test_swarm(1, 0).await;
+        let node_id = NodeId::from_low_u64_be(111);
+        let addr =
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 10, 0, 2)), 32323);
+        let (handle, ..) = ActiveSessionHandle::new(
+            77,
+            SessionId::default(),
+            node_id,
+            addr,
+            true,
+            vec![],
+            0,
+        );
+        shared.router.insert_if_live(handle.clone());
+        swarm.sessions.insert_active(handle.clone());
+        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
+        let cancelled = Arc::new(AtomicBool::new(true));
+        swarm.handle_command(SwarmCommand::Disconnect {
+            peer_id: None,
+            node_id,
+            op: Some(UpdateNodeOperation::Remove),
+            reason: "timed out caller".into(),
+            cancelled: Some(cancelled),
+            ack: Some(ack_tx),
+        });
+        assert!(!handle.is_expired());
+        assert!(shared.router.get_by_id(&node_id).is_some());
+        assert!(!shared.node_db.write().evaluate_blacklisted(&node_id));
+        assert!(matches!(
+            ack_rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        ));
     }
 }

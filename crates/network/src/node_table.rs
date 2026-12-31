@@ -1048,25 +1048,16 @@ fn try_load_table_file(path: &Path) -> std::io::Result<json::NodeTable> {
 }
 
 fn load_from_recovery_candidates(path: &Path) -> Option<json::NodeTable> {
-    let mut candidates = Vec::new();
-    if let Ok(resolved) = resolve_save_target(path) {
-        if let Some(rec) = recovery_path_for(&resolved) {
-            candidates.push(rec);
-        }
-    }
-    if let Some(rec) = recovery_path_for(path) {
-        if !candidates.contains(&rec) {
-            candidates.push(rec);
-        }
-    }
-    for rec in candidates {
-        if let Ok(table) = try_load_table_file(&rec) {
-            warn!(
-                "Recovered node table {:?} from recovery snapshot {:?}",
-                path, rec
-            );
-            return Some(table);
-        }
+    let rec = match resolve_save_target(path) {
+        Ok(resolved) => recovery_path_for(&resolved),
+        Err(_) => recovery_path_for(path),
+    }?;
+    if let Ok(table) = try_load_table_file(&rec) {
+        warn!(
+            "Recovered node table {:?} from recovery snapshot {:?}",
+            path, rec
+        );
+        return Some(table);
     }
     None
 }
@@ -1101,10 +1092,25 @@ fn remove_recovery_file(recovery_path: &Path, target: &Path) {
     }
 }
 
+#[derive(Debug)]
+struct SnapshotWriteError {
+    err: std::io::Error,
+    published_recovery: bool,
+}
+
+impl From<std::io::Error> for SnapshotWriteError {
+    fn from(err: std::io::Error) -> Self {
+        Self {
+            err,
+            published_recovery: false,
+        }
+    }
+}
+
 fn write_snapshot_in_place_with_recovery(
     existing_file: &mut fs::File, target: &Path, synced_tmp: &Path,
     serialized: &[u8], created_tmp: &mut bool,
-) -> std::io::Result<()> {
+) -> Result<(), SnapshotWriteError> {
     let recovery_path = recovery_path_for(target).ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -1114,19 +1120,27 @@ fn write_snapshot_in_place_with_recovery(
     fs::rename(synced_tmp, &recovery_path)?;
     *created_tmp = false;
     if let Some(err) = sync_parent_dir(target) {
-        return Err(err);
+        return Err(SnapshotWriteError {
+            err,
+            published_recovery: true,
+        });
     }
 
     // If updating the live file fails, leave `recovery_path` on disk so the
     // next startup can recover the latest synced snapshot.
-    write_snapshot_in_place(existing_file, serialized)?;
+    write_snapshot_in_place(existing_file, serialized).map_err(|err| {
+        SnapshotWriteError {
+            err,
+            published_recovery: true,
+        }
+    })?;
     remove_recovery_file(&recovery_path, target);
     Ok(())
 }
 
 fn write_snapshot_with_tmp(
     target: &Path, tmp_path: &Path, table: &json::NodeTable,
-) -> std::io::Result<Option<std::io::Error>> {
+) -> Result<Option<std::io::Error>, SnapshotWriteError> {
     #[cfg(unix)]
     let mut existing_target = match fs::OpenOptions::new().write(true).open(target)
     {
@@ -1139,16 +1153,17 @@ fn write_snapshot_with_tmp(
                         "node table target is not a regular file: {:?}",
                         target
                     ),
-                ));
+                )
+                .into());
             }
             Some((f, meta))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e),
+        Err(e) => return Err(e.into()),
     };
 
     let mut created_tmp = false;
-    let res = (|| -> std::io::Result<Option<std::io::Error>> {
+    let res = (|| -> Result<Option<std::io::Error>, SnapshotWriteError> {
         #[cfg(unix)]
         let file = {
             use std::os::unix::fs::OpenOptionsExt;
@@ -1195,7 +1210,7 @@ fn write_snapshot_with_tmp(
                         // the target in place under the path lock.
                         fallback_in_place_after_sync = true;
                     } else {
-                        return Err(err);
+                        return Err(err.into());
                     }
                 }
             }
@@ -1241,7 +1256,7 @@ fn write_snapshot_with_tmp(
                     return Ok(None);
                 }
             }
-            return Err(err);
+            return Err(err.into());
         }
         created_tmp = false;
         #[cfg(unix)]
@@ -1267,12 +1282,13 @@ const MAX_TMP_RETRIES: usize = 64;
 
 fn write_snapshot_with_retry(
     target: &Path, table: &json::NodeTable, next_seq: &mut impl FnMut() -> u64,
-) -> std::io::Result<Option<std::io::Error>> {
+) -> Result<Option<std::io::Error>, SnapshotWriteError> {
     let Some(file_name) = target.file_name() else {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!("Invalid node table path without file name: {:?}", target),
-        ));
+        )
+        .into());
     };
     let pid = std::process::id();
     for attempt in 0..MAX_TMP_RETRIES {
@@ -1284,7 +1300,8 @@ fn write_snapshot_with_retry(
         match write_snapshot_with_tmp(target, &tmp_path, table) {
             Ok(dir_sync_err) => return Ok(dir_sync_err),
             Err(e)
-                if e.kind() == std::io::ErrorKind::AlreadyExists
+                if !e.published_recovery
+                    && e.err.kind() == std::io::ErrorKind::AlreadyExists
                     && attempt + 1 < MAX_TMP_RETRIES =>
             {
                 continue;
@@ -1341,8 +1358,17 @@ impl NodeTableSaveSnapshot {
                     );
                 }
             }
-            Err(e) => {
-                warn!("Error writing node table file {:?}: {:?}", target, e);
+            Err(write_err) => {
+                if write_err.published_recovery {
+                    // Once the synced `.recovery` file is published, startup
+                    // treats it as authoritative, so advance generation even
+                    // if updating the live primary file subsequently failed.
+                    *last_gen = self.generation;
+                }
+                warn!(
+                    "Error writing node table file {:?}: {:?}",
+                    target, write_err.err
+                );
             }
         }
     }
@@ -1570,7 +1596,7 @@ mod unix_perm_tests {
             &json::NodeTable { nodes: Vec::new() },
         )
         .unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(err.err.kind(), std::io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read_to_string(&tmp).unwrap(), "keep-me");
 
         let _ = fs::remove_dir_all(&dir);
@@ -1744,7 +1770,7 @@ mod unix_perm_tests {
         let snap = table.snapshot_for_save().unwrap();
         let err = write_snapshot_with_tmp(&target, &tmp, &snap.table)
             .unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(err.err.kind(), std::io::ErrorKind::PermissionDenied);
         assert!(!tmp.exists());
 
         snap.write();
@@ -1972,6 +1998,97 @@ mod unix_perm_tests {
         );
         assert!(loaded.get(&new_id).is_some());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_load_ignores_stale_recovery_beside_symlink() {
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/cfx-node-table-symlink-recovery-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real.json");
+        let link = dir.join("nodes.json");
+        let stale_rec = dir.join("nodes.json.recovery");
+
+        let old_id = NodeId::from_low_u64_be(71);
+        let new_id = NodeId::from_low_u64_be(72);
+        let old_node = Node::new(
+            old_id,
+            NodeEndpoint {
+                address: "127.0.0.1:32341".parse().unwrap(),
+                udp_port: 32341,
+            },
+        );
+        let new_node = Node::new(
+            new_id,
+            NodeEndpoint {
+                address: "127.0.0.1:32342".parse().unwrap(),
+                udp_port: 32342,
+            },
+        );
+        fs::write(
+            &real,
+            serde_json::to_vec_pretty(&json::NodeTable {
+                nodes: vec![json::Node::from(&new_node)],
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        fs::write(
+            &stale_rec,
+            serde_json::to_vec_pretty(&json::NodeTable {
+                nodes: vec![json::Node::from(&old_node)],
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut loaded = NodeTable::new(
+            Some(dir.to_string_lossy().to_string()),
+            "nodes.json",
+        );
+        loaded.set_save_on_drop(false);
+        assert!(loaded.get(&new_id).is_some());
+        assert!(
+            loaded.get(&old_id).is_none(),
+            "stale recovery beside symlink must not override resolved target"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_snapshot_in_place_marks_published_recovery_on_failure() {
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/cfx-node-table-pub-recovery-err-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("nodes.json");
+        let tmp = dir.join("nodes.json.tmp.fail");
+        let recovery = recovery_path_for(&target).unwrap();
+        fs::write(&target, r#"{"nodes":[]}"#).unwrap();
+        let serialized = br#"{"nodes":[]}"#;
+        fs::write(&tmp, serialized).unwrap();
+        let mut created_tmp = true;
+        // Open read-only so in-place write fails after `.recovery` rename.
+        let mut readonly_existing = fs::File::open(&target).unwrap();
+        let err = write_snapshot_in_place_with_recovery(
+            &mut readonly_existing,
+            &target,
+            &tmp,
+            serialized,
+            &mut created_tmp,
+        )
+        .expect_err("read-only target must fail in-place write");
+        assert!(!created_tmp);
+        assert!(err.published_recovery);
+        assert!(recovery.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 

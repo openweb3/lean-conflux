@@ -548,16 +548,7 @@ impl NodeDatabase {
         entries
     }
 
-    pub fn sample_trusted_node_ids(
-        &self, count: u32, filter: &IpFilter,
-    ) -> HashSet<NodeId> {
-        if self.ip_limit.is_enabled() {
-            self.ip_limit.sample_trusted(count)
-        } else {
-            self.trusted_nodes.sample_node_ids(count, filter)
-        }
-    }
-
+    #[cfg(test)]
     pub fn sample_trusted_node_ids_with_tag(
         &self, count: u32, key: &String, value: &String,
     ) -> HashSet<NodeId> {
@@ -615,7 +606,12 @@ impl NodeDatabase {
         }
         let mut selected = HashSet::new();
         for _ in 0..4 {
-            for id in self.sample_trusted_node_ids_with_tag(count, key, value) {
+            let Some(ids) =
+                self.trusted_node_tag_index.sample(count, key, value)
+            else {
+                return HashSet::new();
+            };
+            for id in ids {
                 if selected.len() >= target {
                     return selected;
                 }
@@ -1516,5 +1512,29 @@ mod tests {
             db.check_dropped_since(&historical_id, 0),
             super::DropCheck::Indeterminate
         );
+    }
+
+    #[test]
+    fn sample_trusted_node_ids_with_tag_excluding_returns_empty_for_absent_tag() {
+        let mut db = NodeDatabase::new(None, 0);
+        db.insert_trusted(NodeEntry {
+            id: NodeId::from_low_u64_be(1),
+            endpoint: NodeEndpoint {
+                address: "203.0.113.1:32323".parse().unwrap(),
+                udp_port: 32323,
+            },
+        });
+        let filter = crate::IpFilter::default();
+        let key = "node_type".to_string();
+        let val = "archive".to_string();
+        assert!(db
+            .sample_trusted_node_ids_with_tag_excluding(
+                4,
+                &filter,
+                &key,
+                &val,
+                |_| false
+            )
+            .is_empty());
     }
 }
