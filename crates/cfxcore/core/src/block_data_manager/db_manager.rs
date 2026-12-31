@@ -706,17 +706,13 @@ impl DBManager {
         expected_end_consensus_best_epoch: u64,
         pending_gc_target: Option<(u64, u64)>,
     ) {
-        let mut state = Vec::with_capacity(6);
-        state.push(next_to_process);
-        state.push(gc_end);
-        state.push(last_consensus_best_epoch);
-        state.push(expected_end_consensus_best_epoch);
-        if let Some((target_end, target_best)) = pending_gc_target {
-            state.push(target_end);
-            state.push(target_best);
-        }
-        let encoded_cursor = next_to_process.db_encode();
-        let encoded_state = db_encode_list(&state);
+        let (encoded_cursor, encoded_state) = Self::encode_gc_progress_state(
+            next_to_process,
+            gc_end,
+            last_consensus_best_epoch,
+            expected_end_consensus_best_epoch,
+            pending_gc_target,
+        );
         if let Some(ref db) = self.system_db {
             let mut tx = db.key_value().transaction();
             tx.put(COL_MISC, GC_PROGRESS_KEY, &encoded_cursor);
@@ -732,6 +728,64 @@ impl DBManager {
                 encoded_state,
             );
         }
+    }
+
+    pub fn insert_checkpoint_hashes_and_gc_progress_state_to_db(
+        &self, checkpoint_prev: &H256, checkpoint_cur: &H256,
+        next_to_process: u64, gc_end: u64,
+        last_consensus_best_epoch: u64,
+        expected_end_consensus_best_epoch: u64,
+        pending_gc_target: Option<(u64, u64)>,
+    ) {
+        let encoded_checkpoint =
+            CheckpointHashes::new(*checkpoint_prev, *checkpoint_cur)
+                .db_encode();
+        let (encoded_cursor, encoded_state) = Self::encode_gc_progress_state(
+            next_to_process,
+            gc_end,
+            last_consensus_best_epoch,
+            expected_end_consensus_best_epoch,
+            pending_gc_target,
+        );
+        if let Some(ref db) = self.system_db {
+            let mut tx = db.key_value().transaction();
+            tx.put(COL_MISC, b"checkpoint", &encoded_checkpoint);
+            tx.put(COL_MISC, GC_PROGRESS_KEY, &encoded_cursor);
+            tx.put(COL_MISC, GC_PROGRESS_STATE_KEY, &encoded_state);
+            db.key_value()
+                .write(tx)
+                .expect("db checkpoint and gc_progress batch write failure");
+        } else {
+            self.insert_checkpoint_hashes_to_db(
+                checkpoint_prev,
+                checkpoint_cur,
+            );
+            self.insert_gc_progress_state_to_db(
+                next_to_process,
+                gc_end,
+                last_consensus_best_epoch,
+                expected_end_consensus_best_epoch,
+                pending_gc_target,
+            );
+        }
+    }
+
+    fn encode_gc_progress_state(
+        next_to_process: u64, gc_end: u64,
+        last_consensus_best_epoch: u64,
+        expected_end_consensus_best_epoch: u64,
+        pending_gc_target: Option<(u64, u64)>,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let mut state = Vec::with_capacity(6);
+        state.push(next_to_process);
+        state.push(gc_end);
+        state.push(last_consensus_best_epoch);
+        state.push(expected_end_consensus_best_epoch);
+        if let Some((target_end, target_best)) = pending_gc_target {
+            state.push(target_end);
+            state.push(target_best);
+        }
+        (next_to_process.db_encode(), db_encode_list(&state))
     }
 
     pub fn gc_progress_from_db(&self) -> Option<u64> {

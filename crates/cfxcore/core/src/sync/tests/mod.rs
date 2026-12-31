@@ -975,7 +975,7 @@ fn test_try_clear_old_era_blocks_skips_when_era_genesis_not_bootstrapped() {
 #[test]
 fn test_gc_pos_pivot_cache_resumes_past_cap_tracks_delta_and_reuses_snapshot() {
     use crate::sync::synchronization_graph::{
-        GcDeltaTracker, GcHeaderDeps, GcPosPivotCache,
+        GcDeltaTracker, GcPosPivotCache,
     };
     use primitives::{pos::PosBlockId, BlockHeaderBuilder};
     use std::collections::HashSet;
@@ -993,7 +993,7 @@ fn test_gc_pos_pivot_cache_resumes_past_cap_tracks_delta_and_reuses_snapshot() {
 
     let mut graph_delta = GcDeltaTracker::default();
     let future_delta = GcDeltaTracker::default();
-    let mut deps_list = Vec::new();
+    let mut headers = Vec::new();
     for &r in committed_refs.iter().chain(uncommitted_refs.iter()) {
         let parent = H256::from_slice(r.as_bytes());
         let h = BlockHeaderBuilder::new()
@@ -1001,7 +1001,7 @@ fn test_gc_pos_pivot_cache_resumes_past_cap_tracks_delta_and_reuses_snapshot() {
             .with_pos_reference(Some(r))
             .build();
         graph_delta.note_added(&h, false);
-        deps_list.push(GcHeaderDeps::from_header(&h, false));
+        headers.push(h);
     }
 
     let mut collect_calls = 0usize;
@@ -1022,7 +1022,7 @@ fn test_gc_pos_pivot_cache_resumes_past_cap_tracks_delta_and_reuses_snapshot() {
         // Inject a newly added header mid-scan after tick 2.
         if ticks == 3 {
             graph_delta.note_added(&mid_header, false);
-            deps_list.push(GcHeaderDeps::from_header(&mid_header, false));
+            headers.push(mid_header.clone());
         }
 
         let res = cache.resolve_external_protected_with(
@@ -1031,8 +1031,8 @@ fn test_gc_pos_pivot_cache_resumes_past_cap_tracks_delta_and_reuses_snapshot() {
             Some(tip1),
             |emit| {
                 collect_calls += 1;
-                for d in &deps_list {
-                    emit(d.clone());
+                for h in &headers {
+                    emit(h, false);
                 }
             },
             |id| {
@@ -1045,6 +1045,7 @@ fn test_gc_pos_pivot_cache_resumes_past_cap_tracks_delta_and_reuses_snapshot() {
                     Ok(None)
                 }
             },
+            |_, _, _| Ok(None),
         );
         match res {
             Ok(set) => break set.clone(),
@@ -1059,6 +1060,7 @@ fn test_gc_pos_pivot_cache_resumes_past_cap_tracks_delta_and_reuses_snapshot() {
                         Some(tip1),
                         |_| panic!("must not re-collect after tick failure"),
                         |_| panic!("must not lookup after tick failure"),
+                        |_, _, _| panic!("must not diff after tick failure"),
                     )
                     .is_err());
                 assert_eq!(total_lookups, before);
@@ -1085,36 +1087,317 @@ fn test_gc_pos_pivot_cache_resumes_past_cap_tracks_delta_and_reuses_snapshot() {
             Some(tip1),
             |_| panic!("unchanged snapshot must not re-collect"),
             |_| panic!("unchanged snapshot must not lookup"),
+            |_, _, _| panic!("unchanged snapshot must not diff"),
         )
         .unwrap();
     assert_eq!(reused.len(), completed.len());
     assert_eq!(total_lookups, before);
 
-    // Tip change invalidates snapshot and clears uncommitted cache while
-    // keeping committed entries warm.
+    // Tip change with incremental committed diff updates snapshot with 0
+    // full re-collects and protects newly committed references.
     cache.begin_tick(100);
-    let mut tip2_lookups = 0usize;
+    let newly_committed = uncommitted_refs[0];
+    let newly_committed_pivot = H256::from_low_u64_be(0xdead_beef);
     let after_tip2 = cache
         .resolve_external_protected_with(
             &graph_delta,
             &future_delta,
             Some(tip2),
-            |emit| {
-                for d in &deps_list {
-                    emit(d.clone());
-                }
-            },
-            |id| {
-                tip2_lookups += 1;
-                if *id == PosBlockId::from_low_u64_be(500) {
-                    Ok(Some(mid_pivot))
-                } else {
-                    Ok(Some(H256::from_slice(id.as_bytes())))
-                }
+            |_| panic!("incremental tip update must not re-collect"),
+            |_| panic!("incremental tip update must not full-rescan"),
+            |after, up_to, _limit| {
+                assert_eq!(*after, tip1);
+                assert_eq!(*up_to, tip2);
+                Ok(Some((
+                    vec![(newly_committed, newly_committed_pivot)],
+                    tip2,
+                    true,
+                )))
             },
         )
         .unwrap();
-    assert!(tip2_lookups > 0);
-    assert!(after_tip2.contains(&H256::from_slice(uncommitted_refs[0].as_bytes())));
+    assert!(after_tip2.contains(&newly_committed_pivot));
     assert!(after_tip2.contains(&mid_pivot));
+}
+
+#[test]
+fn test_gc_pos_pivot_cache_progresses_across_tip_changes_above_budget() {
+    use crate::sync::synchronization_graph::{GcDeltaTracker, GcPosPivotCache};
+    use primitives::{pos::PosBlockId, BlockHeaderBuilder};
+
+    // 600 distinct uncommitted refs with budget 512 and a new PoS tip every tick.
+    const TOTAL_REFS: u64 = 600;
+    const BUDGET: usize = 512;
+    let mut cache = GcPosPivotCache::new(BUDGET);
+    let mut graph_delta = GcDeltaTracker::default();
+    let future_delta = GcDeltaTracker::default();
+    let mut headers = Vec::with_capacity(TOTAL_REFS as usize);
+    let refs: Vec<PosBlockId> = (1000..1000 + TOTAL_REFS)
+        .map(PosBlockId::from_low_u64_be)
+        .collect();
+    for &r in &refs {
+        let h = BlockHeaderBuilder::new()
+            .with_parent_hash(H256::from_slice(r.as_bytes()))
+            .with_pos_reference(Some(r))
+            .build();
+        graph_delta.note_added(&h, false);
+        headers.push(h);
+    }
+
+    let tip1 = PosBlockId::from_low_u64_be(1);
+    let tip2 = PosBlockId::from_low_u64_be(2);
+    let committed_on_tip2 = refs[0];
+    let committed_pivot = H256::from_low_u64_be(0xfeed_face);
+
+    // Tick 1: scans first 512 refs (all uncommitted) and hits budget.
+    cache.begin_tick(BUDGET);
+    let mut tick1_lookups = 0usize;
+    assert!(cache
+        .resolve_external_protected_with(
+            &graph_delta,
+            &future_delta,
+            Some(tip1),
+            |emit| {
+                for h in &headers {
+                    emit(h, false);
+                }
+            },
+            |_| {
+                tick1_lookups += 1;
+                Ok(None)
+            },
+            |_, _, _| Ok(None),
+        )
+        .is_err());
+    assert_eq!(tick1_lookups, BUDGET);
+
+    // Tick 2: PoS tip advances to tip2, committing `refs[0]` along the way.
+    // Incremental diff updates tip1 -> tip2 in 1 unit of budget, leaving 511
+    // budget to finish the remaining 88 unvisited refs cleanly.
+    cache.begin_tick(BUDGET);
+    let mut tick2_lookups = 0usize;
+    let protected = cache
+        .resolve_external_protected_with(
+            &graph_delta,
+            &future_delta,
+            Some(tip2),
+            |_| panic!("must resume scan across tip change"),
+            |_| {
+                tick2_lookups += 1;
+                Ok(None)
+            },
+            |after, up_to, _limit| {
+                assert_eq!(*after, tip1);
+                assert_eq!(*up_to, tip2);
+                Ok(Some((
+                    vec![(committed_on_tip2, committed_pivot)],
+                    tip2,
+                    true,
+                )))
+            },
+        )
+        .expect("scan must finish on tick 2 even with advancing tip");
+    assert_eq!(tick2_lookups, (TOTAL_REFS as usize) - BUDGET);
+    assert!(protected.contains(&committed_pivot));
+
+    // Also verify FIFO fallback when `committed_after` returns `Ok(None)`:
+    // previously-uncommitted refs go to the back so remaining unvisited refs
+    // still get visited instead of being starved.
+    let mut fallback_cache = GcPosPivotCache::new(BUDGET);
+    fallback_cache.begin_tick(BUDGET);
+    assert!(fallback_cache
+        .resolve_external_protected_with(
+            &graph_delta,
+            &future_delta,
+            Some(tip1),
+            |emit| {
+                for h in &headers {
+                    emit(h, false);
+                }
+            },
+            |_| Ok(None),
+            |_, _, _| Ok(None),
+        )
+        .is_err());
+    fallback_cache.begin_tick(BUDGET);
+    let mut visited_tick2 = std::collections::HashSet::new();
+    let _ = fallback_cache.resolve_external_protected_with(
+        &graph_delta,
+        &future_delta,
+        Some(tip2),
+        |_| panic!("must resume scan on fallback tip change"),
+        |id| {
+            visited_tick2.insert(*id);
+            Ok(None)
+        },
+        |_, _, _| Ok(None),
+    );
+    for &r in &refs[BUDGET..] {
+        assert!(
+            visited_tick2.contains(&r),
+            "FIFO fallback must visit previously unvisited ref {:?}",
+            r
+        );
+    }
+}
+
+#[test]
+fn test_gc_pos_pivot_cache_discards_lookup_error_scan_after_removal() {
+    use crate::sync::synchronization_graph::{GcDeltaTracker, GcPosPivotCache};
+    use primitives::{pos::PosBlockId, BlockHeaderBuilder};
+
+    let bad_ref = PosBlockId::from_low_u64_be(9001);
+    let good_ref = PosBlockId::from_low_u64_be(9002);
+    let good_pivot = H256::from_low_u64_be(0x9002);
+
+    let bad_header = BlockHeaderBuilder::new()
+        .with_parent_hash(H256::from_low_u64_be(1))
+        .with_pos_reference(Some(bad_ref))
+        .build();
+    let good_header = BlockHeaderBuilder::new()
+        .with_parent_hash(H256::from_low_u64_be(2))
+        .with_pos_reference(Some(good_ref))
+        .build();
+
+    let mut cache = GcPosPivotCache::new(10);
+    let mut graph_delta = GcDeltaTracker::default();
+    let future_delta = GcDeltaTracker::default();
+    graph_delta.note_added(&bad_header, false);
+    graph_delta.note_added(&good_header, false);
+
+    // Tick 1: lookup error on `bad_ref`.
+    cache.begin_tick(10);
+    assert!(cache
+        .resolve_external_protected_with(
+            &graph_delta,
+            &future_delta,
+            None,
+            |emit| {
+                emit(&bad_header, false);
+                emit(&good_header, false);
+            },
+            |id| {
+                if *id == bad_ref {
+                    Err(())
+                } else {
+                    Ok(Some(good_pivot))
+                }
+            },
+            |_, _, _| Ok(None),
+        )
+        .is_err());
+
+    // Remove the obsolete bad header; next tick must discard the errored scan
+    // and succeed cleanly on the remaining `good_header`.
+    graph_delta.note_removed();
+    cache.begin_tick(10);
+    let mut collect_calls = 0usize;
+    let protected = cache
+        .resolve_external_protected_with(
+            &graph_delta,
+            &future_delta,
+            None,
+            |emit| {
+                collect_calls += 1;
+                emit(&good_header, false);
+            },
+            |id| {
+                assert_ne!(*id, bad_ref, "obsolete errored ref must be dropped");
+                Ok(Some(good_pivot))
+            },
+            |_, _, _| Ok(None),
+        )
+        .expect("scan must rebuild and succeed after removal");
+    assert_eq!(collect_calls, 1);
+    assert!(protected.contains(&good_pivot));
+
+    // Normal budget exhaustion must still resume across removals without
+    // re-collecting.
+    let mut budget_cache = GcPosPivotCache::new(1);
+    let mut d2 = GcDeltaTracker::default();
+    let h1 = BlockHeaderBuilder::new()
+        .with_parent_hash(H256::from_low_u64_be(11))
+        .with_pos_reference(Some(PosBlockId::from_low_u64_be(11)))
+        .build();
+    let h2 = BlockHeaderBuilder::new()
+        .with_parent_hash(H256::from_low_u64_be(12))
+        .with_pos_reference(Some(PosBlockId::from_low_u64_be(12)))
+        .build();
+    d2.note_added(&h1, false);
+    d2.note_added(&h2, false);
+    budget_cache.begin_tick(1);
+    assert!(budget_cache
+        .resolve_external_protected_with(
+            &d2,
+            &future_delta,
+            None,
+            |emit| {
+                emit(&h1, false);
+                emit(&h2, false);
+            },
+            |id| Ok(Some(H256::from_slice(id.as_bytes()))),
+            |_, _, _| Ok(None),
+        )
+        .is_err());
+    d2.note_removed();
+    budget_cache.begin_tick(1);
+    let mut budget_collects = 0usize;
+    let res = budget_cache
+        .resolve_external_protected_with(
+            &d2,
+            &future_delta,
+            None,
+            |_| budget_collects += 1,
+            |id| Ok(Some(H256::from_slice(id.as_bytes()))),
+            |_, _, _| Ok(None),
+        )
+        .expect("budget-exhausted scan should resume and finish");
+    assert_eq!(budget_collects, 0);
+    assert!(res.contains(&H256::from_slice(PosBlockId::from_low_u64_be(12).as_bytes())));
+}
+
+#[test]
+fn test_buffers_reject_oversized_referee_headers() {
+    use primitives::BlockHeaderBuilder;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (sync, _) = test_sync_graph(&dir);
+    let referee_bound = sync.verification_config.referee_bound;
+    let too_many_refs: Vec<H256> = (1..=(referee_bound as u64 + 1))
+        .map(H256::from_low_u64_be)
+        .collect();
+    let mut bad_header = BlockHeaderBuilder::new()
+        .with_height(1)
+        .with_referee_hashes(too_many_refs)
+        .build();
+    let bad_hash = bad_header.hash();
+
+    // Future buffer rejects oversized referee header and leaves gc_delta untouched.
+    let future_add_before = sync.future_blocks.read_guard().gc_delta.add_seq();
+    sync.future_blocks.insert(bad_header.clone(), Default::default());
+    assert!(!sync.future_blocks.contains(&bad_hash));
+    assert_eq!(
+        sync.future_blocks.read_guard().gc_delta.add_seq(),
+        future_add_before
+    );
+
+    // Catch-up buffer rejects oversized referee header and leaves gc_delta untouched.
+    let graph_add_before = {
+        let mut inner = sync.inner.write();
+        inner.locked_for_catchup = true;
+        inner.gc_delta.add_seq()
+    };
+    let (res, _) = sync.insert_block_header(
+        &mut bad_header,
+        false, /* need_to_verify */
+        false, /* bench_mode */
+        false, /* insert_to_consensus */
+        false, /* persistent */
+    );
+    assert!(res.is_invalid());
+    {
+        let inner = sync.inner.read();
+        assert!(inner.catchup_buffered_headers.is_empty());
+        assert_eq!(inner.gc_delta.add_seq(), graph_add_before);
+    }
 }

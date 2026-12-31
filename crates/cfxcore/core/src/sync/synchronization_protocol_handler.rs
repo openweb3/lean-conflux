@@ -32,7 +32,10 @@ use crate::{
     ConsensusGraph, NodeType,
 };
 use cfx_internal_common::ChainIdParamsDeprecated;
-use cfx_parameters::{block::MAX_BLOCK_SIZE_IN_BYTES, sync::*};
+use cfx_parameters::{
+    block::{MAX_BLOCK_SIZE_IN_BYTES, REFEREE_DEFAULT_BOUND},
+    sync::*,
+};
 use cfx_types::H256;
 use diem_types::validator_config::{ConsensusPublicKey, ConsensusVRFPublicKey};
 use malloc_size_of::{new_malloc_size_ops, MallocSizeOf};
@@ -260,6 +263,7 @@ impl TaskSize for LocalMessageTask {}
 
 pub(crate) struct FutureBlockContainerInner {
     capacity: usize,
+    referee_bound: usize,
     container: BTreeMap<u64, HashSet<H256>>,
 
     // The value is a tuple of the header corresponding to a hash and the peer
@@ -276,9 +280,10 @@ pub(crate) struct FutureBlockContainerInner {
 }
 
 impl FutureBlockContainerInner {
-    pub fn new(capacity: usize) -> Self {
+    pub fn new(capacity: usize, referee_bound: usize) -> Self {
         FutureBlockContainerInner {
             capacity,
+            referee_bound,
             container: BTreeMap::new(),
             hash_to_header_and_peer: Default::default(),
             replaying_headers: Default::default(),
@@ -293,13 +298,29 @@ pub struct FutureBlockContainer {
 
 impl FutureBlockContainer {
     pub fn new(capacity: usize) -> Self {
+        Self::with_referee_bound(capacity, REFEREE_DEFAULT_BOUND)
+    }
+
+    pub fn with_referee_bound(capacity: usize, referee_bound: usize) -> Self {
         FutureBlockContainer {
-            inner: RwLock::new(FutureBlockContainerInner::new(capacity)),
+            inner: RwLock::new(FutureBlockContainerInner::new(
+                capacity,
+                referee_bound,
+            )),
         }
     }
 
     pub fn insert(&self, header: BlockHeader, peer: NodeId) {
         let inner = &mut *self.inner.write();
+        if header.referee_hashes().len() > inner.referee_bound {
+            warn!(
+                "Rejected future header {} with {} referees (limit {})",
+                header.hash(),
+                header.referee_hashes().len(),
+                inner.referee_bound
+            );
+            return;
+        }
         let header_hash = header.hash();
         if inner.hash_to_header_and_peer.contains_key(&header_hash) {
             return;

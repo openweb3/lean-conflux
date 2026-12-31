@@ -667,22 +667,34 @@ impl Database {
         match *self.db.read() {
             Some(ref cfs) => {
                 let col_idx = col as usize;
-                let has_overlay = self.has_overlay.load(Ordering::Acquire);
-                if has_overlay {
-                    let overlay = &self.overlay.read()[col_idx];
-                    if overlay
-                        .values()
-                        .any(|state| matches!(state, KeyState::Insert(_)))
-                    {
+                if col_idx >= cfs.column_names.len() {
+                    return Err(other_io_err(format!(
+                        "Column {} does not exist",
+                        col
+                    )));
+                }
+                // Match `write_flushing_with_lock`'s lock order (`overlay` ->
+                // `flushing`) and hold both guards for a consistent snapshot
+                // across overlay, flushing, and RocksDB.
+                let overlay_guard = self.overlay.read();
+                let flushing_guard = self.flushing.read();
+                let overlay_col = overlay_guard.get(col_idx);
+                let flushing_col = flushing_guard.get(col_idx);
+                if overlay_col.is_some_and(|m| {
+                    m.values().any(|state| matches!(state, KeyState::Insert(_)))
+                }) {
+                    return Ok(false);
+                }
+                if let Some(flushing) = flushing_col {
+                    if flushing.iter().any(|(key, state)| {
+                        matches!(state, KeyState::Insert(_))
+                            && !matches!(
+                                overlay_col.and_then(|m| m.get(key)),
+                                Some(KeyState::Delete)
+                            )
+                    }) {
                         return Ok(false);
                     }
-                }
-                let flushing = &self.flushing.read()[col_idx];
-                if flushing
-                    .values()
-                    .any(|state| matches!(state, KeyState::Insert(_)))
-                {
-                    return Ok(false);
                 }
                 let mut iter = cfs
                     .db
@@ -690,13 +702,12 @@ impl Database {
                 iter.seek(SeekKey::Start).map_err(other_io_err)?;
                 while iter.valid().map_err(other_io_err)? {
                     let key = iter.key();
-                    let deleted_in_overlay = has_overlay
-                        && matches!(
-                            self.overlay.read()[col_idx].get(key),
-                            Some(KeyState::Delete)
-                        );
+                    let deleted_in_overlay = matches!(
+                        overlay_col.and_then(|m| m.get(key)),
+                        Some(KeyState::Delete)
+                    );
                     let deleted_in_flushing = matches!(
-                        flushing.get(key),
+                        flushing_col.and_then(|m| m.get(key)),
                         Some(KeyState::Delete)
                     );
                     if !deleted_in_overlay && !deleted_in_flushing {
@@ -1103,5 +1114,74 @@ mod tests {
             db.get(0, b"cold_key").unwrap().as_deref(),
             Some(&b"cold_val"[..])
         );
+    }
+
+    #[test]
+    fn is_column_empty_overlay_flushing_and_dynamic_columns() {
+        let tempdir = tempdir().unwrap();
+        let config = DatabaseConfig::default();
+        let db =
+            Database::open(&config, tempdir.path().to_str().unwrap()).unwrap();
+
+        assert!(db.is_column_empty(0).unwrap());
+        assert!(db.is_column_empty(1).is_err());
+
+        // Buffered insert makes the column non-empty; buffered delete hides it.
+        let mut tx = db.transaction();
+        tx.put(0, b"k1", b"v1");
+        db.write_buffered(tx);
+        assert!(!db.is_column_empty(0).unwrap());
+
+        let mut tx = db.transaction();
+        tx.delete(0, b"k1");
+        db.write_buffered(tx);
+        assert!(db.is_column_empty(0).unwrap());
+
+        // Flushing insert shadowed by a newer overlay delete must report empty.
+        {
+            let mut overlay = db.overlay.write();
+            let mut flushing = db.flushing.write();
+            overlay[0].clear();
+            flushing[0].clear();
+            flushing[0].insert(DBKey::from_slice(b"k2"), KeyState::Insert(b"v2".to_vec()));
+            overlay[0].insert(DBKey::from_slice(b"k2"), KeyState::Delete);
+        }
+        db.has_overlay.store(true, Ordering::Release);
+        assert!(db.is_column_empty(0).unwrap());
+        {
+            let mut overlay = db.overlay.write();
+            let mut flushing = db.flushing.write();
+            overlay[0].clear();
+            flushing[0].clear();
+        }
+        db.has_overlay.store(false, Ordering::Release);
+
+        // Disk key deleted in overlay or flushing reports empty.
+        let mut tx = db.transaction();
+        tx.put(0, b"disk", b"val");
+        db.write(tx).unwrap();
+        assert!(!db.is_column_empty(0).unwrap());
+
+        let mut tx = db.transaction();
+        tx.delete(0, b"disk");
+        db.write_buffered(tx);
+        assert!(db.is_column_empty(0).unwrap());
+
+        {
+            let mut overlay = db.overlay.write();
+            let mut flushing = db.flushing.write();
+            overlay[0].clear();
+            flushing[0].insert(DBKey::from_slice(b"disk"), KeyState::Delete);
+        }
+        db.has_overlay.store(false, Ordering::Release);
+        assert!(db.is_column_empty(0).unwrap());
+        db.flushing.write()[0].clear();
+
+        // Newly added columns beyond initial buffer slots must not panic.
+        db.add_column().unwrap();
+        db.add_column().unwrap();
+        assert_eq!(db.num_columns(), 3);
+        assert!(db.is_column_empty(2).unwrap());
+        assert!(db.is_column_empty(3).is_err());
     }
 }

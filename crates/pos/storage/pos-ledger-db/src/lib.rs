@@ -589,6 +589,15 @@ impl DBReaderForPoW for PosLedgerDB {
     }
 }
 
+impl PosLedgerDB {
+    pub fn get_committed_blocks_after(
+        &self, after_hash: &HashValue, up_to_hash: &HashValue, limit: usize,
+    ) -> Result<Option<(Vec<(HashValue, [u8; 32])>, HashValue, bool)>> {
+        self.ledger_store
+            .get_committed_blocks_after(after_hash, up_to_hash, limit)
+    }
+}
+
 #[cfg(any(test, feature = "fuzzing"))]
 // Convert requested range and order to a range in ascending order.
 fn get_first_seq_num_and_limit(

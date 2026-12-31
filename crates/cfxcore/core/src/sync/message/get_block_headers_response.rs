@@ -177,6 +177,18 @@ impl GetBlockHeadersResponse {
                 }
                 if header_timestamp > latest_acceptable_timestamp(now_timestamp)
                 {
+                    if header.referee_hashes().len()
+                        > ctx.manager.graph.verification_config.referee_bound
+                    {
+                        warn!(
+                            "Rejected future header {} with {} referees (limit {})",
+                            hash,
+                            header.referee_hashes().len(),
+                            ctx.manager.graph.verification_config.referee_bound
+                        );
+                        has_invalid_header = true;
+                        continue;
+                    }
                     warn!("The drift is more than the acceptable range ({}s). The processing of block {} will be delayed.", ACCEPTABLE_TIME_DRIFT, hash);
                     ctx.manager
                         .graph

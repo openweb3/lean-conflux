@@ -531,6 +531,89 @@ impl LedgerStore {
                 .into()
             })
     }
+
+    /// Incrementally return `(pos_block_hash, pivot_decision_hash_bytes)` for
+    /// committed blocks strictly after `after_hash` and up to `up_to_hash`
+    /// (inclusive), stopping after at most `limit` blocks. Returns
+    /// `Ok(Some((entries, cursor, reached_target)))`, or `Ok(None)` if either
+    /// endpoint is missing or not monotonically ordered.
+    pub fn get_committed_blocks_after(
+        &self, after_hash: &HashValue, up_to_hash: &HashValue, limit: usize,
+    ) -> Result<Option<(Vec<(HashValue, [u8; 32])>, HashValue, bool)>> {
+        let after_block = match self.get_committed_block_by_hash(after_hash) {
+            Ok(b) => b,
+            Err(err) => {
+                if matches!(
+                    err.downcast_ref::<DiemDbError>(),
+                    Some(DiemDbError::NotFound(_))
+                ) {
+                    return Ok(None);
+                }
+                return Err(err);
+            }
+        };
+        let up_to_block = match self.get_committed_block_by_hash(up_to_hash) {
+            Ok(b) => b,
+            Err(err) => {
+                if matches!(
+                    err.downcast_ref::<DiemDbError>(),
+                    Some(DiemDbError::NotFound(_))
+                ) {
+                    return Ok(None);
+                }
+                return Err(err);
+            }
+        };
+        let after_key = (after_block.epoch, after_block.round);
+        let up_to_key = (up_to_block.epoch, up_to_block.round);
+        if up_to_key < after_key {
+            return Ok(None);
+        }
+        if up_to_key == after_key {
+            return if after_hash == up_to_hash {
+                Ok(Some((Vec::new(), *up_to_hash, true)))
+            } else {
+                Ok(None)
+            };
+        }
+        let mut iter = self
+            .db
+            .iter::<BlockByEpochAndRoundSchema>(ReadOptions::default())?;
+        iter.seek(&after_key)?;
+        let mut entries = Vec::new();
+        let mut last_hash = *after_hash;
+        for item in iter {
+            let (key, block_hash) = item?;
+            if key <= after_key {
+                continue;
+            }
+            if key > up_to_key {
+                break;
+            }
+            if entries.len() >= limit {
+                return Ok(Some((entries, last_hash, false)));
+            }
+            let committed = match self.get_committed_block_by_hash(&block_hash)
+            {
+                Ok(b) => b,
+                Err(err) => {
+                    if matches!(
+                        err.downcast_ref::<DiemDbError>(),
+                        Some(DiemDbError::NotFound(_))
+                    ) {
+                        return Ok(None);
+                    }
+                    return Err(err);
+                }
+            };
+            entries.push((block_hash, committed.pivot_decision.block_hash.0));
+            last_hash = block_hash;
+        }
+        if last_hash != *up_to_hash {
+            return Ok(None);
+        }
+        Ok(Some((entries, *up_to_hash, true)))
+    }
 }
 
 pub(crate) type Accumulator =

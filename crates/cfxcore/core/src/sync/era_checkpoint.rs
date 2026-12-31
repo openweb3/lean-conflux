@@ -43,25 +43,38 @@ impl EraCheckpointConfig {
     }
 
     /// Anchor a fresh database to this checkpoint. Returns `Ok(true)` if the
-    /// checkpoint was applied, or `Ok(false)` if the DB already has an anchored
-    /// checkpoint (idempotent safety guard).
+    /// checkpoint was applied (or a partially applied matching anchor was
+    /// recovered), or `Ok(false)` if the DB already has an anchored checkpoint
+    /// (idempotent safety guard).
     pub fn apply_to_fresh_db(
         &self, data_man: &BlockDataManager, era_epoch_count: u64,
     ) -> Result<bool, String> {
         self.validate(era_epoch_count)?;
 
-        if data_man.db_manager.checkpoint_hashes_from_db().is_some()
-            || data_man.get_cur_consensus_era_genesis_hash()
-                != data_man.true_genesis.hash()
+        if let Some((prev, cur)) = data_man.db_manager.checkpoint_hashes_from_db()
+        {
+            if (prev, cur) == (self.era_pivot_hash, self.stable_hash)
+                && data_man.db_manager.gc_progress_state_from_db().is_none()
+                && data_man.db_manager.gc_progress_from_db().is_none()
+            {
+                data_man.advance_gc_progress_for_fresh_checkpoint(
+                    self.era_epoch,
+                );
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        if data_man.get_cur_consensus_era_genesis_hash()
+            != data_man.true_genesis.hash()
         {
             return Ok(false);
         }
 
-        data_man.set_cur_consensus_era_genesis_hash(
+        data_man.apply_era_checkpoint(
+            self.era_epoch,
             &self.era_pivot_hash,
             &self.stable_hash,
         );
-        data_man.advance_gc_progress_for_fresh_checkpoint(self.era_epoch);
         Ok(true)
     }
 }
@@ -204,5 +217,41 @@ mod tests {
             data_man.db_manager.gc_progress_state_from_db(),
             Some((0, 40_000, 0, 0, Some((40_000, 40_000))))
         );
+    }
+
+    #[test]
+    fn test_era_checkpoint_recovers_partial_anchor_without_gc_state() {
+        let dir = TempDir::new();
+        let data_man = make_data_man(dir.path());
+        data_man
+            .db_manager
+            .insert_executed_epoch_set_hashes_to_db(
+                1,
+                &vec![H256::from_low_u64_be(0xdef)],
+            );
+        let ckpt = EraCheckpointConfig {
+            era_epoch: 40_000,
+            era_pivot_hash: H256::from_low_u64_be(0x4444),
+            stable_hash: H256::from_low_u64_be(0x5555),
+            trusted_blame_block: None,
+        };
+        // Simulate crash between persisting checkpoint hashes and GC state.
+        data_man
+            .db_manager
+            .insert_checkpoint_hashes_to_db(
+                &ckpt.era_pivot_hash,
+                &ckpt.stable_hash,
+            );
+        assert!(data_man.db_manager.gc_progress_state_from_db().is_none());
+        assert!(data_man.db_manager.gc_progress_from_db().is_none());
+
+        assert!(ckpt.apply_to_fresh_db(&data_man, 20_000).unwrap());
+        assert_eq!(data_man.db_manager.gc_progress_from_db(), Some(0));
+        assert_eq!(
+            data_man.db_manager.gc_progress_state_from_db(),
+            Some((0, 40_000, 0, 0, Some((40_000, 40_000))))
+        );
+        // Subsequent call with persisted GC state is idempotent.
+        assert!(!ckpt.apply_to_fresh_db(&data_man, 20_000).unwrap());
     }
 }

@@ -78,6 +78,14 @@ pub trait PosInterface: Send + Sync {
         &self, h: &PosBlockId,
     ) -> Result<Option<PosBlock>, String>;
 
+    /// Incrementally return `(pos_block_id, pivot_decision)` for committed
+    /// blocks strictly after `after` and up to `up_to` (inclusive), stopping
+    /// after at most `limit` entries. Returns `Ok(None)` if endpoints are
+    /// missing or not monotonically ordered.
+    fn try_get_committed_blocks_after(
+        &self, after: &PosBlockId, up_to: &PosBlockId, limit: usize,
+    ) -> Result<Option<(Vec<(PosBlockId, H256)>, PosBlockId, bool)>, String>;
+
     /// Return the latest committed PoS block ID.
     /// This will become the PoS reference of the mined PoW block.
     fn latest_block(&self) -> PosBlockId;
@@ -330,6 +338,25 @@ impl PosHandler {
     /// initialized yet.
     pub fn try_get_latest_pos_reference(&self) -> Option<PosBlockId> {
         self.pos.get().map(|pos| pos.latest_block())
+    }
+
+    /// Incrementally return newly committed PoS blocks between `after` and
+    /// `up_to` (inclusive), returning `Err(())` if PoS is uninitialized or the
+    /// underlying DB read fails.
+    pub fn try_get_committed_blocks_after(
+        &self, after: &PosBlockId, up_to: &PosBlockId, limit: usize,
+    ) -> Result<Option<(Vec<(PosBlockId, H256)>, PosBlockId, bool)>, ()> {
+        let pos = self.pos.get().ok_or(())?;
+        match pos.try_get_committed_blocks_after(after, up_to, limit) {
+            Ok(res) => Ok(res),
+            Err(err) => {
+                warn!(
+                    "try_get_committed_blocks_after({:?}, {:?}) failed: {}",
+                    after, up_to, err
+                );
+                Err(())
+            }
+        }
     }
 
     /// Return `(epoch, round, pivot_decision)` of the latest committed PoS
@@ -615,6 +642,27 @@ impl PosInterface for PosConnection {
              *     .collect(), */
             version: committed_block.version,
         }))
+    }
+
+    fn try_get_committed_blocks_after(
+        &self, after: &PosBlockId, up_to: &PosBlockId, limit: usize,
+    ) -> Result<Option<(Vec<(PosBlockId, H256)>, PosBlockId, bool)>, String> {
+        self.pos_storage
+            .get_committed_blocks_after(
+                &h256_to_diem_hash(after),
+                &h256_to_diem_hash(up_to),
+                limit,
+            )
+            .map(|opt| {
+                opt.map(|(entries, cursor, reached_target)| {
+                    let mapped = entries
+                        .into_iter()
+                        .map(|(id, pivot)| (diem_hash_to_h256(&id), H256(pivot)))
+                        .collect();
+                    (mapped, diem_hash_to_h256(&cursor), reached_target)
+                })
+            })
+            .map_err(|err| err.to_string())
     }
 
     fn latest_block(&self) -> PosBlockId {
