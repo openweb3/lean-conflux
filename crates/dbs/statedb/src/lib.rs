@@ -119,7 +119,8 @@ mod impls {
         }
 
         pub fn insert_prefetched(
-            &mut self, entries: Vec<(Vec<u8>, Option<Arc<[u8]>>)>,
+            &mut self,
+            entries: impl IntoIterator<Item = (Vec<u8>, Option<Arc<[u8]>>)>,
         ) {
             let accessed_entries = self.accessed_entries.get_mut();
             for (k, v) in entries {

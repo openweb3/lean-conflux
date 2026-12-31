@@ -10,8 +10,7 @@ use cfx_internal_common::StateRootWithAuxInfo;
 use cfx_parameters::consensus::DEFERRED_STATE_EPOCH_COUNT;
 
 use cfx_storage::{
-    state::{State, StateDbGetOriginalMethods, StateTrait},
-    StateProof, StorageRootProof,
+    state::StateDbGetOriginalMethods, AnyState, StateProof, StorageRootProof,
 };
 use cfx_types::{Address, AddressSpaceUtil, Bloom, H256};
 use primitives::{
@@ -168,7 +167,7 @@ impl LedgerInfo {
 
     /// Get the state trie corresponding to the execution of `epoch`.
     #[inline]
-    fn state_of(&self, epoch: u64) -> Result<State, Error> {
+    fn state_of(&self, epoch: u64) -> Result<AnyState, Error> {
         let pivot = self.pivot_hash_of(epoch)?;
 
         let maybe_state_index = self
@@ -179,7 +178,7 @@ impl LedgerInfo {
             self.consensus
                 .data_manager()
                 .storage_manager
-                .get_state_no_commit_inner(
+                .get_state_no_commit_for_read(
                     state_index,
                     /* try_open = */ true,
                     true,
@@ -202,15 +201,18 @@ impl LedgerInfo {
     pub fn state_root_of(
         &self, epoch: u64,
     ) -> Result<StateRootWithAuxInfo, Error> {
-        match self.state_of(epoch)?.get_state_root() {
-            Ok(root) => Ok(root),
-            Err(e) => {
-                bail!(Error::InternalError(format!(
-                    "State root of epoch {} not found: {:?}",
-                    epoch, e
-                )));
-            }
-        }
+        let pivot = self.pivot_hash_of(epoch)?;
+        let commitments = self
+            .consensus
+            .data_manager()
+            .get_epoch_execution_commitment_with_db(&pivot)
+            .ok_or_else(|| {
+                Error::from(Error::InternalError(format!(
+                    "Execution commitments for {:?} not found",
+                    pivot
+                )))
+            })?;
+        Ok(commitments.state_root_with_aux_info)
     }
 
     /// Get the state trie entry under `key` at `epoch`.

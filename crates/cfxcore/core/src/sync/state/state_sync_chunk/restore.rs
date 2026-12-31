@@ -49,41 +49,45 @@ impl Restorer {
     }
 
     /// Append a chunk for restoration.
-    pub fn append(&mut self, key: ChunkKey, chunk: Chunk) -> bool {
-        let v2_values = if self.v2_restorer.is_some() {
-            Some(chunk.values.clone())
-        } else {
-            None
-        };
+    ///
+    /// Returns `Ok(true)` if the chunk was verified and persisted, `Ok(false)`
+    /// if the chunk was rejected as invalid (peer fault), or `Err(e)` if a
+    /// local storage error occurred (must not blame the peer).
+    pub fn append(
+        &mut self, key: ChunkKey, chunk: Chunk,
+    ) -> StorageResult<bool> {
         let verified = match &mut self.verifier {
             // Not waiting for chunks
             None => false,
-            Some(verifier) => {
-                match verifier.restore_chunk(
-                    &key.upper_bound_excl,
-                    &chunk.keys,
-                    chunk.values,
-                ) {
-                    Ok(true) => true,
-                    Ok(false) => false,
-                    Err(e) => {
-                        warn!("error for restore_chunk: err={:?}", e);
-                        false
+            Some(verifier) => match verifier.restore_chunk(
+                &key.upper_bound_excl,
+                &chunk.keys,
+                &chunk.values,
+            ) {
+                Ok(verified) => verified,
+                Err(e) => {
+                    if let Some(verifier) = self.verifier.take() {
+                        verifier.mark_temp_snapshot_for_removal();
                     }
+                    self.v2_restorer = None;
+                    return Err(e);
                 }
-            }
+            },
         };
         if verified {
-            if let (Some(restorer), Some(values)) =
-                (self.v2_restorer.as_mut(), v2_values)
-            {
-                if let Err(e) = restorer.append_chunk(&chunk.keys, &values) {
-                    warn!("error for v2 streaming restore_chunk: err={:?}", e);
-                    return false;
+            if let Some(restorer) = self.v2_restorer.as_mut() {
+                if let Err(e) =
+                    restorer.append_chunk(&chunk.keys, &chunk.values)
+                {
+                    if let Some(verifier) = self.verifier.take() {
+                        verifier.mark_temp_snapshot_for_removal();
+                    }
+                    self.v2_restorer = None;
+                    return Err(e);
                 }
             }
         }
-        verified
+        Ok(verified)
     }
 
     /// Start to restore chunks asynchronously.
@@ -142,6 +146,9 @@ impl Restorer {
             )?;
         }
 
+        let parent_snapshot_for_v2 = parent_snapshot_info
+            .as_ref()
+            .map(|p| (*p.get_snapshot_epoch_id(), p.merkle_root));
         let snapshot_height = snapshot_info.height;
         storage_manager.register_new_snapshot(
             snapshot_info,
@@ -164,7 +171,11 @@ impl Restorer {
         ));
 
         if let Some(v2_restorer) = self.v2_restorer.take() {
-            v2_restorer.finalize()?;
+            v2_restorer.finalize(
+                snapshot_height,
+                parent_snapshot_for_v2,
+                intermediate_trie_root_merkle,
+            )?;
             // Reclaim the redundant v1 SQLite snapshot once v2 RocksDB holds
             // the verified state.
             let _ = storage_manager

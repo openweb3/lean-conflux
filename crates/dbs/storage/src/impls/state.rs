@@ -10,6 +10,12 @@ pub struct State {
     snapshot_db: SnapshotDb,
     snapshot_epoch_id: EpochId,
     snapshot_merkle_root: MerkleHash,
+    // Drop-order invariant: cached DeltaDb handles must be declared BEFORE
+    // `maybe_intermediate_trie` and `delta_trie` so they are dropped first.
+    // Otherwise `DeltaDbReleaser::drop` sees `strong_count > 1` when calling
+    // `release(..., true)`.
+    delta_db: OnceLock<ArcDeltaDbWrapper>,
+    intermediate_db: OnceLock<ArcDeltaDbWrapper>,
     maybe_intermediate_trie: Option<Arc<DeltaMpt>>,
     intermediate_trie_root: Option<NodeRefDeltaMpt>,
     intermediate_trie_root_merkle: MerkleHash,
@@ -17,8 +23,6 @@ pub struct State {
     /// snapshot_db from the intermediate_epoch_id.
     maybe_intermediate_trie_key_padding: Option<DeltaMptKeyPadding>,
     delta_trie: Arc<DeltaMpt>,
-    delta_db: OnceLock<ArcDeltaDbWrapper>,
-    intermediate_db: OnceLock<ArcDeltaDbWrapper>,
     delta_trie_root: Option<NodeRefDeltaMpt>,
     delta_trie_key_padding: DeltaMptKeyPadding,
     intermediate_epoch_id: EpochId,
@@ -1391,6 +1395,15 @@ mod phase2_tests {
             mpt: state.delta_trie.clone(),
             maybe_root_node: state.delta_trie_root.clone(),
         };
+        let empty_iter = DeltaMptIterator {
+            mpt: state.delta_trie.clone(),
+            maybe_root_node: None,
+        };
+        assert!(iter.collect_sharded_for_snapshot(0).is_err());
+        assert!(empty_iter.collect_sharded_for_snapshot(0).is_err());
+        assert!(empty_iter
+            .for_each_sharded_batch_for_snapshot(0, 1024, |_, _, _| Ok(()))
+            .is_err());
 
         struct SerialCollector {
             sets: BTreeMap<Vec<u8>, Box<[u8]>>,

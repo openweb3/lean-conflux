@@ -471,7 +471,10 @@ fn catch_up_body_is_checked_against_parent_before_promotion() {
             ));
         }
 
-        assert!(sync.complete_filling_block_bodies());
+        let (completed, buffered_headers) =
+            sync.complete_filling_block_bodies();
+        assert!(completed);
+        assert!(buffered_headers.is_empty());
 
         let inner = sync.inner.read();
         assert!(!inner.locked_for_catchup);
@@ -515,7 +518,12 @@ fn test_locked_for_catchup_buffers_and_replays_headers() {
             .contains_key(&buffered_hash)
     );
 
-    assert!(sync.complete_filling_block_bodies());
+    let (completed, buffered_headers) = sync.complete_filling_block_bodies();
+    assert!(completed);
+    assert_eq!(buffered_headers.len(), 1);
+    for mut header in buffered_headers {
+        sync.insert_block_header(&mut header, true, false, false, true);
+    }
 
     let inner = sync.inner.read();
     assert!(!inner.locked_for_catchup);

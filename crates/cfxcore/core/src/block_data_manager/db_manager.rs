@@ -86,12 +86,42 @@ fn sqlite_db_table(table: DBTable) -> String {
 #[derive(Default)]
 pub struct EpochDbBatch {
     ops: Vec<(DBTable, Vec<u8>, Vec<u8>)>,
+    pending_tx_indices: Vec<(H256, TransactionIndex)>,
+    pending_hash_by_block_number: Vec<(u64, H256)>,
+    pending_commitments: Vec<(H256, EpochExecutionCommitment)>,
 }
 
 impl EpochDbBatch {
-    pub fn new() -> Self { Self { ops: Vec::new() } }
+    pub fn new() -> Self {
+        Self {
+            ops: Vec::new(),
+            pending_tx_indices: Vec::new(),
+            pending_hash_by_block_number: Vec::new(),
+            pending_commitments: Vec::new(),
+        }
+    }
 
     pub fn is_empty(&self) -> bool { self.ops.is_empty() }
+
+    pub fn take_pending_tx_indices(&mut self) -> Vec<(H256, TransactionIndex)> {
+        std::mem::take(&mut self.pending_tx_indices)
+    }
+
+    pub fn take_pending_hash_by_block_number(&mut self) -> Vec<(u64, H256)> {
+        std::mem::take(&mut self.pending_hash_by_block_number)
+    }
+
+    pub fn push_pending_commitment(
+        &mut self, block_hash: H256, commitment: EpochExecutionCommitment,
+    ) {
+        self.pending_commitments.push((block_hash, commitment));
+    }
+
+    pub fn take_pending_commitments(
+        &mut self,
+    ) -> Vec<(H256, EpochExecutionCommitment)> {
+        std::mem::take(&mut self.pending_commitments)
+    }
 
     fn push_raw(&mut self, table: DBTable, key: Vec<u8>, value: Vec<u8>) {
         self.ops.push((table, key, value));
@@ -141,20 +171,28 @@ impl DBManager {
         self.static_files.as_ref()
     }
 
-    /// Compact pruned block-data RocksDB column families to physically reclaim
-    /// space from tombstones. No-op when backed by SQLite.
-    pub fn compact_pruned_tables(&self) {
+    /// Compact selected block-data RocksDB column families to physically reclaim
+    /// space from tombstones. No-op when backed by SQLite or empty `cols`.
+    pub fn compact_columns(&self, cols: &[u32]) {
+        if cols.is_empty() {
+            return;
+        }
         if let Some(db) = &self.system_db {
-            if let Err(e) = db.compact_columns(&[
-                COL_BLOCKS,
-                COL_TX_INDEX,
-                COL_EPOCH_NUMBER,
-                COL_BLOCK_TRACES,
-                COL_HASH_BY_BLOCK_NUMBER,
-            ]) {
+            if let Err(e) = db.compact_columns(cols) {
                 warn!("Failed to compact pruned block_db columns: {:?}", e);
             }
         }
+    }
+
+    /// Compact pruned block-data RocksDB column families to physically reclaim
+    /// space from tombstones (skipping `COL_HASH_BY_BLOCK_NUMBER`).
+    pub fn compact_pruned_tables(&self) {
+        self.compact_columns(&[
+            COL_BLOCKS,
+            COL_TX_INDEX,
+            COL_EPOCH_NUMBER,
+            COL_BLOCK_TRACES,
+        ]);
     }
 }
 
@@ -212,11 +250,31 @@ impl DBManager {
     ) -> Option<BlockTracesWithEpoch> {
         self.load_decodable_val(DBTable::BlockTraces, block_hash.as_bytes())
             .or_else(|| {
-                let raw = self
+                let raw = match self
                     .static_files
                     .as_ref()?
-                    .get(StaticFileKind::Traces, block_hash)?;
-                BlockTracesWithEpoch::db_decode(&raw).ok()
+                    .get(StaticFileKind::Traces, block_hash)
+                {
+                    Ok(Some(raw)) => raw,
+                    Ok(None) => return None,
+                    Err(e) => {
+                        error!(
+                            "static_files read error for block trace {:?}: {:?}",
+                            block_hash, e
+                        );
+                        return None;
+                    }
+                };
+                match BlockTracesWithEpoch::db_decode(&raw) {
+                    Ok(val) => Some(val),
+                    Err(e) => {
+                        error!(
+                            "corrupt static_files block trace {:?}: {:?}",
+                            block_hash, e
+                        );
+                        None
+                    }
+                }
             })
     }
 
@@ -264,11 +322,31 @@ impl DBManager {
         let mut block_header = self
             .load_decodable_val(DBTable::Blocks, hash.as_bytes())
             .or_else(|| {
-                let raw = self
+                let raw = match self
                     .static_files
                     .as_ref()?
-                    .get(StaticFileKind::Headers, hash)?;
-                BlockHeader::db_decode(&raw).ok()
+                    .get(StaticFileKind::Headers, hash)
+                {
+                    Ok(Some(raw)) => raw,
+                    Ok(None) => return None,
+                    Err(e) => {
+                        error!(
+                            "static_files read error for block header {:?}: {:?}",
+                            hash, e
+                        );
+                        return None;
+                    }
+                };
+                match BlockHeader::db_decode(&raw) {
+                    Ok(val) => Some(val),
+                    Err(e) => {
+                        error!(
+                            "corrupt static_files block header {:?}: {:?}",
+                            hash, e
+                        );
+                        None
+                    }
+                }
             })?;
         VerificationConfig::get_or_fill_header_pow_quality(
             &self.pow,
@@ -292,11 +370,31 @@ impl DBManager {
     ) -> Option<TransactionIndex> {
         self.load_decodable_val(DBTable::Transactions, hash.as_bytes())
             .or_else(|| {
-                let raw = self
+                let raw = match self
                     .static_files
                     .as_ref()?
-                    .get(StaticFileKind::TxIndices, hash)?;
-                TransactionIndex::db_decode(&raw).ok()
+                    .get(StaticFileKind::TxIndices, hash)
+                {
+                    Ok(Some(raw)) => raw,
+                    Ok(None) => return None,
+                    Err(e) => {
+                        error!(
+                            "static_files read error for tx index {:?}: {:?}",
+                            hash, e
+                        );
+                        return None;
+                    }
+                };
+                match TransactionIndex::db_decode(&raw) {
+                    Ok(val) => Some(val),
+                    Err(e) => {
+                        error!(
+                            "corrupt static_files tx index {:?}: {:?}",
+                            hash, e
+                        );
+                        None
+                    }
+                }
             })
     }
 
@@ -411,17 +509,29 @@ impl DBManager {
     ) -> Option<Vec<Arc<SignedTransaction>>> {
         let encoded = self
             .load_from_db(DBTable::Blocks, &block_body_key(hash))
-            .map(|b| b.to_vec())
-            .or_else(|| {
-                self.static_files
-                    .as_ref()?
-                    .get(StaticFileKind::Bodies, hash)
+            .map(|b| b.into_vec())
+            .or_else(|| match self
+                .static_files
+                .as_ref()?
+                .get(StaticFileKind::Bodies, hash)
+            {
+                Ok(raw) => raw,
+                Err(e) => {
+                    error!(
+                        "static_files read error for block body {:?}: {:?}",
+                        hash, e
+                    );
+                    None
+                }
             })?;
         let rlp = Rlp::new(&encoded);
-        Some(
-            Block::decode_body_with_tx_public(&rlp)
-                .expect("Wrong block rlp format!"),
-        )
+        match Block::decode_body_with_tx_public(&rlp) {
+            Ok(body) => Some(body),
+            Err(e) => {
+                error!("Wrong block rlp format for {:?}: {:?}", hash, e);
+                None
+            }
+        }
     }
 
     pub fn remove_block_body_from_db(&self, hash: &H256) {
@@ -456,11 +566,31 @@ impl DBManager {
             &block_execution_result_key(hash),
         )
         .or_else(|| {
-            let raw = self
+            let raw = match self
                 .static_files
                 .as_ref()?
-                .get(StaticFileKind::Receipts, hash)?;
-            BlockExecutionResultWithEpoch::db_decode(&raw).ok()
+                .get(StaticFileKind::Receipts, hash)
+            {
+                Ok(Some(raw)) => raw,
+                Ok(None) => return None,
+                Err(e) => {
+                    error!(
+                        "static_files read error for block execution result {:?}: {:?}",
+                        hash, e
+                    );
+                    return None;
+                }
+            };
+            match BlockExecutionResultWithEpoch::db_decode(&raw) {
+                Ok(val) => Some(val),
+                Err(e) => {
+                    error!(
+                        "corrupt static_files block execution result {:?}: {:?}",
+                        hash, e
+                    );
+                    None
+                }
+            }
         })
     }
 
@@ -657,6 +787,7 @@ impl DBManager {
     pub fn batch_insert_hash_by_block_number(
         &self, batch: &mut EpochDbBatch, block_number: u64, hash: &H256,
     ) {
+        batch.pending_hash_by_block_number.push((block_number, *hash));
         batch.push_encodable(
             DBTable::HashByBlockNumber,
             block_number.to_be_bytes().to_vec(),
@@ -667,6 +798,7 @@ impl DBManager {
     pub fn batch_insert_transaction_index(
         &self, batch: &mut EpochDbBatch, hash: &H256, value: &TransactionIndex,
     ) {
+        batch.pending_tx_indices.push((*hash, value.clone()));
         batch.push_encodable(
             DBTable::Transactions,
             hash.as_bytes().to_vec(),

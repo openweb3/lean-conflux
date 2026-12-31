@@ -172,6 +172,7 @@ impl ConsensusGraph {
     ) -> Self {
         let genesis_hash = data_man.get_cur_consensus_era_genesis_hash();
         let stable_hash = data_man.get_cur_consensus_era_stable_hash();
+        data_man.set_chain_id_params(params.chain_id.clone());
         ConsensusGraph::with_era_genesis(
             conf,
             txpool,

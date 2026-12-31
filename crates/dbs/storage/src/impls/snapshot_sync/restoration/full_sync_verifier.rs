@@ -93,7 +93,7 @@ impl<SnapshotDbManager: SnapshotDbManagerTrait>
     // FIXME: multi-threading, where &mut can be dropped.
     pub fn restore_chunk<Key: Borrow<[u8]> + Debug>(
         &mut self, chunk_upper_key: &Option<Vec<u8>>, keys: &Vec<Key>,
-        values: Vec<Vec<u8>>,
+        values: &[Vec<u8>],
     ) -> Result<bool> {
         let chunk_index = match chunk_upper_key {
             None => self.number_chunks - 1,
@@ -107,6 +107,9 @@ impl<SnapshotDbManager: SnapshotDbManagerTrait>
                 }
             }
         };
+        if self.chunk_verified[chunk_index] {
+            return Ok(true);
+        }
         // Reject over-long keys before they become compressed paths during
         // restore (see CompressedPathRaw::MAX_PATH_BYTES).
         for key in keys {
@@ -189,15 +192,15 @@ impl<SnapshotDbManager: SnapshotDbManagerTrait>
             self.merkle_root.clone(),
         )?;
 
-        let chunk_rebuilder = chunk_verifier.restore(keys, &values)?;
+        let chunk_rebuilder = chunk_verifier.restore(keys, values)?;
         if chunk_rebuilder.is_valid {
             self.chunk_verified[chunk_index] = true;
             self.number_incomplete_chunk -= 1;
 
             self.temp_snapshot_db.start_transaction()?;
             // Commit key-values.
-            for (key, value) in keys.into_iter().zip(values.into_iter()) {
-                self.temp_snapshot_db.put_kv(key.borrow(), &*value)?;
+            for (key, value) in keys.iter().zip(values.iter()) {
+                self.temp_snapshot_db.put_kv(key.borrow(), value)?;
             }
 
             // Commit inner nodes.
@@ -290,6 +293,18 @@ impl<SnapshotDbManager: SnapshotDbManagerTrait>
     }
 }
 
+impl FullSyncVerifier<SnapshotDbManagerSqlite> {
+    /// Mark the underlying temporary SQLite snapshot databases for removal when
+    /// this verifier is dropped (e.g. when V2 chunk restoration fails after V1
+    /// succeeded).
+    pub fn mark_temp_snapshot_for_removal(&self) {
+        self.temp_snapshot_db.kv_snapshot_db.set_remove_on_last_close();
+        if let Some(mpt_db) = &self.temp_snapshot_db.mpt_snapshot_db {
+            mpt_db.set_remove_on_last_close();
+        }
+    }
+}
+
 use crate::{
     impls::{
         errors::*,
@@ -301,6 +316,7 @@ use crate::{
             BoundarySubtreeIndex, MptSliceVerifier,
         },
     },
+    SnapshotDbManagerSqlite,
     storage_db::{
         SnapshotDbManagerTrait, SnapshotDbWriteableTrait, SnapshotMptNode,
         SnapshotMptTraitRw, SubtreeMerkleWithSize,

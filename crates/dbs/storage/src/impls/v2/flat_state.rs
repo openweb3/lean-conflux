@@ -28,6 +28,25 @@ pub struct FlatCommitRecord {
     pub applied: Vec<(EpochId, u64, Vec<(Vec<u8>, Option<Box<[u8]>>)>)>,
 }
 
+/// Outcome of attempting to apply an epoch's writes to `FlatStateManager`.
+#[derive(Debug)]
+pub enum FlatCommitOutcome {
+    Aligned(FlatCommitRecord),
+    Noop,
+    AlignmentFailed {
+        expected_parent: EpochId,
+        current_tip: EpochId,
+    },
+}
+
+pub type EncodedEpochDiff = (
+    EpochId,
+    EpochId,
+    u64,
+    Vec<(Vec<u8>, Option<Box<[u8]>>)>,
+    Vec<(Vec<u8>, Option<Box<[u8]>>)>,
+);
+
 struct EpochFlatDiff {
     parent: EpochId,
     height: u64,
@@ -233,16 +252,17 @@ impl FlatStateManager {
         parent_epoch_id: EpochId,
         height: u64,
         writes: Vec<(Vec<u8>, Option<Box<[u8]>>)>,
-    ) -> Result<Option<FlatCommitRecord>> {
+    ) -> Result<FlatCommitOutcome> {
         if epoch_id == self.tip_epoch || self.epoch_diffs.contains_key(&epoch_id) {
-            return Ok(None);
+            return Ok(FlatCommitOutcome::Noop);
         }
 
         let (aligned, rewound_epochs, mut applied) = self.align_tip_to(&parent_epoch_id)?;
         if !aligned {
-            // Parent outside diff window (e.g. cold restart or pruned fork):
-            // do not corrupt tip; caller's 3-tier MPT remains authoritative.
-            return Ok(None);
+            return Ok(FlatCommitOutcome::AlignmentFailed {
+                expected_parent: parent_epoch_id,
+                current_tip: self.tip_epoch,
+            });
         }
 
         let mut reverse = HashMap::with_capacity(writes.len());
@@ -275,7 +295,7 @@ impl FlatStateManager {
             self.hot_cache.retain(|k, _| dirty.contains_key(k));
         }
 
-        Ok(Some(FlatCommitRecord {
+        Ok(FlatCommitOutcome::Aligned(FlatCommitRecord {
             rewound_epochs,
             applied,
         }))
@@ -290,35 +310,51 @@ impl FlatStateManager {
         kv_sets: &[(Vec<u8>, Box<[u8]>)],
         old_snapshot_vals: &HashMap<Vec<u8>, Option<Box<[u8]>>>,
     ) {
-        for (k, new_val) in kv_sets {
+        for (k, _) in kv_sets {
             self.hot_cache.remove(k);
-            match self.dirty_keys.get(k) {
-                Some(Some(tip_val)) if tip_val.as_ref() == new_val.as_ref() => {
-                    self.dirty_keys.remove(k);
-                }
-                Some(_) => {}
-                None => {
-                    let old_val =
-                        old_snapshot_vals.get(k).cloned().flatten();
-                    self.dirty_keys.insert(k.clone(), old_val);
-                }
-            }
         }
         for (k, ()) in kv_deletes {
             self.hot_cache.remove(k);
-            match self.dirty_keys.get(k) {
-                Some(None) => {
-                    self.dirty_keys.remove(k);
-                }
-                Some(_) => {}
-                None => {
-                    if let Some(Some(old_val)) = old_snapshot_vals.get(k) {
-                        self.dirty_keys
-                            .insert(k.clone(), Some(old_val.clone()));
-                    }
-                }
-            }
         }
+        apply_snapshot_rebase(
+            &mut self.dirty_keys,
+            kv_deletes,
+            kv_sets,
+            old_snapshot_vals,
+        );
+    }
+
+    /// Compute the encoded rebased tip overlay, epoch diffs, and tip epoch
+    /// without mutating `self`, so callers can commit them atomically in the
+    /// same RocksDB `WriteBatch` as the snapshot transition or rollback.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_rebased_state(
+        &self,
+        overlay_magic: &[u8; 8],
+        diffs_magic: &[u8; 8],
+        new_base_snapshot_epoch: &EpochId,
+        kv_deletes: &[(Vec<u8>, ())],
+        kv_sets: &[(Vec<u8>, Box<[u8]>)],
+        old_snapshot_vals: &HashMap<Vec<u8>, Option<Box<[u8]>>>,
+    ) -> (Vec<u8>, Vec<u8>, EpochId) {
+        let mut rebased_dirty = self.dirty_keys.clone();
+        apply_snapshot_rebase(
+            &mut rebased_dirty,
+            kv_deletes,
+            kv_sets,
+            old_snapshot_vals,
+        );
+        let encoded_overlay =
+            encode_dirty_keys(overlay_magic, new_base_snapshot_epoch, &rebased_dirty);
+        let encoded_diffs =
+            self.encode_epoch_diffs(diffs_magic, new_base_snapshot_epoch);
+        (encoded_overlay, encoded_diffs, self.tip_epoch)
+    }
+
+    pub fn encode_tip_overlay(
+        &self, magic: &[u8; 8], base_snapshot_epoch: &EpochId,
+    ) -> Vec<u8> {
+        encode_dirty_keys(magic, base_snapshot_epoch, &self.dirty_keys)
     }
 
     pub fn export_tip_overlay(&self) -> Vec<(Vec<u8>, Option<Box<[u8]>>)> {
@@ -337,7 +373,161 @@ impl FlatStateManager {
         }
     }
 
+    pub fn encode_epoch_diffs(
+        &self, magic: &[u8; 8], base_snapshot_epoch: &EpochId,
+    ) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(magic);
+        buf.extend_from_slice(base_snapshot_epoch.as_bytes());
+        buf.extend_from_slice(&(self.epoch_diffs.len() as u32).to_be_bytes());
+        for (ep, d) in &self.epoch_diffs {
+            buf.extend_from_slice(ep.as_bytes());
+            buf.extend_from_slice(d.parent.as_bytes());
+            buf.extend_from_slice(&d.height.to_be_bytes());
+            buf.extend_from_slice(&(d.forward.len() as u32).to_be_bytes());
+            for (k, v) in &d.forward {
+                buf.extend_from_slice(&(k.len() as u32).to_be_bytes());
+                buf.extend_from_slice(k);
+                match v {
+                    None => buf.push(0),
+                    Some(bytes) => {
+                        buf.push(1);
+                        buf.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+                        buf.extend_from_slice(bytes);
+                    }
+                }
+            }
+            buf.extend_from_slice(&(d.reverse.len() as u32).to_be_bytes());
+            for (k, v) in &d.reverse {
+                buf.extend_from_slice(&(k.len() as u32).to_be_bytes());
+                buf.extend_from_slice(k);
+                match v {
+                    None => buf.push(0),
+                    Some(bytes) => {
+                        buf.push(1);
+                        buf.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+                        buf.extend_from_slice(bytes);
+                    }
+                }
+            }
+        }
+        buf
+    }
+
+    pub fn export_epoch_diffs(&self) -> Vec<EncodedEpochDiff> {
+        self.epoch_diffs
+            .iter()
+            .map(|(ep, d)| {
+                (
+                    *ep,
+                    d.parent,
+                    d.height,
+                    d.forward.clone(),
+                    d.reverse
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect(),
+                )
+            })
+            .collect()
+    }
+
+    pub fn restore_epoch_diffs(&mut self, diffs: Vec<EncodedEpochDiff>) {
+        self.epoch_diffs.clear();
+        for (ep, parent, height, forward, reverse_vec) in diffs {
+            self.epoch_diffs.insert(
+                ep,
+                EpochFlatDiff {
+                    parent,
+                    height,
+                    forward,
+                    reverse: reverse_vec.into_iter().collect(),
+                },
+            );
+        }
+    }
+
+    pub fn reset_to_tip_overlay(
+        &mut self, tip_epoch: EpochId, ops: Vec<(Vec<u8>, Option<Box<[u8]>>)>,
+    ) {
+        self.tip_epoch = tip_epoch;
+        self.epoch_diffs.clear();
+        self.restore_tip_overlay(ops);
+    }
+
+    /// Revert an uncommitted-to-archive epoch commit so retrying `commit_epoch`
+    /// does not treat it as `Noop`.
+    pub fn revert_epoch_commit(&mut self, epoch_id: &EpochId, prev_tip: &EpochId) {
+        if let Some(diff) = self.epoch_diffs.remove(epoch_id) {
+            if self.tip_epoch == *epoch_id {
+                for (k, old_v) in diff.reverse {
+                    self.dirty_keys.insert(k.clone(), old_v.clone());
+                    self.hot_cache.insert(k, old_v);
+                }
+                self.tip_epoch = diff.parent;
+            }
+        }
+        let _ = self.align_tip_to(prev_tip);
+    }
+
     pub fn prune_diffs_below_height(&mut self, min_height: u64) {
         self.epoch_diffs.retain(|_, diff| diff.height >= min_height);
     }
+}
+
+fn apply_snapshot_rebase(
+    dirty_keys: &mut HashMap<Vec<u8>, Option<Box<[u8]>>>,
+    kv_deletes: &[(Vec<u8>, ())],
+    kv_sets: &[(Vec<u8>, Box<[u8]>)],
+    old_snapshot_vals: &HashMap<Vec<u8>, Option<Box<[u8]>>>,
+) {
+    for (k, new_val) in kv_sets {
+        match dirty_keys.get(k) {
+            Some(Some(tip_val)) if tip_val.as_ref() == new_val.as_ref() => {
+                dirty_keys.remove(k);
+            }
+            Some(_) => {}
+            None => {
+                let old_val = old_snapshot_vals.get(k).cloned().flatten();
+                dirty_keys.insert(k.clone(), old_val);
+            }
+        }
+    }
+    for (k, ()) in kv_deletes {
+        match dirty_keys.get(k) {
+            Some(None) => {
+                dirty_keys.remove(k);
+            }
+            Some(_) => {}
+            None => {
+                if let Some(Some(old_val)) = old_snapshot_vals.get(k) {
+                    dirty_keys.insert(k.clone(), Some(old_val.clone()));
+                }
+            }
+        }
+    }
+}
+
+fn encode_dirty_keys(
+    magic: &[u8; 8],
+    base_snapshot_epoch: &EpochId,
+    dirty_keys: &HashMap<Vec<u8>, Option<Box<[u8]>>>,
+) -> Vec<u8> {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(magic);
+    buf.extend_from_slice(base_snapshot_epoch.as_bytes());
+    buf.extend_from_slice(&(dirty_keys.len() as u32).to_be_bytes());
+    for (k, v) in dirty_keys {
+        buf.extend_from_slice(&(k.len() as u32).to_be_bytes());
+        buf.extend_from_slice(k);
+        match v {
+            None => buf.push(0),
+            Some(bytes) => {
+                buf.push(1);
+                buf.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+                buf.extend_from_slice(bytes);
+            }
+        }
+    }
+    buf
 }

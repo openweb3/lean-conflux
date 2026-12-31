@@ -2,7 +2,7 @@ use crate::errors::{invalid_params_check, Result as CoreResult};
 
 use cfx_statedb::StateDb;
 use cfx_storage::{
-    state::StateTrait, state_manager::StateManagerTrait, StorageState,
+    state::StateTrait, state_manager::StateManagerTrait, AnyState,
 };
 use cfx_types::{Space, H256};
 
@@ -13,7 +13,7 @@ use super::super::ConsensusGraph;
 impl ConsensusGraph {
     pub fn get_storage_state_by_epoch_number(
         &self, epoch_number: EpochNumber, rpc_param_name: &str,
-    ) -> CoreResult<StorageState> {
+    ) -> CoreResult<AnyState> {
         invalid_params_check(
             rpc_param_name,
             self.validate_stated_epoch(&epoch_number),
@@ -68,7 +68,7 @@ impl ConsensusGraph {
 
     fn get_storage_state_by_height_and_hash(
         &self, height: u64, hash: &H256,
-    ) -> CoreResult<StorageState> {
+    ) -> CoreResult<AnyState> {
         // Keep the lock until we get the desired State, otherwise the State may
         // expire.
         let state_availability_boundary =
@@ -89,7 +89,7 @@ impl ConsensusGraph {
             Some(state_readonly_index) => self
                 .data_man
                 .storage_manager
-                .get_state_no_commit_inner(
+                .get_state_no_commit_for_read(
                     state_readonly_index,
                     /* try_open = */ true,
                     true,

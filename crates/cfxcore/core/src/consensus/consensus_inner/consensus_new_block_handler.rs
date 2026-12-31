@@ -317,6 +317,9 @@ impl ConsensusNewBlockHandler {
         inner
             .data_man
             .new_checkpoint(new_era_height, inner.best_epoch_number());
+        inner
+            .data_man
+            .schedule_freeze_completed_eras(new_era_height);
     }
 
     pub fn compute_anticone_bruteforce(
@@ -1732,6 +1735,8 @@ impl ConsensusNewBlockHandler {
                     inner,
                     new_checkpoint_era_genesis,
                 );
+                self.executor
+                    .prune_state_valid_cache(inner.cur_era_genesis_height);
                 let stable_era_genesis_arena_index =
                     inner.ancestor_at(me, inner.cur_era_stable_height);
                 meter.reset_for_checkpoint(
@@ -2359,16 +2364,11 @@ impl ConsensusNewBlockHandler {
                 if self
                     .data_man
                     .storage_manager
-                    .get_state_no_commit_inner(
-                        StateIndex::new_for_readonly(
-                            &pivot_hash,
-                            &commitment.state_root_with_aux_info,
-                        ),
-                        /* try_open = */ false,
-                        false,
-                    )
+                    .has_live_state(StateIndex::new_for_readonly(
+                        &pivot_hash,
+                        &commitment.state_root_with_aux_info,
+                    ))
                     .expect("DB Error")
-                    .is_some()
                 {
                     epoch_count += 1;
 

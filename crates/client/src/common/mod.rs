@@ -360,6 +360,25 @@ pub fn initialize_common_modules(
         pow.clone(),
     ));
 
+    if let Some(ckpt) = conf.era_checkpoint_config() {
+        let era_epoch_count = conf.raw_conf.era_epoch_count;
+        match ckpt.apply_to_fresh_db(&data_man, era_epoch_count) {
+            Ok(true) => info!(
+                "Anchored fresh DB to weak-subjectivity era checkpoint epoch={} hash={:?}",
+                ckpt.era_epoch, ckpt.era_pivot_hash
+            ),
+            Ok(false) => debug!(
+                "Skipped weak-subjectivity era checkpoint: DB already anchored"
+            ),
+            Err(e) => {
+                return Err(format!(
+                    "Failed to apply weak-subjectivity era checkpoint (offline pre-bootstrapping of checkpoint headers, execution context, executed epoch set, and local block info is required before startup): {}",
+                    e
+                ));
+            }
+        }
+    }
+
     let network = {
         let mut rng = StdRng::from_rng(OsRng).unwrap();
         let private_key = ConsensusPrivateKey::generate(&mut rng);

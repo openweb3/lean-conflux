@@ -21,7 +21,10 @@ use crate::sync::{
     synchronization_state::PeerFilter,
     SynchronizationProtocolHandler,
 };
-use cfx_parameters::consensus_internal::REWARD_EPOCH_COUNT;
+use cfx_parameters::{
+    consensus::DEFERRED_STATE_EPOCH_COUNT,
+    consensus_internal::REWARD_EPOCH_COUNT,
+};
 use cfx_storage::Result as StorageResult;
 use cfx_types::H256;
 use network::{node_table::NodeId, NetworkContext};
@@ -267,16 +270,28 @@ impl SnapshotChunkSync {
         }
 
         if let Some(chunk_manager) = &mut inner.chunk_manager {
-            if chunk_manager.add_chunk(ctx, chunk_key, chunk)? {
-                // Once the status becomes Completed, it will never be changed
-                // to another status, and all the related fields
-                // (snapshot_id, trust_blame_block, receipts, e.t.c.)
-                // of Inner will not be modified, because we return early in
-                // `update_status`
-                // and `handle_snapshot_manifest_response`. Thus, we can rely on
-                // the phase changing thread
-                // to call `restore_execution_state` later safely.
-                inner.status = Status::Completed;
+            match chunk_manager.add_chunk(ctx, chunk_key, chunk) {
+                Ok(true) => {
+                    // Once the status becomes Completed, it will never be changed
+                    // to another status, and all the related fields
+                    // (snapshot_id, trust_blame_block, receipts, e.t.c.)
+                    // of Inner will not be modified, because we return early in
+                    // `update_status`
+                    // and `handle_snapshot_manifest_response`. Thus, we can rely on
+                    // the phase changing thread
+                    // to call `restore_execution_state` later safely.
+                    inner.status = Status::Completed;
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    error!(
+                        "Failed to append snapshot chunk; resetting state sync to Inactive: {:?}",
+                        e
+                    );
+                    inner.status = Status::Inactive;
+                    inner.chunk_manager = None;
+                    return Err(e);
+                }
             }
         } else {
             debug!(
@@ -467,12 +482,59 @@ impl SnapshotChunkSync {
                     .sync_candidate_manager
                     .get_active_candidate_and_peers()
                 {
-                    match sync_handler
+                    let trusted_blame_block = sync_handler
                         .graph
                         .consensus
                         .get_trusted_blame_block_for_snapshot(
                             sync_candidate.get_snapshot_epoch_id(),
-                        ) {
+                        )
+                        .or_else(|| {
+                            let ckpt = sync_handler
+                                .protocol_config
+                                .era_checkpoint
+                                .as_ref()?;
+                            let snapshot_epoch_id =
+                                sync_candidate.get_snapshot_epoch_id();
+                            let snapshot_height =
+                                if snapshot_epoch_id == &ckpt.stable_hash {
+                                    sync_handler
+                                        .graph
+                                        .data_man
+                                        .block_header_by_hash(snapshot_epoch_id)?
+                                        .height()
+                                } else if snapshot_epoch_id
+                                    == &ckpt.era_pivot_hash
+                                {
+                                    sync_handler
+                                        .graph
+                                        .data_man
+                                        .block_header_by_hash(snapshot_epoch_id)
+                                        .map(|h| h.height())
+                                        .unwrap_or(ckpt.era_epoch)
+                                } else {
+                                    return None;
+                                };
+                            let min_blame_height = snapshot_height
+                                .checked_add(DEFERRED_STATE_EPOCH_COUNT)?
+                                .checked_add(
+                                    sync_handler
+                                        .graph
+                                        .data_man
+                                        .get_snapshot_blame_plus_depth()
+                                        as u64,
+                                )?;
+                            let blame_hash = ckpt.trusted_blame_block?;
+                            let header = sync_handler
+                                .graph
+                                .data_man
+                                .block_header_by_hash(&blame_hash)?;
+                            if header.height() >= min_blame_height {
+                                Some(blame_hash)
+                            } else {
+                                None
+                            }
+                        });
+                    match trusted_blame_block {
                         Some(trusted_blame_block) => {
                             inner.start_sync_for_candidate(
                                 sync_candidate,
