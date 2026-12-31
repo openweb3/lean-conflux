@@ -234,6 +234,18 @@ impl BlockStore {
     pub fn execute_and_insert_block(
         &self, block: Block, catch_up_mode: bool, force_compute: bool,
     ) -> anyhow::Result<Arc<ExecutedBlock>> {
+        self.execute_and_insert_block_inner(
+            block,
+            catch_up_mode,
+            force_compute,
+            true,
+        )
+    }
+
+    pub(super) fn execute_and_insert_block_inner(
+        &self, block: Block, catch_up_mode: bool, force_compute: bool,
+        persist: bool,
+    ) -> anyhow::Result<Arc<ExecutedBlock>> {
         diem_debug!("execute_and_insert_block: block={:?}", block.id());
         if !force_compute {
             if let Some(existing_block) = self.get_block(block.id()) {
@@ -267,9 +279,11 @@ impl BlockStore {
         let block_time =
             Duration::from_micros(executed_block.timestamp_usecs());
         self.time_service.wait_until(block_time);
-        self.storage
-            .save_tree(vec![executed_block.block().clone()], vec![])
-            .context("Insert block failed when saving block")?;
+        if persist {
+            self.storage
+                .save_tree(vec![executed_block.block().clone()], vec![])
+                .context("Insert block failed when saving block")?;
+        }
         self.inner.write().insert_block(executed_block)
     }
 
@@ -293,6 +307,12 @@ impl BlockStore {
     pub fn insert_single_quorum_cert(
         &self, qc: QuorumCert,
     ) -> anyhow::Result<()> {
+        self.insert_single_quorum_cert_inner(qc, true)
+    }
+
+    pub(super) fn insert_single_quorum_cert_inner(
+        &self, qc: QuorumCert, persist: bool,
+    ) -> anyhow::Result<()> {
         diem_debug!("insert_single_quorum_cert: qc={:?}", qc);
         // If the parent block is not the root block (i.e not None), ensure the
         // executed state of a block is consistent with its QuorumCert,
@@ -315,9 +335,11 @@ impl BlockStore {
             }
         };
 
-        self.storage
-            .save_tree(vec![], vec![qc.clone()])
-            .context("Insert block failed when saving quorum")?;
+        if persist {
+            self.storage
+                .save_tree(vec![], vec![qc.clone()])
+                .context("Insert block failed when saving quorum")?;
+        }
         self.inner.write().insert_quorum_cert(qc)
     }
 

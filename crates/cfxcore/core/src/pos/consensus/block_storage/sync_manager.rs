@@ -10,7 +10,7 @@ use crate::pos::consensus::{
     logging::{LogEvent, LogSchema},
     network::{ConsensusMsg, ConsensusNetworkSender},
 };
-use anyhow::{bail, format_err};
+use anyhow::{bail, format_err, Context};
 use consensus_types::{
     block::Block,
     block_retrieval::{BlockRetrievalRequest, BlockRetrievalStatus},
@@ -27,6 +27,8 @@ use rand::{prelude::*, rng};
 use std::{clone::Clone, time::Duration};
 
 pub const BLOCK_FETCH_BATCH_MAX_SIZE: u64 = 60;
+pub const CATCH_UP_COMMIT_BATCH_SIZE: usize =
+    BLOCK_FETCH_BATCH_MAX_SIZE as usize;
 
 #[derive(Debug, PartialEq)]
 /// Whether we need to do block retrieval if we want to insert a Quorum Cert.
@@ -143,55 +145,171 @@ impl BlockStore {
             pending.append(&mut blocks);
         }
 
-        if !pending.is_empty() {
-            // Use the `log` crate so PoS catch-up progress also appears in
-            // the main node log, not only in the PoS log.
-            log::info!(
-                "PoS catch-up: fetched {} blocks (round {} to {}), local root round {}, \
-                 executing and committing them",
-                pending.len(),
-                pending.last().map_or(0, |b| b.round()),
-                pending.first().map_or(0, |b| b.round()),
-                self.root().round(),
-            );
-            // Execute the blocks in catch_up mode.
-            while let Some(block) = pending.pop() {
-                // We may receive more blocks than needed in a batch, so check
-                // again here.
-                if self.block_exists(block.id())
-                    || block.round() <= self.root().round()
-                {
-                    continue;
-                }
+        self.insert_catch_up_blocks_and_qc(pending, qc).await
+    }
 
-                let block_qc = block.quorum_cert().clone();
-                self.insert_single_quorum_cert(block_qc.clone())?;
-                self.execute_and_insert_block(
-                    block, true, /* catch_up_mode */
-                    true, /* force_recompute */
-                )?;
-                if block_qc.commit_info().round() > self.root().round() {
-                    if let Err(e) =
-                        self.commit(block_qc.ledger_info().clone()).await
-                    {
-                        // TODO(lpl): Blocks not committed before crash
-                        // should be committed
-                        // here? Make sure
-                        // they are recovered to
-                        // BlockStore during start.
-                        diem_warn!("fetch_quorum_cert: commit error={:?}", e);
-                    }
-                } else {
-                    diem_debug!(
-                        "skip commit, qc_round={} root_root={}",
-                        block_qc.commit_info().round(),
-                        self.root().round()
+    fn flush_staged_tree(
+        &self, staged_blocks: &mut Vec<Block>, staged_qcs: &mut Vec<QuorumCert>,
+    ) -> anyhow::Result<()> {
+        if staged_blocks.is_empty() && staged_qcs.is_empty() {
+            return Ok(());
+        }
+        self.storage
+            .save_tree(
+                std::mem::take(staged_blocks),
+                std::mem::take(staged_qcs),
+            )
+            .context("Failed to persist staged catch-up blocks and QCs")
+    }
+
+    async fn insert_catch_up_blocks_and_qc(
+        &self, pending: Vec<Block>, qc: QuorumCert,
+    ) -> anyhow::Result<()> {
+        self.insert_catch_up_blocks_and_qc_with_batch_size(
+            pending,
+            qc,
+            CATCH_UP_COMMIT_BATCH_SIZE,
+        )
+        .await
+    }
+
+    async fn insert_catch_up_blocks_and_qc_with_batch_size(
+        &self, mut pending: Vec<Block>, qc: QuorumCert,
+        commit_batch_size: usize,
+    ) -> anyhow::Result<()> {
+        if pending.is_empty() {
+            return self.insert_single_quorum_cert(qc);
+        }
+
+        // Use the `log` crate so PoS catch-up progress also appears in
+        // the main node log, not only in the PoS log.
+        log::info!(
+            "PoS catch-up: fetched {} blocks (round {} to {}), local root round {}, \
+             executing and committing them",
+            pending.len(),
+            pending.last().map_or(0, |b| b.round()),
+            pending.first().map_or(0, |b| b.round()),
+            self.root().round(),
+        );
+
+        let mut staged_blocks = Vec::new();
+        let mut staged_qcs = Vec::new();
+        let mut pending_commit_li: Option<LedgerInfoWithSignatures> = None;
+        let mut uncommitted_blocks = 0usize;
+
+        // Execute the blocks in catch_up mode.
+        while let Some(block) = pending.pop() {
+            // We may receive more blocks than needed in a batch, so check
+            // again here.
+            if self.block_exists(block.id())
+                || block.round() <= self.root().round()
+            {
+                continue;
+            }
+
+            let block_qc = block.quorum_cert().clone();
+            if let Err(e) =
+                self.insert_single_quorum_cert_inner(block_qc.clone(), false)
+            {
+                if let Err(flush_err) =
+                    self.flush_staged_tree(&mut staged_blocks, &mut staged_qcs)
+                {
+                    diem_error!(
+                        error = ?flush_err,
+                        "fetch_quorum_cert: failed to flush staged tree after QC error"
                     );
+                }
+                return Err(e);
+            }
+            staged_qcs.push(block_qc.clone());
+
+            let executed_block = match self.execute_and_insert_block_inner(
+                block, true, /* catch_up_mode */
+                true, /* force_recompute */
+                false,
+            ) {
+                Ok(executed_block) => executed_block,
+                Err(e) => {
+                    if let Err(flush_err) = self
+                        .flush_staged_tree(&mut staged_blocks, &mut staged_qcs)
+                    {
+                        diem_error!(
+                            error = ?flush_err,
+                            "fetch_quorum_cert: failed to flush staged tree after execution error"
+                        );
+                    }
+                    return Err(e);
+                }
+            };
+            staged_blocks.push(executed_block.block().clone());
+            uncommitted_blocks += 1;
+
+            let commit_round = block_qc.commit_info().round();
+            let best_round = pending_commit_li
+                .as_ref()
+                .map_or(self.root().round(), |li| li.ledger_info().round());
+            if commit_round > best_round {
+                pending_commit_li = Some(block_qc.ledger_info().clone());
+            } else if commit_round <= self.root().round() {
+                diem_debug!(
+                    "skip commit, qc_round={} root_root={}",
+                    commit_round,
+                    self.root().round()
+                );
+            }
+
+            let should_flush = (block_qc.ends_epoch()
+                && block_qc.commit_info().round() > self.root().round())
+                || (commit_batch_size > 0
+                    && uncommitted_blocks >= commit_batch_size
+                    && pending_commit_li.is_some());
+            if should_flush {
+                self.flush_staged_tree(&mut staged_blocks, &mut staged_qcs)?;
+                uncommitted_blocks = 0;
+                if let Some(commit_li) = pending_commit_li.take() {
+                    if commit_li.ledger_info().round() > self.root().round() {
+                        if let Err(e) = self.commit(commit_li).await {
+                            // TODO(lpl): Blocks not committed before crash
+                            // should be committed
+                            // here? Make sure
+                            // they are recovered to
+                            // BlockStore during start.
+                            diem_warn!(
+                                "fetch_quorum_cert: commit error={:?}",
+                                e
+                            );
+                        }
+                    }
                 }
             }
         }
 
-        self.insert_single_quorum_cert(qc)
+        if let Err(e) = self.insert_single_quorum_cert_inner(qc.clone(), false)
+        {
+            if let Err(flush_err) =
+                self.flush_staged_tree(&mut staged_blocks, &mut staged_qcs)
+            {
+                diem_error!(
+                    error = ?flush_err,
+                    "fetch_quorum_cert: failed to flush staged tree after final QC error"
+                );
+            }
+            return Err(e);
+        }
+        staged_qcs.push(qc.clone());
+        self.flush_staged_tree(&mut staged_blocks, &mut staged_qcs)?;
+
+        if let Some(commit_li) = pending_commit_li {
+            let pending_round = commit_li.ledger_info().round();
+            if pending_round > self.root().round()
+                && pending_round > qc.commit_info().round()
+            {
+                if let Err(e) = self.commit(commit_li).await {
+                    diem_warn!("fetch_quorum_cert: commit error={:?}", e);
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -329,4 +447,574 @@ fn retrieval_timeout(attempt: u32) -> Duration {
     assert!(attempt > 0, "retrieval_timeout attempt can't be 0");
     let exp = RETRIEVAL_MAX_EXP.min(attempt - 1); // [0..RETRIEVAL_MAX_EXP]
     RETRIEVAL_INITIAL_TIMEOUT * 2_u32.pow(exp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pos::consensus::{
+        consensusdb::ConsensusDB,
+        persistent_liveness_storage::{PersistentLivenessStorage, RecoveryData},
+        state_replication::StateComputer,
+        util::mock_time_service::SimulatedTimeService,
+    };
+    use cached_pos_ledger_db::CachedPosLedgerDB;
+    use consensus_types::{
+        executed_block::ExecutedBlock, timeout_certificate::TimeoutCertificate,
+        vote::Vote, vote_data::VoteData,
+    };
+    use diem_crypto::{hash::CryptoHash, PrivateKey, Uniform};
+    use diem_types::{
+        term_state::{
+            pos_state_config::{PosStateConfig, POS_STATE_CONFIG},
+            NodeID, ROUND_PER_TERM,
+        },
+        transaction::Transaction,
+        validator_config::{ConsensusPrivateKey, ConsensusVRFPrivateKey},
+        validator_signer::ValidatorSigner,
+    };
+    use executor::{db_bootstrapper::maybe_bootstrap, Executor};
+    use executor_types::{
+        BlockExecutor, Error as ExecutionError, StateComputeResult,
+    };
+    use pos_ledger_db::PosLedgerDB;
+    use safety_rules::SafetyRules;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use storage_interface::{DBReaderForPoW, DbReader, DbReaderWriter};
+    use tempfile::TempDir;
+
+    struct CountingStorage {
+        inner: Arc<ConsensusDB>,
+        pos_ledger_db: Arc<dyn DbReader>,
+        save_tree_calls: AtomicUsize,
+    }
+
+    impl CountingStorage {
+        fn new(
+            inner: Arc<ConsensusDB>, pos_ledger_db: Arc<dyn DbReader>,
+        ) -> Self {
+            Self {
+                inner,
+                pos_ledger_db,
+                save_tree_calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn save_tree_calls(&self) -> usize {
+            self.save_tree_calls.load(Ordering::SeqCst)
+        }
+
+        fn reset_counts(&self) {
+            self.save_tree_calls.store(0, Ordering::SeqCst);
+        }
+
+        fn recover(&self) -> RecoveryData {
+            let raw_data =
+                self.inner.get_data().expect("unable to read consensus db");
+            let last_vote = raw_data.0.map(|vote_data| {
+                bcs::from_bytes(&vote_data[..]).expect("deserialize vote")
+            });
+            let highest_tc = raw_data.1.map(|tc_data| {
+                bcs::from_bytes(&tc_data[..]).expect("deserialize tc")
+            });
+            let startup_info = self
+                .pos_ledger_db
+                .get_startup_info(true)
+                .expect("read startup info")
+                .expect("startup info present");
+            let storage_ledger =
+                startup_info.latest_ledger_info.ledger_info().clone();
+            let frozen_root_hashes = startup_info
+                .committed_tree_state
+                .ledger_frozen_subtree_hashes
+                .clone();
+            let root_trees = executor_types::ExecutedTrees::new_with_pos_state(
+                startup_info.committed_tree_state,
+                startup_info.committed_pos_state,
+            );
+            RecoveryData::new(
+                last_vote,
+                &storage_ledger,
+                raw_data.2,
+                crate::pos::consensus::persistent_liveness_storage::RootMetadata::new(
+                    root_trees.txn_accumulator().num_leaves(),
+                    root_trees.state_id(),
+                    frozen_root_hashes,
+                    storage_ledger.pivot_decision().cloned(),
+                ),
+                raw_data.3,
+                highest_tc,
+            )
+            .expect("recovery should succeed")
+        }
+    }
+
+    impl PersistentLivenessStorage for CountingStorage {
+        fn save_tree(
+            &self, blocks: Vec<Block>, quorum_certs: Vec<QuorumCert>,
+        ) -> anyhow::Result<()> {
+            self.save_tree_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self
+                .inner
+                .save_blocks_and_quorum_certificates(blocks, quorum_certs)?)
+        }
+
+        fn prune_tree(&self, block_ids: Vec<HashValue>) -> anyhow::Result<()> {
+            if !block_ids.is_empty() {
+                self.inner
+                    .delete_blocks_and_quorum_certificates(block_ids)?;
+            }
+            Ok(())
+        }
+
+        fn save_vote(&self, vote: &Vote) -> anyhow::Result<()> {
+            Ok(self.inner.save_vote(bcs::to_bytes(vote)?)?)
+        }
+
+        fn start(&self) -> RecoveryData { self.recover() }
+
+        fn save_highest_timeout_cert(
+            &self, highest_timeout_cert: TimeoutCertificate,
+        ) -> anyhow::Result<()> {
+            Ok(self.inner.save_highest_timeout_certificate(bcs::to_bytes(
+                &highest_timeout_cert,
+            )?)?)
+        }
+
+        fn save_ledger_blocks(&self, blocks: Vec<Block>) -> anyhow::Result<()> {
+            use consensus_types::db::LedgerBlockRW;
+            self.inner.save_ledger_blocks(blocks)
+        }
+
+        fn get_ledger_block(
+            &self, block_id: &HashValue,
+        ) -> anyhow::Result<Option<Block>> {
+            use consensus_types::db::LedgerBlockRW;
+            self.inner.get_ledger_block(block_id)
+        }
+
+        fn pos_ledger_db(&self) -> Arc<dyn DbReader> {
+            self.pos_ledger_db.clone()
+        }
+    }
+
+    struct CountingStateComputer {
+        executor: parking_lot::Mutex<Executor>,
+        commit_calls: AtomicUsize,
+    }
+
+    impl CountingStateComputer {
+        fn new(executor: Executor) -> Self {
+            Self {
+                executor: parking_lot::Mutex::new(executor),
+                commit_calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn commit_calls(&self) -> usize {
+            self.commit_calls.load(Ordering::SeqCst)
+        }
+
+        fn reset_counts(&self) { self.commit_calls.store(0, Ordering::SeqCst); }
+    }
+
+    #[async_trait::async_trait]
+    impl StateComputer for CountingStateComputer {
+        fn compute(
+            &self, block: &Block, parent_block_id: HashValue,
+            catch_up_mode: bool,
+        ) -> Result<StateComputeResult, ExecutionError> {
+            let mut transactions =
+                vec![Transaction::BlockMetadata(block.into())];
+            transactions.extend(
+                block
+                    .payload()
+                    .unwrap_or(&vec![])
+                    .iter()
+                    .map(|txn| Transaction::UserTransaction(txn.clone())),
+            );
+            self.executor.lock().execute_block(
+                (block.id(), transactions),
+                parent_block_id,
+                catch_up_mode,
+            )
+        }
+
+        async fn commit(
+            &self, block_ids: Vec<HashValue>,
+            finality_proof: LedgerInfoWithSignatures,
+        ) -> Result<(), ExecutionError> {
+            self.commit_calls.fetch_add(1, Ordering::SeqCst);
+            self.executor
+                .lock()
+                .commit_blocks(block_ids, finality_proof)?;
+            Ok(())
+        }
+    }
+
+    struct TestNode {
+        _dir: TempDir,
+        consensus_db: Arc<ConsensusDB>,
+        ledger: Arc<PosLedgerDB>,
+        storage: Arc<CountingStorage>,
+        computer: Arc<CountingStateComputer>,
+        block_store: BlockStore,
+        genesis_id: HashValue,
+        genesis_qc: QuorumCert,
+    }
+
+    fn make_test_node(
+        nodes: &[(NodeID, u64)], committee: &[(AccountAddress, u64)],
+    ) -> anyhow::Result<TestNode> {
+        POS_STATE_CONFIG.get_or_init(PosStateConfig::default);
+        let dir = TempDir::new()?;
+        let consensus_db = Arc::new(ConsensusDB::new(&dir));
+        let (ledger, db) = DbReaderWriter::wrap(PosLedgerDB::open(
+            &dir,
+            false,
+            Default::default(),
+        )?);
+        maybe_bootstrap(
+            &db,
+            Some(Default::default()),
+            vec![],
+            nodes.to_vec(),
+            committee.to_vec(),
+        )?;
+        let genesis_li = ledger.get_latest_ledger_info()?;
+        let genesis_block =
+            Block::make_genesis_block_from_ledger_info(genesis_li.ledger_info());
+        let genesis_id = genesis_block.id();
+        let genesis_qc = QuorumCert::certificate_for_genesis_from_ledger_info(
+            genesis_li.ledger_info(),
+            genesis_id,
+        );
+        consensus_db.save_blocks_and_quorum_certificates(
+            vec![genesis_block],
+            vec![genesis_qc.clone()],
+        )?;
+        let storage =
+            Arc::new(CountingStorage::new(consensus_db.clone(), ledger.clone()));
+        let executor = Executor::new(
+            Arc::new(CachedPosLedgerDB::new(db)),
+            Arc::new(pow_types::FakePowHandler {}),
+            consensus_db.clone(),
+        );
+        let computer = Arc::new(CountingStateComputer::new(executor));
+        let initial_data = storage.recover();
+        let block_store = BlockStore::new(
+            storage.clone(),
+            initial_data,
+            computer.clone(),
+            100,
+            Arc::new(SimulatedTimeService::new()),
+            Arc::new(pow_types::FakePowHandler {}),
+        );
+        Ok(TestNode {
+            _dir: dir,
+            consensus_db,
+            ledger,
+            storage,
+            computer,
+            block_store,
+            genesis_id,
+            genesis_qc,
+        })
+    }
+
+    fn build_epoch_chain(
+        signers: &[ValidatorSigner], node: &TestNode,
+    ) -> anyhow::Result<(Vec<Block>, Vec<QuorumCert>)> {
+        let state = node.ledger.get_latest_pos_state();
+        let verifier = state.epoch_state().verifier();
+        let mut qcs = vec![node.genesis_qc.clone()];
+        let mut blocks = Vec::new();
+        for round in 1..=ROUND_PER_TERM + 1 {
+            let parent = qcs.last().unwrap().clone();
+            let timestamp = if parent.certified_block().has_reconfiguration() {
+                parent.certified_block().timestamp_usecs()
+            } else {
+                round
+            };
+            let block = Block::new_proposal(
+                vec![],
+                round,
+                timestamp,
+                parent.clone(),
+                &signers[0],
+            );
+            let result = node.computer.compute(&block, block.parent_id(), true)?;
+            let executed = ExecutedBlock::new(block, result);
+            let data = VoteData::new(
+                executed.block_info(),
+                parent.certified_block().clone(),
+            );
+            let info = SafetyRules::construct_ledger_info(
+                executed.block(),
+                data.hash(),
+            )?;
+            let signatures = signers
+                .iter()
+                .map(|s| (s.author(), s.sign(&info)))
+                .collect();
+            let qc = QuorumCert::new(
+                data,
+                LedgerInfoWithSignatures::new(info, signatures),
+            );
+            qc.verify(verifier)?;
+            qcs.push(qc);
+            blocks.push(executed.block().clone());
+        }
+        Ok((blocks, qcs))
+    }
+
+    fn make_validators() -> (
+        Vec<(NodeID, u64)>,
+        Vec<(AccountAddress, u64)>,
+        Vec<ValidatorSigner>,
+    ) {
+        let (nodes, signers): (Vec<_>, Vec<_>) = (0..4)
+            .map(|_| {
+                let key = ConsensusPrivateKey::generate_for_testing();
+                let vrf = ConsensusVRFPrivateKey::generate_for_testing();
+                let node = NodeID::new(key.public_key(), vrf.public_key());
+                let signer = ValidatorSigner::new(node.addr, key, Some(vrf));
+                ((node, 1), signer)
+            })
+            .unzip();
+        let committee = signers.iter().map(|s| (s.author(), 1)).collect();
+        (nodes, committee, signers)
+    }
+
+    #[tokio::test]
+    async fn catch_up_batch_commit_matches_per_block_and_recovers(
+    ) -> anyhow::Result<()> {
+        let (nodes, committee, signers) = make_validators();
+        let builder = make_test_node(&nodes, &committee)?;
+        let (blocks, qcs) = build_epoch_chain(&signers, &builder)?;
+        let end = (ROUND_PER_TERM - 1) as usize;
+
+        // Reference node committing one block at a time (original behavior).
+        let ref_node = make_test_node(&nodes, &committee)?;
+        for block in &blocks[..end + 2] {
+            let block_qc = block.quorum_cert().clone();
+            ref_node
+                .block_store
+                .insert_single_quorum_cert(block_qc.clone())?;
+            ref_node
+                .block_store
+                .execute_and_insert_block(block.clone(), true, true)?;
+            if block_qc.commit_info().round()
+                > ref_node.block_store.root().round()
+            {
+                ref_node
+                    .block_store
+                    .commit(block_qc.ledger_info().clone())
+                    .await?;
+            }
+        }
+        ref_node
+            .block_store
+            .insert_single_quorum_cert(qcs[end + 2].clone())?;
+        ref_node
+            .block_store
+            .commit(qcs[end + 2].ledger_info().clone())
+            .await?;
+
+        // Batched catch-up node.
+        let batch_node = make_test_node(&nodes, &committee)?;
+        batch_node.storage.reset_counts();
+        batch_node.computer.reset_counts();
+
+        let target_qc = qcs[end - 1].clone();
+        let pending: Vec<Block> = blocks[..end - 1].iter().rev().cloned().collect();
+        batch_node
+            .block_store
+            .insert_catch_up_blocks_and_qc(pending, target_qc.clone())
+            .await?;
+
+        assert_eq!(batch_node.storage.save_tree_calls(), 1);
+        assert_eq!(batch_node.computer.commit_calls(), 0);
+
+        batch_node
+            .block_store
+            .commit(target_qc.ledger_info().clone())
+            .await?;
+        assert_eq!(batch_node.computer.commit_calls(), 1);
+        let mid_recovery = batch_node.storage.recover();
+        assert_eq!(
+            mid_recovery.root_block().id(),
+            target_qc.commit_info().id()
+        );
+
+        // Now complete the remaining blocks through epoch end.
+        let remaining_pending: Vec<Block> =
+            blocks[end - 1..end + 2].iter().rev().cloned().collect();
+        let final_qc = qcs[end + 2].clone();
+        batch_node
+            .block_store
+            .insert_catch_up_blocks_and_qc(remaining_pending, final_qc.clone())
+            .await?;
+        batch_node
+            .block_store
+            .commit(final_qc.ledger_info().clone())
+            .await?;
+
+        // Verify full state equivalence with per-block reference node.
+        for block in &blocks[..end] {
+            let id = block.id();
+            assert_eq!(
+                batch_node.ledger.get_committed_block_by_hash(&id)?,
+                ref_node.ledger.get_committed_block_by_hash(&id)?
+            );
+            assert_eq!(
+                batch_node.ledger.get_block_ledger_info(&id)?,
+                ref_node.ledger.get_block_ledger_info(&id)?
+            );
+            assert_eq!(
+                batch_node.ledger.get_ledger_info_by_voted_block(&id)?,
+                ref_node.ledger.get_ledger_info_by_voted_block(&id)?
+            );
+        }
+        assert!(batch_node
+            .ledger
+            .get_block_ledger_info(&batch_node.genesis_id)
+            .is_err());
+        assert_eq!(
+            batch_node.ledger.get_reward_event(1)?,
+            ref_node.ledger.get_reward_event(1)?
+        );
+        assert_eq!(
+            batch_node.ledger.get_latest_pos_state().current_view(),
+            ref_node.ledger.get_latest_pos_state().current_view()
+        );
+        assert_eq!(
+            batch_node.ledger.get_latest_pos_state().epoch_state(),
+            ref_node.ledger.get_latest_pos_state().epoch_state()
+        );
+        let end_recovery = batch_node.storage.recover();
+        assert_eq!(
+            end_recovery.root_block().id(),
+            Block::make_genesis_block_from_ledger_info(final_qc.ledger_info().ledger_info())
+                .id()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn catch_up_flushes_at_batch_size_and_tail_gap(
+    ) -> anyhow::Result<()> {
+        let (nodes, committee, signers) = make_validators();
+        let builder = make_test_node(&nodes, &committee)?;
+        let (blocks, qcs) = build_epoch_chain(&signers, &builder)?;
+
+        // Part 1: mid-loop flush when uncommitted_blocks hits batch_size = 10.
+        let batch_node = make_test_node(&nodes, &committee)?;
+        batch_node.storage.reset_counts();
+        batch_node.computer.reset_counts();
+        let pending: Vec<Block> = blocks[..25].iter().rev().cloned().collect();
+        let target_qc = qcs[25].clone();
+        batch_node
+            .block_store
+            .insert_catch_up_blocks_and_qc_with_batch_size(
+                pending,
+                target_qc.clone(),
+                10,
+            )
+            .await?;
+        assert!(batch_node.storage.save_tree_calls() >= 2);
+        assert!(batch_node.storage.save_tree_calls() <= 4);
+        assert!(batch_node.computer.commit_calls() >= 2);
+        assert!(batch_node.computer.commit_calls() <= 3);
+        batch_node
+            .block_store
+            .commit(target_qc.ledger_info().clone())
+            .await?;
+        assert_eq!(
+            batch_node.block_store.root().id(),
+            target_qc.commit_info().id()
+        );
+
+        // Part 2: tail QC has empty commit_info (round == 0) due to round gap,
+        // while an earlier block_qc committed a block. Ensure it gets committed.
+        let gap_node = make_test_node(&nodes, &committee)?;
+        let state = gap_node.ledger.get_latest_pos_state();
+        let verifier = state.epoch_state().verifier();
+        let mut gap_blocks = blocks[..6].to_vec();
+        let gap_parent_qc = qcs[6].clone();
+        let skip_block = Block::new_proposal(
+            vec![],
+            8, // gap over round 7 -> 3-chain broken -> empty commit_info
+            8,
+            gap_parent_qc.clone(),
+            &signers[0],
+        );
+        let res = builder
+            .computer
+            .compute(&skip_block, skip_block.parent_id(), true)?;
+        let executed = ExecutedBlock::new(skip_block, res);
+        let data = VoteData::new(
+            executed.block_info(),
+            gap_parent_qc.certified_block().clone(),
+        );
+        let info =
+            SafetyRules::construct_ledger_info(executed.block(), data.hash())?;
+        assert_eq!(info.commit_info().round(), 0);
+        let signatures = signers
+            .iter()
+            .map(|s| (s.author(), s.sign(&info)))
+            .collect();
+        let gap_qc = QuorumCert::new(
+            data,
+            LedgerInfoWithSignatures::new(info, signatures),
+        );
+        gap_qc.verify(verifier)?;
+        gap_blocks.push(executed.block().clone());
+
+        let expected_commit_round =
+            gap_blocks[6].quorum_cert().commit_info().round();
+        assert!(expected_commit_round > 0);
+        let pending_gap: Vec<Block> = gap_blocks.into_iter().rev().collect();
+        gap_node
+            .block_store
+            .insert_catch_up_blocks_and_qc(pending_gap, gap_qc)
+            .await?;
+        assert_eq!(gap_node.block_store.root().round(), expected_commit_round);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn catch_up_flushes_staged_tree_on_mid_batch_error(
+    ) -> anyhow::Result<()> {
+        let (nodes, committee, signers) = make_validators();
+        let builder = make_test_node(&nodes, &committee)?;
+        let (blocks, _qcs) = build_epoch_chain(&signers, &builder)?;
+
+        let node = make_test_node(&nodes, &committee)?;
+        node.storage.reset_counts();
+        node.computer.reset_counts();
+
+        // First 2 blocks are valid; 3rd block references a missing parent QC.
+        let bad_block = Block::new_proposal(
+            vec![],
+            blocks[5].round(),
+            blocks[5].timestamp_usecs(),
+            blocks[5].quorum_cert().clone(),
+            &signers[0],
+        );
+        let pending = vec![bad_block, blocks[1].clone(), blocks[0].clone()];
+        let err = node
+            .block_store
+            .insert_catch_up_blocks_and_qc(pending, blocks[5].quorum_cert().clone())
+            .await;
+        assert!(err.is_err());
+        assert_eq!(node.storage.save_tree_calls(), 1);
+        let persisted_blocks = node.consensus_db.get_blocks()?;
+        assert!(persisted_blocks.contains_key(&blocks[0].id()));
+        assert!(persisted_blocks.contains_key(&blocks[1].id()));
+        Ok(())
+    }
 }

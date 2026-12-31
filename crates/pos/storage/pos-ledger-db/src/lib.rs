@@ -431,6 +431,7 @@ impl DbWriter for PosLedgerDB {
             HashValue,
             LedgerInfoWithSignatures,
         )>,
+        extra_block_ledger_infos: Vec<LedgerInfoWithSignatures>,
     ) -> Result<()> {
         gauged_api("save_transactions", || {
             let num_txns = txns_to_commit.len() as u64;
@@ -472,6 +473,37 @@ impl DbWriter for PosLedgerDB {
                     &ledger_info,
                     &mut cs,
                 )?;
+                if let Some(x) = ledger_info_with_sigs {
+                    let commit_info = ledger_info.ledger_info().commit_info();
+                    if commit_info.round() > 0
+                        && commit_info.id() != HashValue::zero()
+                        && commit_info.epoch() == x.ledger_info().epoch()
+                        && commit_info.round() <= x.ledger_info().round()
+                    {
+                        self.ledger_store.put_ledger_info_by_block(
+                            &commit_info.id(),
+                            &ledger_info,
+                            &mut cs,
+                        )?;
+                    }
+                }
+            }
+
+            if let Some(x) = ledger_info_with_sigs {
+                for ledger_info in extra_block_ledger_infos {
+                    let commit_info = ledger_info.ledger_info().commit_info();
+                    if commit_info.round() > 0
+                        && commit_info.id() != HashValue::zero()
+                        && commit_info.epoch() == x.ledger_info().epoch()
+                        && commit_info.round() <= x.ledger_info().round()
+                    {
+                        self.ledger_store.put_ledger_info_by_block(
+                            &commit_info.id(),
+                            &ledger_info,
+                            &mut cs,
+                        )?;
+                    }
+                }
             }
 
             // If expected ledger info is provided, verify result root hash and

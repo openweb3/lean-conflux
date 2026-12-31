@@ -726,6 +726,7 @@ impl BlockExecutor for Executor {
         let blocks = arc_blocks.iter().map(|b| b.lock()).collect::<Vec<_>>();
         let mut committed_blocks = Vec::new();
         let mut signatures_vec = Vec::new();
+        let mut extra_block_ledger_infos = Vec::new();
         if ledger_info_with_sigs.ledger_info().epoch() != 0 {
             for b in &blocks {
                 let ledger_block = self
@@ -772,6 +773,27 @@ impl BlockExecutor for Executor {
                 // block in an epoch as the QC is within another
                 // unknown child block.
                 assert!(ledger_info_with_sigs.ledger_info().ends_epoch());
+            }
+            // Populate LedgerInfoByBlockSchema for B_{k-1} from a direct child
+            // B_{k+1} of last_block (B_k), since B_{k+1} is not in `blocks`
+            // and at epoch end it will never be committed in a later batch.
+            let last_spec_block = blocks.last().expect("not empty");
+            let last_parent_id =
+                committed_blocks.last().expect("not empty").parent_hash;
+            for child in last_spec_block.children() {
+                let child_id = child.lock().id();
+                if let Some(child_qc) =
+                    self.consensus_db.get_qc_for_block(&child_id)?
+                {
+                    let commit_info = child_qc.commit_info();
+                    if commit_info.round() > 0
+                        && commit_info.id() == last_parent_id
+                    {
+                        extra_block_ledger_infos
+                            .push(child_qc.ledger_info().clone());
+                        break;
+                    }
+                }
             }
         } else {
             committed_blocks.push(CommittedBlock {
@@ -875,6 +897,7 @@ impl BlockExecutor for Executor {
                 Some(pos_state_to_commit),
                 committed_blocks,
                 signatures_vec,
+                extra_block_ledger_infos,
             )?;
         }
 

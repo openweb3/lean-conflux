@@ -130,6 +130,23 @@ fn committed_child_updates_parent_signatures_across_batches() -> Result<()> {
     for pair in blocks[..end].windows(2) {
         assert_eq!(&read(&pair[0])?, pair[1].quorum_cert().ledger_info());
     }
+    // Every committed block (including B_{k-2}, B_{k-1}, and B_k at epoch end)
+    // must have LedgerInfoByBlockSchema populated for RPC lookups, while
+    // genesis must not.
+    assert!(ledger.get_block_ledger_info(&genesis).is_err());
+    for block in &blocks[..end] {
+        assert!(ledger.get_block_ledger_info(&block.id()).is_ok());
+    }
+    for block in &blocks[1..end] {
+        let qc_li = block.quorum_cert().ledger_info();
+        let commit_info = qc_li.ledger_info().commit_info();
+        if commit_info.round() > 0 && commit_info.id() != HashValue::zero() {
+            assert_eq!(
+                &ledger.get_block_ledger_info(&commit_info.id())?,
+                qc_li
+            );
+        }
+    }
     // The epoch tip has no committed child. Its local QC stays available,
     // but is not part of the epoch's reward calculation.
     assert_eq!(read(&blocks[end - 1])?.signatures().len(), 3);
