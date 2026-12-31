@@ -13,7 +13,9 @@ use crate::pos::consensus::{
 use anyhow::{bail, format_err};
 use consensus_types::{
     block::Block,
-    block_retrieval::{BlockRetrievalRequest, BlockRetrievalStatus},
+    block_retrieval::{
+        BlockRetrievalRequest, BlockRetrievalResponse, BlockRetrievalStatus,
+    },
     common::{Author, Round},
     executed_block::ExecutedBlock,
     quorum_cert::QuorumCert,
@@ -38,65 +40,215 @@ pub const BLOCK_FETCH_BATCH_MAX_SIZE: u64 = 128;
 pub const CATCH_UP_COMMIT_BATCH_SIZE: usize =
     BLOCK_FETCH_BATCH_MAX_SIZE as usize;
 
+struct PeerInFlightState {
+    in_flight: HashMap<AccountAddress, Option<u64>>,
+    current_epoch: u64,
+    current_epoch_fetched: bool,
+    reserved_preferred: Option<AccountAddress>,
+    priority_waiters: usize,
+}
+
+impl Default for PeerInFlightState {
+    fn default() -> Self {
+        Self {
+            in_flight: HashMap::new(),
+            current_epoch: u64::MAX,
+            current_epoch_fetched: false,
+            reserved_preferred: None,
+            priority_waiters: 0,
+        }
+    }
+}
+
+fn is_priority_epoch(request_epoch: Option<u64>, current_epoch: u64) -> bool {
+    request_epoch.map_or(true, |epoch| epoch <= current_epoch)
+}
+
 /// Coordinates concurrent `BlockRetrievalRequest` calls across peers so we
 /// do not send multiple in-flight requests to the same peer (remote nodes keep
-/// only a size-1 LIFO slot per sender and drop older requests).
+/// only a size-1 LIFO slot per sender and drop older requests), while giving
+/// the current epoch priority and capping speculative lookahead to spare peers.
 #[derive(Clone, Default)]
 pub struct PeerInFlightTracker {
-    in_flight: Arc<Mutex<HashSet<AccountAddress>>>,
+    state: Arc<Mutex<PeerInFlightState>>,
     notify: Arc<Notify>,
 }
 
 impl PeerInFlightTracker {
     pub fn new() -> Self { Self::default() }
 
+    pub fn with_preferred_peer(
+        current_epoch: u64, preferred_peer: AccountAddress,
+    ) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(PeerInFlightState {
+                current_epoch,
+                reserved_preferred: Some(preferred_peer),
+                ..PeerInFlightState::default()
+            })),
+            notify: Arc::new(Notify::new()),
+        }
+    }
+
+    pub fn set_current_epoch(&self, epoch: u64, fetched: bool) {
+        {
+            let mut state = self.state.lock();
+            state.current_epoch = epoch;
+            state.current_epoch_fetched = fetched;
+        }
+        self.notify.notify_waiters();
+    }
+
+    pub fn set_current_epoch_fetched(&self, fetched: bool) {
+        {
+            let mut state = self.state.lock();
+            state.current_epoch_fetched = fetched;
+        }
+        self.notify.notify_waiters();
+    }
+
+    #[cfg(test)]
     async fn acquire(
         &self, preferred: Option<AccountAddress>,
         candidates: &mut Vec<AccountAddress>,
     ) -> Option<(AccountAddress, PeerLeaseGuard)> {
+        self.acquire_for_epoch(preferred, candidates, None).await
+    }
+
+    async fn acquire_for_epoch(
+        &self, preferred: Option<AccountAddress>,
+        candidates: &mut Vec<AccountAddress>, request_epoch: Option<u64>,
+    ) -> Option<(AccountAddress, PeerLeaseGuard)> {
         if candidates.is_empty() {
             return None;
         }
+        let mut priority_guard: Option<PriorityWaiterGuard> = None;
         loop {
             let notified = self.notify.notified();
             tokio::pin!(notified);
-            {
-                let mut busy = self.in_flight.lock();
-                if let Some(pref) = preferred {
-                    if let Some(pos) = candidates.iter().position(|p| *p == pref)
-                    {
-                        if !busy.contains(&pref) {
-                            let peer = candidates.remove(pos);
-                            busy.insert(peer);
-                            return Some((
+            let acquired = {
+                let mut state = self.state.lock();
+                let is_priority =
+                    is_priority_epoch(request_epoch, state.current_epoch);
+                if is_priority {
+                    let chosen = preferred
+                        .and_then(|pref| {
+                            candidates.iter().position(|p| *p == pref)
+                        })
+                        .filter(|&pos| {
+                            !state.in_flight.contains_key(&candidates[pos])
+                        })
+                        .or_else(|| {
+                            let avail: Vec<usize> = candidates
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(idx, p)| {
+                                    (!state.in_flight.contains_key(p))
+                                        .then_some(idx)
+                                })
+                                .collect();
+                            if avail.is_empty() {
+                                None
+                            } else {
+                                Some(avail[rng().random_range(0..avail.len())])
+                            }
+                        });
+                    if let Some(pos) = chosen {
+                        let peer = candidates.remove(pos);
+                        state.in_flight.insert(peer, request_epoch);
+                        Some((
+                            peer,
+                            PeerLeaseGuard {
                                 peer,
-                                PeerLeaseGuard {
-                                    peer,
-                                    tracker: self.clone(),
-                                },
-                            ));
+                                tracker: self.clone(),
+                            },
+                        ))
+                    } else {
+                        if priority_guard.is_none() {
+                            state.priority_waiters += 1;
+                            priority_guard = Some(PriorityWaiterGuard {
+                                tracker: self.clone(),
+                            });
                         }
+                        notified.as_mut().enable();
+                        None
+                    }
+                } else {
+                    let allowed = if state.priority_waiters > 0 {
+                        false
+                    } else {
+                        let spare_slots = candidates.len().saturating_sub(1);
+                        let active_speculative = state
+                            .in_flight
+                            .values()
+                            .filter(|&&e| {
+                                !is_priority_epoch(e, state.current_epoch)
+                            })
+                            .count();
+                        if !state.current_epoch_fetched {
+                            active_speculative < spare_slots
+                        } else if request_epoch
+                            == Some(state.current_epoch.saturating_add(1))
+                        {
+                            true
+                        } else {
+                            active_speculative < spare_slots
+                        }
+                    };
+                    let chosen = if allowed {
+                        let reserve_pref = (!state.current_epoch_fetched)
+                            .then_some(state.reserved_preferred)
+                            .flatten();
+                        let avail: Vec<usize> = candidates
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(idx, p)| {
+                                (!state.in_flight.contains_key(p)
+                                    && reserve_pref != Some(*p))
+                                .then_some(idx)
+                            })
+                            .collect();
+                        if avail.is_empty() {
+                            None
+                        } else {
+                            let pref_pos = if state.current_epoch_fetched {
+                                preferred
+                                    .and_then(|pref| {
+                                        avail
+                                            .iter()
+                                            .copied()
+                                            .find(|&idx| {
+                                                candidates[idx] == pref
+                                            })
+                                    })
+                            } else {
+                                None
+                            };
+                            Some(pref_pos.unwrap_or_else(|| {
+                                avail[rng().random_range(0..avail.len())]
+                            }))
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(pos) = chosen {
+                        let peer = candidates.remove(pos);
+                        state.in_flight.insert(peer, request_epoch);
+                        Some((
+                            peer,
+                            PeerLeaseGuard {
+                                peer,
+                                tracker: self.clone(),
+                            },
+                        ))
+                    } else {
+                        notified.as_mut().enable();
+                        None
                     }
                 }
-                let avail: Vec<usize> = candidates
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(idx, p)| (!busy.contains(p)).then_some(idx))
-                    .collect();
-                if !avail.is_empty() {
-                    let pick = avail[rng().random_range(0..avail.len())];
-                    let peer = candidates.remove(pick);
-                    busy.insert(peer);
-                    return Some((
-                        peer,
-                        PeerLeaseGuard {
-                            peer,
-                            tracker: self.clone(),
-                        },
-                    ));
-                }
-                // Register before releasing `busy` to avoid lost wakeups.
-                notified.as_mut().enable();
+            };
+            if let Some(result) = acquired {
+                return Some(result);
             }
             let _ = tokio::time::timeout(Duration::from_millis(50), notified)
                 .await;
@@ -105,7 +257,21 @@ impl PeerInFlightTracker {
 
     #[cfg(test)]
     fn is_in_flight(&self, peer: &AccountAddress) -> bool {
-        self.in_flight.lock().contains(peer)
+        self.state.lock().in_flight.contains_key(peer)
+    }
+}
+
+struct PriorityWaiterGuard {
+    tracker: PeerInFlightTracker,
+}
+
+impl Drop for PriorityWaiterGuard {
+    fn drop(&mut self) {
+        {
+            let mut state = self.tracker.state.lock();
+            state.priority_waiters = state.priority_waiters.saturating_sub(1);
+        }
+        self.tracker.notify.notify_waiters();
     }
 }
 
@@ -116,7 +282,7 @@ struct PeerLeaseGuard {
 
 impl Drop for PeerLeaseGuard {
     fn drop(&mut self) {
-        self.tracker.in_flight.lock().remove(&self.peer);
+        self.tracker.state.lock().in_flight.remove(&self.peer);
         self.tracker.notify.notify_waiters();
     }
 }
@@ -498,6 +664,7 @@ pub struct BlockRetriever {
     network: ConsensusNetworkSender,
     preferred_peer: Author,
     in_flight_peers: Option<PeerInFlightTracker>,
+    request_epoch: Option<u64>,
 }
 
 impl BlockRetriever {
@@ -508,6 +675,7 @@ impl BlockRetriever {
             network,
             preferred_peer,
             in_flight_peers: None,
+            request_epoch: None,
         }
     }
 
@@ -519,6 +687,19 @@ impl BlockRetriever {
             network,
             preferred_peer,
             in_flight_peers: Some(in_flight_peers),
+            request_epoch: None,
+        }
+    }
+
+    pub fn with_in_flight_tracker_for_epoch(
+        network: ConsensusNetworkSender, preferred_peer: Author,
+        in_flight_peers: PeerInFlightTracker, epoch: u64,
+    ) -> Self {
+        Self {
+            network,
+            preferred_peer,
+            in_flight_peers: Some(in_flight_peers),
+            request_epoch: Some(epoch),
         }
     }
 
@@ -540,7 +721,6 @@ impl BlockRetriever {
         self.request_block(num_blocks, block_id).await
     }
 
-    #[allow(dead_code)]
     pub async fn retrieve_block_for_ledger_info(
         &mut self, ledger_info: &LedgerInfoWithSignatures,
     ) -> anyhow::Result<Block> {
@@ -599,7 +779,7 @@ impl BlockRetriever {
     async fn request_block(
         &mut self, num_blocks: u64, block_id: HashValue,
     ) -> anyhow::Result<Vec<Block>> {
-        let mut peers: Vec<AccountAddress> = self
+        let all_peers: Vec<AccountAddress> = self
             .network
             .network_sender()
             .protocol_handler
@@ -609,62 +789,144 @@ impl BlockRetriever {
             .filter(|p| **p != self.network.author)
             .map(Clone::clone)
             .collect();
-        let mut attempt = 0_u32;
-        loop {
-            if peers.is_empty() {
-                bail!(
-                    "Failed to fetch block {} in {} attempts: no more peers available",
-                    block_id,
-                    attempt
-                );
-            }
-            let (peer, _lease) = match &self.in_flight_peers {
+        let network = &self.network;
+        request_block_with_fallback(
+            &all_peers,
+            self.preferred_peer,
+            self.in_flight_peers.as_ref(),
+            self.request_epoch,
+            num_blocks,
+            block_id,
+            |peer, batch_size, timeout| {
+                let mut network = network.clone();
+                async move {
+                    network
+                        .request_block(
+                            BlockRetrievalRequest::new(block_id, batch_size),
+                            peer,
+                            timeout,
+                        )
+                        .await
+                }
+            },
+        )
+        .await
+    }
+}
+
+fn next_smaller_batch_size(current: u64) -> Option<u64> {
+    (current > 1).then_some((current / 2).max(1))
+}
+
+async fn request_block_with_fallback<F, Fut>(
+    all_peers: &[AccountAddress], preferred_peer: Author,
+    in_flight_peers: Option<&PeerInFlightTracker>, request_epoch: Option<u64>,
+    num_blocks: u64, block_id: HashValue, mut fetch_from_peer: F,
+) -> anyhow::Result<Vec<Block>>
+where
+    F: FnMut(AccountAddress, u64, Duration) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<BlockRetrievalResponse>>,
+{
+    let mut current_batch_size = num_blocks.max(1);
+    let mut id_not_found_peers: HashSet<AccountAddress> = HashSet::new();
+    let mut total_attempts = 0_u32;
+
+    loop {
+        let mut peers: Vec<AccountAddress> = all_peers
+            .iter()
+            .copied()
+            .filter(|p| !id_not_found_peers.contains(p))
+            .collect();
+        if peers.is_empty() {
+            bail!(
+                "Failed to fetch block {} in {} attempts: no more peers available",
+                block_id,
+                total_attempts
+            );
+        }
+
+        let mut round_attempt = 0_u32;
+        while !peers.is_empty() {
+            let (peer, _lease) = match in_flight_peers {
                 Some(tracker) => {
-                    let preferred = (attempt == 0).then_some(self.preferred_peer);
-                    match tracker.acquire(preferred, &mut peers).await {
+                    let preferred = (round_attempt == 0).then_some(preferred_peer);
+                    match tracker
+                        .acquire_for_epoch(preferred, &mut peers, request_epoch)
+                        .await
+                    {
                         Some((p, g)) => (p, Some(g)),
                         None => continue,
                     }
                 }
-                None => (self.pick_peer(attempt, &mut peers), None),
+                None => {
+                    (pick_peer_from_list(preferred_peer, round_attempt, &mut peers), None)
+                }
             };
-            attempt += 1;
+            round_attempt += 1;
+            total_attempts += 1;
 
             diem_debug!(
                 LogSchema::new(LogEvent::RetrieveBlock).remote_peer(peer),
                 block_id = block_id,
+                batch_size = current_batch_size,
                 "Fetching block, attempt {}",
-                attempt
+                total_attempts
             );
-            let response = self
-                .network
-                .request_block(
-                    BlockRetrievalRequest::new(block_id, num_blocks),
-                    peer,
-                    retrieval_timeout(attempt),
-                )
-                .await;
-            match response.and_then(|result| {
-                if result.status() == BlockRetrievalStatus::Succeeded {
-                    Ok(result.blocks().clone())
-                } else {
-                    Err(format_err!("{:?}", result.status()))
+            let response = fetch_from_peer(
+                peer,
+                current_batch_size,
+                retrieval_timeout(round_attempt),
+            )
+            .await;
+            match response {
+                Ok(result) if result.status() == BlockRetrievalStatus::Succeeded => {
+                    return Ok(result.blocks().clone());
                 }
-            }) {
-                result @ Ok(_) => return result,
+                Ok(result)
+                    if result.status() == BlockRetrievalStatus::IdNotFound =>
+                {
+                    id_not_found_peers.insert(peer);
+                    diem_warn!(
+                        remote_peer = peer,
+                        block_id = block_id,
+                        batch_size = current_batch_size,
+                        "Peer reported IdNotFound for block, skipping on smaller retries",
+                    );
+                }
+                Ok(result) => diem_warn!(
+                    remote_peer = peer,
+                    block_id = block_id,
+                    batch_size = current_batch_size,
+                    error = ?result.status(),
+                    "Failed to fetch block, trying another peer",
+                ),
                 Err(e) => diem_warn!(
                     remote_peer = peer,
                     block_id = block_id,
-                    error = ?e, "Failed to fetch block, trying another peer",
+                    batch_size = current_batch_size,
+                    error = ?e,
+                    "Failed to fetch block, trying another peer",
                 ),
             }
         }
-    }
 
-    fn pick_peer(
-        &self, attempt: u32, peers: &mut Vec<AccountAddress>,
-    ) -> AccountAddress {
-        pick_peer_from_list(self.preferred_peer, attempt, peers)
+        if all_peers.iter().any(|p| !id_not_found_peers.contains(p)) {
+            if let Some(smaller) = next_smaller_batch_size(current_batch_size) {
+                diem_warn!(
+                    block_id = block_id,
+                    failed_batch_size = current_batch_size,
+                    next_batch_size = smaller,
+                    "Failed to fetch block batch from all peers; retrying with smaller batch size",
+                );
+                current_batch_size = smaller;
+                continue;
+            }
+        }
+        bail!(
+            "Failed to fetch block {} in {} attempts: no more peers available",
+            block_id,
+            total_attempts
+        );
     }
 }
 
@@ -1767,6 +2029,219 @@ mod tests {
         assert!(tracker.is_in_flight(&p2));
         drop(guard2);
         assert!(!tracker.is_in_flight(&p2));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn peer_in_flight_tracker_prioritizes_current_epoch_and_limits_speculation(
+    ) -> anyhow::Result<()> {
+        let p1 = AccountAddress::new([1u8; 32]);
+        let p2 = AccountAddress::new([2u8; 32]);
+
+        // 1-peer case: reserve the single peer until current epoch is fetched,
+        // allow epoch+1 while executing on CPU, and preempt speculation for
+        // priority waiters.
+        let tracker = PeerInFlightTracker::with_preferred_peer(10, p1);
+        let t_spec11 = tracker.clone();
+        let spec11 = tokio::spawn(async move {
+            let mut c = vec![p1];
+            t_spec11.acquire_for_epoch(Some(p1), &mut c, Some(11)).await
+        });
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        assert!(!spec11.is_finished());
+
+        let mut c10 = vec![p1];
+        let (peer10, guard10) = tracker
+            .acquire_for_epoch(Some(p1), &mut c10, Some(10))
+            .await
+            .expect("current epoch gets single peer");
+        assert_eq!(peer10, p1);
+
+        drop(guard10);
+        tracker.set_current_epoch_fetched(true);
+        let (peer11, guard11) = tokio::time::timeout(Duration::from_secs(1), spec11)
+            .await??
+            .expect("epoch+1 wakes after current epoch fetched");
+        assert_eq!(peer11, p1);
+
+        let t_spec12 = tracker.clone();
+        let spec12 = tokio::spawn(async move {
+            let mut c = vec![p1];
+            t_spec12.acquire_for_epoch(Some(p1), &mut c, Some(12)).await
+        });
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        assert!(!spec12.is_finished());
+
+        // Foreground priority waiter preempts speculative re-acquisition.
+        let t_prio = tracker.clone();
+        let prio_waiter = tokio::spawn(async move {
+            let mut c = vec![p1];
+            t_prio.acquire_for_epoch(Some(p1), &mut c, None).await
+        });
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        assert!(!prio_waiter.is_finished());
+
+        drop(guard11);
+        let t_spec11_retry = tracker.clone();
+        let spec11_retry = tokio::spawn(async move {
+            let mut c = vec![p1];
+            t_spec11_retry
+                .acquire_for_epoch(Some(p1), &mut c, Some(11))
+                .await
+        });
+        let (prio_peer, prio_guard) =
+            tokio::time::timeout(Duration::from_secs(1), prio_waiter)
+                .await??
+                .expect("priority waiter wins released lease");
+        assert_eq!(prio_peer, p1);
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        assert!(!spec11_retry.is_finished());
+
+        // Promoting current epoch to 11 lets epoch 11 proceed once free.
+        tracker.set_current_epoch(11, false);
+        drop(prio_guard);
+        let (promoted_peer, promoted_guard) =
+            tokio::time::timeout(Duration::from_secs(1), spec11_retry)
+                .await??
+                .expect("promoted epoch 11 acquires peer");
+        assert_eq!(promoted_peer, p1);
+        spec12.abort();
+        drop(promoted_guard);
+
+        // 2-peer case: speculation uses spare peer p2, never p1 while current
+        // epoch is fetching, and caps active speculative count at 1 spare slot.
+        let tracker = PeerInFlightTracker::with_preferred_peer(10, p1);
+        let mut c11 = vec![p1, p2];
+        let (spec_peer, spec_guard) = tracker
+            .acquire_for_epoch(Some(p1), &mut c11, Some(11))
+            .await
+            .expect("speculative acquires spare peer");
+        assert_eq!(spec_peer, p2);
+
+        let t_spec12 = tracker.clone();
+        let spec12 = tokio::spawn(async move {
+            let mut c = vec![p1, p2];
+            t_spec12.acquire_for_epoch(Some(p1), &mut c, Some(12)).await
+        });
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        assert!(!spec12.is_finished());
+
+        let mut c10 = vec![p1, p2];
+        let (cur_peer, cur_guard) = tracker
+            .acquire_for_epoch(Some(p1), &mut c10, Some(10))
+            .await
+            .expect("current epoch gets preferred peer");
+        assert_eq!(cur_peer, p1);
+
+        spec12.abort();
+        drop(cur_guard);
+        drop(spec_guard);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn request_block_shrinks_batch_size_and_skips_id_not_found_peers(
+    ) -> anyhow::Result<()> {
+        let p1 = AccountAddress::new([1u8; 32]);
+        let p2 = AccountAddress::new([2u8; 32]);
+        let block_id = HashValue::zero();
+
+        // Oversized response: both peers reject > 60, succeed at <= 60.
+        let calls = Arc::new(Mutex::new(Vec::<(AccountAddress, u64)>::new()));
+        let calls_ref = Arc::clone(&calls);
+        let res = request_block_with_fallback(
+            &[p1, p2],
+            p1,
+            None,
+            None,
+            128,
+            block_id,
+            move |peer, batch_size, _timeout| {
+                let calls = Arc::clone(&calls_ref);
+                async move {
+                    calls.lock().push((peer, batch_size));
+                    if batch_size > 60 {
+                        Err(format_err!("packet too large"))
+                    } else {
+                        Ok(BlockRetrievalResponse::new(
+                            BlockRetrievalStatus::Succeeded,
+                            vec![],
+                        ))
+                    }
+                }
+            },
+        )
+        .await;
+        assert!(res.is_ok());
+        assert_eq!(
+            *calls.lock(),
+            vec![
+                (p1, 128),
+                (p2, 128),
+                (p1, 64),
+                (p2, 64),
+                (p1, 32),
+            ]
+        );
+
+        // All IdNotFound: each peer queried once at 128, no shrinking.
+        let calls = Arc::new(Mutex::new(Vec::<(AccountAddress, u64)>::new()));
+        let calls_ref = Arc::clone(&calls);
+        let res = request_block_with_fallback(
+            &[p1, p2],
+            p1,
+            None,
+            None,
+            128,
+            block_id,
+            move |peer, batch_size, _timeout| {
+                let calls = Arc::clone(&calls_ref);
+                async move {
+                    calls.lock().push((peer, batch_size));
+                    Ok(BlockRetrievalResponse::new(
+                        BlockRetrievalStatus::IdNotFound,
+                        vec![],
+                    ))
+                }
+            },
+        )
+        .await;
+        assert!(res.is_err());
+        assert_eq!(*calls.lock(), vec![(p1, 128), (p2, 128)]);
+
+        // Mixed: p1 reports IdNotFound, p2 fails at 128 and succeeds at 64.
+        let calls = Arc::new(Mutex::new(Vec::<(AccountAddress, u64)>::new()));
+        let calls_ref = Arc::clone(&calls);
+        let res = request_block_with_fallback(
+            &[p1, p2],
+            p1,
+            None,
+            None,
+            128,
+            block_id,
+            move |peer, batch_size, _timeout| {
+                let calls = Arc::clone(&calls_ref);
+                async move {
+                    calls.lock().push((peer, batch_size));
+                    if peer == p1 {
+                        Ok(BlockRetrievalResponse::new(
+                            BlockRetrievalStatus::IdNotFound,
+                            vec![],
+                        ))
+                    } else if batch_size > 64 {
+                        Err(format_err!("packet too large"))
+                    } else {
+                        Ok(BlockRetrievalResponse::new(
+                            BlockRetrievalStatus::Succeeded,
+                            vec![],
+                        ))
+                    }
+                }
+            },
+        )
+        .await;
+        assert!(res.is_ok());
+        assert_eq!(*calls.lock(), vec![(p1, 128), (p2, 128), (p2, 64)]);
         Ok(())
     }
 

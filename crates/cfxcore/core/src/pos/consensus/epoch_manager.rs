@@ -450,12 +450,14 @@ impl EpochManager {
             self.epoch_state().verifier().clone(),
         );
 
-        let in_flight_peers = PeerInFlightTracker::new();
+        let in_flight_peers =
+            PeerInFlightTracker::with_preferred_peer(self.epoch(), peer_id);
         let mut prefetch_queue = PrefetchQueue::default();
         let mut next_prefetch_idx = 0usize;
         let mut pending_pow_decisions: VecDeque<H256> = VecDeque::new();
 
         for (idx, ledger_info) in ledger_infos.iter().enumerate() {
+            in_flight_peers.set_current_epoch(self.epoch(), false);
             while next_prefetch_idx < ledger_infos.len()
                 && next_prefetch_idx <= idx + EPOCH_PREFETCH_WINDOW
                 && prefetch_queue.len() <= EPOCH_PREFETCH_WINDOW
@@ -490,11 +492,13 @@ impl EpochManager {
                 );
                 let tracker = in_flight_peers.clone();
                 let handle = tokio::spawn(async move {
-                    let mut retriever = BlockRetriever::with_in_flight_tracker(
-                        network_sender,
-                        peer_id,
-                        tracker,
-                    );
+                    let mut retriever =
+                        BlockRetriever::with_in_flight_tracker_for_epoch(
+                            network_sender,
+                            peer_id,
+                            tracker,
+                            epoch,
+                        );
                     retriever
                         .retrieve_blocks_for_ledger_info(&li_owned, stop_round)
                         .await
@@ -528,6 +532,16 @@ impl EpochManager {
 
             let current_epoch = self.processor_mut().epoch_state().epoch;
             if target_epoch == current_epoch {
+                let target_id = ledger_info.ledger_info().consensus_block_id();
+                let has_valid_prefetch = prefetched
+                    .as_ref()
+                    .and_then(|blocks| blocks.first())
+                    .map(Block::id)
+                    == Some(target_id)
+                    || self.processor_mut().block_exists(target_id);
+                if has_valid_prefetch {
+                    in_flight_peers.set_current_epoch_fetched(true);
+                }
                 reserve_pow_lead_slot(
                     self.pow_handler.as_ref(),
                     &mut pending_pow_decisions,

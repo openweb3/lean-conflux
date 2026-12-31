@@ -597,20 +597,14 @@ impl RoundManager {
                         "Ignoring prefetched blocks that do not start at {}",
                         target_id
                     );
-                    retriever
-                        .retrieve_blocks_for_ledger_info(
-                            ledger_info,
-                            self.block_store.root().round(),
-                        )
-                        .await?
+                    vec![retriever
+                        .retrieve_block_for_ledger_info(ledger_info)
+                        .await?]
                 }
                 None => {
-                    retriever
-                        .retrieve_blocks_for_ledger_info(
-                            ledger_info,
-                            self.block_store.root().round(),
-                        )
-                        .await?
+                    vec![retriever
+                        .retrieve_block_for_ledger_info(ledger_info)
+                        .await?]
                 }
             };
             let mut iter = blocks.into_iter();
