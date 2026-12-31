@@ -55,7 +55,9 @@ use safety_rules::SafetyRules;
 use crate::pos::mempool::SubmissionStatus;
 
 use super::{
-    block_storage::{BlockReader, BlockRetriever, BlockStore},
+    block_storage::{
+        BlockReader, BlockRetriever, BlockStore, PeerInFlightTracker,
+    },
     error::VerifyError,
     liveness::{
         proposal_generator::ProposalGenerator,
@@ -532,24 +534,88 @@ impl RoundManager {
         }
     }
 
+    pub fn block_store_root_round(&self) -> Round {
+        self.block_store.root().round()
+    }
+
+    pub fn block_exists(&self, block_id: HashValue) -> bool {
+        self.block_store.block_exists(block_id)
+    }
+
     /// This can only be used in `EpochManager.start_new_epoch`.
+    #[allow(dead_code)]
     pub async fn sync_to_ledger_info(
         &mut self, ledger_info: &LedgerInfoWithSignatures,
         peer_id: AccountAddress,
     ) -> Result<()> {
+        self.sync_to_ledger_info_with_prefetched(
+            ledger_info,
+            peer_id,
+            None,
+            None,
+            true,
+        )
+        .await
+    }
+
+    /// Same as `sync_to_ledger_info`, optionally consuming a prefetched block
+    /// chain (tip block followed by ancestors), sharing an in-flight peer
+    /// tracker, and deferring `wait_for_initialization` to the caller's bounded
+    /// PoS/PoW lead window.
+    pub async fn sync_to_ledger_info_with_prefetched(
+        &mut self, ledger_info: &LedgerInfoWithSignatures,
+        peer_id: AccountAddress, prefetched_blocks: Option<Vec<Block>>,
+        in_flight_peers: Option<PeerInFlightTracker>, wait_for_pow: bool,
+    ) -> Result<()> {
         diem_debug!("sync_to_ledger_info: {:?}", ledger_info);
-        let mut retriever = self.create_block_retriever(peer_id);
-        if !self
-            .block_store
-            .block_exists(ledger_info.ledger_info().consensus_block_id())
-        {
-            let block_for_ledger_info = retriever
-                .retrieve_block_for_ledger_info(ledger_info)
-                .await?;
+        let mut retriever = match in_flight_peers {
+            Some(tracker) => BlockRetriever::with_in_flight_tracker(
+                self.network.clone(),
+                peer_id,
+                tracker,
+            ),
+            None => self.create_block_retriever(peer_id),
+        };
+        let target_id = ledger_info.ledger_info().consensus_block_id();
+        if !self.block_store.block_exists(target_id) {
+            let blocks = match prefetched_blocks {
+                Some(blocks)
+                    if blocks.first().map(Block::id) == Some(target_id) =>
+                {
+                    blocks
+                }
+                Some(_) => {
+                    diem_debug!(
+                        "Ignoring prefetched blocks that do not start at {}",
+                        target_id
+                    );
+                    retriever
+                        .retrieve_blocks_for_ledger_info(
+                            ledger_info,
+                            self.block_store.root().round(),
+                        )
+                        .await?
+                }
+                None => {
+                    retriever
+                        .retrieve_blocks_for_ledger_info(
+                            ledger_info,
+                            self.block_store.root().round(),
+                        )
+                        .await?
+                }
+            };
+            let mut iter = blocks.into_iter();
+            let block_for_ledger_info = iter.next().ok_or_else(|| {
+                anyhow!("Empty block batch for ledger_info {}", target_id)
+            })?;
+            let prefetched_ancestors: Vec<Block> = iter.collect();
             self.block_store
-                .insert_quorum_cert(
+                .insert_quorum_cert_with_prefetched(
                     block_for_ledger_info.quorum_cert(),
+                    prefetched_ancestors,
                     &mut retriever,
+                    wait_for_pow,
                 )
                 .await?;
             self.block_store.execute_and_insert_block(

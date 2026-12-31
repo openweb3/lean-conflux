@@ -14,7 +14,7 @@ use anyhow::{bail, format_err};
 use consensus_types::{
     block::Block,
     block_retrieval::{BlockRetrievalRequest, BlockRetrievalStatus},
-    common::Author,
+    common::{Author, Round},
     executed_block::ExecutedBlock,
     quorum_cert::QuorumCert,
 };
@@ -24,12 +24,102 @@ use diem_types::{
     account_address::AccountAddress, epoch_change::EpochChangeProof,
     ledger_info::LedgerInfoWithSignatures,
 };
+use parking_lot::Mutex;
 use rand::{prelude::*, rng};
-use std::{clone::Clone, collections::HashMap, time::Duration};
+use std::{
+    clone::Clone,
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::sync::Notify;
 
-pub const BLOCK_FETCH_BATCH_MAX_SIZE: u64 = 60;
+pub const BLOCK_FETCH_BATCH_MAX_SIZE: u64 = 128;
 pub const CATCH_UP_COMMIT_BATCH_SIZE: usize =
     BLOCK_FETCH_BATCH_MAX_SIZE as usize;
+
+/// Coordinates concurrent `BlockRetrievalRequest` calls across peers so we
+/// do not send multiple in-flight requests to the same peer (remote nodes keep
+/// only a size-1 LIFO slot per sender and drop older requests).
+#[derive(Clone, Default)]
+pub struct PeerInFlightTracker {
+    in_flight: Arc<Mutex<HashSet<AccountAddress>>>,
+    notify: Arc<Notify>,
+}
+
+impl PeerInFlightTracker {
+    pub fn new() -> Self { Self::default() }
+
+    async fn acquire(
+        &self, preferred: Option<AccountAddress>,
+        candidates: &mut Vec<AccountAddress>,
+    ) -> Option<(AccountAddress, PeerLeaseGuard)> {
+        if candidates.is_empty() {
+            return None;
+        }
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            {
+                let mut busy = self.in_flight.lock();
+                if let Some(pref) = preferred {
+                    if let Some(pos) = candidates.iter().position(|p| *p == pref)
+                    {
+                        if !busy.contains(&pref) {
+                            let peer = candidates.remove(pos);
+                            busy.insert(peer);
+                            return Some((
+                                peer,
+                                PeerLeaseGuard {
+                                    peer,
+                                    tracker: self.clone(),
+                                },
+                            ));
+                        }
+                    }
+                }
+                let avail: Vec<usize> = candidates
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, p)| (!busy.contains(p)).then_some(idx))
+                    .collect();
+                if !avail.is_empty() {
+                    let pick = avail[rng().random_range(0..avail.len())];
+                    let peer = candidates.remove(pick);
+                    busy.insert(peer);
+                    return Some((
+                        peer,
+                        PeerLeaseGuard {
+                            peer,
+                            tracker: self.clone(),
+                        },
+                    ));
+                }
+                // Register before releasing `busy` to avoid lost wakeups.
+                notified.as_mut().enable();
+            }
+            let _ = tokio::time::timeout(Duration::from_millis(50), notified)
+                .await;
+        }
+    }
+
+    #[cfg(test)]
+    fn is_in_flight(&self, peer: &AccountAddress) -> bool {
+        self.in_flight.lock().contains(peer)
+    }
+}
+
+struct PeerLeaseGuard {
+    peer: AccountAddress,
+    tracker: PeerInFlightTracker,
+}
+
+impl Drop for PeerLeaseGuard {
+    fn drop(&mut self) {
+        self.tracker.in_flight.lock().remove(&self.peer);
+        self.tracker.notify.notify_waiters();
+    }
+}
 
 #[derive(Debug, PartialEq)]
 /// Whether we need to do block retrieval if we want to insert a Quorum Cert.
@@ -64,9 +154,22 @@ impl BlockStore {
     pub async fn insert_quorum_cert(
         &self, qc: &QuorumCert, retriever: &mut BlockRetriever,
     ) -> anyhow::Result<()> {
-        match self.need_fetch_for_quorum_cert(&qc) {
+        self.insert_quorum_cert_with_prefetched(qc, Vec::new(), retriever, true)
+            .await
+    }
+
+    pub async fn insert_quorum_cert_with_prefetched(
+        &self, qc: &QuorumCert, prefetched_blocks: Vec<Block>,
+        retriever: &mut BlockRetriever, wait_for_pow: bool,
+    ) -> anyhow::Result<()> {
+        match self.need_fetch_for_quorum_cert(qc) {
             NeedFetchResult::NeedFetch => {
-                self.fetch_quorum_cert(qc.clone(), retriever).await?
+                self.fetch_quorum_cert_with_prefetched(
+                    qc.clone(),
+                    prefetched_blocks,
+                    retriever,
+                )
+                .await?
             }
             NeedFetchResult::QCBlockExist => {
                 self.insert_single_quorum_cert(qc.clone())?
@@ -96,18 +199,42 @@ impl BlockStore {
             // This is not needed for correctness/liveness, but we still add the
             // waiting here to make the syncing more predictable and
             // avoid unnecessarily message processing.
-            self.pow_handler
-                .wait_for_initialization(
-                    finality_proof
-                        .ledger_info()
-                        .pivot_decision()
-                        .clone()
-                        .unwrap()
-                        .block_hash,
-                )
-                .await;
+            if wait_for_pow {
+                self.maybe_wait_for_pow(finality_proof).await;
+            }
         }
         Ok(())
+    }
+
+    async fn maybe_wait_for_pow(&self, finality_proof: &LedgerInfoWithSignatures) {
+        if let Some(pivot) = finality_proof.ledger_info().pivot_decision() {
+            self.pow_handler
+                .wait_for_initialization(pivot.block_hash)
+                .await;
+        }
+    }
+
+    /// Validates that `prefetched_blocks` forms a contiguous chain starting at
+    /// `qc.certified_block().id()` above `self.root().round()`, returning the
+    /// valid prefix and the QC to resume fetching from if any tail is missing.
+    fn take_valid_prefetched_prefix(
+        &self, qc: &QuorumCert, prefetched_blocks: Vec<Block>,
+    ) -> (Vec<Block>, QuorumCert) {
+        let mut pending = vec![];
+        let mut retrieve_qc = qc.clone();
+        let mut expected_id = qc.certified_block().id();
+        for block in prefetched_blocks {
+            if self.block_exists(expected_id)
+                || block.id() != expected_id
+                || block.round() <= self.root().round()
+            {
+                break;
+            }
+            expected_id = block.parent_id();
+            retrieve_qc = block.quorum_cert().clone();
+            pending.push(block);
+        }
+        (pending, retrieve_qc)
     }
 
     /// Insert the quorum certificate separately from the block, used to split
@@ -115,12 +242,13 @@ impl BlockStore {
     /// whether to vote(with block) The missing ancestors are going to be
     /// retrieved from the given peer. If a given peer fails to provide the
     /// missing ancestors, the qc is not going to be added.
-    async fn fetch_quorum_cert(
-        &self, qc: QuorumCert, retriever: &mut BlockRetriever,
+    async fn fetch_quorum_cert_with_prefetched(
+        &self, qc: QuorumCert, prefetched_blocks: Vec<Block>,
+        retriever: &mut BlockRetriever,
     ) -> anyhow::Result<()> {
         debug!("fetch_quorum_cert: qc={:?}", qc);
-        let mut pending = vec![];
-        let mut retrieve_qc = qc.clone();
+        let (mut pending, mut retrieve_qc) =
+            self.take_valid_prefetched_prefix(&qc, prefetched_blocks);
         loop {
             // round 0 blocks is the genesis of every epoch.
             if self.block_exists(retrieve_qc.certified_block().id())
@@ -369,6 +497,7 @@ impl BlockStore {
 pub struct BlockRetriever {
     network: ConsensusNetworkSender,
     preferred_peer: Author,
+    in_flight_peers: Option<PeerInFlightTracker>,
 }
 
 impl BlockRetriever {
@@ -378,6 +507,18 @@ impl BlockRetriever {
         Self {
             network,
             preferred_peer,
+            in_flight_peers: None,
+        }
+    }
+
+    pub fn with_in_flight_tracker(
+        network: ConsensusNetworkSender, preferred_peer: Author,
+        in_flight_peers: PeerInFlightTracker,
+    ) -> Self {
+        Self {
+            network,
+            preferred_peer,
+            in_flight_peers: Some(in_flight_peers),
         }
     }
 
@@ -399,6 +540,7 @@ impl BlockRetriever {
         self.request_block(num_blocks, block_id).await
     }
 
+    #[allow(dead_code)]
     pub async fn retrieve_block_for_ledger_info(
         &mut self, ledger_info: &LedgerInfoWithSignatures,
     ) -> anyhow::Result<Block> {
@@ -411,6 +553,49 @@ impl BlockRetriever {
         }
     }
 
+    /// Retrieve the block for `ledger_info` together with its ancestors down to
+    /// `stop_round` (exclusive) in large batches, eliminating the extra RTT of
+    /// fetching the tip block separately before its ancestors.
+    pub async fn retrieve_blocks_for_ledger_info(
+        &mut self, ledger_info: &LedgerInfoWithSignatures, stop_round: Round,
+    ) -> anyhow::Result<Vec<Block>> {
+        let mut blocks = Vec::new();
+        let mut next_block_id = ledger_info.ledger_info().consensus_block_id();
+        let mut next_round = ledger_info.ledger_info().round();
+
+        while next_round > stop_round {
+            let num_blocks =
+                (next_round - stop_round).min(BLOCK_FETCH_BATCH_MAX_SIZE).max(1);
+            let mut batch = self.request_block(num_blocks, next_block_id).await?;
+            let last = match batch.last() {
+                Some(block) => block,
+                None => bail!(
+                    "retrieve_blocks_for_ledger_info received empty batch for {}",
+                    next_block_id
+                ),
+            };
+            let last_round = last.round();
+            let last_qc = last.quorum_cert().certified_block();
+            let last_qc_round = last_qc.round();
+            let last_qc_id = last_qc.id();
+            blocks.append(&mut batch);
+
+            if last_round <= stop_round
+                || last_qc_round <= stop_round
+                || last_qc_round >= next_round
+            {
+                break;
+            }
+            next_block_id = last_qc_id;
+            next_round = last_qc_round;
+        }
+
+        if blocks.is_empty() {
+            return self.request_block(1, next_block_id).await;
+        }
+        Ok(blocks)
+    }
+
     async fn request_block(
         &mut self, num_blocks: u64, block_id: HashValue,
     ) -> anyhow::Result<Vec<Block>> {
@@ -421,6 +606,7 @@ impl BlockRetriever {
             .pos_peer_mapping
             .read()
             .keys()
+            .filter(|p| **p != self.network.author)
             .map(Clone::clone)
             .collect();
         let mut attempt = 0_u32;
@@ -432,7 +618,16 @@ impl BlockRetriever {
                     attempt
                 );
             }
-            let peer = self.pick_peer(attempt, &mut peers);
+            let (peer, _lease) = match &self.in_flight_peers {
+                Some(tracker) => {
+                    let preferred = (attempt == 0).then_some(self.preferred_peer);
+                    match tracker.acquire(preferred, &mut peers).await {
+                        Some((p, g)) => (p, Some(g)),
+                        None => continue,
+                    }
+                }
+                None => (self.pick_peer(attempt, &mut peers), None),
+            };
             attempt += 1;
 
             diem_debug!(
@@ -469,23 +664,23 @@ impl BlockRetriever {
     fn pick_peer(
         &self, attempt: u32, peers: &mut Vec<AccountAddress>,
     ) -> AccountAddress {
-        assert!(!peers.is_empty(), "pick_peer on empty peer list");
-
-        if attempt == 0 {
-            // remove preferred_peer if its in list of peers
-            // (strictly speaking it is not required to be there)
-            for i in 0..peers.len() {
-                if peers[i] == self.preferred_peer {
-                    peers.remove(i);
-                    break;
-                }
-            }
-            return self.preferred_peer;
-        }
-
-        let peer_idx = rng().random_range(0..peers.len());
-        peers.remove(peer_idx)
+        pick_peer_from_list(self.preferred_peer, attempt, peers)
     }
+}
+
+fn pick_peer_from_list(
+    preferred_peer: Author, attempt: u32, peers: &mut Vec<AccountAddress>,
+) -> AccountAddress {
+    assert!(!peers.is_empty(), "pick_peer on empty peer list");
+
+    if attempt == 0 {
+        if let Some(pos) = peers.iter().position(|p| *p == preferred_peer) {
+            return peers.remove(pos);
+        }
+    }
+
+    let peer_idx = rng().random_range(0..peers.len());
+    peers.remove(peer_idx)
 }
 
 // Max timeout is 16s=RETRIEVAL_INITIAL_TIMEOUT*(2^RETRIEVAL_MAX_EXP)
@@ -1454,6 +1649,261 @@ mod tests {
             .ledger
             .get_committed_block_by_hash(&blocks[3].id())
             .is_ok());
+        Ok(())
+    }
+
+    struct RecordingPowHandler {
+        waited: parking_lot::Mutex<Vec<cfx_types::H256>>,
+    }
+
+    impl RecordingPowHandler {
+        fn new() -> Self {
+            Self {
+                waited: parking_lot::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn waited(&self) -> Vec<cfx_types::H256> { self.waited.lock().clone() }
+    }
+
+    #[async_trait::async_trait]
+    impl pow_types::PowInterface for RecordingPowHandler {
+        async fn next_pivot_decision(
+            &self, _parent_decision: cfx_types::H256,
+        ) -> Option<(u64, cfx_types::H256)> {
+            None
+        }
+
+        fn validate_proposal_pivot_decision(
+            &self, _parent_decision: cfx_types::H256,
+            _me_decision: cfx_types::H256,
+        ) -> bool {
+            true
+        }
+
+        fn get_staking_events(
+            &self, _parent_height: u64, _me_height: u64,
+            _parent_decision: cfx_types::H256, _me_decision: cfx_types::H256,
+        ) -> anyhow::Result<Vec<pow_types::StakingEvent>> {
+            Ok(vec![])
+        }
+
+        async fn wait_for_initialization(&self, last_decision: cfx_types::H256) {
+            self.waited.lock().push(last_decision);
+        }
+
+        fn is_normal_phase(&self) -> bool { false }
+    }
+
+    #[test]
+    fn pick_peer_skips_disconnected_preferred_peer() {
+        let p1 = AccountAddress::new([1u8; 32]);
+        let p2 = AccountAddress::new([2u8; 32]);
+        let dead = AccountAddress::new([9u8; 32]);
+
+        // When preferred peer is online, attempt 0 picks it.
+        let mut peers = vec![p1, p2];
+        assert_eq!(pick_peer_from_list(p2, 0, &mut peers), p2);
+        assert_eq!(peers, vec![p1]);
+
+        // When preferred peer is disconnected, attempt 0 immediately picks an
+        // active peer instead of returning the dead peer.
+        let mut peers = vec![p1, p2];
+        let picked = pick_peer_from_list(dead, 0, &mut peers);
+        assert!(picked == p1 || picked == p2);
+        assert_eq!(peers.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn peer_in_flight_tracker_avoids_same_peer_collision_and_releases_on_drop(
+    ) -> anyhow::Result<()> {
+        let p1 = AccountAddress::new([1u8; 32]);
+        let p2 = AccountAddress::new([2u8; 32]);
+        let tracker = PeerInFlightTracker::new();
+
+        let mut c1 = vec![p1, p2];
+        let (first, guard1) = tracker
+            .acquire(Some(p1), &mut c1)
+            .await
+            .expect("first lease");
+        assert_eq!(first, p1);
+        assert!(tracker.is_in_flight(&p1));
+
+        // Second concurrent acquire with the same preferred peer must pick p2.
+        let mut c2 = vec![p1, p2];
+        let (second, guard2) = tracker
+            .acquire(Some(p1), &mut c2)
+            .await
+            .expect("second lease");
+        assert_eq!(second, p2);
+        assert!(tracker.is_in_flight(&p2));
+
+        // Third acquire blocks until a guard is dropped.
+        let tracker_clone = tracker.clone();
+        let waiter = tokio::spawn(async move {
+            let mut c3 = vec![p1, p2];
+            tracker_clone.acquire(Some(p1), &mut c3).await.map(|(p, _)| p)
+        });
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        assert!(!waiter.is_finished());
+
+        drop(guard1);
+        let third = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await??
+            .expect("third lease");
+        assert_eq!(third, p1);
+        assert!(!tracker.is_in_flight(&p1));
+
+        // Aborting a waiting task leaves the remaining lease untouched and
+        // dropping guard2 releases it cleanly.
+        let tracker_clone = tracker.clone();
+        let abort_task = tokio::spawn(async move {
+            let mut c4 = vec![p2];
+            tracker_clone.acquire(Some(p2), &mut c4).await
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        abort_task.abort();
+        let _ = abort_task.await;
+        assert!(tracker.is_in_flight(&p2));
+        drop(guard2);
+        assert!(!tracker.is_in_flight(&p2));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn prefetched_catch_up_matches_per_block_state_and_handles_mismatches(
+    ) -> anyhow::Result<()> {
+        let (nodes, committee, signers) = make_validators();
+        let builder = make_test_node(&nodes, &committee)?;
+        let (blocks, qcs) = build_epoch_chain(&signers, &builder)?;
+
+        let ref_node = make_test_node(&nodes, &committee)?;
+        let batch_node = make_test_node(&nodes, &committee)?;
+        let last_qc = qcs.last().unwrap().clone();
+        let full_prefetched: Vec<Block> =
+            blocks.iter().rev().cloned().collect();
+
+        // Reference: per-block catch-up + caller's final commit.
+        ref_node
+            .block_store
+            .insert_catch_up_blocks_and_qc_with_batch_size(
+                full_prefetched.clone(),
+                last_qc.clone(),
+                1,
+            )
+            .await?;
+        if ref_node.block_store.root().round() < last_qc.commit_info().round() {
+            ref_node
+                .block_store
+                .commit(last_qc.ledger_info().clone())
+                .await?;
+        }
+
+        // Valid full prefetched prefix needs zero follow-up fetches (resume QC
+        // is already at round 0).
+        let (prefix, resume_qc) = batch_node
+            .block_store
+            .take_valid_prefetched_prefix(&last_qc, full_prefetched.clone());
+        assert_eq!(prefix.len(), blocks.len());
+        assert_eq!(
+            resume_qc.certified_block().round(),
+            batch_node.block_store.root().round()
+        );
+
+        // Partial prefetched chain with a mismatched block stops cleanly before
+        // the mismatch so caller resumes fetching from the last valid block.
+        let mut corrupted = full_prefetched.clone();
+        corrupted[2] = full_prefetched[0].clone();
+        let (partial_prefix, partial_resume_qc) = batch_node
+            .block_store
+            .take_valid_prefetched_prefix(&last_qc, corrupted);
+        assert_eq!(partial_prefix.len(), 2);
+        assert_eq!(
+            partial_resume_qc.certified_block().id(),
+            partial_prefix[1].parent_id()
+        );
+
+        // Execute the validated prefix + caller's final commit and verify full
+        // DB/PosState parity.
+        batch_node
+            .block_store
+            .insert_catch_up_blocks_and_qc(prefix, last_qc.clone())
+            .await?;
+        if batch_node.block_store.root().round() < last_qc.commit_info().round()
+        {
+            batch_node
+                .block_store
+                .commit(last_qc.ledger_info().clone())
+                .await?;
+        }
+        assert_eq!(
+            batch_node.ledger.get_latest_pos_state().current_view(),
+            ref_node.ledger.get_latest_pos_state().current_view()
+        );
+        assert_eq!(
+            batch_node.ledger.get_latest_pos_state().epoch_state(),
+            ref_node.ledger.get_latest_pos_state().epoch_state()
+        );
+        assert_eq!(
+            batch_node.storage.recover().root_block().id(),
+            ref_node.storage.recover().root_block().id()
+        );
+        let tip_id = last_qc.commit_info().id();
+        assert_eq!(
+            bcs::to_bytes(&batch_node.ledger.get_pos_state(&tip_id)?)?,
+            bcs::to_bytes(&ref_node.ledger.get_pos_state(&tip_id)?)?
+        );
+
+        // Verify wait_for_pow gating via RecordingPowHandler.
+        let pow = Arc::new(RecordingPowHandler::new());
+        let pow_node_dir = TempDir::new()?;
+        let pow_cdb = Arc::new(ConsensusDB::new(&pow_node_dir));
+        let (pow_ledger, pow_db) = DbReaderWriter::wrap(PosLedgerDB::open(
+            &pow_node_dir,
+            false,
+            Default::default(),
+        )?);
+        maybe_bootstrap(
+            &pow_db,
+            Some(Default::default()),
+            vec![],
+            nodes.to_vec(),
+            committee.to_vec(),
+        )?;
+        let genesis_li = pow_ledger.get_latest_ledger_info()?;
+        let genesis_block =
+            Block::make_genesis_block_from_ledger_info(genesis_li.ledger_info());
+        let genesis_qc = QuorumCert::certificate_for_genesis_from_ledger_info(
+            genesis_li.ledger_info(),
+            genesis_block.id(),
+        );
+        pow_cdb.save_blocks_and_quorum_certificates(
+            vec![genesis_block],
+            vec![genesis_qc],
+        )?;
+        let pow_storage =
+            Arc::new(CountingStorage::new(pow_cdb.clone(), pow_ledger.clone()));
+        let pow_executor = Executor::new(
+            Arc::new(CachedPosLedgerDB::new(pow_db)),
+            pow.clone(),
+            pow_cdb,
+        );
+        let pow_store = BlockStore::new(
+            pow_storage.clone(),
+            pow_storage.recover(),
+            Arc::new(CountingStateComputer::new(pow_executor)),
+            100,
+            Arc::new(SimulatedTimeService::new()),
+            pow.clone(),
+        );
+        let expected_hash = last_qc
+            .ledger_info()
+            .ledger_info()
+            .pivot_decision()
+            .expect("pivot decision present")
+            .block_hash;
+        pow_store.maybe_wait_for_pow(last_qc.ledger_info()).await;
+        assert_eq!(pow.waited(), vec![expected_hash]);
         Ok(())
     }
 }

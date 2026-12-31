@@ -22,6 +22,9 @@ pub const POS_TERM_EPOCHS: u64 = 60;
 /// Interval of progress logs while PoS waits for PoW to catch up.
 const WAIT_POW_PROGRESS_LOG_INTERVAL: Duration = Duration::from_secs(30);
 
+/// Polling interval while PoS waits for PoW to initialize or process a pivot.
+const WAIT_POW_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
 pub struct PowHandler {
     executor: Handle,
     pow_consensus: RwLock<Option<Weak<ConsensusGraph>>>,
@@ -237,7 +240,7 @@ impl PowInterface for PowHandler {
     async fn wait_for_initialization(&self, last_decision: H256) {
         debug!("wait_for_initialization: {:?}", last_decision);
         while self.pow_consensus.read().is_none() {
-            tokio::time::sleep(Duration::from_millis(200)).await
+            tokio::time::sleep(WAIT_POW_POLL_INTERVAL).await
         }
         // TODO(lpl): Wait for last_decision is stable?
         let wait_start = Instant::now();
@@ -287,7 +290,7 @@ impl PowInterface for PowHandler {
                     );
                 }
             }
-            tokio::time::sleep(Duration::from_millis(200)).await
+            tokio::time::sleep(WAIT_POW_POLL_INTERVAL).await
         }
     }
 
