@@ -176,6 +176,7 @@ pub struct ActiveSessionHandle {
     low_tx: mpsc::Sender<OutboundFrame>,
     disconnect_tx: watch::Sender<Option<DisconnectReason>>,
     expired: AtomicBool,
+    drop_seq: AtomicU64,
     pub stats: SessionStats,
 }
 
@@ -211,6 +212,7 @@ impl ActiveSessionHandle {
             low_tx,
             disconnect_tx,
             expired: AtomicBool::new(false),
+            drop_seq: AtomicU64::new(0),
             stats: SessionStats::default(),
         });
 
@@ -225,6 +227,14 @@ impl ActiveSessionHandle {
     pub fn mark_expired(&self) -> bool {
         !self.expired.swap(true, Ordering::AcqRel)
     }
+
+    #[inline]
+    pub fn set_drop_seq(&self, seq: u64) {
+        self.drop_seq.store(seq, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn drop_seq(&self) -> u64 { self.drop_seq.load(Ordering::Acquire) }
 
     pub fn trigger_disconnect(&self, reason: DisconnectReason) {
         let _ = self.disconnect_tx.send_if_modified(|slot| {
@@ -468,7 +478,7 @@ impl ActiveSessionHandle {
 #[derive(Default)]
 pub struct SessionRouter {
     sessions: RwLock<HashMap<NodeId, Arc<ActiveSessionHandle>>>,
-    shutdown_peers: RwLock<HashMap<NodeId, usize>>,
+    shutdown_peers: RwLock<HashMap<NodeId, (usize, u64)>>,
 }
 
 impl SessionRouter {
@@ -528,11 +538,17 @@ impl SessionRouter {
         self.sessions.read().values().cloned().collect()
     }
 
-    pub fn record_shutdown_peer(&self, node_id: NodeId, peer_id: usize) {
-        self.shutdown_peers.write().insert(node_id, peer_id);
+    pub fn record_shutdown_peer(
+        &self, node_id: NodeId, peer_id: usize, drop_seq: u64,
+    ) {
+        self.shutdown_peers
+            .write()
+            .insert(node_id, (peer_id, drop_seq));
     }
 
-    pub fn lookup_shutdown_peer(&self, node_id: &NodeId) -> Option<usize> {
+    pub fn lookup_shutdown_peer(
+        &self, node_id: &NodeId,
+    ) -> Option<(usize, u64)> {
         self.shutdown_peers.read().get(node_id).copied()
     }
 }

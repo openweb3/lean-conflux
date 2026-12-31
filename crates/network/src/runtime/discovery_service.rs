@@ -462,22 +462,30 @@ impl DiscoveryService {
                     endpoint: pong_to,
                 };
                 if entry.endpoint.is_valid() && self.is_allowed(&entry) {
-                    let matched_endpoint = {
+                    let needs_endpoint_probe = {
                         let mut db = self.node_db.write();
-                        match db.get(&sender_id, false).map(|n| {
-                            canonical_socket_addr(n.endpoint.udp_address())
-                                == canonical_socket_addr(from)
-                        }) {
-                            Some(true) => {
-                                db.note_success(
-                                    &sender_id, None, false, /* trusted_only */
-                                );
-                                Some(true)
+                        match db.get(&sender_id, false) {
+                            Some(n) => {
+                                let same_udp = canonical_socket_addr(
+                                    n.endpoint.udp_address(),
+                                ) == canonical_socket_addr(from);
+                                let tcp_port_changed = n.stream_token.is_none()
+                                    && ping_from.address.port() != 0
+                                    && n.endpoint.address.port()
+                                        != ping_from.address.port();
+                                if same_udp && !tcp_port_changed {
+                                    db.note_success(
+                                        &sender_id, None, false, /* trusted_only */
+                                    );
+                                    false
+                                } else {
+                                    true
+                                }
                             }
-                            other => other,
+                            None => false,
                         }
                     };
-                    if matched_endpoint == Some(false) {
+                    if needs_endpoint_probe {
                         let probe_entry = NodeEntry {
                             id: sender_id,
                             endpoint: NodeEndpoint {
@@ -531,74 +539,89 @@ impl DiscoveryService {
                 if let Some((node, confirm_liveness, observed_at, ping_drop_seq)) =
                     expected_node
                 {
-                    let mut db = self.node_db.write();
-                    if db.check_dropped_since(&sender_id, ping_drop_seq)
-                        != DropCheck::NotDropped
                     {
-                        return Ok(());
-                    }
-                    if confirm_liveness {
-                        if db.get(&sender_id, true).is_some_and(|n| {
-                            canonical_socket_addr(n.endpoint.udp_address())
-                                == canonical_socket_addr(
-                                    node.endpoint.udp_address(),
-                                )
-                        }) {
-                            db.note_success(
-                                &sender_id, None, true, /* trusted_only */
-                            );
-                        }
-                    } else {
-                        let existing_trusted = db.get(&sender_id, true).cloned();
-                        if let Some(existing) = existing_trusted {
-                            let same_udp = canonical_socket_addr(
-                                existing.endpoint.udp_address(),
-                            ) == canonical_socket_addr(
-                                node.endpoint.udp_address(),
-                            );
-                            if has_active_or_newer_conn(&existing, observed_at) {
-                                if same_udp {
-                                    // UDP Pong confirms liveness without proving
-                                    // the old TCP endpoint is newer than HELLO.
+                        let mut db = self.node_db.write();
+                        if db.check_dropped_since(&sender_id, ping_drop_seq)
+                            == DropCheck::NotDropped
+                        {
+                            if confirm_liveness {
+                                if db.get(&sender_id, true).is_some_and(|n| {
+                                    canonical_socket_addr(
+                                        n.endpoint.udp_address(),
+                                    ) == canonical_socket_addr(
+                                        node.endpoint.udp_address(),
+                                    )
+                                }) {
                                     db.note_success(
                                         &sender_id, None, true, /* trusted_only */
                                     );
                                 }
-                            } else if same_udp
-                                && existing.endpoint == node.endpoint
-                            {
-                                db.note_success(
-                                    &sender_id, None, true, /* trusted_only */
-                                );
                             } else {
-                                db.insert_with_conditional_promotion(node);
-                            }
-                        } else if let Some(existing) =
-                            db.get(&sender_id, false).cloned()
-                        {
-                            let same_udp = canonical_socket_addr(
-                                existing.endpoint.udp_address(),
-                            ) == canonical_socket_addr(
-                                node.endpoint.udp_address(),
-                            );
-                            if has_active_or_newer_conn(
-                                &existing,
-                                observed_at,
-                            ) {
-                                if same_udp {
-                                    let mut entry = node;
-                                    entry.endpoint = existing.endpoint;
-                                    db.insert_with_conditional_promotion(entry);
+                                let existing_trusted =
+                                    db.get(&sender_id, true).cloned();
+                                if let Some(existing) = existing_trusted {
+                                    let same_udp = canonical_socket_addr(
+                                        existing.endpoint.udp_address(),
+                                    ) == canonical_socket_addr(
+                                        node.endpoint.udp_address(),
+                                    );
+                                    if has_active_or_newer_conn(
+                                        &existing,
+                                        observed_at,
+                                    ) {
+                                        if same_udp {
+                                            // UDP Pong confirms liveness without
+                                            // proving the old TCP endpoint is
+                                            // newer than HELLO.
+                                            db.note_success(
+                                                &sender_id, None, true, /* trusted_only */
+                                            );
+                                        }
+                                    } else if same_udp
+                                        && existing.endpoint == node.endpoint
+                                    {
+                                        db.note_success(
+                                            &sender_id, None, true, /* trusted_only */
+                                        );
+                                    } else {
+                                        db.insert_with_conditional_promotion(
+                                            node,
+                                        );
+                                    }
+                                } else if let Some(existing) =
+                                    db.get(&sender_id, false).cloned()
+                                {
+                                    let same_udp = canonical_socket_addr(
+                                        existing.endpoint.udp_address(),
+                                    ) == canonical_socket_addr(
+                                        node.endpoint.udp_address(),
+                                    );
+                                    if has_active_or_newer_conn(
+                                        &existing,
+                                        observed_at,
+                                    ) {
+                                        if same_udp {
+                                            let mut entry = node;
+                                            entry.endpoint = existing.endpoint;
+                                            db.insert_with_conditional_promotion(
+                                                entry,
+                                            );
+                                        }
+                                        // Else discard stale Pong so an old UDP
+                                        // endpoint cannot promote a newer
+                                        // unconfirmed endpoint.
+                                    } else {
+                                        db.insert_with_conditional_promotion(
+                                            node,
+                                        );
+                                    }
+                                } else {
+                                    db.insert_with_conditional_promotion(node);
                                 }
-                                // Else discard stale Pong so an old UDP endpoint
-                                // cannot promote a newer unconfirmed endpoint.
-                            } else {
-                                db.insert_with_conditional_promotion(node);
                             }
-                        } else {
-                            db.insert_with_conditional_promotion(node);
                         }
                     }
+                    self.drain_pending_pings().await;
                 }
             }
             DiscoveryPacket::FindNode {
@@ -711,6 +734,7 @@ impl DiscoveryService {
             return;
         }
 
+        self.drain_pending_pings().await;
         if self.in_flight_pings.len() < self.config.max_nodes_ping {
             self.send_ping(node, false, observed_at).await;
         } else {
@@ -786,6 +810,34 @@ impl DiscoveryService {
         self.disc_archive = false;
     }
 
+    async fn drain_pending_pings(&mut self) {
+        while self.in_flight_pings.len() < self.config.max_nodes_ping {
+            if let Some(confirm) = self.confirm_liveness_pings.pop() {
+                if self.is_allowed(&confirm.node)
+                    && !self.in_flight_pings.contains_key(&confirm.node.id)
+                    && !self.in_flight_find_nodes.contains_key(&confirm.node.id)
+                {
+                    self.send_ping(confirm.node, true, confirm.observed_at)
+                        .await;
+                }
+                continue;
+            }
+            match self.adding_nodes.pop() {
+                Some(next) => {
+                    if self.is_allowed(&next.node)
+                        && !self.in_flight_pings.contains_key(&next.node.id)
+                        && !self.in_flight_find_nodes.contains_key(&next.node.id)
+                        && !self.confirm_liveness_pings.contains(&next.node.id)
+                    {
+                        self.send_ping(next.node, false, next.observed_at)
+                            .await;
+                    }
+                }
+                None => break,
+            }
+        }
+    }
+
     async fn round(&mut self) {
         let now = Instant::now();
         let mut expired: Vec<(NodeId, SocketAddr, SystemTime)> = Vec::new();
@@ -843,24 +895,7 @@ impl DiscoveryService {
             }
         }
 
-        while self.in_flight_pings.len() < self.config.max_nodes_ping {
-            if let Some(confirm) = self.confirm_liveness_pings.pop() {
-                if self.is_allowed(&confirm.node)
-                    && !self.in_flight_pings.contains_key(&confirm.node.id)
-                    && !self.in_flight_find_nodes.contains_key(&confirm.node.id)
-                {
-                    self.send_ping(confirm.node, true, confirm.observed_at)
-                        .await;
-                }
-                continue;
-            }
-            match self.adding_nodes.pop() {
-                Some(next) => {
-                    self.try_ping_observed(next.node, next.observed_at).await
-                }
-                None => break,
-            }
-        }
+        self.drain_pending_pings().await;
 
         if self.discovery_round.is_some() {
             self.discover().await;
@@ -2257,5 +2292,182 @@ mod tests {
         let obs2 = svc.in_flight_pings.get(&peer2_id).unwrap().observed_at;
         assert!(before <= obs1 && obs1 <= after);
         assert_eq!(obs1, obs2);
+    }
+
+    #[tokio::test]
+    async fn matched_pong_immediately_drains_confirmations_then_fifo_candidates_ahead_of_new_arrivals()
+    {
+        use cfxkey::{Generator, Random};
+
+        let local_keys = Random.generate().unwrap();
+        let active_keys = Random.generate().unwrap();
+        let active_id = *active_keys.public();
+        let confirm_id = *Random.generate().unwrap().public();
+        let fifo_id = *Random.generate().unwrap().public();
+        let newcomer_id = *Random.generate().unwrap().public();
+        let peer_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = peer_sock.local_addr().unwrap();
+
+        let db = Arc::new(RwLock::new(NodeDatabase::new(None, 0)));
+        let mut net_cfg =
+            NetworkConfiguration::new(1, DiscoveryConfiguration::default());
+        net_cfg.discovery_config.max_nodes_ping = 1;
+        net_cfg.discovery_config.expire_time = Duration::from_secs(60);
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let local_ep = Arc::new(RwLock::new(NodeEndpoint {
+            address: udp.local_addr().unwrap(),
+            udp_port: udp.local_addr().unwrap().port(),
+        }));
+        let mut svc =
+            DiscoveryService::new(&local_keys, local_ep, &net_cfg, db, udp);
+
+        let mk_entry = |id, port| NodeEntry {
+            id,
+            endpoint: NodeEndpoint {
+                address: format!("127.0.0.1:{}", port).parse().unwrap(),
+                udp_port: port,
+            },
+        };
+        let active_entry = NodeEntry {
+            id: active_id,
+            endpoint: NodeEndpoint {
+                address: peer_addr,
+                udp_port: peer_addr.port(),
+            },
+        };
+        let confirm_entry = mk_entry(confirm_id, 43101);
+        let fifo_entry = mk_entry(fifo_id, 43102);
+        let newcomer_entry = mk_entry(newcomer_id, 43103);
+
+        let echo_hash = H256::from_low_u64_be(99);
+        svc.in_flight_pings.insert(
+            active_id,
+            PingRequest {
+                sent_at: Instant::now(),
+                sent_system_time: SystemTime::now(),
+                observed_at: SystemTime::now(),
+                ping_drop_seq: 0,
+                node: active_entry,
+                echo_hash,
+                confirm_liveness: false,
+            },
+        );
+        svc.confirm_liveness_pings
+            .push(confirm_entry.clone(), SystemTime::now());
+        svc.adding_nodes.push(fifo_entry.clone(), SystemTime::now());
+
+        let pong = DiscoveryPacket::Pong {
+            to: NodeEndpoint {
+                address: "127.0.0.1:43100".parse().unwrap(),
+                udp_port: 43100,
+            },
+            echo_hash,
+            expire_timestamp: net_cfg.discovery_config.expire_timestamp(),
+        };
+        let (raw, _) =
+            encode_discovery_packet(&pong, active_keys.secret()).unwrap();
+        svc.on_datagram(&raw, peer_addr).await.unwrap();
+
+        // Matched Pong must immediately drain confirmation ahead of FIFO and
+        // any newcomer arrival.
+        assert!(svc.in_flight_pings.contains_key(&confirm_id));
+        assert!(!svc.in_flight_pings.contains_key(&fifo_id));
+
+        // Even if capacity is freed externally, try_ping(newcomer) must drain
+        // FIFO ahead of newcomer.
+        svc.in_flight_pings.remove(&confirm_id);
+        svc.try_ping(newcomer_entry).await;
+        assert!(svc.in_flight_pings.contains_key(&fifo_id));
+        assert!(!svc.in_flight_pings.contains_key(&newcomer_id));
+        assert!(svc.adding_nodes.contains(&newcomer_id));
+    }
+
+    #[tokio::test]
+    async fn ping_with_changed_tcp_port_on_same_udp_probes_and_refreshes_disconnected_peer()
+    {
+        use cfxkey::{Generator, Random};
+
+        let local_keys = Random.generate().unwrap();
+        let peer_keys = Random.generate().unwrap();
+        let peer_id = *peer_keys.public();
+        let peer_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = peer_sock.local_addr().unwrap();
+
+        let db = Arc::new(RwLock::new(NodeDatabase::new(None, 0)));
+        let old_ep = NodeEndpoint {
+            address: SocketAddr::new(peer_addr.ip(), 30001),
+            udp_port: peer_addr.port(),
+        };
+        db.write().insert_trusted(NodeEntry {
+            id: peer_id,
+            endpoint: old_ep.clone(),
+        });
+
+        let mut net_cfg =
+            NetworkConfiguration::new(1, DiscoveryConfiguration::default());
+        net_cfg.discovery_config.max_nodes_ping = 4;
+        net_cfg.discovery_config.expire_time = Duration::from_secs(60);
+        net_cfg.discovery_config.throttling_limit_ping = 10;
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = udp.local_addr().unwrap();
+        let local_ep = Arc::new(RwLock::new(NodeEndpoint {
+            address: local_addr,
+            udp_port: local_addr.port(),
+        }));
+        let mut svc = DiscoveryService::new(
+            &local_keys,
+            local_ep.clone(),
+            &net_cfg,
+            db.clone(),
+            udp,
+        );
+
+        let new_tcp_port = 30002u16;
+        let ping = DiscoveryPacket::Ping {
+            version: DISCOVER_PROTOCOL_VERSION,
+            from: NodeEndpoint {
+                address: SocketAddr::new(peer_addr.ip(), new_tcp_port),
+                udp_port: peer_addr.port(),
+            },
+            to: local_ep.read().clone(),
+            expire_timestamp: net_cfg.discovery_config.expire_timestamp(),
+        };
+        let (raw, _) =
+            encode_discovery_packet(&ping, peer_keys.secret()).unwrap();
+
+        // Connected peer (stream_token present) keeps its active TCP endpoint.
+        db.write().insert_with_token(
+            NodeEntry {
+                id: peer_id,
+                endpoint: old_ep.clone(),
+            },
+            7,
+        );
+        svc.on_datagram(&raw, peer_addr).await.unwrap();
+        assert!(!svc.in_flight_pings.contains_key(&peer_id));
+
+        // Disconnected peer with changed TCP port on the same UDP socket is
+        // probed so Pong can refresh the stored TCP port.
+        db.write().clear_stream_token(&peer_id, 7);
+        svc.on_datagram(&raw, peer_addr).await.unwrap();
+        let probe = svc
+            .in_flight_pings
+            .get(&peer_id)
+            .expect("disconnected peer with changed TCP port must be probed");
+        assert_eq!(probe.node.endpoint.address.port(), new_tcp_port);
+        let echo_hash = probe.echo_hash;
+
+        let pong = DiscoveryPacket::Pong {
+            to: local_ep.read().clone(),
+            echo_hash,
+            expire_timestamp: net_cfg.discovery_config.expire_timestamp(),
+        };
+        let (pong_raw, _) =
+            encode_discovery_packet(&pong, peer_keys.secret()).unwrap();
+        svc.on_datagram(&pong_raw, peer_addr).await.unwrap();
+        assert_eq!(
+            db.read().get(&peer_id, true).unwrap().endpoint.address.port(),
+            new_tcp_port
+        );
     }
 }

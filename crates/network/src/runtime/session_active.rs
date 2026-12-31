@@ -803,27 +803,12 @@ async fn run_active_session_with_timeouts(
                         } else {
                             None
                         };
-                        let (wait_deadline, timeout_close) =
+                        let (wait_deadline, connected_timeout) =
                             match active_liveness {
-                                Some((ld, is_ff)) if ld <= dispatch_deadline => (
-                                    ld,
-                                    if is_ff {
-                                        (
-                                            None,
-                                            "dispatch congestion timeout"
-                                                .to_string(),
-                                        )
-                                    } else {
-                                        liveness_timeout_close(false)
-                                    },
-                                ),
-                                _ => (
-                                    dispatch_deadline,
-                                    (
-                                        None,
-                                        "dispatch congestion timeout".to_string(),
-                                    ),
-                                ),
+                                Some((ld, is_ff)) if ld <= dispatch_deadline => {
+                                    (ld, !is_ff)
+                                }
+                                _ => (dispatch_deadline, false),
                             };
                         tokio::select! {
                             biased;
@@ -848,6 +833,11 @@ async fn run_active_session_with_timeouts(
                                 }
                             }
                             _ = tokio::time::sleep_until(wait_deadline) => {
+                                let timeout_close = if connected_timeout {
+                                    liveness_timeout_close(false)
+                                } else {
+                                    (None, "dispatch congestion timeout".to_string())
+                                };
                                 debug!(
                                     "Timed out waiting for dispatch byte budget ({}): peer={}, node={:?}",
                                     timeout_close.1, peer_id, node_id
@@ -867,6 +857,7 @@ async fn run_active_session_with_timeouts(
                         peer_id,
                         session_id: session_id.clone(),
                         node_id,
+                        drop_seq: handle.drop_seq(),
                         data,
                         _byte_permit: Some(byte_permit),
                     };
@@ -896,27 +887,12 @@ async fn run_active_session_with_timeouts(
                         } else {
                             None
                         };
-                        let (wait_deadline, timeout_close) =
+                        let (wait_deadline, connected_timeout) =
                             match active_liveness {
-                                Some((ld, is_ff)) if ld <= dispatch_deadline => (
-                                    ld,
-                                    if is_ff {
-                                        (
-                                            None,
-                                            "dispatch congestion timeout"
-                                                .to_string(),
-                                        )
-                                    } else {
-                                        liveness_timeout_close(false)
-                                    },
-                                ),
-                                _ => (
-                                    dispatch_deadline,
-                                    (
-                                        None,
-                                        "dispatch congestion timeout".to_string(),
-                                    ),
-                                ),
+                                Some((ld, is_ff)) if ld <= dispatch_deadline => {
+                                    (ld, !is_ff)
+                                }
+                                _ => (dispatch_deadline, false),
                             };
                         tokio::select! {
                             biased;
@@ -941,6 +917,11 @@ async fn run_active_session_with_timeouts(
                                 }
                             }
                             _ = tokio::time::sleep_until(wait_deadline) => {
+                                let timeout_close = if connected_timeout {
+                                    liveness_timeout_close(false)
+                                } else {
+                                    (None, "dispatch congestion timeout".to_string())
+                                };
                                 debug!(
                                     "Timed out waiting for dispatch shard send ({}): peer={}, node={:?}",
                                     timeout_close.1, peer_id, node_id
@@ -1019,6 +1000,7 @@ async fn run_active_session_with_timeouts(
         peer_id,
         session_id,
         node_id,
+        drop_seq: handle.drop_seq(),
         peer_protocols,
     });
 

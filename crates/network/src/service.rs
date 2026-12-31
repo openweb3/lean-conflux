@@ -339,6 +339,12 @@ impl<'a> NetworkContextTrait for NetworkContext<'a> {
         self.0.dispatch_work(work_type)
     }
 
+    fn try_dispatch_work(&self, work_type: HandlerWorkType) -> bool {
+        self.0.try_dispatch_work(work_type)
+    }
+
+    fn work_backlog(&self) -> usize { self.0.work_backlog() }
+
     fn insert_peer_node_tag(&self, peer: NodeId, key: &str, value: &str) {
         self.0.insert_peer_node_tag(peer, key, value)
     }

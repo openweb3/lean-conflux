@@ -129,6 +129,7 @@ pub struct ActiveRecord {
     pub reputation_state: ReputationState,
     pub provisional_archive_since: Option<tokio::time::Instant>,
     pub unconfirmed_archive_dial: bool,
+    pub drop_seq: u64,
 }
 
 impl ActiveRecord {
@@ -310,6 +311,19 @@ impl RuntimeSessionManager {
             .count()
     }
 
+    pub fn unconfirmed_or_provisional_archive_egress_count(&self) -> usize {
+        self.active_node_to_peer
+            .values()
+            .filter_map(|pid| self.active_by_peer.get(pid))
+            .filter(|r| {
+                r.originated
+                    && !r.handle.is_expired()
+                    && (r.provisional_archive_since.is_some()
+                        || r.unconfirmed_archive_dial)
+            })
+            .count()
+    }
+
     pub fn non_reserved_egress_count(
         &self, reserved: &HashSet<NodeId>,
     ) -> usize {
@@ -379,6 +393,7 @@ impl RuntimeSessionManager {
                     .is_some_and(|since| since <= cutoff)
             {
                 rec.provisional_archive_since = None;
+                rec.unconfirmed_archive_dial = false;
                 expired.push((peer_id, rec.handle.clone()));
             }
         }
@@ -490,6 +505,7 @@ impl RuntimeSessionManager {
                     && !r.handle.is_expired()
                     && !reserved.contains(&r.node_id)
                     && r.provisional_archive_since.is_none()
+                    && !r.unconfirmed_archive_dial
                     && archive_sessions.is_none_or(|s| !s.contains(pid))
             })
             .map(|(pid, r)| (pid, r.handle.clone()))
@@ -509,6 +525,7 @@ impl RuntimeSessionManager {
                     && !r.handle.is_expired()
                     && !reserved.contains(&r.node_id)
                     && r.provisional_archive_since.is_none()
+                    && !r.unconfirmed_archive_dial
                     && archive_sessions.is_none_or(|s| !s.contains(pid))
             })
             .count()
@@ -756,6 +773,7 @@ impl RuntimeSessionManager {
         let node_id = handle.node_id;
         let remote_addr = handle.remote_addr;
         let originated = handle.originated;
+        let drop_seq = handle.drop_seq();
 
         self.active_node_to_peer.insert(node_id, peer_id);
         self.active_by_peer.insert(
@@ -770,6 +788,7 @@ impl RuntimeSessionManager {
                 reputation_state: ReputationState::Pending,
                 provisional_archive_since: None,
                 unconfirmed_archive_dial: false,
+                drop_seq,
             },
         );
     }

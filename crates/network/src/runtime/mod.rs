@@ -512,6 +512,7 @@ impl TokioNetworkService {
             None,
             None,
             None,
+            None,
         )
     }
 
@@ -621,6 +622,7 @@ impl TokioNetworkService {
                     .send(SwarmCommand::Disconnect {
                         peer_id: Some(handle.peer_id),
                         node_id: *id,
+                        drop_seq: Some(handle.drop_seq()),
                         op,
                         reason: "disconnect requested".into(),
                         cancelled: None,
@@ -646,6 +648,7 @@ impl TokioNetworkService {
                 .send(SwarmCommand::Disconnect {
                     peer_id: None,
                     node_id: *id,
+                    drop_seq: None,
                     op,
                     reason: "disconnect requested".into(),
                     cancelled: Some(cancelled.clone()),
@@ -881,6 +884,7 @@ pub struct TokioNetworkContext<'a> {
     session_id: Option<&'a SessionId>,
     callback_node_id: Option<NodeId>,
     callback_peer_id: Option<usize>,
+    callback_drop_seq: Option<u64>,
     registration: Option<Arc<HandlerRegistration>>,
 }
 
@@ -889,7 +893,7 @@ impl<'a> TokioNetworkContext<'a> {
         shared: &'a Arc<TokioSharedState>,
         handler: Arc<dyn NetworkProtocolHandler + Sync>, protocol: ProtocolId,
         session_id: Option<&'a SessionId>, callback_node_id: Option<NodeId>,
-        callback_peer_id: Option<usize>,
+        callback_peer_id: Option<usize>, callback_drop_seq: Option<u64>,
     ) -> Self {
         Self::new_with_registration(
             shared,
@@ -898,6 +902,7 @@ impl<'a> TokioNetworkContext<'a> {
             session_id,
             callback_node_id,
             callback_peer_id,
+            callback_drop_seq,
             None,
         )
     }
@@ -906,7 +911,7 @@ impl<'a> TokioNetworkContext<'a> {
         shared: &'a Arc<TokioSharedState>,
         handler: Arc<dyn NetworkProtocolHandler + Sync>, protocol: ProtocolId,
         session_id: Option<&'a SessionId>, callback_node_id: Option<NodeId>,
-        callback_peer_id: Option<usize>,
+        callback_peer_id: Option<usize>, callback_drop_seq: Option<u64>,
         registration: Option<Arc<HandlerRegistration>>,
     ) -> Self {
         let min_supported_version = handler.minimum_supported_version();
@@ -918,6 +923,7 @@ impl<'a> TokioNetworkContext<'a> {
             session_id,
             callback_node_id,
             callback_peer_id,
+            callback_drop_seq,
             registration,
         }
     }
@@ -1062,6 +1068,7 @@ impl<'a> NetworkContextTrait for TokioNetworkContext<'a> {
                     .send(SwarmCommand::Disconnect {
                         peer_id: Some(handle.peer_id),
                         node_id: *node_id,
+                        drop_seq: Some(handle.drop_seq()),
                         op,
                         reason: reason.into(),
                         cancelled: None,
@@ -1083,6 +1090,7 @@ impl<'a> NetworkContextTrait for TokioNetworkContext<'a> {
                 let _ = self.shared.swarm_tx.send(SwarmCommand::Disconnect {
                     peer_id: Some(cb_peer_id),
                     node_id: *node_id,
+                    drop_seq: self.callback_drop_seq,
                     op,
                     reason: reason.into(),
                     cancelled: None,
@@ -1090,12 +1098,13 @@ impl<'a> NetworkContextTrait for TokioNetworkContext<'a> {
                 });
             }
         } else if is_explicit_penalty {
-            if let Some(shutdown_peer_id) =
+            if let Some((shutdown_peer_id, shutdown_drop_seq)) =
                 self.shared.router.lookup_shutdown_peer(node_id)
             {
                 let _ = self.shared.swarm_tx.send(SwarmCommand::Disconnect {
                     peer_id: Some(shutdown_peer_id),
                     node_id: *node_id,
+                    drop_seq: Some(shutdown_drop_seq),
                     op,
                     reason: reason.into(),
                     cancelled: None,
@@ -1125,6 +1134,7 @@ impl<'a> NetworkContextTrait for TokioNetworkContext<'a> {
                     .send(SwarmCommand::Disconnect {
                         peer_id: Some(handle.peer_id),
                         node_id: *node_id,
+                        drop_seq: Some(handle.drop_seq()),
                         op,
                         reason: reason.into(),
                         cancelled: None,
@@ -1142,6 +1152,7 @@ impl<'a> NetworkContextTrait for TokioNetworkContext<'a> {
                 let _ = self.shared.swarm_tx.send(SwarmCommand::Disconnect {
                     peer_id: Some(cb_peer_id),
                     node_id: *node_id,
+                    drop_seq: self.callback_drop_seq,
                     op,
                     reason: reason.into(),
                     cancelled: None,
@@ -1223,6 +1234,30 @@ impl<'a> NetworkContextTrait for TokioNetworkContext<'a> {
                 reg,
             });
         }
+    }
+
+    fn try_dispatch_work(&self, work_type: HandlerWorkType) -> bool {
+        let reg = self.registration.clone().or_else(|| {
+            self.shared.handler_regs.read().get(&self.protocol).cloned()
+        });
+        if reg.as_ref().is_some_and(|r| !r.is_active()) {
+            return false;
+        }
+        match self.shared.dispatch.get() {
+            Some(dispatch) => dispatch.try_send_work(GeneralCallback::Work {
+                protocol: self.protocol,
+                work_type,
+                reg,
+            }),
+            None => false,
+        }
+    }
+
+    fn work_backlog(&self) -> usize {
+        self.shared
+            .dispatch
+            .get()
+            .map_or(0, |d| d.work_backlog(self.protocol))
     }
 
     fn insert_peer_node_tag(&self, peer: NodeId, key: &str, value: &str) {
@@ -1383,6 +1418,7 @@ mod tests {
             Some(&cb_sid),
             Some(cb_node),
             Some(1),
+            None,
         );
         let res = ctx.send(
             &cb_node,

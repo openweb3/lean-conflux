@@ -213,6 +213,24 @@ impl NodeDatabase {
             oldest_evicted_window_start: 0,
         };
 
+        let blacklisted_ids = db.blacklisted_nodes.all();
+        for id in blacklisted_ids {
+            if db.evaluate_blacklisted(&id) {
+                if db.trusted_nodes.remove_with_id(&id).is_some() {
+                    warn!(
+                        "Reconciling blacklisted node {:?} still present in trusted table; removing stale trusted entry",
+                        id
+                    );
+                }
+                if db.untrusted_nodes.remove_with_id(&id).is_some() {
+                    warn!(
+                        "Reconciling blacklisted node {:?} still present in untrusted table; removing stale untrusted entry",
+                        id
+                    );
+                }
+            }
+        }
+
         db.init(false /* trusted */);
         db.init(true /* trusted */);
         db.trusted_node_tag_index =
@@ -582,6 +600,9 @@ impl NodeDatabase {
                 }
                 seen.insert(entry.id);
                 selected.push(entry);
+                if selected.len() >= target {
+                    return selected;
+                }
             }
         }
         if selected.len() < target {
@@ -624,6 +645,9 @@ impl NodeDatabase {
                     continue;
                 }
                 selected.insert(id);
+                if selected.len() >= target {
+                    return selected;
+                }
             }
         }
         if selected.len() < target {
@@ -891,8 +915,10 @@ impl NodeDatabase {
 
 #[cfg(test)]
 mod tests {
-    use super::NodeDatabase;
-    use crate::node_table::{NodeContact, NodeEndpoint, NodeEntry, NodeId};
+    use super::{BLACKLISTED_NODES_FILE, NodeDatabase, TRUSTED_NODES_FILE};
+    use crate::node_table::{
+        Node, NodeContact, NodeEndpoint, NodeEntry, NodeId, NodeTable,
+    };
     use std::{
         str::FromStr,
         time::{Duration, UNIX_EPOCH},
@@ -1613,6 +1639,58 @@ mod tests {
             reopened.get(&id, false).is_some(),
             "promoted peer must remain in untrusted file when trusted save fails"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_reconciles_active_blacklisted_entries_out_of_trusted_and_tag_index_and_respects_expiry()
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "cfx_nodedb_bl_reconcile_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.to_string_lossy().to_string();
+
+        let active_entry = new_entry("198.51.100.11:32323");
+        let expired_entry = new_entry("198.51.100.12:32323");
+        let tag_key = crate::NODE_TAG_NODE_TYPE.to_string();
+        let tag_val = crate::NODE_TAG_ARCHIVE.to_string();
+
+        let mut trusted = NodeTable::new(Some(path.clone()), TRUSTED_NODES_FILE);
+        for e in [&active_entry, &expired_entry] {
+            let mut node = Node::new(e.id, e.endpoint.clone());
+            node.tags.insert(tag_key.clone(), tag_val.clone());
+            trusted.add_node(node, false);
+        }
+        assert!(trusted.snapshot_for_save().unwrap().write());
+
+        let mut blacklisted =
+            NodeTable::new(Some(path.clone()), BLACKLISTED_NODES_FILE);
+        let mut active_bl =
+            Node::new(active_entry.id, active_entry.endpoint.clone());
+        active_bl.last_contact = Some(NodeContact::success());
+        blacklisted.add_node(active_bl, false);
+
+        let mut expired_bl =
+            Node::new(expired_entry.id, expired_entry.endpoint.clone());
+        expired_bl.last_contact = Some(NodeContact::Failure(
+            std::time::SystemTime::now() - Duration::from_secs(8 * 24 * 3600),
+        ));
+        blacklisted.add_node(expired_bl, false);
+        assert!(blacklisted.snapshot_for_save().unwrap().write());
+
+        let db = NodeDatabase::new(Some(path), 2);
+        assert!(db.get(&active_entry.id, true).is_none());
+        assert!(db.get(&active_entry.id, false).is_none());
+        assert!(db.get(&expired_entry.id, true).is_some());
+        let tagged = db.sample_trusted_node_ids_with_tag(10, &tag_key, &tag_val);
+        assert!(!tagged.contains(&active_entry.id));
+        assert!(tagged.contains(&expired_entry.id));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

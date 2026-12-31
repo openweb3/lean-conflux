@@ -29,6 +29,7 @@ use tokio::sync::{mpsc, Notify, OwnedSemaphorePermit, Semaphore};
 
 pub const DISPATCH_SHARD_CAPACITY: usize = 4096;
 pub const DISPATCH_SHARD_BYTE_BUDGET: usize = 64 * 1024 * 1024;
+pub const DISPATCH_GENERAL_WORK_CAPACITY: usize = 4096;
 const GENERAL_WORKERS: usize = 4;
 const WORK_BURST_BEFORE_TIMEOUT: usize = 8;
 const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -58,11 +59,20 @@ impl ShardHandle {
     }
 }
 
+struct WorkRun {
+    seq: u64,
+    protocol: ProtocolId,
+    work_type: HandlerWorkType,
+    reg: Option<Arc<HandlerRegistration>>,
+    count: usize,
+}
+
 #[derive(Default)]
 struct ProtocolGeneralQueue {
     init: VecDeque<GeneralCallback>,
     timeouts: VecDeque<(u64, GeneralCallback)>,
-    work: VecDeque<(u64, GeneralCallback)>,
+    work: VecDeque<WorkRun>,
+    work_pending: usize,
     next_seq: u64,
     consecutive_work: usize,
 }
@@ -80,7 +90,33 @@ impl ProtocolGeneralQueue {
             GeneralCallback::Timeout { .. } => {
                 self.timeouts.push_back((seq, cb));
             }
-            GeneralCallback::Work { .. } => self.work.push_back((seq, cb)),
+            GeneralCallback::Work {
+                protocol,
+                work_type,
+                reg,
+            } => {
+                self.work_pending = self.work_pending.saturating_add(1);
+                let reg_id = reg.as_ref().map_or(0, |r| r.id);
+                let last_timeout_seq = self.timeouts.back().map(|(s, _)| *s);
+                if let Some(back) = self.work.back_mut() {
+                    let back_reg_id = back.reg.as_ref().map_or(0, |r| r.id);
+                    if back.work_type == work_type
+                        && back_reg_id == reg_id
+                        && last_timeout_seq.is_none_or(|ts| ts < back.seq)
+                        && back.count < usize::MAX
+                    {
+                        back.count += 1;
+                        return;
+                    }
+                }
+                self.work.push_back(WorkRun {
+                    seq,
+                    protocol,
+                    work_type,
+                    reg,
+                    count: 1,
+                });
+            }
         }
     }
 
@@ -90,9 +126,9 @@ impl ProtocolGeneralQueue {
             return Some(cb);
         }
         let pick_timeout = match (self.timeouts.front(), self.work.front()) {
-            (Some((t_seq, _)), Some((w_seq, _))) => {
+            (Some((t_seq, _)), Some(w)) => {
                 self.consecutive_work >= WORK_BURST_BEFORE_TIMEOUT
-                    || t_seq < w_seq
+                    || *t_seq < w.seq
             }
             (Some(_), None) => true,
             (None, _) => false,
@@ -101,7 +137,25 @@ impl ProtocolGeneralQueue {
             self.consecutive_work = 0;
             self.timeouts.pop_front().map(|(_, cb)| cb)
         } else {
-            let cb = self.work.pop_front().map(|(_, cb)| cb);
+            let cb = if let Some(front) = self.work.front_mut() {
+                self.work_pending = self.work_pending.saturating_sub(1);
+                if front.count > 1 {
+                    front.count -= 1;
+                    Some(GeneralCallback::Work {
+                        protocol: front.protocol,
+                        work_type: front.work_type,
+                        reg: front.reg.clone(),
+                    })
+                } else {
+                    self.work.pop_front().map(|w| GeneralCallback::Work {
+                        protocol: w.protocol,
+                        work_type: w.work_type,
+                        reg: w.reg,
+                    })
+                }
+            } else {
+                None
+            };
             if cb.is_some() {
                 self.consecutive_work += 1;
             }
@@ -194,6 +248,37 @@ impl GeneralQueue {
 
     fn push(&self, cb: GeneralCallback) -> bool {
         let mut state = self.inner.0.lock();
+        self.push_locked(&mut state, cb)
+    }
+
+    fn try_push_work(&self, cb: GeneralCallback, limit: usize) -> bool {
+        let mut state = self.inner.0.lock();
+        if state.closed || state.aborted {
+            return false;
+        }
+        let protocol = cb.protocol();
+        let pending = state
+            .per_protocol
+            .get(&protocol)
+            .map_or(0, |q| q.work_pending);
+        if pending >= limit {
+            return false;
+        }
+        self.push_locked(&mut state, cb)
+    }
+
+    fn work_backlog(&self, protocol: ProtocolId) -> usize {
+        self.inner
+            .0
+            .lock()
+            .per_protocol
+            .get(&protocol)
+            .map_or(0, |q| q.work_pending)
+    }
+
+    fn push_locked(
+        &self, state: &mut GeneralQueueState, cb: GeneralCallback,
+    ) -> bool {
         if state.closed || state.aborted {
             return false;
         }
@@ -225,7 +310,6 @@ impl GeneralQueue {
         };
         if became_ready {
             state.ready_order.push_back(protocol);
-            drop(state);
             self.inner.1.notify_one();
         }
         true
@@ -353,6 +437,7 @@ pub enum SessionCallback {
         peer_id: usize,
         session_id: SessionId,
         node_id: NodeId,
+        drop_seq: u64,
         data: Bytes,
         _byte_permit: Option<OwnedSemaphorePermit>,
     },
@@ -360,6 +445,7 @@ pub enum SessionCallback {
         peer_id: usize,
         session_id: SessionId,
         node_id: NodeId,
+        drop_seq: u64,
         peer_protocols: Vec<ProtocolInfo>,
     },
     Barrier(tokio::sync::oneshot::Sender<()>),
@@ -643,6 +729,20 @@ impl DispatchPool {
         self.general_queue.push(cb)
     }
 
+    pub fn try_send_work(&self, cb: GeneralCallback) -> bool {
+        self.try_send_work_with_limit(cb, DISPATCH_GENERAL_WORK_CAPACITY)
+    }
+
+    pub fn try_send_work_with_limit(
+        &self, cb: GeneralCallback, limit: usize,
+    ) -> bool {
+        self.general_queue.try_push_work(cb, limit)
+    }
+
+    pub fn work_backlog(&self, protocol: ProtocolId) -> usize {
+        self.general_queue.work_backlog(protocol)
+    }
+
     /// Stop accepting new shard callbacks and wait until every dispatch shard
     /// finishes all callbacks queued before shutdown (bounded by `timeout`).
     /// Returns `true` if all shards drained before the deadline.
@@ -760,6 +860,7 @@ fn retire_panicked_session(
                 .send(SwarmCommand::Disconnect {
                     peer_id: Some(handle.peer_id),
                     node_id,
+                    drop_seq: Some(handle.drop_seq()),
                     op: None,
                     reason: "protocol handler panic".into(),
                     cancelled: None,
@@ -861,6 +962,7 @@ fn handle_session_callback(state: &Arc<TokioSharedState>, cb: SessionCallback) {
             // FIFO dispatch shard after all callbacks from any previous
             // session for this NodeId have completed.
             let peer_id = handle.peer_id;
+            let drop_seq = handle.drop_seq();
             let handle_for_retire = handle.clone();
             state.router.insert_if_live(handle);
             let mut connect_panicked = false;
@@ -874,6 +976,7 @@ fn handle_session_callback(state: &Arc<TokioSharedState>, cb: SessionCallback) {
                         Some(&session_id),
                         Some(node_id),
                         Some(peer_id),
+                        Some(drop_seq),
                     );
                     if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
                         handler.on_peer_connected(
@@ -914,6 +1017,7 @@ fn handle_session_callback(state: &Arc<TokioSharedState>, cb: SessionCallback) {
             peer_id,
             session_id,
             node_id,
+            drop_seq,
             data,
             _byte_permit,
         } => {
@@ -926,6 +1030,7 @@ fn handle_session_callback(state: &Arc<TokioSharedState>, cb: SessionCallback) {
                     Some(&session_id),
                     Some(node_id),
                     Some(peer_id),
+                    Some(drop_seq),
                 );
                 handler.on_message(&ctx, &node_id, &data);
             } else {
@@ -937,6 +1042,7 @@ fn handle_session_callback(state: &Arc<TokioSharedState>, cb: SessionCallback) {
             peer_id,
             session_id,
             node_id,
+            drop_seq,
             peer_protocols,
         } => {
             for proto in peer_protocols {
@@ -949,6 +1055,7 @@ fn handle_session_callback(state: &Arc<TokioSharedState>, cb: SessionCallback) {
                         Some(&session_id),
                         Some(node_id),
                         Some(peer_id),
+                        Some(drop_seq),
                     );
                     if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
                         handler.on_peer_disconnected(&ctx, &node_id);
@@ -994,6 +1101,7 @@ fn handle_general_callback(state: &Arc<TokioSharedState>, cb: GeneralCallback) {
                     state,
                     handler.clone(),
                     protocol,
+                    None,
                     None,
                     None,
                     None,
@@ -1064,6 +1172,7 @@ fn handle_general_callback(state: &Arc<TokioSharedState>, cb: GeneralCallback) {
                     None,
                     None,
                     None,
+                    None,
                     reg,
                 );
                 handler.on_timeout(&ctx, token);
@@ -1083,6 +1192,7 @@ fn handle_general_callback(state: &Arc<TokioSharedState>, cb: GeneralCallback) {
                     state,
                     handler.clone(),
                     protocol,
+                    None,
                     None,
                     None,
                     None,
@@ -1444,6 +1554,7 @@ mod tests {
                 peer_id: 1,
                 session_id: SessionId::default(),
                 node_id: NodeId::from_low_u64_be(9),
+                drop_seq: 0,
                 peer_protocols: vec![
                     ProtocolInfo {
                         protocol: p1,
@@ -1496,6 +1607,7 @@ mod tests {
                 peer_id: 11,
                 session_id: old_sid,
                 node_id,
+                drop_seq: 0,
                 data: Bytes::from_static(b"bad"),
                 _byte_permit: None,
             },
@@ -1992,6 +2104,7 @@ mod tests {
                 peer_id: 1,
                 session_id: session_id.clone(),
                 node_id,
+                drop_seq: 0,
                 data: Bytes::from_static(b"panic"),
                 _byte_permit: None,
             },
@@ -2010,6 +2123,7 @@ mod tests {
                 peer_id: 1,
                 session_id,
                 node_id,
+                drop_seq: 0,
                 data: Bytes::from_static(b"ok"),
                 _byte_permit: None,
             },
@@ -2208,6 +2322,7 @@ mod tests {
                     peer_id: 1,
                     session_id: sid.clone(),
                     node_id,
+                    drop_seq: 0,
                     data: Bytes::from_static(b"x"),
                     _byte_permit: None,
                 })
@@ -2485,10 +2600,110 @@ mod tests {
             peer_id: 1,
             session_id: SessionId::default(),
             node_id: NodeId::from_low_u64_be(99),
+            drop_seq: 0,
             peer_protocols: vec![],
         };
         assert!(cloned_handle.send(post_cb).await.is_err());
         pool.shutdown_with_timeout(Duration::from_secs(2));
         assert!(!executed_post_barrier.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn try_send_work_enforces_per_protocol_backlog_limit_and_readmits_after_drain()
+    {
+        let q = GeneralQueue::new();
+        let p1 = *b"cfx";
+        let p2 = *b"pos";
+        assert!(q.try_push_work(
+            GeneralCallback::Work {
+                protocol: p1,
+                work_type: 1,
+                reg: None,
+            },
+            2,
+        ));
+        assert!(q.try_push_work(
+            GeneralCallback::Work {
+                protocol: p1,
+                work_type: 1,
+                reg: None,
+            },
+            2,
+        ));
+        assert!(!q.try_push_work(
+            GeneralCallback::Work {
+                protocol: p1,
+                work_type: 1,
+                reg: None,
+            },
+            2,
+        ));
+        assert_eq!(q.work_backlog(p1), 2);
+        // Other protocols have independent limits.
+        assert!(q.try_push_work(
+            GeneralCallback::Work {
+                protocol: p2,
+                work_type: 1,
+                reg: None,
+            },
+            2,
+        ));
+        let (_cb, lease) = q.pop().unwrap();
+        drop(lease);
+        assert_eq!(q.work_backlog(p1), 1);
+        assert!(q.try_push_work(
+            GeneralCallback::Work {
+                protocol: p1,
+                work_type: 2,
+                reg: None,
+            },
+            2,
+        ));
+        assert_eq!(q.work_backlog(p1), 2);
+    }
+
+    #[test]
+    fn work_run_compaction_preserves_exact_callback_count_and_timeout_ordering()
+    {
+        let mut q = ProtocolGeneralQueue::default();
+        let p = *b"cfx";
+        for _ in 0..3 {
+            q.push_back(GeneralCallback::Work {
+                protocol: p,
+                work_type: 1,
+                reg: None,
+            });
+        }
+        assert_eq!(q.work.len(), 1);
+        assert_eq!(q.work_pending, 3);
+        q.push_back(GeneralCallback::Timeout {
+            protocol: p,
+            token: 99,
+            reg: None,
+        });
+        q.push_back(GeneralCallback::Work {
+            protocol: p,
+            work_type: 1,
+            reg: None,
+        });
+        // Timeout between runs prevents coalescing across the timeout boundary.
+        assert_eq!(q.work.len(), 2);
+        assert_eq!(q.work_pending, 4);
+
+        let mut order = Vec::new();
+        while let Some(cb) = q.pop_next() {
+            match cb {
+                GeneralCallback::Work { work_type, .. } => {
+                    order.push(format!("w{}", work_type));
+                }
+                GeneralCallback::Timeout { token, .. } => {
+                    order.push(format!("t{}", token));
+                }
+                GeneralCallback::Initialize { .. } => order.push("i".into()),
+            }
+        }
+        assert_eq!(order, vec!["w1", "w1", "w1", "t99", "w1"]);
+        assert_eq!(q.work_pending, 0);
+        assert!(q.is_empty());
     }
 }

@@ -283,6 +283,13 @@ pub trait NetworkContext {
 
     fn dispatch_work(&self, work_type: HandlerWorkType);
 
+    fn try_dispatch_work(&self, work_type: HandlerWorkType) -> bool {
+        self.dispatch_work(work_type);
+        true
+    }
+
+    fn work_backlog(&self) -> usize { 0 }
+
     fn insert_peer_node_tag(&self, peer: NodeId, key: &str, value: &str);
 
     fn is_peer_self(&self, _node_id: &NodeId) -> bool;
