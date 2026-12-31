@@ -701,39 +701,63 @@ pub fn initialize_not_light_node_modules(
     if let Some(print_memory_usage_period_s) =
         conf.raw_conf.print_memory_usage_period_s
     {
-        let secret_store = secret_store.clone();
-        let data_man = data_man.clone();
-        let txpool = txpool.clone();
-        let consensus = consensus.clone();
-        let sync = sync.clone();
+        let secret_store_weak = Arc::downgrade(&secret_store);
+        let data_man_weak = Arc::downgrade(&data_man);
+        let txpool_weak = Arc::downgrade(&txpool);
+        let consensus_weak = Arc::downgrade(&consensus);
+        let sync_weak = Arc::downgrade(&sync);
+        let exit = exit.clone();
+        let period = Duration::from_secs(print_memory_usage_period_s);
         thread::Builder::new().name("MallocSizeOf".into()).spawn(
             move || loop {
-                let start = Instant::now();
-                let mb = 1_000_000;
-                let mut ops = new_malloc_size_ops();
-                let secret_store_size = secret_store.size_of(&mut ops) / mb;
-                // Note `db_manager` is not wrapped in Arc, so it will still be included
-                // in `data_man_size`.
-                let data_manager_db_cache_size = data_man.db_manager.size_of(&mut ops) / mb;
-                let storage_manager_size = data_man.storage_manager.size_of(&mut ops) / mb;
-                let data_man_size = data_man.size_of(&mut ops) / mb;
-                let tx_pool_size = txpool.size_of(&mut ops) / mb;
-                let consensus_graph_size = consensus.size_of(&mut ops) / mb;
-                let sync_graph_size =
-                    sync.get_synchronization_graph().size_of(&mut ops) / mb;
-                let sync_service_size = sync.size_of(&mut ops) / mb;
-                info!(
-                    "Malloc Size(MB): secret_store={} data_manager_db_cache_size={} \
-                    storage_manager_size={} data_man={} txpool={} consensus={} sync_graph={}\
-                    sync_service={}, \
-                    time elapsed={:?}",
-                    secret_store_size,data_manager_db_cache_size,storage_manager_size,
-                    data_man_size, tx_pool_size, consensus_graph_size, sync_graph_size,
-                    sync_service_size, start.elapsed(),
-                );
-                thread::sleep(Duration::from_secs(
-                    print_memory_usage_period_s,
-                ));
+                if *exit.0.lock() {
+                    break;
+                }
+                {
+                    let (
+                        Some(secret_store),
+                        Some(data_man),
+                        Some(txpool),
+                        Some(consensus),
+                        Some(sync),
+                    ) = (
+                        secret_store_weak.upgrade(),
+                        data_man_weak.upgrade(),
+                        txpool_weak.upgrade(),
+                        consensus_weak.upgrade(),
+                        sync_weak.upgrade(),
+                    ) else {
+                        break;
+                    };
+                    let start = Instant::now();
+                    let mb = 1_000_000;
+                    let mut ops = new_malloc_size_ops();
+                    let secret_store_size = secret_store.size_of(&mut ops) / mb;
+                    // Note `db_manager` is not wrapped in Arc, so it will still be included
+                    // in `data_man_size`.
+                    let data_manager_db_cache_size =
+                        data_man.db_manager.size_of(&mut ops) / mb;
+                    let storage_manager_size =
+                        data_man.storage_manager.size_of(&mut ops) / mb;
+                    let data_man_size = data_man.size_of(&mut ops) / mb;
+                    let tx_pool_size = txpool.size_of(&mut ops) / mb;
+                    let consensus_graph_size = consensus.size_of(&mut ops) / mb;
+                    let sync_graph_size =
+                        sync.get_synchronization_graph().size_of(&mut ops) / mb;
+                    let sync_service_size = sync.size_of(&mut ops) / mb;
+                    info!(
+                        "Malloc Size(MB): secret_store={} data_manager_db_cache_size={} \
+                        storage_manager_size={} data_man={} txpool={} consensus={} sync_graph={}\
+                        sync_service={}, \
+                        time elapsed={:?}",
+                        secret_store_size,data_manager_db_cache_size,storage_manager_size,
+                        data_man_size, tx_pool_size, consensus_graph_size, sync_graph_size,
+                        sync_service_size, start.elapsed(),
+                    );
+                }
+                if wait_for_period_or_exit(&exit, period) {
+                    break;
+                }
             },
         ).expect("Memory usage thread start fails");
     }
@@ -841,6 +865,21 @@ fn create_txgens(
     (maybe_multi_genesis_txgen, maybe_direct_txgen_with_contract)
 }
 
+fn wait_for_period_or_exit(
+    exit: &(Mutex<bool>, Condvar), period: Duration,
+) -> bool {
+    let deadline = Instant::now() + period;
+    let mut should_exit = exit.0.lock();
+    while !*should_exit {
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        exit.1.wait_for(&mut should_exit, deadline - now);
+    }
+    true
+}
+
 fn spawn_txgen_worker(
     maybe_txgen: Option<&Arc<TransactionGenerator>>, conf: &Configuration,
     genesis_accounts: HashMap<Address, U256>,
@@ -863,5 +902,27 @@ fn spawn_txgen_worker(
             })
             .expect("should succeed");
         multi_genesis_txgen.set_join_handle(join_handle);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_usage_wait_exits_immediately_on_exit_signal() {
+        let exit = Arc::new((Mutex::new(false), Condvar::new()));
+        let exit_waiter = exit.clone();
+        let start = Instant::now();
+        let handle = thread::spawn(move || {
+            wait_for_period_or_exit(&exit_waiter, Duration::from_secs(30))
+        });
+        thread::sleep(Duration::from_millis(20));
+        {
+            *exit.0.lock() = true;
+            exit.1.notify_all();
+        }
+        assert!(handle.join().unwrap());
+        assert!(start.elapsed() < Duration::from_secs(2));
     }
 }

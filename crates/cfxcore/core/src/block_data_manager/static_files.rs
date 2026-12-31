@@ -292,6 +292,27 @@ impl SegmentReader {
         Ok(arc)
     }
 
+    fn contains(&self, target: &[u8; 32]) -> io::Result<bool> {
+        if self.entry_count == 0
+            || *target < self.min_key
+            || *target > self.max_key
+        {
+            return Ok(false);
+        }
+        let mut lo = 0u64;
+        let mut hi = self.entry_count;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let k = self.read_index_key(mid)?;
+            match k.cmp(target) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => return Ok(true),
+            }
+        }
+        Ok(false)
+    }
+
     fn get(&self, target: &[u8; 32]) -> io::Result<Option<Vec<u8>>> {
         if self.entry_count == 0
             || *target < self.min_key
@@ -669,6 +690,30 @@ impl StaticFileStore {
         Ok(entries.len())
     }
 
+    /// Check key presence using only `.idx` files without reading `.seg` data
+    /// or decompressing frames.
+    pub fn contains(&self, kind: StaticFileKind, key: &H256) -> bool {
+        let target: [u8; 32] = key.0;
+        let Some(readers) =
+            self.segments.read().get(&kind).cloned()
+        else {
+            return false;
+        };
+        for reader in readers {
+            match reader.contains(&target) {
+                Ok(true) => return true,
+                Ok(false) => {}
+                Err(e) => {
+                    warn!(
+                        "static_files contains error kind={:?} era={} key={:?}: {:?}",
+                        kind, reader.era_id, key, e
+                    );
+                }
+            }
+        }
+        false
+    }
+
     pub fn get(&self, kind: StaticFileKind, key: &H256) -> Option<Vec<u8>> {
         let target: [u8; 32] = key.0;
         let readers: Vec<Arc<SegmentReader>> =
@@ -964,8 +1009,10 @@ mod tests {
             raw_total
         );
         for (k, expected) in &entries {
+            assert!(store.contains(StaticFileKind::Receipts, &H256(*k)));
             assert_eq!(store.get(StaticFileKind::Receipts, &H256(*k)).as_ref(), Some(expected));
         }
+        assert!(!store.contains(StaticFileKind::Receipts, &key_u64(999_999)));
         drop(store);
 
         // 2. Hand-craft a legacy V1 segment (CFXSF001/CFXSI001) and verify read compat.
@@ -988,6 +1035,8 @@ mod tests {
         fs::write(&v1_idx, idx_bytes).unwrap();
 
         let reopened = StaticFileStore::open(dir.path()).unwrap();
+        assert!(reopened.contains(StaticFileKind::Headers, &H256(v1_key)));
+        assert!(!reopened.contains(StaticFileKind::Headers, &key_u64(999_999)));
         assert_eq!(
             reopened.get(StaticFileKind::Headers, &H256(v1_key)),
             Some(v1_val)

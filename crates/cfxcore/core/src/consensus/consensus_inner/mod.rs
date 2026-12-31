@@ -474,6 +474,11 @@ pub struct ConsensusGraphInner {
     /// The set of *graph* tips in the TreeGraph for mining.
     /// Note that this set does not include non-active partial invalid blocks
     terminal_hashes: HashSet<H256>,
+    /// Active mining tips loaded from DB at startup that have not yet been
+    /// replayed into this in-memory `ConsensusGraphInner` instance. Persisted
+    /// in `BLOCK_TERMINAL_KEY` so partial replay never drops unreplayed roots,
+    /// without exposing them to mining `terminal_hashes`.
+    pub(crate) unreplayed_active_terminals: HashSet<H256>,
     /// Branch tips whose activation is currently blocked on inactive
     /// dependencies or deferred difficulty-history preactivation. Persisted
     /// separately from mining `terminal_hashes` so restart recovery can
@@ -483,7 +488,9 @@ pub struct ConsensusGraphInner {
     /// into this in-memory `ConsensusGraphInner` instance. Preserved in the
     /// persisted union so partial replay never drops unreplayed roots.
     unreplayed_deferred_terminals: HashSet<H256>,
-    deferred_terminals_dirty: bool,
+    pending_deferred_terminal_adds: HashSet<H256>,
+    pending_deferred_terminal_removes: HashSet<H256>,
+    migrate_legacy_deferred_terminals: bool,
     deferred_tip_promoted_to_active: bool,
     /// The ``current'' era_genesis block index. It will start being the
     /// original genesis. As time goes, it will move to future era genesis
@@ -571,8 +578,11 @@ impl MallocSizeOf for ConsensusGraphInner {
             + self.timer_chain.size_of(ops)
             + self.timer_chain_accumulative_lca.size_of(ops)
             + self.terminal_hashes.size_of(ops)
+            + self.unreplayed_active_terminals.size_of(ops)
             + self.inactive_terminal_hashes.size_of(ops)
             + self.unreplayed_deferred_terminals.size_of(ops)
+            + self.pending_deferred_terminal_adds.size_of(ops)
+            + self.pending_deferred_terminal_removes.size_of(ops)
             + self.initial_stable_future.size_of(ops)
             + self.weight_tree.size_of(ops)
             + self.adaptive_tree.size_of(ops)
@@ -651,11 +661,61 @@ impl ConsensusGraphInner {
             })?;
         let cur_era_stable_height = stable_block_header.height();
         let initial_difficulty = pow_config.initial_difficulty;
-        let unreplayed_deferred_terminals: HashSet<H256> = data_man
-            .deferred_terminals_from_db()
+        let cur_era_genesis_seq_num = data_man
+            .local_block_info_by_hash(cur_era_genesis_block_hash)
+            .map(|info| info.get_seq_num());
+        let is_stale_or_invalid_terminal = |h: &H256| -> bool {
+            if h == cur_era_genesis_block_hash {
+                return true;
+            }
+            if data_man.verified_invalid(h).0 {
+                return true;
+            }
+            if let (Some(gen_seq), Some(info)) = (
+                cur_era_genesis_seq_num,
+                data_man.local_block_info_by_hash(h),
+            ) {
+                if info.get_seq_num() < gen_seq {
+                    return true;
+                }
+            }
+            false
+        };
+        let unreplayed_active_terminals: HashSet<H256> = data_man
+            .terminals_from_db()
             .unwrap_or_default()
             .into_iter()
+            .filter(|h| !is_stale_or_invalid_terminal(h))
             .collect();
+        let mut unreplayed_deferred_terminals: HashSet<H256> = HashSet::new();
+        let mut invalid_or_stale_deferred: Vec<H256> = Vec::new();
+        for h in data_man.deferred_terminals_from_db().unwrap_or_default() {
+            if is_stale_or_invalid_terminal(&h) {
+                invalid_or_stale_deferred.push(h);
+            } else {
+                unreplayed_deferred_terminals.insert(h);
+            }
+        }
+        let mut migrate_legacy_deferred_terminals =
+            data_man.has_legacy_deferred_terminals_key();
+        if !invalid_or_stale_deferred.is_empty() {
+            if migrate_legacy_deferred_terminals {
+                let adds: Vec<H256> =
+                    unreplayed_deferred_terminals.iter().copied().collect();
+                data_man.apply_deferred_terminal_delta_to_db(
+                    &adds,
+                    &invalid_or_stale_deferred,
+                    true,
+                );
+                migrate_legacy_deferred_terminals = false;
+            } else {
+                data_man.apply_deferred_terminal_delta_to_db(
+                    &[],
+                    &invalid_or_stale_deferred,
+                    false,
+                );
+            }
+        }
         let mut inner = ConsensusGraphInner {
             arena: Slab::new(),
             hash_to_arena_indices: FastHashMap::new(),
@@ -664,9 +724,12 @@ impl ConsensusGraphInner {
             timer_chain: Vec::new(),
             timer_chain_accumulative_lca: Vec::new(),
             terminal_hashes: Default::default(),
+            unreplayed_active_terminals,
             inactive_terminal_hashes: Default::default(),
             unreplayed_deferred_terminals,
-            deferred_terminals_dirty: false,
+            pending_deferred_terminal_adds: Default::default(),
+            pending_deferred_terminal_removes: Default::default(),
+            migrate_legacy_deferred_terminals,
             deferred_tip_promoted_to_active: false,
             cur_era_genesis_block_arena_index: NULL,
             cur_era_genesis_height,
@@ -865,26 +928,67 @@ impl ConsensusGraphInner {
             .insert(idx);
     }
 
+    fn note_deferred_terminal_added(&mut self, hash: H256) {
+        self.pending_deferred_terminal_removes.remove(&hash);
+        self.pending_deferred_terminal_adds.insert(hash);
+    }
+
+    fn note_deferred_terminal_removed(&mut self, hash: H256) {
+        self.pending_deferred_terminal_adds.remove(&hash);
+        self.pending_deferred_terminal_removes.insert(hash);
+    }
+
     pub(crate) fn record_inactive_terminal(&mut self, idx: usize) -> bool {
         let mut changed = false;
         let parent = self.arena[idx].parent;
         if parent != NULL {
             let p_hash = self.arena[parent].hash;
-            changed |= self.inactive_terminal_hashes.remove(&p_hash);
-            changed |= self.unreplayed_deferred_terminals.remove(&p_hash);
+            if self.inactive_terminal_hashes.remove(&p_hash)
+                | self.unreplayed_deferred_terminals.remove(&p_hash)
+            {
+                self.note_deferred_terminal_removed(p_hash);
+                changed = true;
+            }
         }
-        for referee in &self.arena[idx].referees {
-            let r_hash = self.arena[*referee].hash;
-            changed |= self.inactive_terminal_hashes.remove(&r_hash);
-            changed |= self.unreplayed_deferred_terminals.remove(&r_hash);
+        let referee_hashes: Vec<H256> = self.arena[idx]
+            .referees
+            .iter()
+            .map(|&referee| self.arena[referee].hash)
+            .collect();
+        for r_hash in referee_hashes {
+            if self.inactive_terminal_hashes.remove(&r_hash)
+                | self.unreplayed_deferred_terminals.remove(&r_hash)
+            {
+                self.note_deferred_terminal_removed(r_hash);
+                changed = true;
+            }
         }
         let me_hash = self.arena[idx].hash;
+        // Skip re-adding a non-tip when an in-era child or referrer already
+        // covers it (e.g. a failed retry visiting ancestor A after child B was
+        // already recorded).
+        let covered_by_in_era_succ = self.arena[idx]
+            .children
+            .iter()
+            .chain(self.arena[idx].referrers.iter())
+            .any(|&succ| {
+                self.arena.contains(succ) && self.arena[succ].era_block != NULL
+            });
+        if covered_by_in_era_succ {
+            if self.inactive_terminal_hashes.remove(&me_hash)
+                | self.unreplayed_deferred_terminals.remove(&me_hash)
+            {
+                self.note_deferred_terminal_removed(me_hash);
+                changed = true;
+            }
+            return changed;
+        }
         let was_unreplayed =
             self.unreplayed_deferred_terminals.remove(&me_hash);
         let inserted = self.inactive_terminal_hashes.insert(me_hash);
-        changed |= inserted && !was_unreplayed;
-        if changed {
-            self.deferred_terminals_dirty = true;
+        if inserted && !was_unreplayed {
+            self.note_deferred_terminal_added(me_hash);
+            changed = true;
         }
         changed
     }
@@ -897,7 +1001,7 @@ impl ConsensusGraphInner {
             self.unreplayed_deferred_terminals.remove(hash);
         let removed = removed_active || removed_unreplayed;
         if removed {
-            self.deferred_terminals_dirty = true;
+            self.note_deferred_terminal_removed(*hash);
             if promoted_to_active_in_era {
                 self.deferred_tip_promoted_to_active = true;
             }
@@ -906,13 +1010,15 @@ impl ConsensusGraphInner {
     }
 
     pub(crate) fn persist_terminals(&self) {
-        let mut terminals = Vec::with_capacity(self.terminal_hashes.len());
-        for h in &self.terminal_hashes {
-            terminals.push(h.clone());
-        }
+        let terminals: Vec<H256> = self
+            .terminal_hashes
+            .union(&self.unreplayed_active_terminals)
+            .copied()
+            .collect();
         self.data_man.insert_terminals_to_db(terminals);
     }
 
+    #[cfg(test)]
     pub(crate) fn persist_deferred_terminals(&self) {
         if self.inactive_terminal_hashes.is_empty()
             && self.unreplayed_deferred_terminals.is_empty()
@@ -930,15 +1036,35 @@ impl ConsensusGraphInner {
     }
 
     pub(crate) fn flush_deferred_terminals(&mut self) {
-        if !self.deferred_terminals_dirty {
+        if self.pending_deferred_terminal_adds.is_empty()
+            && self.pending_deferred_terminal_removes.is_empty()
+            && !self.migrate_legacy_deferred_terminals
+            && !self.deferred_tip_promoted_to_active
+        {
             return;
         }
         if self.deferred_tip_promoted_to_active {
             self.persist_terminals();
             self.deferred_tip_promoted_to_active = false;
         }
-        self.persist_deferred_terminals();
-        self.deferred_terminals_dirty = false;
+        let removes: Vec<H256> =
+            self.pending_deferred_terminal_removes.drain().collect();
+        if self.migrate_legacy_deferred_terminals {
+            self.pending_deferred_terminal_adds.clear();
+            let adds: Vec<H256> = self
+                .inactive_terminal_hashes
+                .union(&self.unreplayed_deferred_terminals)
+                .copied()
+                .collect();
+            self.data_man
+                .apply_deferred_terminal_delta_to_db(&adds, &removes, true);
+            self.migrate_legacy_deferred_terminals = false;
+        } else {
+            let adds: Vec<H256> =
+                self.pending_deferred_terminal_adds.drain().collect();
+            self.data_man
+                .apply_deferred_terminal_delta_to_db(&adds, &removes, false);
+        }
     }
 
     pub(crate) fn has_deferred_preactivations(&self) -> bool {

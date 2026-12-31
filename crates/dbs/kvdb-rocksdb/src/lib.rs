@@ -746,6 +746,94 @@ impl Database {
         }
     }
 
+    /// Return `true` if `key` currently exists in `col` (respecting buffered
+    /// `overlay` and `flushing` layers) without allocating or cloning its value.
+    pub fn has_key(&self, col: u32, key: &[u8]) -> io::Result<bool> {
+        match *self.db.read() {
+            Some(ref cfs) => {
+                if self.has_overlay.load(Ordering::Acquire) {
+                    let overlay = &self.overlay.read()[col as usize];
+                    match overlay.get(key) {
+                        Some(&KeyState::Insert(_)) => return Ok(true),
+                        Some(&KeyState::Delete) => return Ok(false),
+                        None => {}
+                    }
+                }
+                let flushing = &self.flushing.read()[col as usize];
+                match flushing.get(key) {
+                    Some(&KeyState::Insert(_)) => Ok(true),
+                    Some(&KeyState::Delete) => Ok(false),
+                    None => cfs
+                        .db
+                        .get_cf_opt(
+                            cfs.get_cf(col as usize),
+                            key,
+                            &self.read_opts,
+                        )
+                        .map(|r| r.is_some())
+                        .map_err(other_io_err),
+                }
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// Return all live keys in `col` starting with `prefix` (respecting
+    /// buffered `overlay` and `flushing` layers).
+    pub fn keys_with_prefix(
+        &self, col: u32, prefix: &[u8],
+    ) -> io::Result<Vec<Vec<u8>>> {
+        match *self.db.read() {
+            Some(ref cfs) => {
+                let (mut keys, shadowed, mut iter) = {
+                    let mut shadowed = std::collections::HashSet::new();
+                    let mut keys = Vec::new();
+                    let overlay = self.overlay.read();
+                    let flushing = self.flushing.read();
+                    for (key, state) in &overlay[col as usize] {
+                        if !key.starts_with(prefix) {
+                            continue;
+                        }
+                        let key_vec = key.to_vec();
+                        shadowed.insert(key_vec.clone());
+                        if let KeyState::Insert(_) = state {
+                            keys.push(key_vec);
+                        }
+                    }
+                    for (key, state) in &flushing[col as usize] {
+                        if !key.starts_with(prefix)
+                            || shadowed.contains(key.as_ref())
+                        {
+                            continue;
+                        }
+                        let key_vec = key.to_vec();
+                        shadowed.insert(key_vec.clone());
+                        if let KeyState::Insert(_) = state {
+                            keys.push(key_vec);
+                        }
+                    }
+                    let cf = cfs.get_cf(col as usize);
+                    let iter = cfs.db.iter_cf(cf);
+                    (keys, shadowed, iter)
+                };
+                let mut valid =
+                    iter.seek(SeekKey::Key(prefix)).map_err(other_io_err)?;
+                while valid {
+                    let key = iter.key();
+                    if !key.starts_with(prefix) {
+                        break;
+                    }
+                    if !shadowed.contains(key) {
+                        keys.push(key.to_vec());
+                    }
+                    valid = iter.next().map_err(other_io_err)?;
+                }
+                Ok(keys)
+            }
+            None => Err(other_io_err("Database is closed")),
+        }
+    }
+
     /// Get value by key.
     pub fn get(&self, col: u32, key: &[u8]) -> io::Result<Option<DBValue>> {
         match *self.db.read() {
@@ -1377,6 +1465,58 @@ mod tests {
         assert_eq!(
             db.get(0, b"nested").unwrap().as_deref(),
             Some(&b"2"[..])
+        );
+    }
+
+    #[test]
+    fn has_key_and_keys_with_prefix_respect_overlay_flushing_and_sst() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(
+            &DatabaseConfig::with_columns(1),
+            dir.path().to_str().unwrap(),
+        )
+        .unwrap();
+
+        let mut tx = db.transaction();
+        tx.put(0, b"pref:sst_live", b"1");
+        tx.put(0, b"pref:sst_del_overlay", b"2");
+        tx.put(0, b"other:sst", b"3");
+        db.write(tx).unwrap();
+
+        let mut ov = db.transaction();
+        ov.put(0, b"pref:overlay_live", b"4");
+        ov.delete(0, b"pref:sst_del_overlay");
+        db.write_buffered(ov);
+
+        assert!(db.has_key(0, b"pref:sst_live").unwrap());
+        assert!(db.has_key(0, b"pref:overlay_live").unwrap());
+        assert!(!db.has_key(0, b"pref:sst_del_overlay").unwrap());
+        assert!(!db.has_key(0, b"pref:missing").unwrap());
+
+        let mut keys = db.keys_with_prefix(0, b"pref:").unwrap();
+        keys.sort();
+        assert_eq!(
+            keys,
+            vec![b"pref:overlay_live".to_vec(), b"pref:sst_live".to_vec()]
+        );
+
+        let mut tx2 = db.transaction();
+        tx2.put(0, b"pref:flush_live", b"5");
+        tx2.delete(0, b"pref:sst_live");
+        db.write_buffered(tx2);
+        {
+            let mut overlay = db.overlay.write();
+            let mut flushing = db.flushing.write();
+            std::mem::swap(&mut *overlay, &mut *flushing);
+        }
+        assert!(db.has_key(0, b"pref:flush_live").unwrap());
+        assert!(db.has_key(0, b"pref:overlay_live").unwrap());
+        assert!(!db.has_key(0, b"pref:sst_live").unwrap());
+        let mut keys = db.keys_with_prefix(0, b"pref:").unwrap();
+        keys.sort();
+        assert_eq!(
+            keys,
+            vec![b"pref:flush_live".to_vec(), b"pref:overlay_live".to_vec()]
         );
     }
 }

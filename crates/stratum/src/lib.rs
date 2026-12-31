@@ -39,10 +39,13 @@ use std::sync::Arc;
 use crate::traits::Error::InvalidSolution;
 use cfx_types::H256;
 use hash::keccak;
-use parking_lot::RwLock;
+use parking_lot::{Condvar, Mutex, RwLock};
 use std::{
     collections::{HashMap, HashSet},
     net::SocketAddr,
+    sync::atomic::{AtomicU64, Ordering},
+    thread,
+    time::Duration,
 };
 
 type RpcResult = Result<jsonrpc_core::Value, jsonrpc_core::Error>;
@@ -73,6 +76,7 @@ pub struct Stratum {
     ///
     /// Used to push messages to peers
     tcp_dispatcher: Dispatcher,
+    pause_retry_thread: Mutex<Option<thread::JoinHandle<()>>>,
 }
 
 impl Stratum {
@@ -83,6 +87,9 @@ impl Stratum {
         let implementation = Arc::new(StratumImpl {
             dispatcher,
             workers: Arc::new(RwLock::default()),
+            pending_pause_peers: RwLock::default(),
+            pause_generation: AtomicU64::new(0),
+            pause_retry_signal: Arc::new((Mutex::new(false), Condvar::new())),
             secret,
             notify_counter: RwLock::new(NOTIFY_COUNTER_INITIAL),
         });
@@ -121,9 +128,63 @@ impl Stratum {
             rpc_server: Some(server),
             implementation,
             tcp_dispatcher,
+            pause_retry_thread: Mutex::new(None),
         });
 
         Ok(stratum)
+    }
+
+    fn ensure_pause_retry_worker(&self, generation: u64) {
+        let mut handle_slot = self.pause_retry_thread.lock();
+        if let Some(handle) = handle_slot.take() {
+            if !handle.is_finished() {
+                *handle_slot = Some(handle);
+                self.implementation.pause_retry_signal.1.notify_all();
+                return;
+            }
+            let _ = handle.join();
+        }
+        let implementation = self.implementation.clone();
+        let tcp_dispatcher = self.tcp_dispatcher.clone();
+        let handle = thread::Builder::new()
+            .name("stratum-pause-retry".into())
+            .spawn(move || {
+                let mut backoff = Duration::from_millis(50);
+                let mut target_gen = generation;
+                loop {
+                    let should_wait = {
+                        let (lock, cvar) = &*implementation.pause_retry_signal;
+                        let mut shutdown = lock.lock();
+                        if *shutdown {
+                            return;
+                        }
+                        let _ = cvar.wait_for(&mut shutdown, backoff);
+                        !*shutdown
+                    };
+                    if !should_wait {
+                        return;
+                    }
+                    let current_gen =
+                        implementation.pause_generation.load(Ordering::Acquire);
+                    if current_gen != target_gen {
+                        target_gen = current_gen;
+                    }
+                    if implementation.pending_pause_peers.read().is_empty() {
+                        return;
+                    }
+                    let still_pending = implementation
+                        .retry_pending_pauses_once_with(
+                            target_gen,
+                            |addr, msg| tcp_dispatcher.push_message(addr, msg),
+                        );
+                    if !still_pending {
+                        return;
+                    }
+                    backoff = (backoff * 2).min(Duration::from_millis(500));
+                }
+            })
+            .expect("spawn stratum pause retry thread");
+        *handle_slot = Some(handle);
     }
 }
 
@@ -138,12 +199,26 @@ impl PushWorkHandler for Stratum {
     fn pause_work_all(&self) -> Result<(), Error> {
         debug!("Pausing pause-capable miners");
 
-        self.implementation.pause_work_all(&self.tcp_dispatcher)
+        if let Some(generation) = self
+            .implementation
+            .pause_work_all(&self.tcp_dispatcher)?
+        {
+            self.ensure_pause_retry_worker(generation);
+        }
+        Ok(())
     }
 }
 
 impl Drop for Stratum {
     fn drop(&mut self) {
+        {
+            let (lock, cvar) = &*self.implementation.pause_retry_signal;
+            *lock.lock() = true;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.pause_retry_thread.lock().take() {
+            let _ = handle.join();
+        }
         // shut down rpc server
         if let Some(server) = self.rpc_server.take() {
             server.close()
@@ -156,6 +231,14 @@ struct StratumImpl {
     dispatcher: Arc<dyn JobDispatcher>,
     /// Authorized workers (socket - worker metadata)
     workers: Arc<RwLock<HashMap<SocketAddr, WorkerInfo>>>,
+    /// Pause-capable peers whose last `mining.pause` delivery hit a transient
+    /// send error and should be retried while paused.
+    pending_pause_peers: RwLock<HashSet<SocketAddr>>,
+    /// Generation bumped on every `push_work_all` and `pause_work_all` so
+    /// superseded pause retries are canceled cleanly.
+    pause_generation: AtomicU64,
+    /// Shutdown/cancel wakeup signal for the background pause retry worker.
+    pause_retry_signal: Arc<(Mutex<bool>, Condvar)>,
     /// Secret if any
     secret: Option<H256>,
     /// Dispatch notify couinter
@@ -195,6 +278,7 @@ impl StratumImpl {
             "New worker #{} registered (supports_pause={})",
             worker_id, supports_pause
         );
+        self.pending_pause_peers.write().remove(meta.addr());
         self.workers.write().insert(
             *meta.addr(),
             WorkerInfo {
@@ -256,6 +340,11 @@ impl StratumImpl {
     fn push_work_all(
         &self, payload: String, tcp_dispatcher: &Dispatcher,
     ) -> Result<(), Error> {
+        // Cancel any outstanding pause retries before publishing new work.
+        self.pause_generation.fetch_add(1, Ordering::AcqRel);
+        self.pending_pause_peers.write().clear();
+        self.pause_retry_signal.1.notify_all();
+
         let next_request_id = self.next_notify_id();
         let workers_msg = format!(
             "{{ \"id\": {}, \"method\": \"mining.notify\", \"params\": {} }}",
@@ -300,7 +389,11 @@ impl StratumImpl {
         Ok(())
     }
 
-    fn pause_work_all(&self, tcp_dispatcher: &Dispatcher) -> Result<(), Error> {
+    fn pause_work_all(
+        &self, tcp_dispatcher: &Dispatcher,
+    ) -> Result<Option<u64>, Error> {
+        let generation =
+            self.pause_generation.fetch_add(1, Ordering::AcqRel) + 1;
         let next_request_id = self.next_notify_id();
         let pause_msg = format!(
             "{{ \"id\": {}, \"method\": \"mining.pause\", \"params\": [] }}",
@@ -316,6 +409,7 @@ impl StratumImpl {
         };
 
         let mut hup_peers = HashSet::with_capacity(0);
+        let mut retry_peers = HashSet::with_capacity(0);
         for (addr, worker_id) in targets {
             trace!(target: "stratum", "Pausing worker {} at addr {}", &worker_id, &addr);
             match tcp_dispatcher.push_message(&addr, pause_msg.clone()) {
@@ -327,6 +421,8 @@ impl StratumImpl {
                     warn!(target: "stratum", "Unexpected transport error: {:?}", e);
                     if e.is_disconnected() {
                         hup_peers.insert(addr);
+                    } else {
+                        retry_peers.insert(addr);
                     }
                 }
                 Ok(_) => {}
@@ -335,12 +431,83 @@ impl StratumImpl {
 
         if !hup_peers.is_empty() {
             let mut workers = self.workers.write();
-            for hup_peer in hup_peers {
-                workers.remove(&hup_peer);
+            for hup_peer in &hup_peers {
+                workers.remove(hup_peer);
             }
         }
 
-        Ok(())
+        if self.pause_generation.load(Ordering::Acquire) == generation {
+            let mut pending = self.pending_pause_peers.write();
+            *pending = retry_peers;
+            if !pending.is_empty() {
+                return Ok(Some(generation));
+            }
+        }
+
+        Ok(None)
+    }
+
+    fn retry_pending_pauses_once_with<F>(
+        &self, expected_generation: u64, mut push_fn: F,
+    ) -> bool
+    where F: FnMut(&SocketAddr, String) -> Result<(), PushMessageError> {
+        if self.pause_generation.load(Ordering::Acquire) != expected_generation
+        {
+            return false;
+        }
+        let targets: Vec<(SocketAddr, String)> = {
+            let pending = self.pending_pause_peers.read();
+            if pending.is_empty() {
+                return false;
+            }
+            let workers = self.workers.read();
+            pending
+                .iter()
+                .filter_map(|addr| {
+                    workers
+                        .get(addr)
+                        .filter(|w| w.supports_pause)
+                        .map(|w| (*addr, w.worker_id.clone()))
+                })
+                .collect()
+        };
+        let next_request_id = self.next_notify_id();
+        let pause_msg = format!(
+            "{{ \"id\": {}, \"method\": \"mining.pause\", \"params\": [] }}",
+            next_request_id
+        );
+        let mut hup_peers = HashSet::new();
+        let mut still_failing = HashSet::new();
+        for (addr, worker_id) in targets {
+            match push_fn(&addr, pause_msg.clone()) {
+                Ok(_) => {}
+                Err(PushMessageError::NoSuchPeer) => {
+                    debug!(target: "stratum", "Worker no longer connected during pause retry: {} addr {}", &worker_id, &addr);
+                    hup_peers.insert(addr);
+                }
+                Err(PushMessageError::Send(e)) => {
+                    warn!(target: "stratum", "Pause retry transport error for {} at {}: {:?}", &worker_id, &addr, e);
+                    if e.is_disconnected() {
+                        hup_peers.insert(addr);
+                    } else {
+                        still_failing.insert(addr);
+                    }
+                }
+            }
+        }
+        if !hup_peers.is_empty() {
+            let mut workers = self.workers.write();
+            for addr in &hup_peers {
+                workers.remove(addr);
+            }
+        }
+        if self.pause_generation.load(Ordering::Acquire) != expected_generation
+        {
+            return false;
+        }
+        let mut pending = self.pending_pause_peers.write();
+        *pending = still_failing;
+        !pending.is_empty()
     }
 }
 
@@ -818,5 +985,61 @@ mod tests {
             let resume_pos = capable_text.find("\"0x2\"").unwrap();
             assert!(pause_pos < resume_pos);
         });
+    }
+
+    #[test]
+    fn test_pause_retry_succeeds_and_is_canceled_by_new_work() {
+        let impl_ = StratumImpl {
+            dispatcher: Arc::new(VoidManager),
+            workers: Arc::new(RwLock::default()),
+            pending_pause_peers: RwLock::default(),
+            pause_generation: AtomicU64::new(1),
+            pause_retry_signal: Arc::new((Mutex::new(false), Condvar::new())),
+            secret: None,
+            notify_counter: RwLock::new(NOTIFY_COUNTER_INITIAL),
+        };
+        let addr: SocketAddr = "127.0.0.1:45001".parse().unwrap();
+        impl_.workers.write().insert(
+            addr,
+            WorkerInfo {
+                worker_id: "w1".into(),
+                supports_pause: true,
+            },
+        );
+        impl_.pending_pause_peers.write().insert(addr);
+
+        let mut attempts = 0usize;
+        let still_pending = impl_.retry_pending_pauses_once_with(1, |a, msg| {
+            assert_eq!(*a, addr);
+            assert!(msg.contains("mining.pause"));
+            attempts += 1;
+            if attempts == 1 {
+                let (mut tx, _rx) =
+                    jsonrpc_core::futures::channel::mpsc::channel::<String>(0);
+                tx.try_send("first".into()).unwrap();
+                let err = tx.try_send("second".into()).unwrap_err();
+                Err(PushMessageError::Send(err))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(still_pending, "transient send error must remain queued");
+        assert!(impl_.pending_pause_peers.read().contains(&addr));
+
+        let still_pending =
+            impl_.retry_pending_pauses_once_with(1, |_, _| Ok(()));
+        assert!(!still_pending, "delivered pause must clear retry queue");
+        assert!(impl_.pending_pause_peers.read().is_empty());
+
+        // Bumping pause_generation (as push_work_all does) cancels pending retries.
+        impl_.pending_pause_peers.write().insert(addr);
+        impl_.pause_generation.fetch_add(1, Ordering::AcqRel);
+        let mut called = false;
+        let still_pending = impl_.retry_pending_pauses_once_with(1, |_, _| {
+            called = true;
+            Ok(())
+        });
+        assert!(!still_pending);
+        assert!(!called, "superseded pause retry must not send");
     }
 }

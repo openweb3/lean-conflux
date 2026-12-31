@@ -226,6 +226,7 @@ impl ConsensusNewBlockHandler {
             }
             let legacy_hash = inner.arena[me].hash;
             inner.terminal_hashes.remove(&legacy_hash);
+            inner.unreplayed_active_terminals.remove(&legacy_hash);
             inner.clear_inactive_terminal(&legacy_hash, false);
         }
         // Now we are ready to cleanup outside blocks in inner data structures
@@ -261,6 +262,7 @@ impl ConsensusNewBlockHandler {
             }
             inner.hash_to_arena_indices.remove(&hash);
             inner.terminal_hashes.remove(&hash);
+            inner.unreplayed_active_terminals.remove(&hash);
             inner.clear_inactive_terminal(&hash, false);
             inner.arena.remove(index);
             // remove useless data in BlockDataManager
@@ -1259,6 +1261,7 @@ impl ConsensusNewBlockHandler {
         // The above is the only thing we need to do for out-of-era blocks
         // so for these blocks, we quit here.
         if inner.arena[me].era_block == NULL {
+            inner.unreplayed_active_terminals.remove(&me_hash);
             inner.clear_inactive_terminal(&me_hash, false);
             debug!(
                 "Updated active counters for out-of-era block in ConsensusGraph: index = {:?} hash={:?}",
@@ -1275,11 +1278,16 @@ impl ConsensusNewBlockHandler {
         let parent = inner.arena[me].parent;
         // Update terminal hashes for mining
         if parent != NULL {
-            inner.terminal_hashes.remove(&inner.arena[parent].hash);
+            let parent_hash = inner.arena[parent].hash;
+            inner.terminal_hashes.remove(&parent_hash);
+            inner.unreplayed_active_terminals.remove(&parent_hash);
         }
-        inner.terminal_hashes.insert(inner.arena[me].hash.clone());
+        inner.unreplayed_active_terminals.remove(&me_hash);
+        inner.terminal_hashes.insert(me_hash);
         for referee in &inner.arena[me].referees {
-            inner.terminal_hashes.remove(&inner.arena[*referee].hash);
+            let r_hash = inner.arena[*referee].hash;
+            inner.terminal_hashes.remove(&r_hash);
+            inner.unreplayed_active_terminals.remove(&r_hash);
         }
         // Mark deferred tip removed *after* updating `terminal_hashes` so the
         // batch flush persists the replacement active terminal before clearing
@@ -1944,6 +1952,7 @@ impl ConsensusNewBlockHandler {
             // so we can safely ignore it in the consensus besides
             // update its sequence number in the data manager.
             if me == NULL {
+                inner.unreplayed_active_terminals.remove(hash);
                 inner.clear_inactive_terminal(hash, false);
                 inner.flush_deferred_terminals();
                 // Block body in the anticone of a checkpoint is not needed for
@@ -3248,7 +3257,8 @@ fn test_deferred_branch_tips_persisted_and_recovered_across_restart() {
         let mut author = cfx_types::Address::zero();
         author.set_user_account_type_bits();
         let mut nonce = start_nonce;
-        loop {
+        let mut last_err = None;
+        for _ in 0..100_000 {
             let mut header = BlockHeaderBuilder::new()
                 .with_parent_hash(parent_hash)
                 .with_height(height)
@@ -3263,15 +3273,29 @@ fn test_deferred_branch_tips_persisted_and_recovered_across_restart() {
                 .build();
             header.compute_hash();
             header.pow_hash = None;
-            if sync2
+            match sync2
                 .verification_config
                 .verify_header_params(&sync2.pow, &mut header)
-                .is_ok()
             {
-                return (header.hash(), header);
+                Ok(()) => return (header.hash(), header),
+                Err(crate::core_error::CoreError::Block(
+                    crate::core_error::BlockError::InvalidProofOfWork(_),
+                )) => {
+                    last_err = Some("InvalidProofOfWork".to_string());
+                    nonce += 1;
+                }
+                Err(err) => {
+                    panic!(
+                        "unexpected non-PoW header verification error at height {}: {:?}",
+                        height, err
+                    );
+                }
             }
-            nonce += 1;
         }
+        panic!(
+            "failed to mine valid header at height {} within 100000 attempts (last error: {:?})",
+            height, last_err
+        );
     };
     let (b1_hash2, b1_hdr2) = mine_header(genesis2.hash(), 1, 1);
     data_man2.insert_block_header(b1_hash2, Arc::new(b1_hdr2), true);
@@ -3507,4 +3531,223 @@ fn test_unreplayed_deferred_terminals_preserved_and_flushed_after_active() {
     let active_terminals = data_man.terminals_from_db().unwrap_or_default();
     assert!(active_terminals.contains(&s1_hash));
     assert!(active_terminals.contains(&s2_hash));
+}
+
+#[test]
+fn test_unreplayed_active_terminals_preserved_without_mining_exposure() {
+    use crate::{
+        block_data_manager::DbType,
+        sync::utils::{
+            create_simple_block_impl, initialize_data_manager,
+            initialize_synchronization_graph_with_data_manager,
+        },
+    };
+    use crate::pow::PowComputer;
+    use cfx_executor::machine::VmFactory;
+
+    let dir = tempfile::tempdir().unwrap();
+    let vm = VmFactory::new(1024 * 32);
+    let pow = Arc::new(PowComputer::new(true));
+    let (data_man, genesis) = initialize_data_manager(
+        dir.path().to_str().unwrap(),
+        DbType::Rocksdb,
+        pow.clone(),
+        vm.clone(),
+    );
+    let (_, x_block) = create_simple_block_impl(
+        genesis.hash(),
+        vec![],
+        1,
+        10.into(),
+        10.into(),
+        1,
+        false,
+    );
+    let x_hash = x_block.hash();
+    let (_, d_block) = create_simple_block_impl(
+        genesis.hash(),
+        vec![],
+        1,
+        20.into(),
+        10.into(),
+        1,
+        false,
+    );
+    let d_hash = d_block.hash();
+    data_man.insert_block(Arc::new(x_block.clone()), true);
+    data_man.insert_block(Arc::new(d_block.clone()), true);
+    data_man.insert_terminals_to_db(vec![x_hash]);
+    data_man.insert_deferred_terminals_to_db(vec![d_hash]);
+
+    let (_sync, consensus) = initialize_synchronization_graph_with_data_manager(
+        data_man.clone(),
+        50,
+        20000,
+        500,
+        50,
+        50,
+        pow,
+        vm,
+    );
+
+    // Unreplayed active tip X must NOT be exposed in mining terminal_hashes.
+    assert!(!consensus.inner.read().terminal_hashes.contains(&x_hash));
+
+    // Activating unrelated deferred tip D flushes BLOCK_TERMINAL_KEY while
+    // preserving unreplayed active tip X.
+    {
+        let mut inner = consensus.inner.write();
+        let d_idx = inner.test_enqueue_deferred_preactivation(
+            &d_block.block_header,
+            |i, idx| {
+                consensus.new_block_handler.update_lcts_initial(i, idx);
+            },
+        );
+        let mut queue = VecDeque::new();
+        consensus.new_block_handler.activate_block(
+            &mut inner,
+            d_idx,
+            &consensus.confirmation_meter,
+            &mut queue,
+        );
+        inner.flush_deferred_terminals();
+    }
+    let persisted = data_man.terminals_from_db().unwrap_or_default();
+    assert!(persisted.contains(&x_hash));
+    assert!(persisted.contains(&d_hash));
+
+    // Activating X moves it from unreplayed_active_terminals into terminal_hashes.
+    {
+        let mut inner = consensus.inner.write();
+        let (x_idx, _) = inner.insert(&x_block.block_header);
+        consensus
+            .new_block_handler
+            .update_lcts_initial(&mut inner, x_idx);
+        let mut queue = VecDeque::new();
+        consensus.new_block_handler.activate_block(
+            &mut inner,
+            x_idx,
+            &consensus.confirmation_meter,
+            &mut queue,
+        );
+        assert!(inner.terminal_hashes.contains(&x_hash));
+        assert!(!inner.unreplayed_active_terminals.contains(&x_hash));
+    }
+}
+
+#[test]
+fn test_failed_retry_does_not_readd_covered_deferred_parent_or_invalid_tip() {
+    use crate::{
+        block_data_manager::DbType,
+        sync::utils::{
+            create_simple_block_impl, initialize_data_manager,
+            initialize_synchronization_graph_with_data_manager,
+        },
+    };
+    use crate::pow::PowComputer;
+    use cfx_executor::machine::VmFactory;
+
+    let dir = tempfile::tempdir().unwrap();
+    let vm = VmFactory::new(1024 * 32);
+    let pow = Arc::new(PowComputer::new(true));
+    let (data_man, genesis) = initialize_data_manager(
+        dir.path().to_str().unwrap(),
+        DbType::Rocksdb,
+        pow.clone(),
+        vm.clone(),
+    );
+    let (_, a_block) = create_simple_block_impl(
+        genesis.hash(),
+        vec![],
+        1,
+        1.into(),
+        10.into(),
+        1,
+        false,
+    );
+    let a_hash = a_block.hash();
+    let (_, b_block) = create_simple_block_impl(
+        a_hash,
+        vec![],
+        2,
+        2.into(),
+        10.into(),
+        1,
+        false,
+    );
+    let b_hash = b_block.hash();
+    data_man.insert_block(Arc::new(a_block.clone()), true);
+    data_man.insert_block(Arc::new(b_block.clone()), true);
+
+    let (_sync, consensus) = initialize_synchronization_graph_with_data_manager(
+        data_man.clone(),
+        50,
+        20000,
+        500,
+        50,
+        50,
+        pow.clone(),
+        vm.clone(),
+    );
+    {
+        let mut inner = consensus.inner.write();
+        let a_idx = inner.test_enqueue_deferred_preactivation(
+            &a_block.block_header,
+            |i, idx| {
+                consensus.new_block_handler.update_lcts_initial(i, idx);
+            },
+        );
+        inner.record_inactive_terminal(a_idx);
+        let (b_idx, _) = inner.insert(&b_block.block_header);
+        consensus
+            .new_block_handler
+            .update_lcts_initial(&mut inner, b_idx);
+        inner.record_inactive_terminal(b_idx);
+        inner.flush_deferred_terminals();
+        assert_eq!(data_man.deferred_terminals_from_db(), Some(vec![b_hash]));
+
+        // Simulating a failed retry visiting only A must NOT re-add A because
+        // in-era inactive child B already covers it.
+        assert!(!inner.record_inactive_terminal(a_idx));
+        inner.flush_deferred_terminals();
+        assert_eq!(data_man.deferred_terminals_from_db(), Some(vec![b_hash]));
+    }
+
+    // Invalidating B removes its persisted deferred entry, and reloading
+    // excludes any invalid deferred hash still present in DB.
+    data_man.invalidate_block(b_hash);
+    assert_eq!(data_man.deferred_terminals_from_db(), None);
+
+    let (_, bad_block) = create_simple_block_impl(
+        genesis.hash(),
+        vec![],
+        1,
+        99.into(),
+        10.into(),
+        1,
+        false,
+    );
+    let bad_hash = bad_block.hash();
+    data_man.insert_deferred_terminals_to_db(vec![bad_hash]);
+    data_man.insert_local_block_info(
+        &bad_hash,
+        LocalBlockInfo::new(BlockStatus::Invalid, NULLU64, NULLU64),
+    );
+    let (_sync2, consensus2) =
+        initialize_synchronization_graph_with_data_manager(
+            data_man.clone(),
+            50,
+            20000,
+            500,
+            50,
+            50,
+            pow,
+            vm,
+        );
+    assert!(!consensus2
+        .inner
+        .read()
+        .inactive_terminal_hashes
+        .contains(&bad_hash));
+    assert_eq!(data_man.deferred_terminals_from_db(), None);
 }

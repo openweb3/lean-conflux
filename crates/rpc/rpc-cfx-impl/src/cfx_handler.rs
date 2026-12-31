@@ -527,33 +527,33 @@ impl Default for DevPackCoordinator {
     }
 }
 
-async fn run_dev_immediate_pack_blocking<F>(
+/// Spawn the immediate dev-mode packing task onto the Tokio runtime before
+/// awaiting the semaphore permit so cancelling the caller's RPC future cannot
+/// drop the packing task for an already-accepted transaction.
+fn spawn_dev_immediate_pack_blocking<F>(
     dev_pack: &Arc<DevPackCoordinator>, task: F,
-) where
-    F: FnOnce() + Send + 'static,
-{
-    let permit = match dev_pack
-        .immediate_pack_semaphore
-        .clone()
-        .acquire_owned()
+) -> tokio::task::JoinHandle<()>
+where F: FnOnce() + Send + 'static {
+    let sem = dev_pack.immediate_pack_semaphore.clone();
+    tokio::spawn(async move {
+        let permit = match sem.acquire_owned().await {
+            Ok(permit) => permit,
+            Err(_) => {
+                log::warn!("dev_pack_tx_immediately semaphore closed");
+                return;
+            }
+        };
+        // Run blocking PoW generation and pivot waits off the async RPC worker
+        // thread while bounding blocking-pool occupancy to one immediate pack task.
+        if let Err(err) = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            task();
+        })
         .await
-    {
-        Ok(permit) => permit,
-        Err(_) => {
-            log::warn!("dev_pack_tx_immediately semaphore closed");
-            return;
+        {
+            log::warn!("dev_pack_tx_immediately blocking task failed: {}", err);
         }
-    };
-    // Run blocking PoW generation and pivot waits off the async RPC worker
-    // thread while bounding blocking-pool occupancy to one immediate pack task.
-    if let Err(err) = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        task();
     })
-    .await
-    {
-        log::warn!("dev_pack_tx_immediately blocking task failed: {}", err);
-    }
 }
 
 pub struct CfxHandler {
@@ -1605,54 +1605,60 @@ impl CfxRpcServer for CfxHandler {
             let dev_pack = self.dev_pack.clone();
             let dev_pack_retry = dev_pack.retry_state.clone();
             let dev_pack_generation_lock = dev_pack.generation_lock.clone();
-            run_dev_immediate_pack_blocking(&dev_pack, move || {
-                run_dev_immediate_pack_loop(
-                    &dev_pack_generation_lock,
-                    accepted_tx_hash,
-                    DEFERRED_STATE_EPOCH_COUNT,
-                    MAX_DEV_PACK_UNPACKED_EXTENSIONS,
-                    || block_gen.is_running(),
-                    || {
-                        block_gen
-                            .generate_block(1, max_block_size, vec![])
-                            .map_err(|err| format!("{:?}", err))
-                    },
-                    |generated| {
-                        wait_for_generated_block_on_pivot(
-                            &consensus,
-                            &block_gen,
-                            generated,
-                        )
-                    },
-                    |hash| {
-                        consensus
-                            .data_manager()
-                            .block_by_hash(&hash, false)
-                            .map(|block| {
-                                block
-                                    .transactions
-                                    .iter()
-                                    .map(|tx| tx.hash())
-                                    .collect()
-                            })
-                            .unwrap_or_default()
-                    },
-                    |tx_hash| is_tx_unpacked_in_pool(&tx_pool, tx_hash),
-                    |remaining, unpacked_tx| {
-                        schedule_dev_pack_retry_with(
-                            dev_pack_retry.clone(),
-                            dev_pack_generation_lock.clone(),
-                            block_gen.clone(),
-                            consensus.clone(),
-                            tx_pool.clone(),
-                            max_block_size,
-                            remaining,
-                            unpacked_tx,
-                        );
-                    },
+            let pack_handle =
+                spawn_dev_immediate_pack_blocking(&dev_pack, move || {
+                    run_dev_immediate_pack_loop(
+                        &dev_pack_generation_lock,
+                        accepted_tx_hash,
+                        DEFERRED_STATE_EPOCH_COUNT,
+                        MAX_DEV_PACK_UNPACKED_EXTENSIONS,
+                        || block_gen.is_running(),
+                        || {
+                            block_gen
+                                .generate_block(1, max_block_size, vec![])
+                                .map_err(|err| format!("{:?}", err))
+                        },
+                        |generated| {
+                            wait_for_generated_block_on_pivot(
+                                &consensus,
+                                &block_gen,
+                                generated,
+                            )
+                        },
+                        |hash| {
+                            consensus
+                                .data_manager()
+                                .block_by_hash(&hash, false)
+                                .map(|block| {
+                                    block
+                                        .transactions
+                                        .iter()
+                                        .map(|tx| tx.hash())
+                                        .collect()
+                                })
+                                .unwrap_or_default()
+                        },
+                        |tx_hash| is_tx_unpacked_in_pool(&tx_pool, tx_hash),
+                        |remaining, unpacked_tx| {
+                            schedule_dev_pack_retry_with(
+                                dev_pack_retry.clone(),
+                                dev_pack_generation_lock.clone(),
+                                block_gen.clone(),
+                                consensus.clone(),
+                                tx_pool.clone(),
+                                max_block_size,
+                                remaining,
+                                unpacked_tx,
+                            );
+                        },
+                    );
+                });
+            if let Err(err) = pack_handle.await {
+                log::warn!(
+                    "dev_pack_tx_immediately coordinator task failed: {}",
+                    err
                 );
-            })
-            .await;
+            }
         }
 
         r
@@ -3465,20 +3471,66 @@ mod tests {
                 let c = coordinator.clone();
                 let a = active.clone();
                 let m = max_concurrent.clone();
-                handles.push(tokio::spawn(async move {
-                    run_dev_immediate_pack_blocking(&c, move || {
-                        let cur = a.fetch_add(1, Ordering::SeqCst) + 1;
-                        m.fetch_max(cur, Ordering::SeqCst);
-                        thread::sleep(Duration::from_millis(20));
-                        a.fetch_sub(1, Ordering::SeqCst);
-                    })
-                    .await;
+                handles.push(spawn_dev_immediate_pack_blocking(&c, move || {
+                    let cur = a.fetch_add(1, Ordering::SeqCst) + 1;
+                    m.fetch_max(cur, Ordering::SeqCst);
+                    thread::sleep(Duration::from_millis(20));
+                    a.fetch_sub(1, Ordering::SeqCst);
                 }));
             }
             for h in handles {
                 h.await.unwrap();
             }
             assert_eq!(max_concurrent.load(Ordering::SeqCst), 1);
+        });
+    }
+
+    #[test]
+    fn dev_immediate_pack_survives_caller_future_cancellation() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_time()
+            .build()
+            .expect("tokio runtime");
+        runtime.block_on(async {
+            let coordinator = Arc::new(DevPackCoordinator::default());
+            let first_permit = coordinator
+                .immediate_pack_semaphore
+                .clone()
+                .acquire_owned()
+                .await
+                .unwrap();
+            let ran = Arc::new(AtomicBool::new(false));
+            let ran_flag = ran.clone();
+
+            // Simulate the RPC caller spawning the coordinator-owned task and
+            // then dropping its wait handle while the semaphore is still held.
+            let caller_future = async {
+                let handle =
+                    spawn_dev_immediate_pack_blocking(&coordinator, move || {
+                        ran_flag.store(true, Ordering::SeqCst);
+                    });
+                let _ = handle.await;
+            };
+            tokio::select! {
+                _ = caller_future => panic!("caller future should time out while permit is held"),
+                _ = tokio::time::sleep(Duration::from_millis(30)) => {}
+            }
+            assert!(!ran.load(Ordering::SeqCst));
+
+            drop(first_permit);
+            let mut completed = false;
+            for _ in 0..40 {
+                if ran.load(Ordering::SeqCst) {
+                    completed = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(
+                completed,
+                "queued dev-pack task must run even after caller future cancellation"
+            );
         });
     }
 

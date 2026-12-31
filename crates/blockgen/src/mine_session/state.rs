@@ -9,7 +9,7 @@ use std::{
 use time::Duration;
 
 const GRACE_RETENTION_SLACK: Duration = Duration::from_secs(5);
-const DISPLACED_JOB_GRACE_PERIOD: Duration = Duration::from_secs(2);
+pub(crate) const DISPLACED_JOB_GRACE_PERIOD: Duration = Duration::from_secs(2);
 const RECENTLY_CLAIMED_CAPACITY: usize = 64;
 const MAX_GRACE_JOBS: usize = 64;
 
@@ -130,6 +130,13 @@ impl MineState {
             }
         }
         self.cap_grace_jobs();
+    }
+
+    /// Drop the active mining template and all retained job history (e.g. when
+    /// entering catch-up mode where pre-sync parents may be cleared).
+    pub fn retire_all_jobs(&mut self) {
+        self.mining_job = None;
+        self.job_history.clear();
     }
 
     pub fn prune_expired_grace_jobs(&mut self, now: Instant) {

@@ -1499,8 +1499,9 @@ impl EraCheckpointBundle {
                             data_man.skipped_epoch_set_hashes_from_db(epoch)
                         {
                             for h in skipped {
-                                in_window_skipped_members.insert(h);
-                                needed_targets.remove(&h);
+                                if needed_targets.remove(&h) {
+                                    in_window_skipped_members.insert(h);
+                                }
                             }
                         }
                     }
@@ -1517,9 +1518,11 @@ impl EraCheckpointBundle {
                     sorted_seeds.sort_unstable();
                     let mut q: VecDeque<H256> = VecDeque::from(sorted_seeds);
                     let max_visit = MAX_BOUNDARY_HEADERS.saturating_mul(4);
+                    let mut budget_exhausted = false;
                     while let Some(cur_h) = q.pop_front() {
                         check_cancelled_str(cancel)?;
                         if visited.len() > max_visit {
+                            budget_exhausted = true;
                             break;
                         }
                         let Some(cur_hdr) =
@@ -1536,6 +1539,7 @@ impl EraCheckpointBundle {
                                 continue;
                             }
                             if visited.len() > max_visit {
+                                budget_exhausted = true;
                                 q.clear();
                                 break;
                             }
@@ -1563,12 +1567,23 @@ impl EraCheckpointBundle {
                             q.push_back(next_h);
                         }
                     }
+                    if budget_exhausted
+                        && found_targets.len() < needed_targets.len()
+                    {
+                        return Err(format!(
+                            "pre-window witness search exhausted visit budget ({}) with {} unresolved target(s)",
+                            max_visit,
+                            needed_targets.len() - found_targets.len()
+                        ));
+                    }
 
                     found_targets.sort_unstable();
                     let mut added_any = false;
                     for target in found_targets {
                         let mut cur = target;
                         while !reachable_from_pre.contains(&cur) {
+                            check_cancelled_str(cancel)?;
+                            reachable_from_pre.insert(cur);
                             if seen_hashes.insert(cur) {
                                 if boundary_headers.len()
                                     >= MAX_BOUNDARY_HEADERS

@@ -71,6 +71,8 @@ pub struct TransactionGenerator {
     secret_store: SharedSecretStore,
     state: RwLock<TransGenState>,
     account_start_index: RwLock<Option<usize>>,
+    account_ready_lock: parking_lot::Mutex<()>,
+    account_ready_condvar: parking_lot::Condvar,
     join_handle: RwLock<Option<thread::JoinHandle<()>>>,
 }
 
@@ -89,20 +91,40 @@ impl TransactionGenerator {
             secret_store,
             state: RwLock::new(TransGenState::Start),
             account_start_index: RwLock::new(Option::None),
+            account_ready_lock: parking_lot::Mutex::new(()),
+            account_ready_condvar: parking_lot::Condvar::new(),
             join_handle: RwLock::new(None),
         }
     }
 
     pub fn stop(&self) {
-        *self.state.write() = TransGenState::Stop;
+        {
+            let _guard = self.account_ready_lock.lock();
+            *self.state.write() = TransGenState::Stop;
+            self.account_ready_condvar.notify_all();
+        }
         if let Some(join_handle) = self.join_handle.write().take() {
             join_handle.join().ok();
         }
     }
 
     pub fn set_genesis_accounts_start_index(&self, index: usize) {
-        let mut account_start = self.account_start_index.write();
-        *account_start = Some(index);
+        let _guard = self.account_ready_lock.lock();
+        *self.account_start_index.write() = Some(index);
+        self.account_ready_condvar.notify_all();
+    }
+
+    fn wait_for_genesis_account_start_index(&self) -> Option<usize> {
+        let mut guard = self.account_ready_lock.lock();
+        loop {
+            if let Some(index) = *self.account_start_index.read() {
+                return Some(index);
+            }
+            if matches!(*self.state.read(), TransGenState::Stop) {
+                return None;
+            }
+            self.account_ready_condvar.wait(&mut guard);
+        }
     }
 
     pub fn set_join_handle(&self, join_handle: thread::JoinHandle<()>) {
@@ -114,13 +136,11 @@ impl TransactionGenerator {
         tx_config: TransactionGeneratorConfig,
         genesis_accounts: HashMap<Address, U256>,
     ) {
-        loop {
-            let account_start = txgen.account_start_index.read();
-            if account_start.is_some() {
-                break;
-            }
-        }
-        let account_start_index = txgen.account_start_index.read().unwrap();
+        let Some(account_start_index) =
+            txgen.wait_for_genesis_account_start_index()
+        else {
+            return;
+        };
         let mut nonce_map: HashMap<Address, U256> = HashMap::new();
         let mut balance_map: HashMap<Address, U256> = HashMap::new();
         let mut address_secret_pair: HashMap<Address, Secret> = HashMap::new();
@@ -681,5 +701,38 @@ mod tests {
                 })
                 .collect();
         assert_eq!(erc20_restored_accounts, erc20_initial_accounts);
+    }
+
+    #[test]
+    fn wait_for_genesis_account_start_index_unblocks_on_stop() {
+        let ready_lock = Arc::new(parking_lot::Mutex::new(()));
+        let ready_cvar = Arc::new(parking_lot::Condvar::new());
+        let state = Arc::new(RwLock::new(TransGenState::Start));
+        let start_index = Arc::new(RwLock::new(None::<usize>));
+
+        let wait_lock = ready_lock.clone();
+        let wait_cvar = ready_cvar.clone();
+        let wait_state = state.clone();
+        let wait_idx = start_index.clone();
+        let waiter = thread::spawn(move || {
+            let mut guard = wait_lock.lock();
+            loop {
+                if let Some(index) = *wait_idx.read() {
+                    return Some(index);
+                }
+                if matches!(*wait_state.read(), TransGenState::Stop) {
+                    return None;
+                }
+                wait_cvar.wait(&mut guard);
+            }
+        });
+
+        thread::sleep(Duration::from_millis(20));
+        {
+            let _guard = ready_lock.lock();
+            *state.write() = TransGenState::Stop;
+            ready_cvar.notify_all();
+        }
+        assert_eq!(waiter.join().unwrap(), None);
     }
 }

@@ -43,10 +43,12 @@ pub struct KvdbSqliteStatementsPerTable {
     pub create_table: String,
     pub drop_table: String,
     pub get: String,
+    pub exists: String,
     pub put: String,
     pub delete: String,
     pub range_select_statement: String,
     pub range_select_till_end_statement: String,
+    pub range_keys_till_end_statement: String,
     pub range_excl_select_statement: String,
     pub select_tbl_name: String,
     pub vacuum: String,
@@ -66,6 +68,8 @@ impl KvdbSqliteStatements {
         "DROP TABLE IF EXISTS {table_name}";
     pub const GET_STATEMENT_TMPL: &'static str =
         "SELECT {value_columns} FROM {table_name} WHERE key = :key";
+    pub const EXISTS_STATEMENT_TMPL: &'static str =
+        "SELECT 1 FROM {table_name} WHERE key = :key LIMIT 1";
     pub const PUT_STATEMENT_TMPL: &'static str =
         "INSERT OR REPLACE INTO {table_name} VALUES (:key {comma_value_columns_to_bind})";
     pub const RANGE_EXCL_SELECT_STATEMENT: &'static str =
@@ -76,6 +80,9 @@ impl KvdbSqliteStatements {
         WHERE key >= :lower_bound_incl AND key < :upper_bound_excl ORDER BY key ASC";
     pub const RANGE_SELECT_STATEMENT_TILL_END: &'static str =
         "SELECT key {comma_value_columns} FROM {table_name} \
+         WHERE key >= :lower_bound_incl ORDER BY key ASC";
+    pub const RANGE_KEYS_STATEMENT_TILL_END: &'static str =
+        "SELECT key FROM {table_name} \
          WHERE key >= :lower_bound_incl ORDER BY key ASC";
     pub const SELECT_TBL_NAME: &'static str =
         "SELECT tbl_name FROM sqlite_master WHERE tbl_name = \"{table_name}\" AND type = \"table\"";
@@ -165,6 +172,10 @@ impl KvdbSqliteStatementsPerTable {
                 KvdbSqliteStatements::GET_STATEMENT_TMPL,
                 &strfmt_vars,
             )?,
+            exists: strfmt(
+                KvdbSqliteStatements::EXISTS_STATEMENT_TMPL,
+                &strfmt_vars,
+            )?,
             put: strfmt(
                 KvdbSqliteStatements::PUT_STATEMENT_TMPL,
                 &strfmt_vars,
@@ -179,6 +190,10 @@ impl KvdbSqliteStatementsPerTable {
             )?,
             range_select_till_end_statement: strfmt(
                 KvdbSqliteStatements::RANGE_SELECT_STATEMENT_TILL_END,
+                &strfmt_vars,
+            )?,
+            range_keys_till_end_statement: strfmt(
+                KvdbSqliteStatements::RANGE_KEYS_STATEMENT_TILL_END,
                 &strfmt_vars,
             )?,
             range_excl_select_statement: strfmt(
@@ -450,6 +465,44 @@ impl<ValueType: ValueRead + ValueReadImpl<<ValueType as ValueRead>::Kind>>
         Ok((key, value))
     }
 
+    /// Check whether `key` exists in the bytes-key table without reading its
+    /// value BLOB.
+    pub fn contains_key(&self, key: &[u8]) -> Result<bool> {
+        let Some(conn) = self.connection.as_ref() else {
+            return Ok(false);
+        };
+        let db = conn.lock_db();
+        let mut stmt =
+            db.prepare(&self.statements.stmts_bytes_key_table.exists)?;
+        stmt.bind(1, key)?;
+        Ok(matches!(stmt.next()?, sqlite::State::Row))
+    }
+
+    /// Return all keys in the bytes-key table starting with `prefix` without
+    /// reading value BLOBs.
+    pub fn keys_with_prefix(&self, prefix: &[u8]) -> Result<Vec<Vec<u8>>> {
+        let Some(conn) = self.connection.as_ref() else {
+            return Ok(Vec::new());
+        };
+        let db = conn.lock_db();
+        let mut stmt = db.prepare(
+            &self
+                .statements
+                .stmts_bytes_key_table
+                .range_keys_till_end_statement,
+        )?;
+        stmt.bind(1, prefix)?;
+        let mut keys = Vec::new();
+        while let sqlite::State::Row = stmt.next()? {
+            let key = stmt.read::<Vec<u8>>(0)?;
+            if !key.starts_with(prefix) {
+                break;
+            }
+            keys.push(key);
+        }
+        Ok(keys)
+    }
+
     /// Scan all keys in the bytes-key table and return `true` on the first key
     /// matching `pred`.
     pub fn any_key_matching<F>(&self, mut pred: F) -> Result<bool>
@@ -465,7 +518,7 @@ impl<ValueType: ValueRead + ValueReadImpl<<ValueType as ValueRead>::Kind>>
             &self
                 .statements
                 .stmts_bytes_key_table
-                .range_select_till_end_statement,
+                .range_keys_till_end_statement,
         )?;
         let empty: &[u8] = &[];
         stmt.bind(1, empty)?;

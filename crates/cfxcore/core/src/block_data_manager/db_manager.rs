@@ -53,6 +53,7 @@ const EPOCH_SKIPPED_BLOCK_SET_SUFFIX_BYTE: u8 = 7;
 const BLOCK_REWARD_RESULT_SUFFIX_BYTE: u8 = 8;
 const BLOCK_TERMINAL_KEY: &[u8] = b"block_terminals";
 const DEFERRED_TERMINAL_KEY: &[u8] = b"deferred_block_terminals";
+const DEFERRED_TERMINAL_ENTRY_PREFIX: &[u8] = b"deferred_block_terminal:";
 const GC_PROGRESS_KEY: &[u8] = b"gc_progress";
 const METADATA_GC_PROGRESS_KEY: &[u8] = b"metadata_gc_progress";
 const CHECKPOINT_SYNC_IN_PROGRESS_KEY: &[u8] = b"checkpoint_sync_in_progress";
@@ -133,6 +134,30 @@ impl TableDb {
         match self {
             TableDb::Rocksdb(db) => KeyValueDbTraitRead::get(db, key),
             TableDb::Sqlite(db) => KeyValueDbTraitRead::get(db, key),
+        }
+    }
+
+    fn contains_key(&self, key: &[u8]) -> Result<bool, String> {
+        match self {
+            TableDb::Rocksdb(db) => db
+                .kvdb
+                .has_key(db.col, key)
+                .map_err(|e| format!("rocksdb key-exists failure: {}", e)),
+            TableDb::Sqlite(db) => db
+                .contains_key(key)
+                .map_err(|e| format!("sqlite key-exists failure: {:?}", e)),
+        }
+    }
+
+    fn keys_with_prefix(&self, prefix: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+        match self {
+            TableDb::Rocksdb(db) => db
+                .kvdb
+                .keys_with_prefix(db.col, prefix)
+                .map_err(|e| format!("rocksdb prefix scan failure: {}", e)),
+            TableDb::Sqlite(db) => db
+                .keys_with_prefix(prefix)
+                .map_err(|e| format!("sqlite prefix scan failure: {:?}", e)),
         }
     }
 
@@ -368,10 +393,7 @@ impl DBManager {
             }
         }
         if !present_tables.is_empty() {
-            let required =
-                [DBTable::Misc, DBTable::Blocks, DBTable::EpochNumbers];
-            let missing: Vec<String> = required
-                .into_iter()
+            let missing: Vec<String> = DBTable::iter()
                 .filter(|t| !present_tables.contains(t))
                 .map(sqlite_db_table)
                 .collect();
@@ -664,19 +686,14 @@ impl DBManager {
             .table_db
             .get(&DBTable::Blocks)
             .unwrap()
-            .get(&block_body_key(hash))
-            .map_err(|e| {
-                format!("failed to read block body {:?} from db: {}", hash, e)
-            })?
-            .is_some();
+            .contains_key(&block_body_key(hash))?;
         if in_hot {
             return Ok(true);
         }
         Ok(self
             .static_files
             .as_ref()
-            .and_then(|sf| sf.get(StaticFileKind::Bodies, hash))
-            .is_some())
+            .is_some_and(|sf| sf.contains(StaticFileKind::Bodies, hash)))
     }
 
     pub fn has_block_body_in_db(&self, hash: &H256) -> bool {
@@ -847,20 +864,128 @@ impl DBManager {
         self.load_decodable_list(DBTable::Misc, BLOCK_TERMINAL_KEY)
     }
 
+    pub fn remove_pruned_block_metadata_batch(
+        &self, hashes: &[H256], prune_headers: bool,
+    ) {
+        if hashes.is_empty() {
+            return;
+        }
+        let mut deletes =
+            Vec::with_capacity(hashes.len() * if prune_headers { 4 } else { 3 });
+        for h in hashes {
+            deletes.push(epoch_execution_context_key(h));
+            deletes.push(epoch_consensus_epoch_execution_commitment_key(h));
+            deletes.push(local_block_info_key(h));
+            if prune_headers {
+                deletes.push(h.as_bytes().to_vec());
+            }
+        }
+        let _guard = self.bootstrap_write_lock.read();
+        let _mutation = DbMutationGuard::new(self);
+        self.table_db
+            .get(&DBTable::Blocks)
+            .unwrap()
+            .try_delete_batch_tx(&deletes)
+            .expect("failed to batch-delete pruned block metadata");
+    }
+
+    pub fn has_legacy_deferred_terminals_key(&self) -> bool {
+        self.table_db
+            .get(&DBTable::Misc)
+            .unwrap()
+            .contains_key(DEFERRED_TERMINAL_KEY)
+            .expect("DB read failure")
+    }
+
+    pub fn apply_deferred_terminal_delta_to_db(
+        &self, adds: &[H256], removes: &[H256], clear_legacy_key: bool,
+    ) {
+        if adds.is_empty() && removes.is_empty() && !clear_legacy_key {
+            return;
+        }
+        let puts: Vec<(Vec<u8>, Vec<u8>)> = adds
+            .iter()
+            .map(|h| (deferred_terminal_entry_key(h), Vec::new()))
+            .collect();
+        let mut deletes: Vec<Vec<u8>> =
+            removes.iter().map(deferred_terminal_entry_key).collect();
+        if clear_legacy_key {
+            deletes.push(DEFERRED_TERMINAL_KEY.to_vec());
+        }
+        let _guard = self.bootstrap_write_lock.read();
+        let _mutation = DbMutationGuard::new(self);
+        self.table_db
+            .get(&DBTable::Misc)
+            .unwrap()
+            .try_apply_batch_tx(&puts, &deletes)
+            .expect("failed to apply deferred terminal delta batch");
+    }
+
+    pub fn remove_deferred_terminal_from_db(&self, hash: &H256) {
+        self.remove_from_db(DBTable::Misc, &deferred_terminal_entry_key(hash));
+    }
+
     pub fn insert_deferred_terminals_to_db(&self, terminals: &Vec<H256>) {
-        self.insert_encodable_list(
-            DBTable::Misc,
-            DEFERRED_TERMINAL_KEY,
-            terminals,
-        );
+        let existing = self.deferred_terminals_from_db().unwrap_or_default();
+        let desired: std::collections::HashSet<H256> =
+            terminals.iter().copied().collect();
+        let mut deletes: Vec<Vec<u8>> = existing
+            .into_iter()
+            .filter(|h| !desired.contains(h))
+            .map(|h| deferred_terminal_entry_key(&h))
+            .collect();
+        deletes.push(DEFERRED_TERMINAL_KEY.to_vec());
+        let puts: Vec<(Vec<u8>, Vec<u8>)> = desired
+            .into_iter()
+            .map(|h| (deferred_terminal_entry_key(&h), Vec::new()))
+            .collect();
+        let _guard = self.bootstrap_write_lock.read();
+        let _mutation = DbMutationGuard::new(self);
+        self.table_db
+            .get(&DBTable::Misc)
+            .unwrap()
+            .try_apply_batch_tx(&puts, &deletes)
+            .expect("failed to replace deferred terminals");
     }
 
     pub fn deferred_terminals_from_db(&self) -> Option<Vec<H256>> {
-        self.load_decodable_list(DBTable::Misc, DEFERRED_TERMINAL_KEY)
+        let misc = self.table_db.get(&DBTable::Misc).unwrap();
+        let mut terminals: std::collections::HashSet<H256> =
+            std::collections::HashSet::new();
+        for key in misc
+            .keys_with_prefix(DEFERRED_TERMINAL_ENTRY_PREFIX)
+            .expect("DB read failure")
+        {
+            if key.len() == DEFERRED_TERMINAL_ENTRY_PREFIX.len() + 32 {
+                terminals.insert(H256::from_slice(
+                    &key[DEFERRED_TERMINAL_ENTRY_PREFIX.len()..],
+                ));
+            }
+        }
+        if let Some(legacy) =
+            self.load_decodable_list::<H256>(DBTable::Misc, DEFERRED_TERMINAL_KEY)
+        {
+            terminals.extend(legacy);
+        }
+        if terminals.is_empty() {
+            None
+        } else {
+            let mut out: Vec<H256> = terminals.into_iter().collect();
+            out.sort();
+            Some(out)
+        }
     }
 
     pub fn remove_deferred_terminals_from_db(&self) {
-        self.remove_from_db(DBTable::Misc, DEFERRED_TERMINAL_KEY);
+        let misc = self.table_db.get(&DBTable::Misc).unwrap();
+        let mut deletes = misc
+            .keys_with_prefix(DEFERRED_TERMINAL_ENTRY_PREFIX)
+            .expect("DB read failure");
+        deletes.push(DEFERRED_TERMINAL_KEY.to_vec());
+        let _guard = self.bootstrap_write_lock.read();
+        let _mutation = DbMutationGuard::new(self);
+        misc.try_delete_batch_tx(&deletes)
+            .expect("failed to clear deferred terminals");
     }
 
     pub fn try_has_terminals_in_db(&self) -> Result<bool, String> {
@@ -2107,6 +2232,14 @@ fn append_suffix(h: &H256, suffix: u8) -> Vec<u8> {
     let mut key = Vec::with_capacity(H256::len_bytes() + 1);
     key.extend_from_slice(h.as_bytes());
     key.push(suffix);
+    key
+}
+
+fn deferred_terminal_entry_key(hash: &H256) -> Vec<u8> {
+    let mut key =
+        Vec::with_capacity(DEFERRED_TERMINAL_ENTRY_PREFIX.len() + 32);
+    key.extend_from_slice(DEFERRED_TERMINAL_ENTRY_PREFIX);
+    key.extend_from_slice(hash.as_bytes());
     key
 }
 

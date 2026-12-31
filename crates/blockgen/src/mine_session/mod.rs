@@ -13,6 +13,7 @@ use std::{
     time::{self, Duration, Instant},
 };
 
+pub(crate) use state::DISPLACED_JOB_GRACE_PERIOD;
 use state::{AssembleFailureMeta, MineState};
 
 // A maximum interval to update the mining block
@@ -51,6 +52,7 @@ impl<'a> MiningSession<'a> {
         while self.bg.is_running() {
             // TODO: #transations TBD
             if !self.should_mine() {
+                self.enter_catch_up_pause();
                 thread::sleep(BLOCKGEN_LOOP_SLEEP_DURATION);
                 continue;
             }
@@ -65,6 +67,27 @@ impl<'a> MiningSession<'a> {
             // Pull the mining solution
             self.process_pending_solutions();
         }
+    }
+
+    fn enter_catch_up_pause(&mut self) {
+        Self::pause_and_retire_presync_work(
+            &mut self.state,
+            &mut self.worker_has_problem,
+            self.miner,
+            &self.solution_rx,
+        );
+    }
+
+    fn pause_and_retire_presync_work(
+        state: &mut MineState, worker_has_problem: &mut bool,
+        miner: &dyn MineWorker, solution_rx: &SolutionReceiver,
+    ) {
+        if *worker_has_problem {
+            miner.clear_problem();
+            *worker_has_problem = false;
+        }
+        state.retire_all_jobs();
+        while solution_rx.try_recv().is_ok() {}
     }
 
     fn should_mine(&self) -> bool {
@@ -218,18 +241,48 @@ impl<'a> MiningSession<'a> {
     }
 
     fn drain_pending_solutions(&mut self) -> bool {
-        while let Ok(submitted) = self.solution_rx.try_recv() {
+        let pow = &self.bg.pow;
+        let sync = &self.bg.sync;
+        let bg = self.bg;
+        Self::drain_pending_solutions_with(
+            &mut self.state,
+            &self.solution_rx,
+            |p, s| has_zero_high_nonce(s) && pow.validate(p, s),
+            |parent| {
+                sync.get_synchronization_graph()
+                    .contains_block_header(parent)
+            },
+            |block| bg.on_mined_block(block),
+        )
+    }
+
+    fn drain_pending_solutions_with<V, P, O>(
+        state: &mut MineState, solution_rx: &SolutionReceiver, validate_pow: V,
+        parent_in_sync_graph: P, mut on_mined: O,
+    ) -> bool
+    where
+        V: Fn(&ProofOfWorkProblem, &cfxcore::pow::ProofOfWorkSolution) -> bool,
+        P: Fn(&cfx_types::H256) -> bool,
+        O: FnMut(primitives::Block),
+    {
+        while let Ok(submitted) = solution_rx.try_recv() {
             debug!("new solution: {:?}", submitted);
 
             if let Some(mut mined_block) =
-                self.state.validate_and_claim_solution(&submitted, |p, s| {
-                    has_zero_high_nonce(s) && self.bg.pow.validate(p, s)
-                })
+                state.validate_and_claim_solution(&submitted, &validate_pow)
             {
+                let parent_hash = *mined_block.block_header.parent_hash();
+                if !parent_in_sync_graph(&parent_hash) {
+                    warn!(
+                        "Discarding mined solution whose parent {:?} is no longer in sync graph",
+                        parent_hash
+                    );
+                    continue;
+                }
                 mined_block.block_header.set_nonce(submitted.solution.nonce);
                 mined_block.block_header.compute_hash();
 
-                self.on_mined_block(mined_block);
+                on_mined(mined_block);
                 return true;
             } else {
                 warn!(
@@ -238,7 +291,7 @@ impl<'a> MiningSession<'a> {
                 );
             }
         }
-        self.state.prune_expired_grace_jobs(Instant::now());
+        state.prune_expired_grace_jobs(Instant::now());
         false
     }
 
@@ -780,5 +833,90 @@ mod tests {
             state.mining_block().map(|b| b.block_header.height()),
             Some(201)
         );
+    }
+
+    #[test]
+    fn test_catch_up_pause_clears_worker_and_retires_presync_jobs() {
+        struct RecordingWorker {
+            cleared: std::sync::atomic::AtomicUsize,
+        }
+        impl MineWorker for RecordingWorker {
+            fn receive_problem(&self, _prob: ProofOfWorkProblem) {}
+            fn clear_problem(&self) {
+                self.cleared
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let mut state = MineState::with_capacity(2);
+        let block = primitives::Block::new(
+            primitives::BlockHeaderBuilder::new()
+                .with_parent_hash(H256::from_low_u64_be(300))
+                .with_height(300)
+                .with_difficulty(1.into())
+                .build(),
+            vec![],
+        );
+        let prob = ProofOfWorkProblem::from_block_header(&block.block_header);
+        assert!(state.update_job(block, prob));
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(SubmittedSolution {
+            job_hash: Some(prob.block_hash),
+            solution: cfxcore::pow::ProofOfWorkSolution { nonce: 1.into() },
+            submitted_at: Instant::now(),
+        })
+        .unwrap();
+
+        let worker = RecordingWorker {
+            cleared: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let mut worker_has_problem = true;
+        MiningSession::pause_and_retire_presync_work(
+            &mut state,
+            &mut worker_has_problem,
+            &worker,
+            &rx,
+        );
+        assert_eq!(
+            worker.cleared.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert!(!worker_has_problem);
+        assert!(state.mining_block().is_none());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn test_drain_discards_solution_when_parent_missing_from_sync_graph() {
+        let mut state = MineState::with_capacity(2);
+        let missing_parent = H256::from_low_u64_be(400);
+        let block = primitives::Block::new(
+            primitives::BlockHeaderBuilder::new()
+                .with_parent_hash(missing_parent)
+                .with_height(401)
+                .with_difficulty(1.into())
+                .build(),
+            vec![],
+        );
+        let prob = ProofOfWorkProblem::from_block_header(&block.block_header);
+        assert!(state.update_job(block, prob));
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(SubmittedSolution {
+            job_hash: Some(prob.block_hash),
+            solution: cfxcore::pow::ProofOfWorkSolution { nonce: 9.into() },
+            submitted_at: Instant::now(),
+        })
+        .unwrap();
+
+        let mut submitted_count = 0usize;
+        let accepted = MiningSession::drain_pending_solutions_with(
+            &mut state,
+            &rx,
+            |p, _| p.block_hash == prob.block_hash,
+            |parent| *parent != missing_parent,
+            |_| submitted_count += 1,
+        );
+        assert!(!accepted);
+        assert_eq!(submitted_count, 0);
+        assert!(state.mining_block().is_none());
     }
 }

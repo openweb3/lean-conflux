@@ -248,19 +248,27 @@ impl StratumJobDispatcher {
             .map(|idx| probs.remove(idx).1)
             .unwrap_or(false);
 
-        // Only count active (non-grace) entries against `window_size` so
-        // unexpired grace entries from `clear_problem` survive a new job.
+        // Only count active (non-grace) entries against `window_size`; move
+        // displaced active entries into bounded grace using the same deadline
+        // as `MineState::update_job` so in-flight shares arriving while workers
+        // receive the replacement job are still accepted.
         let mut active_count =
             probs.iter().filter(|(_, _, exp)| exp.is_none()).count();
         while active_count >= self.window_size {
-            if let Some(pos) = probs.iter().position(|(_, _, exp)| exp.is_none())
+            if let Some((_, _, exp)) =
+                probs.iter_mut().find(|(_, _, exp)| exp.is_none())
             {
-                probs.remove(pos);
+                *exp = Some(now + crate::mine_session::DISPLACED_JOB_GRACE_PERIOD);
                 active_count -= 1;
             } else {
                 break;
             }
         }
+        prune_and_cap_grace_entries(
+            &mut probs,
+            now,
+            MAX_RETAINED_GRACE_PROBLEMS,
+        );
 
         probs.push((*current_problem, existing_claimed, None));
     }
@@ -852,5 +860,51 @@ mod tests {
                 == H256::from_low_u64_be(total as u64)),
             "newest grace entry should be retained"
         );
+    }
+
+    #[test]
+    fn notify_new_problem_moves_displaced_job_to_grace_for_inflight_submit() {
+        let (solution_sender, solution_receiver) = mpsc::channel();
+        let dispatcher = StratumJobDispatcher::new(
+            solution_sender,
+            Arc::new(PowComputer::new(false)),
+            1,
+        );
+        let prob_a = ProofOfWorkProblem {
+            block_height: 10,
+            block_hash: H256::from_low_u64_be(0xA),
+            difficulty: U256::one(),
+            boundary: U256::MAX,
+        };
+        let prob_b = ProofOfWorkProblem {
+            block_height: 11,
+            block_hash: H256::from_low_u64_be(0xB),
+            difficulty: U256::one(),
+            boundary: U256::MAX,
+        };
+        let payload = |nonce: u64, job_hash: H256| {
+            vec![
+                "worker".into(),
+                String::new(),
+                format!("0x{:x}", nonce),
+                format!("0x{:x}", job_hash),
+            ]
+        };
+
+        dispatcher.notify_new_problem(&prob_a);
+        // Replace A with B without calling clear_active_problem first.
+        dispatcher.notify_new_problem(&prob_b);
+        dispatcher
+            .submit(payload(1, prob_a.block_hash))
+            .expect("displaced job A must stay valid during grace window");
+        assert!(solution_receiver.try_recv().is_ok());
+
+        let err = dispatcher
+            .submit(payload(2, prob_a.block_hash))
+            .expect_err("second share for displaced job A must be rejected");
+        assert!(matches!(
+            err,
+            StratumServiceError::InvalidSolution(msg) if msg.contains("already solved")
+        ));
     }
 }
