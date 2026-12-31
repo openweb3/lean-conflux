@@ -326,6 +326,12 @@ impl PosHandler {
         self.pos().latest_block()
     }
 
+    /// Return the latest committed PoS block ID, or `None` if PoS has not been
+    /// initialized yet.
+    pub fn try_get_latest_pos_reference(&self) -> Option<PosBlockId> {
+        self.pos.get().map(|pos| pos.latest_block())
+    }
+
     /// Return `(epoch, round, pivot_decision)` of the latest committed PoS
     /// block, or `None` if PoS has not been initialized. Used for logging.
     pub fn latest_committed_summary(&self) -> Option<(u64, u64, H256)> {

@@ -156,6 +156,10 @@ pub struct BlockDataManager {
     freeze_in_progress: AtomicBool,
     #[ignore_malloc_size_of = "small deferred epoch set"]
     deferred_prune_epochs: Mutex<BTreeSet<u64>>,
+    #[ignore_malloc_size_of = "small deferred epoch bucket index"]
+    deferred_prune_active_buckets: Mutex<BTreeSet<u64>>,
+    #[ignore_malloc_size_of = "atomic flag"]
+    deferred_prune_needs_migration: AtomicBool,
     #[ignore_malloc_size_of = "atomic cursor"]
     deferred_prune_cursor: AtomicU64,
     #[ignore_malloc_size_of = "database gc mutex"]
@@ -227,13 +231,37 @@ impl BlockDataManager {
                 }
             }
         }
-        let previous_db_progress =
-            db_manager.gc_progress_from_db().unwrap_or(0);
+        let initial_gc_progress = match db_manager.gc_progress_state_from_db() {
+            Some((
+                next_to_process,
+                gc_end,
+                last_consensus_best_epoch,
+                expected_end_consensus_best_epoch,
+                pending_gc_target,
+            )) => GCProgress {
+                next_to_process,
+                gc_end,
+                last_consensus_best_epoch,
+                expected_end_consensus_best_epoch,
+                pending_gc_target,
+            },
+            None => {
+                GCProgress::new(db_manager.gc_progress_from_db().unwrap_or(0))
+            }
+        };
+        let has_deferred_buckets = db_manager.has_deferred_prune_buckets_in_db();
         let initial_deferred_prune_epochs: BTreeSet<u64> = db_manager
             .deferred_prune_epochs_from_db()
             .unwrap_or_default()
             .into_iter()
             .collect();
+        let initial_deferred_buckets: BTreeSet<u64> =
+            initial_deferred_prune_epochs
+                .iter()
+                .map(|ep| ep / db_manager::DEFERRED_PRUNE_BUCKET_SIZE)
+                .collect();
+        let deferred_prune_needs_migration =
+            !initial_deferred_prune_epochs.is_empty() && !has_deferred_buckets;
 
         let data_man = Self {
             block_headers: RwLock::new(HashMap::new()),
@@ -272,11 +300,13 @@ impl BlockDataManager {
                     None,
                 ),
             ),
-            gc_progress: Arc::new(Mutex::new(GCProgress::new(
-                previous_db_progress,
-            ))),
+            gc_progress: Arc::new(Mutex::new(initial_gc_progress)),
             freeze_in_progress: AtomicBool::new(false),
             deferred_prune_epochs: Mutex::new(initial_deferred_prune_epochs),
+            deferred_prune_active_buckets: Mutex::new(initial_deferred_buckets),
+            deferred_prune_needs_migration: AtomicBool::new(
+                deferred_prune_needs_migration,
+            ),
             deferred_prune_cursor: AtomicU64::new(0),
             database_gc_lock: Mutex::new(()),
         };
@@ -1965,6 +1995,13 @@ impl BlockDataManager {
         gc_progress.expected_end_consensus_best_epoch = best_epoch_number
             + self.config.checkpoint_gc_time_in_epoch_count as u64;
         gc_progress.pending_gc_target = None;
+        self.db_manager.insert_gc_progress_state_to_db(
+            gc_progress.next_to_process,
+            gc_progress.gc_end,
+            gc_progress.last_consensus_best_epoch,
+            gc_progress.expected_end_consensus_best_epoch,
+            gc_progress.pending_gc_target,
+        );
         drop(gc_progress);
 
         let era_len = self.config.static_files_era_epoch_count;
@@ -2116,6 +2153,65 @@ impl BlockDataManager {
         });
     }
 
+    fn persist_deferred_prune_delta(
+        &self, completed: &[u64], newly_deferred: &[u64],
+    ) {
+        if completed.is_empty() && newly_deferred.is_empty() {
+            return;
+        }
+        let migrate_legacy = self
+            .deferred_prune_needs_migration
+            .swap(false, Ordering::AcqRel);
+        let bucket_size = db_manager::DEFERRED_PRUNE_BUCKET_SIZE;
+        let (dirty_buckets, active_buckets_update) = {
+            let mut deferred = self.deferred_prune_epochs.lock();
+            let mut active_buckets = self.deferred_prune_active_buckets.lock();
+            let mut dirty_ids = BTreeSet::new();
+            if migrate_legacy {
+                dirty_ids.extend(active_buckets.iter().copied());
+            }
+            for &ep in completed {
+                if deferred.remove(&ep) {
+                    dirty_ids.insert(ep / bucket_size);
+                }
+            }
+            for &ep in newly_deferred {
+                if deferred.insert(ep) {
+                    dirty_ids.insert(ep / bucket_size);
+                }
+            }
+            let mut dirty_buckets = Vec::with_capacity(dirty_ids.len());
+            let mut buckets_changed = migrate_legacy;
+            for bucket in dirty_ids {
+                let start = bucket.saturating_mul(bucket_size);
+                let end = start.saturating_add(bucket_size);
+                let epochs: Vec<u64> =
+                    deferred.range(start..end).copied().collect();
+                if epochs.is_empty() {
+                    if active_buckets.remove(&bucket) {
+                        buckets_changed = true;
+                    }
+                } else if active_buckets.insert(bucket) {
+                    buckets_changed = true;
+                }
+                dirty_buckets.push((bucket, epochs));
+            }
+            let active_buckets_update = if buckets_changed {
+                Some(active_buckets.iter().copied().collect::<Vec<u64>>())
+            } else {
+                None
+            };
+            (dirty_buckets, active_buckets_update)
+        };
+        if !dirty_buckets.is_empty() || active_buckets_update.is_some() {
+            self.db_manager.update_deferred_prune_epochs_in_db(
+                &dirty_buckets,
+                active_buckets_update.as_ref(),
+                migrate_legacy,
+            );
+        }
+    }
+
     pub fn database_gc_with_batch_pruner<F>(
         &self, best_epoch: u64, mut prune_batch: F,
     ) where F: FnMut(&[u64]) -> Vec<u64> {
@@ -2225,24 +2321,9 @@ impl BlockDataManager {
             {
                 newly_deferred.extend(prune_batch(chunk));
             }
-            if !completed.is_empty() || !newly_deferred.is_empty() {
-                let to_persist = {
-                    let mut deferred = self.deferred_prune_epochs.lock();
-                    for ep in &completed {
-                        deferred.remove(ep);
-                    }
-                    for ep in &newly_deferred {
-                        deferred.insert(*ep);
-                    }
-                    deferred.iter().copied().collect::<Vec<u64>>()
-                };
-                self.db_manager
-                    .insert_deferred_prune_epochs_to_db(&to_persist);
-            }
+            self.persist_deferred_prune_delta(&completed, &newly_deferred);
             let mut gc_progress = self.gc_progress.lock();
             gc_progress.next_to_process = gc_progress.next_to_process.max(end);
-            self.db_manager
-                .insert_gc_progress_to_db(gc_progress.next_to_process);
             if capped {
                 if gc_progress.last_consensus_best_epoch < target_best_epoch {
                     gc_progress.pending_gc_target =
@@ -2253,6 +2334,13 @@ impl BlockDataManager {
                 gc_progress.last_consensus_best_epoch =
                     target_best_epoch.max(gc_progress.last_consensus_best_epoch);
             }
+            self.db_manager.insert_gc_progress_state_to_db(
+                gc_progress.next_to_process,
+                gc_progress.gc_end,
+                gc_progress.last_consensus_best_epoch,
+                gc_progress.expected_end_consensus_best_epoch,
+                gc_progress.pending_gc_target,
+            );
             debug!("Database GC progress: {:?}", gc_progress);
             drop(gc_progress);
 
@@ -2261,15 +2349,7 @@ impl BlockDataManager {
                 self.db_manager.compact_pruned_tables();
             }
         } else if !completed.is_empty() {
-            let to_persist = {
-                let mut deferred = self.deferred_prune_epochs.lock();
-                for ep in &completed {
-                    deferred.remove(ep);
-                }
-                deferred.iter().copied().collect::<Vec<u64>>()
-            };
-            self.db_manager
-                .insert_deferred_prune_epochs_to_db(&to_persist);
+            self.persist_deferred_prune_delta(&completed, &[]);
         }
     }
 
@@ -2859,6 +2939,10 @@ mod tests {
             assert_eq!(gc.last_consensus_best_epoch, 0);
             assert_eq!(gc.pending_gc_target, Some((500, 500)));
         }
+        assert_eq!(
+            dm.db_manager.gc_progress_state_from_db(),
+            Some((256, 1000, 0, 1000, Some((500, 500))))
+        );
         dm.database_gc_with_batch_pruner(500, |_| Vec::new());
         {
             let gc = dm.gc_progress.lock();
@@ -2866,6 +2950,10 @@ mod tests {
             assert_eq!(gc.last_consensus_best_epoch, 500);
             assert_eq!(gc.pending_gc_target, None);
         }
+        assert_eq!(
+            dm.db_manager.gc_progress_state_from_db(),
+            Some((500, 1000, 500, 1000, None))
+        );
         dm.database_gc_with_batch_pruner(500, |_| Vec::new());
         {
             let gc = dm.gc_progress.lock();
@@ -2873,5 +2961,24 @@ mod tests {
             assert_eq!(gc.last_consensus_best_epoch, 500);
             assert_eq!(gc.pending_gc_target, None);
         }
+
+        // Chunked deferred_prune_epochs persistence round-trips across buckets.
+        dm.deferred_prune_epochs.lock().clear();
+        dm.deferred_prune_active_buckets.lock().clear();
+        dm.persist_deferred_prune_delta(&[], &[5, 2050]);
+        assert_eq!(
+            dm.db_manager.deferred_prune_epochs_from_db(),
+            Some(vec![5, 2050])
+        );
+        dm.persist_deferred_prune_delta(&[5], &[]);
+        assert_eq!(
+            dm.db_manager.deferred_prune_epochs_from_db(),
+            Some(vec![2050])
+        );
+        dm.persist_deferred_prune_delta(&[2050], &[]);
+        assert_eq!(
+            dm.db_manager.deferred_prune_epochs_from_db(),
+            Some(vec![])
+        );
     }
 }

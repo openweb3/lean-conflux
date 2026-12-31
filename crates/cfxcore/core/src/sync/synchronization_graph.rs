@@ -42,7 +42,9 @@ use crate::{
     pow::{PowComputer, ProofOfWorkConfig},
     state_exposer::{SyncGraphBlockState, STATE_EXPOSER},
     statistics::SharedStatistics,
-    sync::synchronization_protocol_handler::FutureBlockContainer,
+    sync::synchronization_protocol_handler::{
+        FutureBlockContainer, FutureBlockContainerInner,
+    },
     verification::*,
     Notifications,
 };
@@ -1244,6 +1246,24 @@ impl MallocSizeOf for SynchronizationGraph {
 
 pub type SharedSynchronizationGraph = Arc<SynchronizationGraph>;
 
+pub(crate) struct GcPosPivotCache {
+    committed: HashMap<PosBlockId, H256>,
+    uncommitted: HashSet<PosBlockId>,
+    uncommitted_tip: Option<PosBlockId>,
+    remaining_lookups: usize,
+}
+
+impl GcPosPivotCache {
+    pub(crate) fn new(lookup_budget: usize) -> Self {
+        Self {
+            committed: HashMap::new(),
+            uncommitted: HashSet::new(),
+            uncommitted_tip: None,
+            remaining_lookups: lookup_budget,
+        }
+    }
+}
+
 impl SynchronizationGraph {
     pub fn new(
         consensus: SharedConsensusGraph, data_man: Arc<BlockDataManager>,
@@ -1964,12 +1984,13 @@ impl SynchronizationGraph {
 
     pub fn protected_hashes_for_gc(&self) -> HashSet<H256> {
         let inner = self.inner.read();
-        let mut pos_pivot_cache = HashMap::new();
+        let future_inner = self.future_blocks.read_guard();
+        let mut pos_pivot_cache = GcPosPivotCache::new(usize::MAX);
         let mut protected: HashSet<H256> =
             inner.hash_to_arena_indices.keys().copied().collect();
         if let Ok(external) = Self::external_protected_hashes_for_gc_locked(
             &inner,
-            &self.future_blocks,
+            &future_inner,
             &mut pos_pivot_cache,
         ) {
             protected.extend(external);
@@ -1979,31 +2000,38 @@ impl SynchronizationGraph {
 
     pub(crate) fn external_protected_hashes_for_gc_locked(
         inner: &SynchronizationGraphInner,
-        future_blocks: &FutureBlockContainer,
-        pos_pivot_cache: &mut HashMap<PosBlockId, H256>,
+        future_inner: &FutureBlockContainerInner,
+        pos_cache: &mut GcPosPivotCache,
     ) -> Result<HashSet<H256>, ()> {
+        let current_tip = inner.pos_verifier.try_get_latest_pos_reference();
+        if current_tip != pos_cache.uncommitted_tip {
+            pos_cache.uncommitted.clear();
+            pos_cache.uncommitted_tip = current_tip;
+        }
         let mut protected: HashSet<H256> = HashSet::new();
-        let mut batch_uncommitted_pos: HashSet<PosBlockId> = HashSet::new();
         let mut protect_pos_pivot =
             |pos_reference: &Option<PosBlockId>,
              protected: &mut HashSet<H256>|
              -> Result<(), ()> {
                 if let Some(pos_ref) = pos_reference {
                     let resolved = if let Some(&pivot) =
-                        pos_pivot_cache.get(pos_ref)
+                        pos_cache.committed.get(pos_ref)
                     {
                         Some(pivot)
-                    } else if batch_uncommitted_pos.contains(pos_ref) {
+                    } else if pos_cache.uncommitted.contains(pos_ref) {
                         None
+                    } else if pos_cache.remaining_lookups == 0 {
+                        return Err(());
                     } else {
+                        pos_cache.remaining_lookups -= 1;
                         match inner.pos_verifier.try_get_pivot_decision(pos_ref)
                         {
                             Ok(Some(pivot)) => {
-                                pos_pivot_cache.insert(*pos_ref, pivot);
+                                pos_cache.committed.insert(*pos_ref, pivot);
                                 Some(pivot)
                             }
                             Ok(None) => {
-                                batch_uncommitted_pos.insert(*pos_ref);
+                                pos_cache.uncommitted.insert(*pos_ref);
                                 None
                             }
                             Err(()) => return Err(()),
@@ -2050,7 +2078,7 @@ impl SynchronizationGraph {
             protect_pos_pivot(header.pos_reference(), &mut protected)?;
         }
         let mut future_pos_err = false;
-        future_blocks.for_each_header(|header| {
+        FutureBlockContainer::for_each_header_locked(future_inner, |header| {
             if future_pos_err {
                 return;
             }

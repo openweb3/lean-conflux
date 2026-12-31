@@ -40,7 +40,18 @@ const EPOCH_SKIPPED_BLOCK_SET_SUFFIX_BYTE: u8 = 7;
 const BLOCK_REWARD_RESULT_SUFFIX_BYTE: u8 = 8;
 const BLOCK_TERMINAL_KEY: &[u8] = b"block_terminals";
 const GC_PROGRESS_KEY: &[u8] = b"gc_progress";
+const GC_PROGRESS_STATE_KEY: &[u8] = b"gc_progress_state";
 const DEFERRED_PRUNE_EPOCHS_KEY: &[u8] = b"deferred_prune_epochs";
+const DEFERRED_PRUNE_BUCKETS_KEY: &[u8] = b"deferred_prune_buckets";
+const DEFERRED_PRUNE_BUCKET_PREFIX: &[u8] = b"deferred_prune_bucket:";
+pub(crate) const DEFERRED_PRUNE_BUCKET_SIZE: u64 = 1024;
+
+fn deferred_prune_bucket_key(bucket: u64) -> Vec<u8> {
+    let mut key = Vec::with_capacity(DEFERRED_PRUNE_BUCKET_PREFIX.len() + 8);
+    key.extend_from_slice(DEFERRED_PRUNE_BUCKET_PREFIX);
+    key.extend_from_slice(&bucket.to_be_bytes());
+    key
+}
 
 #[derive(Clone, Copy, Hash, Ord, PartialOrd, Eq, PartialEq, EnumIter)]
 enum DBTable {
@@ -632,8 +643,60 @@ impl DBManager {
         );
     }
 
+    pub fn insert_gc_progress_state_to_db(
+        &self, next_to_process: u64, gc_end: u64,
+        last_consensus_best_epoch: u64,
+        expected_end_consensus_best_epoch: u64,
+        pending_gc_target: Option<(u64, u64)>,
+    ) {
+        let mut state = Vec::with_capacity(6);
+        state.push(next_to_process);
+        state.push(gc_end);
+        state.push(last_consensus_best_epoch);
+        state.push(expected_end_consensus_best_epoch);
+        if let Some((target_end, target_best)) = pending_gc_target {
+            state.push(target_end);
+            state.push(target_best);
+        }
+        let encoded_cursor = next_to_process.db_encode();
+        let encoded_state = db_encode_list(&state);
+        if let Some(ref db) = self.system_db {
+            let mut tx = db.key_value().transaction();
+            tx.put(COL_MISC, GC_PROGRESS_KEY, &encoded_cursor);
+            tx.put(COL_MISC, GC_PROGRESS_STATE_KEY, &encoded_state);
+            db.key_value()
+                .write(tx)
+                .expect("db gc_progress state batch write failure");
+        } else {
+            self.insert_to_db(DBTable::Misc, GC_PROGRESS_KEY, encoded_cursor);
+            self.insert_to_db(
+                DBTable::Misc,
+                GC_PROGRESS_STATE_KEY,
+                encoded_state,
+            );
+        }
+    }
+
     pub fn gc_progress_from_db(&self) -> Option<u64> {
         self.load_decodable_val(DBTable::Misc, GC_PROGRESS_KEY)
+    }
+
+    pub fn gc_progress_state_from_db(
+        &self,
+    ) -> Option<(u64, u64, u64, u64, Option<(u64, u64)>)> {
+        let state: Vec<u64> =
+            self.load_decodable_list(DBTable::Misc, GC_PROGRESS_STATE_KEY)?;
+        match state.len() {
+            4 => Some((state[0], state[1], state[2], state[3], None)),
+            6 => Some((
+                state[0],
+                state[1],
+                state[2],
+                state[3],
+                Some((state[4], state[5])),
+            )),
+            _ => None,
+        }
     }
 
     pub fn insert_deferred_prune_epochs_to_db(&self, epochs: &Vec<u64>) {
@@ -644,7 +707,77 @@ impl DBManager {
         );
     }
 
+    pub fn update_deferred_prune_epochs_in_db(
+        &self, dirty_buckets: &[(u64, Vec<u64>)],
+        active_buckets: Option<&Vec<u64>>, remove_legacy_key: bool,
+    ) {
+        if let Some(ref db) = self.system_db {
+            let mut tx = db.key_value().transaction();
+            for (bucket, epochs) in dirty_buckets {
+                let key = deferred_prune_bucket_key(*bucket);
+                if epochs.is_empty() {
+                    tx.delete(COL_MISC, &key);
+                } else {
+                    tx.put(COL_MISC, &key, &db_encode_list(epochs));
+                }
+            }
+            if let Some(buckets) = active_buckets {
+                tx.put(
+                    COL_MISC,
+                    DEFERRED_PRUNE_BUCKETS_KEY,
+                    &db_encode_list(buckets),
+                );
+            }
+            if remove_legacy_key {
+                tx.delete(COL_MISC, DEFERRED_PRUNE_EPOCHS_KEY);
+            }
+            db.key_value()
+                .write(tx)
+                .expect("db deferred_prune_epochs batch write failure");
+        } else {
+            for (bucket, epochs) in dirty_buckets {
+                let key = deferred_prune_bucket_key(*bucket);
+                if epochs.is_empty() {
+                    self.remove_from_db(DBTable::Misc, &key);
+                } else {
+                    self.insert_encodable_list(DBTable::Misc, &key, epochs);
+                }
+            }
+            if let Some(buckets) = active_buckets {
+                self.insert_encodable_list(
+                    DBTable::Misc,
+                    DEFERRED_PRUNE_BUCKETS_KEY,
+                    buckets,
+                );
+            }
+            if remove_legacy_key {
+                self.remove_from_db(DBTable::Misc, DEFERRED_PRUNE_EPOCHS_KEY);
+            }
+        }
+    }
+
+    pub fn has_deferred_prune_buckets_in_db(&self) -> bool {
+        self.load_from_db(DBTable::Misc, DEFERRED_PRUNE_BUCKETS_KEY)
+            .is_some()
+    }
+
     pub fn deferred_prune_epochs_from_db(&self) -> Option<Vec<u64>> {
+        if let Some(buckets) = self.load_decodable_list::<u64>(
+            DBTable::Misc,
+            DEFERRED_PRUNE_BUCKETS_KEY,
+        ) {
+            let mut all = Vec::new();
+            for bucket in buckets {
+                if let Some(epochs) = self.load_decodable_list::<u64>(
+                    DBTable::Misc,
+                    &deferred_prune_bucket_key(bucket),
+                ) {
+                    all.extend(epochs);
+                }
+            }
+            all.sort_unstable();
+            return Some(all);
+        }
         self.load_decodable_list(DBTable::Misc, DEFERRED_PRUNE_EPOCHS_KEY)
     }
 

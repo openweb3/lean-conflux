@@ -19,7 +19,7 @@ use crate::{
         request_manager::{try_get_block_hashes, Request},
         state::SnapshotChunkSync,
         synchronization_graph::{
-            BlockHeaderInsertionResult, SynchronizationGraph,
+            BlockHeaderInsertionResult, GcPosPivotCache, SynchronizationGraph,
         },
         synchronization_phases::{SyncPhaseType, SynchronizationPhaseManager},
         synchronization_state::PeerFilter,
@@ -43,9 +43,7 @@ use network::{
     NetworkContext, NetworkProtocolHandler, UpdateNodeOperation,
 };
 use parking_lot::{Mutex, RwLock};
-use primitives::{
-    pos::PosBlockId, Block, BlockHeader, EpochId, SignedTransaction,
-};
+use primitives::{Block, BlockHeader, EpochId, SignedTransaction};
 use rand::{prelude::SliceRandom, Rng};
 use rlp::Rlp;
 use std::{
@@ -255,7 +253,7 @@ pub struct LocalMessageTask {
 
 impl TaskSize for LocalMessageTask {}
 
-struct FutureBlockContainerInner {
+pub(crate) struct FutureBlockContainerInner {
     capacity: usize,
     container: BTreeMap<u64, HashSet<H256>>,
 
@@ -395,14 +393,25 @@ impl FutureBlockContainer {
         }
     }
 
-    pub fn for_each_header<F: FnMut(&BlockHeader)>(&self, mut f: F) {
-        let inner = self.inner.read();
+    pub(crate) fn read_guard(
+        &self,
+    ) -> parking_lot::RwLockReadGuard<'_, FutureBlockContainerInner> {
+        self.inner.read()
+    }
+
+    pub(crate) fn for_each_header_locked<F: FnMut(&BlockHeader)>(
+        inner: &FutureBlockContainerInner, mut f: F,
+    ) {
         for (header, _) in inner.hash_to_header_and_peer.values() {
             f(header);
         }
         for (header, _) in inner.replaying_headers.values() {
             f(header);
         }
+    }
+
+    pub fn for_each_header<F: FnMut(&BlockHeader)>(&self, f: F) {
+        Self::for_each_header_locked(&self.inner.read(), f);
     }
 
     pub fn contains(&self, header_hash: &H256) -> bool {
@@ -1660,11 +1669,8 @@ impl SynchronizationProtocolHandler {
         }
         impl<'a> FutureReplayGuard<'a> {
             fn finish_one(&mut self, hash: &H256) {
-                if let Some(pos) =
-                    self.remaining.iter().position(|h| h == hash)
-                {
-                    self.remaining.swap_remove(pos);
-                }
+                let popped = self.remaining.pop();
+                debug_assert_eq!(popped.as_ref(), Some(hash));
                 self.container.finish_replay(hash);
             }
         }
@@ -1677,7 +1683,7 @@ impl SynchronizationProtocolHandler {
         }
         let mut replay_guard = FutureReplayGuard {
             container: &self.graph.future_blocks,
-            remaining: headers.iter().map(|(h, _)| h.hash()).collect(),
+            remaining: headers.iter().rev().map(|(h, _)| h.hash()).collect(),
         };
 
         for (mut header, peer) in headers {
@@ -1797,11 +1803,12 @@ impl SynchronizationProtocolHandler {
         self.graph.data_man.cache_gc();
         let best_epoch = self.graph.consensus.best_epoch_number();
         let graph = &self.graph;
-        let mut pos_pivot_cache: HashMap<PosBlockId, H256> = HashMap::new();
+        let mut pos_pivot_cache = GcPosPivotCache::new(512);
         self.graph.data_man.database_gc_with_batch_pruner(
             best_epoch,
             |epochs_to_prune| {
                 let inner = graph.inner.read();
+                let future_inner = graph.future_blocks.read_guard();
                 let mut external_protected: Option<
                     Result<HashSet<H256>, ()>,
                 > = None;
@@ -1816,14 +1823,15 @@ impl SynchronizationProtocolHandler {
                             let ext = external_protected.get_or_insert_with(|| {
                                 SynchronizationGraph::external_protected_hashes_for_gc_locked(
                                     &inner,
-                                    &graph.future_blocks,
+                                    &future_inner,
                                     &mut pos_pivot_cache,
                                 )
                             });
                             match ext {
                                 Ok(set) => set.contains(hash),
                                 // Conservatively defer pruning when PoS pivot
-                                // lookup cannot be resolved reliably.
+                                // lookup cannot be resolved reliably or the
+                                // per-tick PoS lookup budget is exhausted.
                                 Err(()) => true,
                             }
                         },
