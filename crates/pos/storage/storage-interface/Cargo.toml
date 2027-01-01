@@ -12,7 +12,7 @@ edition = "2018"
 [dependencies]
 anyhow = { workspace = true }
 serde = { workspace = true, default-features = false }
-thiserror = "1.0.24"
+thiserror = { workspace = true }
 bcs = { workspace = true }
 diem-crypto = { workspace = true }
 diem-state-view = { workspace = true }

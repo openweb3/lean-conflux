@@ -12,7 +12,7 @@ edition = "2018"
 [dependencies]
 serde = { workspace = true, features = ["rc"] }
 yaml_serde = "0.10.7"
-thiserror = "1.0.24"
+thiserror = { workspace = true }
 
 bcs = { workspace = true }
 diem-crypto = { workspace = true }
