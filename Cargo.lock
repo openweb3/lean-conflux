@@ -3257,7 +3257,7 @@ dependencies = [
  "diem-secure-storage",
  "diem-types",
  "serde",
- "thiserror 1.0.63",
+ "thiserror 2.0.18",
  "yaml_serde",
 ]
 
@@ -3288,7 +3288,7 @@ dependencies = [
  "serde-name",
  "serde_bytes",
  "static_assertions",
- "thiserror 1.0.63",
+ "thiserror 2.0.18",
  "tiny-keccak",
  "vrf",
 ]
@@ -3345,7 +3345,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "thiserror 1.0.63",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -3379,7 +3379,7 @@ dependencies = [
  "serde",
  "serde_bytes",
  "serde_json",
- "thiserror 1.0.63",
+ "thiserror 2.0.18",
  "tiny-keccak",
 ]
 
@@ -3784,7 +3784,7 @@ dependencies = [
  "diem-types",
  "serde",
  "storage-interface",
- "thiserror 1.0.63",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -8500,7 +8500,7 @@ dependencies = [
  "diem-state-view",
  "diem-types",
  "serde",
- "thiserror 1.0.63",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
