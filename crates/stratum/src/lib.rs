@@ -44,6 +44,7 @@ use std::{
     collections::{HashMap, HashSet},
     net::SocketAddr,
 };
+use tokio::sync::Semaphore;
 
 type RpcResult = Result<jsonrpc_core::Value, jsonrpc_core::Error>;
 
@@ -76,6 +77,7 @@ impl Stratum {
             workers: Arc::new(RwLock::default()),
             secret,
             notify_counter: RwLock::new(NOTIFY_COUNTER_INITIAL),
+            submit_semaphore: Arc::new(Semaphore::new(1)),
         });
 
         let mut delegate = IoDelegate::<StratumImpl, SocketMetadata>::new(
@@ -147,6 +149,13 @@ struct StratumImpl {
     secret: Option<H256>,
     /// Dispatch notify couinter
     notify_counter: RwLock<u32>,
+    /// Serializes `dispatcher.submit` before `spawn_blocking`.
+    /// The real dispatcher holds a lock throughout validation and runs
+    /// serially anyway; acquiring this permit first keeps at most one submit
+    /// in the blocking pool while others wait in their connection futures
+    /// (bounded by max connections) and leave no queued task if dropped
+    /// (e.g. on write timeout or server shutdown).
+    submit_semaphore: Arc<Semaphore>,
 }
 
 impl StratumImpl {
@@ -169,38 +178,76 @@ impl StratumImpl {
 
     /// rpc method `mining.submit`
     async fn submit(&self, params: Params, _meta: SocketMetadata) -> RpcResult {
-        Ok(Value::Array(match params {
+        match params {
             Params::Array(vals) => {
                 // first two elements are service messages (worker_id & job_id)
-                match self.dispatcher.submit(
-                    vals.iter()
-                        .filter_map(|val| match *val {
-                            Value::String(ref s) => Some(s.to_owned()),
-                            _ => None,
-                        })
-                        .collect::<Vec<String>>(),
-                ) {
-                    Ok(()) => vec![to_value(true).expect("serializable")],
-                    Err(InvalidSolution(msg)) => {
+                let payload = vals
+                    .iter()
+                    .filter_map(|val| match *val {
+                        Value::String(ref s) => Some(s.to_owned()),
+                        _ => None,
+                    })
+                    .collect::<Vec<String>>();
+
+                let permit = match self
+                    .submit_semaphore
+                    .clone()
+                    .acquire_owned()
+                    .await
+                {
+                    Ok(permit) => permit,
+                    Err(err) => {
+                        warn!(
+                            "Submit semaphore closed unexpectedly: {:?}",
+                            err
+                        );
+                        return Err(jsonrpc_core::Error::internal_error());
+                    }
+                };
+
+                let dispatcher = self.dispatcher.clone();
+                let submit_res = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    dispatcher.submit(payload)
+                })
+                .await;
+
+                match submit_res {
+                    Ok(Ok(())) => Ok(Value::Array(vec![
+                        to_value(true).expect("serializable"),
+                    ])),
+                    Ok(Err(InvalidSolution(msg))) => {
                         // When we have invalid solution, we propagate the
                         // reason to the client
                         warn!("Error because of invalid solution: {:?}", msg);
-                        vec![
+                        Ok(Value::Array(vec![
                             to_value(false).expect("serializable"),
                             to_value(msg).expect("serializable"),
-                        ]
+                        ]))
                     }
-                    Err(submit_err) => {
+                    Ok(Err(submit_err)) => {
                         warn!("Error while submitting share: {:?}", submit_err);
-                        vec![to_value(false).expect("serializable")]
+                        Ok(Value::Array(vec![
+                            to_value(false).expect("serializable"),
+                        ]))
+                    }
+                    Err(join_err) => {
+                        warn!("Submit blocking task failed: {:?}", join_err);
+                        Err(jsonrpc_core::Error::internal_error())
                     }
                 }
             }
             _ => {
-                trace!(target: "stratum", "Invalid submit work format {:?}", params);
-                vec![to_value(false).expect("serializable")]
+                trace!(
+                    target: "stratum",
+                    "Invalid submit work format {:?}",
+                    params
+                );
+                Ok(Value::Array(vec![
+                    to_value(false).expect("serializable"),
+                ]))
             }
-        }))
+        }
     }
 
     fn push_work_all(
@@ -570,5 +617,168 @@ mod tests {
         );
 
         assert_eq!(1, stratum.implementation.workers.read().len());
+    }
+
+    #[test]
+    fn test_blocking_submit_does_not_block_subscribe_and_push_work() {
+        use parking_lot::Mutex;
+        use std::{
+            io::{BufRead, BufReader, Write},
+            sync::mpsc as std_mpsc,
+            time::Duration,
+        };
+
+        struct BlockingDispatcher {
+            entered_tx: Mutex<Option<std_mpsc::Sender<()>>>,
+            release_rx: Mutex<Option<std_mpsc::Receiver<()>>>,
+        }
+
+        impl JobDispatcher for BlockingDispatcher {
+            fn submit(&self, _payload: Vec<String>) -> Result<(), Error> {
+                if let Some(tx) = self.entered_tx.lock().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.release_rx.lock().take() {
+                    let _ = rx.recv();
+                }
+                Ok(())
+            }
+        }
+
+        struct ReleaseGuard(Option<std_mpsc::Sender<()>>);
+
+        impl ReleaseGuard {
+            fn release(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+
+        impl Drop for ReleaseGuard {
+            fn drop(&mut self) { self.release(); }
+        }
+
+        let (entered_tx, entered_rx) = std_mpsc::channel();
+        let (release_tx, release_rx) = std_mpsc::channel();
+        let dispatcher = Arc::new(BlockingDispatcher {
+            entered_tx: Mutex::new(Some(entered_tx)),
+            release_rx: Mutex::new(Some(release_rx)),
+        });
+
+        let stratum = Stratum::start(
+            &"127.0.0.1:0".parse().unwrap(),
+            dispatcher,
+            None,
+        )
+        .expect("Should start stratum");
+        // Declared after `stratum` so drop releases the blocked submit before
+        // `Stratum::drop` shuts down the runtime.
+        let mut release_guard = ReleaseGuard(Some(release_tx));
+
+        let addr = stratum.rpc_server.as_ref().unwrap().local_addr();
+        let timeout = Duration::from_secs(5);
+
+        // Connection 1 sends mining.submit, which blocks inside the dispatcher.
+        let mut submit_conn = std::net::TcpStream::connect(addr).unwrap();
+        submit_conn.set_read_timeout(Some(timeout)).unwrap();
+        submit_conn.set_write_timeout(Some(timeout)).unwrap();
+        let submit_req = concat!(
+            r#"{"jsonrpc":"2.0","method":"mining.submit","#,
+            r#""params":["m1","j1","0x1","0x2"],"id":1}"#,
+            "\n"
+        );
+        submit_conn.write_all(submit_req.as_bytes()).unwrap();
+
+        entered_rx
+            .recv_timeout(timeout)
+            .expect("submit should enter dispatcher");
+
+        // While submit is blocked, connection 2 must still complete subscribe
+        // and receive push_work_all notifications.
+        let mut sub_conn = std::net::TcpStream::connect(addr).unwrap();
+        sub_conn.set_read_timeout(Some(timeout)).unwrap();
+        sub_conn.set_write_timeout(Some(timeout)).unwrap();
+        let sub_req = concat!(
+            r#"{"jsonrpc":"2.0","method":"mining.subscribe","#,
+            r#""params":["miner2",""],"id":2}"#,
+            "\n"
+        );
+        sub_conn.write_all(sub_req.as_bytes()).unwrap();
+
+        let mut sub_reader = BufReader::new(sub_conn);
+        let mut sub_resp = String::new();
+        sub_reader.read_line(&mut sub_resp).unwrap();
+        assert_eq!(
+            sub_resp,
+            "{\"jsonrpc\":\"2.0\",\"result\":true,\"id\":2}\n"
+        );
+
+        stratum
+            .push_work_all(r#"["job_1"]"#.to_owned())
+            .expect("push_work_all should succeed");
+
+        let mut push_line = String::new();
+        sub_reader.read_line(&mut push_line).unwrap();
+        assert_eq!(
+            push_line,
+            "{ \"id\": 17, \"method\": \"mining.notify\", \
+             \"params\": [\"job_1\"] }\n"
+        );
+
+        // Release blocked submit and verify connection 1 gets its response.
+        release_guard.release();
+
+        let mut submit_reader = BufReader::new(submit_conn);
+        let mut submit_resp = String::new();
+        submit_reader.read_line(&mut submit_resp).unwrap();
+        assert_eq!(
+            submit_resp,
+            "{\"jsonrpc\":\"2.0\",\"result\":[true],\"id\":1}\n"
+        );
+    }
+
+    #[test]
+    fn test_submit_panic_returns_internal_error_and_releases_permit() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct PanicOnceDispatcher(AtomicBool);
+
+        impl JobDispatcher for PanicOnceDispatcher {
+            fn submit(&self, _payload: Vec<String>) -> Result<(), Error> {
+                if self.0.swap(false, Ordering::SeqCst) {
+                    panic!("simulated dispatcher panic");
+                }
+                Ok(())
+            }
+        }
+
+        let implementation = StratumImpl {
+            dispatcher: Arc::new(PanicOnceDispatcher(AtomicBool::new(true))),
+            workers: Arc::new(RwLock::default()),
+            secret: None,
+            notify_counter: RwLock::new(NOTIFY_COUNTER_INITIAL),
+            submit_semaphore: Arc::new(Semaphore::new(1)),
+        };
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let params = Params::Array(vec![Value::String("m".to_owned())]);
+            let err = implementation
+                .submit(params.clone(), SocketMetadata::default())
+                .await
+                .unwrap_err();
+            assert_eq!(err, jsonrpc_core::Error::internal_error());
+
+            // Permit must be released on panic so subsequent submits succeed.
+            let ok = implementation
+                .submit(params, SocketMetadata::default())
+                .await
+                .unwrap();
+            assert_eq!(ok, Value::Array(vec![Value::Bool(true)]));
+        });
     }
 }

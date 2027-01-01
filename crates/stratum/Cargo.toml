@@ -16,4 +16,4 @@ tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-th
 
 [dev-dependencies]
 env_logger = { workspace = true }
-tokio = { workspace = true, features = ["full"] }
+tokio = { workspace = true, features = ["full", "test-util"] }

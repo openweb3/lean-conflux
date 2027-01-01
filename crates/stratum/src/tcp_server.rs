@@ -29,6 +29,9 @@ use tokio::{
 const MAX_CONNECTIONS: usize = 1024;
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 const MAX_QUEUED_PUSHES: usize = 1024;
+const MAX_REQUESTS_BEFORE_PUSH: usize = 16;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const INITIAL_ACCEPT_BACKOFF: Duration = Duration::from_millis(20);
 const MAX_ACCEPT_BACKOFF: Duration = Duration::from_secs(5);
 
@@ -383,6 +386,16 @@ async fn write_line<W: AsyncWrite + Unpin>(
     writer.write_all(msg.as_bytes()).await
 }
 
+async fn write_line_timeout<W: AsyncWrite + Unpin>(
+    writer: &mut W, msg: String,
+) -> io::Result<()> {
+    tokio::time::timeout(WRITE_TIMEOUT, write_line(writer, msg))
+        .await
+        .map_err(|_| {
+            io::Error::new(io::ErrorKind::TimedOut, "write timed out")
+        })?
+}
+
 async fn handle_connection<R, W, M>(
     read_half: R, mut writer: W, peer_addr: SocketAddr,
     handler: &MetaIoHandler<M>, meta: M,
@@ -397,11 +410,60 @@ where
     let mut reader = BufReader::new(read_half);
     let mut line_buf = Vec::new();
     let mut push_open = true;
+    let mut requests_since_push: usize = 0;
+    let mut request_deadline =
+        Some(tokio::time::Instant::now() + REQUEST_TIMEOUT);
 
     loop {
+        if requests_since_push >= MAX_REQUESTS_BEFORE_PUSH {
+            match push_rx.try_recv() {
+                Ok(msg) => {
+                    write_line_timeout(&mut writer, msg).await?;
+                    requests_since_push = 0;
+                }
+                Err(mpsc::error::TryRecvError::Empty) => {}
+                Err(mpsc::error::TryRecvError::Disconnected) => break,
+            }
+        }
+
+        let deadline = match request_deadline {
+            Some(deadline) => deadline,
+            None => {
+                // Idle connection after the first request: wait without a
+                // timeout until the first byte of the next line arrives.
+                tokio::select! {
+                    biased;
+                    _ = wait_shutdown(shutdown_rx) => return Ok(()),
+                    res = reader.fill_buf() => {
+                        let buf = res?;
+                        if buf.is_empty() {
+                            break;
+                        }
+                        let deadline =
+                            tokio::time::Instant::now() + REQUEST_TIMEOUT;
+                        request_deadline = Some(deadline);
+                        deadline
+                    }
+                    msg = push_rx.recv() => {
+                        match msg {
+                            Some(msg) => {
+                                write_line_timeout(&mut writer, msg).await?;
+                                requests_since_push = 0;
+                            }
+                            None => break,
+                        }
+                        continue;
+                    }
+                }
+            }
+        };
+
         let remaining =
             (MAX_REQUEST_BYTES + 1).saturating_sub(line_buf.len()) as u64;
         let mut limited_reader = (&mut reader).take(remaining);
+        let timeout = tokio::time::sleep_until(deadline);
+        tokio::pin!(timeout);
+
         let line = tokio::select! {
             biased;
             _ = wait_shutdown(shutdown_rx) => return Ok(()),
@@ -409,6 +471,7 @@ where
                 res?;
                 if line_buf.last() == Some(&b'\n') {
                     line_buf.pop();
+                    request_deadline = None;
                     let raw = std::mem::take(&mut line_buf);
                     String::from_utf8(raw).map_err(|_| {
                         io::Error::new(io::ErrorKind::Other, "invalid UTF-8")
@@ -429,10 +492,17 @@ where
                     ));
                 }
             }
+            _ = &mut timeout => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "request timed out",
+                ));
+            }
             msg = push_rx.recv() => {
                 match msg {
                     Some(msg) => {
-                        write_line(&mut writer, msg).await?;
+                        write_line_timeout(&mut writer, msg).await?;
+                        requests_since_push = 0;
                     }
                     None => {
                         break;
@@ -459,27 +529,29 @@ where
                 resp = &mut fut => break resp,
                 msg = push_rx.recv(), if push_open => {
                     match msg {
-                        Some(msg) => write_line(&mut writer, msg).await?,
+                        Some(msg) => {
+                            write_line_timeout(&mut writer, msg).await?;
+                            requests_since_push = 0;
+                        }
                         None => push_open = false,
                     }
                 }
             }
         };
 
-        let response_data = match response {
+        match response {
             Some(data) => {
                 trace!(target: "tcp", "Sent response: {}", &data);
-                data
+                write_line_timeout(&mut writer, data).await?;
             }
             None => {
                 trace!(
                     target: "tcp",
                     "JSON RPC request produced no response"
                 );
-                String::new()
             }
-        };
-        write_line(&mut writer, response_data).await?;
+        }
+        requests_since_push = requests_since_push.saturating_add(1);
 
         if !push_open {
             break;
@@ -490,13 +562,18 @@ where
     // observing EOF on the socket immediately sees `NoSuchPeer`.
     drop(peer_guard.take());
 
-    while let Ok(msg) = push_rx.try_recv() {
-        write_line(&mut writer, msg).await?;
-    }
-
-    writer.flush().await?;
-    let _ = writer.shutdown().await;
-    Ok(())
+    tokio::time::timeout(WRITE_TIMEOUT, async {
+        while let Ok(msg) = push_rx.try_recv() {
+            write_line(&mut writer, msg).await?;
+        }
+        writer.flush().await?;
+        let _ = writer.shutdown().await;
+        Ok::<(), io::Error>(())
+    })
+    .await
+    .map_err(|_| {
+        io::Error::new(io::ErrorKind::TimedOut, "connection teardown timed out")
+    })?
 }
 
 #[cfg(test)]
@@ -618,9 +695,9 @@ mod tests {
     }
 
     /// Requirement 2: every response is terminated by `\n`, and a request that
-    /// produces no response (e.g. a notification) still emits an empty line.
+    /// produces no response (e.g. a notification) writes nothing.
     #[test]
-    fn response_ends_with_newline_and_notification_writes_empty_line() {
+    fn response_ends_with_newline_and_notification_writes_nothing() {
         let notified = Arc::new(AtomicUsize::new(0));
         let mut handler =
             MetaIoHandler::<TestMeta>::with_compatibility(Compatibility::Both);
@@ -659,7 +736,10 @@ mod tests {
 
             let mut out = String::new();
             stream.read_to_string(&mut out).await.unwrap();
-            assert_eq!(out, "\n{\"jsonrpc\":\"2.0\",\"result\":\"pong\",\"id\":1}\n");
+            assert_eq!(
+                out,
+                "{\"jsonrpc\":\"2.0\",\"result\":\"pong\",\"id\":1}\n"
+            );
             assert_eq!(notified.load(Ordering::SeqCst), 1);
         });
     }
@@ -1075,9 +1155,9 @@ mod tests {
             let dispatcher = Dispatcher::new();
             let peer: SocketAddr = "127.0.0.1:40001".parse().unwrap();
 
-            // 1, 2, 4, 5, 6: `\r\n`, unescaped `\r`, notification empty line,
-            // response priority over already-queued push, half-close drains push,
-            // and peer is removed afterwards.
+            // 1, 2, 4, 5, 6: `\r\n`, unescaped `\r`, notification writes
+            // nothing, response priority over already-queued push, half-close
+            // drains push, and peer is removed afterwards.
             let (mut client, task) =
                 run_duplex(handler.clone(), dispatcher.clone(), peer, 1);
             dispatcher
@@ -1098,13 +1178,13 @@ mod tests {
             task.await.unwrap().unwrap();
 
             let lines: Vec<&str> = out.split('\n').collect();
-            assert_eq!(lines.len(), 5, "unexpected output: {:?}", out);
-            // Response priority: all 3 request responses come before the queued push.
-            assert_eq!(lines[0], "");
-            assert_eq!(lines[1], r#"{"jsonrpc":"2.0","result":["ok"],"id":1}"#);
-            assert!(lines[2].contains("-32700"));
-            assert_eq!(lines[3], "queued_push");
-            assert_eq!(lines[4], "");
+            assert_eq!(lines.len(), 4, "unexpected output: {:?}", out);
+            // Response priority: request responses come before the queued push,
+            // and notifications produce no output line.
+            assert_eq!(lines[0], r#"{"jsonrpc":"2.0","result":["ok"],"id":1}"#);
+            assert!(lines[1].contains("-32700"));
+            assert_eq!(lines[2], "queued_push");
+            assert_eq!(lines[3], "");
             assert_eq!(notified.load(Ordering::SeqCst), 1);
             assert_eq!(calls.load(Ordering::SeqCst), 1);
             assert!(matches!(
@@ -1437,6 +1517,591 @@ mod tests {
                 dispatcher.push_message(&peer, "after_conn3".to_owned()),
                 Err(PushMessageError::NoSuchPeer)
             ));
+        });
+    }
+
+    fn paused_runtime() -> Runtime {
+        RuntimeBuilder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap()
+    }
+
+    fn spawn_duplex_conn(
+        handler: Arc<MetaIoHandler<TestMeta>>, dispatcher: Dispatcher,
+        peer_addr: SocketAddr, conn_id: u64, buf_size: usize,
+    ) -> (
+        tokio::io::DuplexStream,
+        tokio::task::JoinHandle<io::Result<()>>,
+    ) {
+        let (client, server) = tokio::io::duplex(buf_size);
+        let (push_tx, mut push_rx) = mpsc::channel(MAX_QUEUED_PUSHES);
+        dispatcher.insert(peer_addr, conn_id, push_tx);
+        let peer_guard = PeerGuard {
+            dispatcher,
+            peer_addr,
+            conn_id,
+        };
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let task = tokio::spawn(async move {
+            let _keep_shutdown = _shutdown_tx;
+            let (r, w) = tokio::io::split(server);
+            handle_connection(
+                r,
+                w,
+                peer_addr,
+                &handler,
+                TestMeta { addr: peer_addr },
+                &mut push_rx,
+                Some(peer_guard),
+                &mut shutdown_rx,
+            )
+            .await
+        });
+        (client, task)
+    }
+
+    fn ping_handler() -> Arc<MetaIoHandler<TestMeta>> {
+        let mut handler =
+            MetaIoHandler::<TestMeta>::with_compatibility(Compatibility::Both);
+        handler.add_method_with_meta(
+            "ping",
+            |_params: Params, _meta: TestMeta| async {
+                Ok(Value::String("pong".to_owned()))
+            },
+        );
+        Arc::new(handler)
+    }
+
+    #[test]
+    fn in_memory_first_request_timeout_no_data() {
+        paused_runtime().block_on(async {
+            let dispatcher = Dispatcher::new();
+            let peer: SocketAddr = "127.0.0.1:41001".parse().unwrap();
+            let start = tokio::time::Instant::now();
+            let (mut client, task) = spawn_duplex_conn(
+                ping_handler(),
+                dispatcher.clone(),
+                peer,
+                1,
+                4096,
+            );
+
+            tokio::task::yield_now().await;
+            tokio::time::advance(REQUEST_TIMEOUT - Duration::from_secs(1))
+                .await;
+            tokio::task::yield_now().await;
+            assert!(!task.is_finished());
+
+            tokio::time::advance(Duration::from_secs(1)).await;
+            let err = task.await.unwrap().unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+            assert_eq!(start.elapsed(), REQUEST_TIMEOUT);
+
+            let mut out = Vec::new();
+            client.read_to_end(&mut out).await.unwrap();
+            assert!(out.is_empty());
+            assert!(matches!(
+                dispatcher.push_message(&peer, "after".to_owned()),
+                Err(PushMessageError::NoSuchPeer)
+            ));
+        });
+    }
+
+    #[test]
+    fn in_memory_first_request_slow_bytes_and_pushes_do_not_reset_deadline() {
+        paused_runtime().block_on(async {
+            let dispatcher = Dispatcher::new();
+            let peer: SocketAddr = "127.0.0.1:41002".parse().unwrap();
+            let start = tokio::time::Instant::now();
+            let (mut client, task) = spawn_duplex_conn(
+                ping_handler(),
+                dispatcher.clone(),
+                peer,
+                1,
+                4096,
+            );
+
+            tokio::task::yield_now().await;
+
+            // Send one byte every 5s and interleave pushes; deadline must stay
+            // anchored at connection start (30s total).
+            let partial = b"{\"json";
+            for (idx, &byte) in partial.iter().take(5).enumerate() {
+                tokio::time::advance(Duration::from_secs(5)).await;
+                client.write_all(&[byte]).await.unwrap();
+                tokio::task::yield_now().await;
+                assert!(!task.is_finished());
+
+                if idx == 1 || idx == 3 {
+                    let msg = format!("push_{}", idx);
+                    dispatcher.push_message(&peer, msg.clone()).unwrap();
+                    let expected = format!("{}\n", msg);
+                    let mut buf = vec![0u8; expected.len()];
+                    client.read_exact(&mut buf).await.unwrap();
+                    assert_eq!(buf, expected.as_bytes());
+                }
+            }
+
+            // t = 29s: send one more byte without '\n', still not timed out.
+            tokio::time::advance(Duration::from_secs(4)).await;
+            client.write_all(&[partial[5]]).await.unwrap();
+            tokio::task::yield_now().await;
+            assert!(!task.is_finished());
+
+            // t = 30s: must time out even though bytes and pushes arrived.
+            tokio::time::advance(Duration::from_secs(1)).await;
+            let err = task.await.unwrap().unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+            assert_eq!(start.elapsed(), REQUEST_TIMEOUT);
+            assert!(matches!(
+                dispatcher.push_message(&peer, "after".to_owned()),
+                Err(PushMessageError::NoSuchPeer)
+            ));
+        });
+    }
+
+    #[test]
+    fn in_memory_request_prefers_data_when_ready_with_timeout() {
+        paused_runtime().block_on(async {
+            let dispatcher = Dispatcher::new();
+            let peer: SocketAddr = "127.0.0.1:41003".parse().unwrap();
+            let (mut client, task) = spawn_duplex_conn(
+                ping_handler(),
+                dispatcher.clone(),
+                peer,
+                1,
+                64,
+            );
+
+            tokio::task::yield_now().await;
+            tokio::time::advance(Duration::from_secs(20)).await;
+
+            // Block the server in a push write while the request deadline
+            // (30s) expires at t = 31s.
+            let big_push = "x".repeat(100);
+            dispatcher.push_message(&peer, big_push.clone()).unwrap();
+            tokio::task::yield_now().await;
+            tokio::time::advance(Duration::from_secs(11)).await;
+            assert!(!task.is_finished());
+
+            // Make a complete request ready before unblocking the push write so
+            // read_until and timeout are both ready at the next select!.
+            let req = b"{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":1}\n";
+            client.write_all(req).await.unwrap();
+
+            let expected_push = format!("{}\n", big_push);
+            let mut push_buf = vec![0u8; expected_push.len()];
+            client.read_exact(&mut push_buf).await.unwrap();
+            assert_eq!(push_buf, expected_push.as_bytes());
+
+            let expected_resp =
+                b"{\"jsonrpc\":\"2.0\",\"result\":\"pong\",\"id\":1}\n";
+            let mut resp_buf = vec![0u8; expected_resp.len()];
+            client.read_exact(&mut resp_buf).await.unwrap();
+            assert_eq!(resp_buf.as_slice(), expected_resp);
+
+            client.shutdown().await.unwrap();
+            task.await.unwrap().unwrap();
+        });
+    }
+
+    #[test]
+    fn in_memory_idle_after_first_request_and_subsequent_partial_timeout() {
+        paused_runtime().block_on(async {
+            let dispatcher = Dispatcher::new();
+            let peer: SocketAddr = "127.0.0.1:41004".parse().unwrap();
+            let (mut client, task) = spawn_duplex_conn(
+                ping_handler(),
+                dispatcher.clone(),
+                peer,
+                1,
+                4096,
+            );
+
+            // Complete first request.
+            let req = b"{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":1}\n";
+            client.write_all(req).await.unwrap();
+            let expected =
+                b"{\"jsonrpc\":\"2.0\",\"result\":\"pong\",\"id\":1}\n";
+            let mut resp_buf = vec![0u8; expected.len()];
+            client.read_exact(&mut resp_buf).await.unwrap();
+            assert_eq!(resp_buf.as_slice(), expected);
+
+            // Stay idle much longer than REQUEST_TIMEOUT and receive pushes.
+            tokio::time::advance(REQUEST_TIMEOUT * 10).await;
+            tokio::task::yield_now().await;
+            assert!(!task.is_finished());
+
+            dispatcher
+                .push_message(&peer, "idle_push".to_owned())
+                .unwrap();
+            let mut push_buf = vec![0u8; "idle_push\n".len()];
+            client.read_exact(&mut push_buf).await.unwrap();
+            assert_eq!(push_buf.as_slice(), b"idle_push\n");
+
+            tokio::time::advance(REQUEST_TIMEOUT * 10).await;
+            tokio::task::yield_now().await;
+            assert!(!task.is_finished());
+
+            // Once the first byte of a subsequent line arrives, the 30s
+            // deadline begins and is not refreshed by pushes or slow bytes.
+            let partial_start = tokio::time::Instant::now();
+            client.write_all(b"{").await.unwrap();
+            tokio::task::yield_now().await;
+
+            tokio::time::advance(Duration::from_secs(10)).await;
+            client.write_all(b"\"id\"").await.unwrap();
+            dispatcher
+                .push_message(&peer, "mid_partial_push".to_owned())
+                .unwrap();
+            let mut mid_buf = vec![0u8; "mid_partial_push\n".len()];
+            client.read_exact(&mut mid_buf).await.unwrap();
+            assert_eq!(mid_buf.as_slice(), b"mid_partial_push\n");
+
+            tokio::time::advance(Duration::from_secs(19)).await;
+            tokio::task::yield_now().await;
+            assert!(!task.is_finished());
+
+            tokio::time::advance(Duration::from_secs(1)).await;
+            let err = task.await.unwrap().unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+            assert_eq!(partial_start.elapsed(), REQUEST_TIMEOUT);
+            assert!(matches!(
+                dispatcher.push_message(&peer, "after".to_owned()),
+                Err(PushMessageError::NoSuchPeer)
+            ));
+        });
+    }
+
+    #[test]
+    fn in_memory_write_timeout_removes_peer() {
+        paused_runtime().block_on(async {
+            let dispatcher = Dispatcher::new();
+            let peer: SocketAddr = "127.0.0.1:41005".parse().unwrap();
+            let (mut client, task) = spawn_duplex_conn(
+                ping_handler(),
+                dispatcher.clone(),
+                peer,
+                1,
+                64,
+            );
+
+            // Finish the first request so the connection is idle (no request
+            // timeout active).
+            let req = b"{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":1}\n";
+            client.write_all(req).await.unwrap();
+            let expected =
+                b"{\"jsonrpc\":\"2.0\",\"result\":\"pong\",\"id\":1}\n";
+            let mut resp_buf = vec![0u8; expected.len()];
+            client.read_exact(&mut resp_buf).await.unwrap();
+            assert_eq!(resp_buf.as_slice(), expected);
+
+            // Push larger than duplex capacity while client does not read.
+            let write_start = tokio::time::Instant::now();
+            dispatcher
+                .push_message(&peer, "w".repeat(256))
+                .unwrap();
+            tokio::task::yield_now().await;
+
+            tokio::time::advance(WRITE_TIMEOUT - Duration::from_secs(1)).await;
+            tokio::task::yield_now().await;
+            assert!(!task.is_finished());
+
+            tokio::time::advance(Duration::from_secs(1)).await;
+            let err = task.await.unwrap().unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+            assert_eq!(write_start.elapsed(), WRITE_TIMEOUT);
+            assert!(matches!(
+                dispatcher.push_message(&peer, "after".to_owned()),
+                Err(PushMessageError::NoSuchPeer)
+            ));
+        });
+    }
+
+    #[test]
+    fn in_memory_teardown_shares_single_write_timeout() {
+        paused_runtime().block_on(async {
+            let dispatcher = Dispatcher::new();
+            let peer: SocketAddr = "127.0.0.1:41006".parse().unwrap();
+
+            // Case 1: peer reads two pushes slowly during teardown then stops;
+            // total teardown timeout must still be one WRITE_TIMEOUT.
+            let (mut client, task) = spawn_duplex_conn(
+                ping_handler(),
+                dispatcher.clone(),
+                peer,
+                1,
+                64,
+            );
+
+            let req = b"{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":1}\n";
+            client.write_all(req).await.unwrap();
+            let expected =
+                b"{\"jsonrpc\":\"2.0\",\"result\":\"pong\",\"id\":1}\n";
+            let mut resp_buf = vec![0u8; expected.len()];
+            client.read_exact(&mut resp_buf).await.unwrap();
+            assert_eq!(resp_buf.as_slice(), expected);
+            tokio::task::yield_now().await;
+
+            let push_msg = "p".repeat(128);
+            for _ in 0..10 {
+                dispatcher.push_message(&peer, push_msg.clone()).unwrap();
+            }
+            client.shutdown().await.unwrap();
+
+            let teardown_start = tokio::time::Instant::now();
+            tokio::task::yield_now().await;
+            assert!(matches!(
+                dispatcher.push_message(&peer, "during_teardown".to_owned()),
+                Err(PushMessageError::NoSuchPeer)
+            ));
+
+            let mut one_push = vec![0u8; push_msg.len() + 1];
+            tokio::time::advance(Duration::from_secs(10)).await;
+            assert!(!task.is_finished());
+            client.read_exact(&mut one_push).await.unwrap();
+
+            tokio::time::advance(Duration::from_secs(10)).await;
+            assert!(!task.is_finished());
+            client.read_exact(&mut one_push).await.unwrap();
+
+            // Stop reading; remaining budget is only 10s (not 30s).
+            tokio::time::advance(Duration::from_secs(9)).await;
+            tokio::task::yield_now().await;
+            assert!(!task.is_finished());
+
+            tokio::time::advance(Duration::from_secs(1)).await;
+            let err = task.await.unwrap().unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+            assert_eq!(teardown_start.elapsed(), WRITE_TIMEOUT);
+
+            // Case 2: peer never reads during teardown with multiple pushes.
+            let (mut client2, task2) = spawn_duplex_conn(
+                ping_handler(),
+                dispatcher.clone(),
+                peer,
+                2,
+                64,
+            );
+            for _ in 0..5 {
+                dispatcher.push_message(&peer, push_msg.clone()).unwrap();
+            }
+            client2.shutdown().await.unwrap();
+            let start2 = tokio::time::Instant::now();
+            tokio::task::yield_now().await;
+
+            tokio::time::advance(WRITE_TIMEOUT - Duration::from_secs(1)).await;
+            tokio::task::yield_now().await;
+            assert!(!task2.is_finished());
+
+            tokio::time::advance(Duration::from_secs(1)).await;
+            let err2 = task2.await.unwrap().unwrap_err();
+            assert_eq!(err2.kind(), io::ErrorKind::TimedOut);
+            assert_eq!(start2.elapsed(), WRITE_TIMEOUT);
+        });
+    }
+
+    #[test]
+    fn in_memory_push_interleaved_after_max_requests() {
+        paused_runtime().block_on(async {
+            let notified = Arc::new(AtomicUsize::new(0));
+            let mut handler = MetaIoHandler::<TestMeta>::with_compatibility(
+                Compatibility::Both,
+            );
+            handler.add_method_with_meta(
+                "ping",
+                |_params: Params, _meta: TestMeta| async {
+                    Ok(Value::String("pong".to_owned()))
+                },
+            );
+            {
+                let notified = notified.clone();
+                handler.add_notification_with_meta(
+                    "notify_me",
+                    move |_params: Params, _meta: TestMeta| {
+                        notified.fetch_add(1, Ordering::SeqCst);
+                    },
+                );
+            }
+            let handler = Arc::new(handler);
+            let dispatcher = Dispatcher::new();
+            let peer: SocketAddr = "127.0.0.1:41007".parse().unwrap();
+
+            // 40 consecutive requests with 2 queued pushes: pushes must be
+            // written after the 16th and 32nd responses.
+            let (mut client, task) = spawn_duplex_conn(
+                handler.clone(),
+                dispatcher.clone(),
+                peer,
+                1,
+                64 * 1024,
+            );
+            dispatcher.push_message(&peer, "push_1".to_owned()).unwrap();
+            dispatcher.push_message(&peer, "push_2".to_owned()).unwrap();
+
+            let mut batch = String::new();
+            for id in 1..=40 {
+                batch.push_str(&format!(
+                    "{{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":{}}}\n",
+                    id
+                ));
+            }
+            client.write_all(batch.as_bytes()).await.unwrap();
+            client.shutdown().await.unwrap();
+
+            let mut out = String::new();
+            client.read_to_string(&mut out).await.unwrap();
+            task.await.unwrap().unwrap();
+
+            let lines: Vec<&str> = out.lines().collect();
+            assert_eq!(lines.len(), 42);
+            for i in 0..MAX_REQUESTS_BEFORE_PUSH {
+                assert_eq!(
+                    lines[i],
+                    format!(
+                        "{{\"jsonrpc\":\"2.0\",\"result\":\"pong\",\"id\":{}}}",
+                        i + 1
+                    )
+                );
+            }
+            assert_eq!(lines[MAX_REQUESTS_BEFORE_PUSH], "push_1");
+            for i in 0..MAX_REQUESTS_BEFORE_PUSH {
+                assert_eq!(
+                    lines[MAX_REQUESTS_BEFORE_PUSH + 1 + i],
+                    format!(
+                        "{{\"jsonrpc\":\"2.0\",\"result\":\"pong\",\"id\":{}}}",
+                        MAX_REQUESTS_BEFORE_PUSH + 1 + i
+                    )
+                );
+            }
+            assert_eq!(lines[MAX_REQUESTS_BEFORE_PUSH * 2 + 1], "push_2");
+            for i in (MAX_REQUESTS_BEFORE_PUSH * 2)..40 {
+                assert_eq!(
+                    lines[i + 2],
+                    format!(
+                        "{{\"jsonrpc\":\"2.0\",\"result\":\"pong\",\"id\":{}}}",
+                        i + 1
+                    )
+                );
+            }
+
+            // Notifications also count toward MAX_REQUESTS_BEFORE_PUSH even
+            // though they write no response.
+            let (mut client2, task2) = spawn_duplex_conn(
+                handler,
+                dispatcher.clone(),
+                peer,
+                2,
+                64 * 1024,
+            );
+            dispatcher
+                .push_message(&peer, "push_after_notifs".to_owned())
+                .unwrap();
+
+            let mut notif_batch = String::new();
+            for _ in 0..MAX_REQUESTS_BEFORE_PUSH {
+                notif_batch.push_str(
+                    "{\"jsonrpc\":\"2.0\",\"method\":\"notify_me\"}\n",
+                );
+            }
+            notif_batch.push_str(
+                "{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":1}\n",
+            );
+            client2.write_all(notif_batch.as_bytes()).await.unwrap();
+            client2.shutdown().await.unwrap();
+
+            let mut out2 = String::new();
+            client2.read_to_string(&mut out2).await.unwrap();
+            task2.await.unwrap().unwrap();
+            assert_eq!(
+                out2,
+                "push_after_notifs\n\
+                 {\"jsonrpc\":\"2.0\",\"result\":\"pong\",\"id\":1}\n"
+            );
+            assert_eq!(
+                notified.load(Ordering::SeqCst),
+                MAX_REQUESTS_BEFORE_PUSH
+            );
+        });
+    }
+
+    #[test]
+    fn in_memory_notification_produces_no_output() {
+        paused_runtime().block_on(async {
+            let notified = Arc::new(AtomicUsize::new(0));
+            let mut handler = MetaIoHandler::<TestMeta>::with_compatibility(
+                Compatibility::Both,
+            );
+            handler.add_method_with_meta(
+                "ping",
+                |_params: Params, _meta: TestMeta| async {
+                    Ok(Value::String("pong".to_owned()))
+                },
+            );
+            {
+                let notified = notified.clone();
+                handler.add_notification_with_meta(
+                    "notify_me",
+                    move |_params: Params, _meta: TestMeta| {
+                        notified.fetch_add(1, Ordering::SeqCst);
+                    },
+                );
+            }
+            let handler = Arc::new(handler);
+            let dispatcher = Dispatcher::new();
+            let peer: SocketAddr = "127.0.0.1:41008".parse().unwrap();
+
+            // Pure notifications produce zero bytes.
+            let (mut client, task) = spawn_duplex_conn(
+                handler.clone(),
+                dispatcher.clone(),
+                peer,
+                1,
+                4096,
+            );
+            client
+                .write_all(
+                    b"{\"jsonrpc\":\"2.0\",\"method\":\"notify_me\"}\n\
+                      {\"jsonrpc\":\"2.0\",\"method\":\"notify_me\"}\n",
+                )
+                .await
+                .unwrap();
+            client.shutdown().await.unwrap();
+
+            let mut out = String::new();
+            client.read_to_string(&mut out).await.unwrap();
+            task.await.unwrap().unwrap();
+            assert!(out.is_empty(), "expected no output, got: {:?}", out);
+            assert_eq!(notified.load(Ordering::SeqCst), 2);
+
+            // Notifications around a normal request emit no blank lines.
+            let (mut client2, task2) = spawn_duplex_conn(
+                handler,
+                dispatcher,
+                peer,
+                2,
+                4096,
+            );
+            client2
+                .write_all(
+                    b"{\"jsonrpc\":\"2.0\",\"method\":\"notify_me\"}\n\
+                      {\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":7}\n\
+                      {\"jsonrpc\":\"2.0\",\"method\":\"notify_me\"}\n",
+                )
+                .await
+                .unwrap();
+            client2.shutdown().await.unwrap();
+
+            let mut out2 = String::new();
+            client2.read_to_string(&mut out2).await.unwrap();
+            task2.await.unwrap().unwrap();
+            assert_eq!(
+                out2,
+                "{\"jsonrpc\":\"2.0\",\"result\":\"pong\",\"id\":7}\n"
+            );
+            assert_eq!(notified.load(Ordering::SeqCst), 4);
         });
     }
 }
