@@ -42,6 +42,7 @@ pub const CATCH_UP_COMMIT_BATCH_SIZE: usize =
 
 struct PeerInFlightState {
     in_flight: HashMap<AccountAddress, Option<u64>>,
+    cooldown_until: HashMap<AccountAddress, tokio::time::Instant>,
     current_epoch: u64,
     current_epoch_fetched: bool,
     reserved_preferred: Option<AccountAddress>,
@@ -52,6 +53,7 @@ impl Default for PeerInFlightState {
     fn default() -> Self {
         Self {
             in_flight: HashMap::new(),
+            cooldown_until: HashMap::new(),
             current_epoch: u64::MAX,
             current_epoch_fetched: false,
             reserved_preferred: None,
@@ -107,6 +109,20 @@ impl PeerInFlightTracker {
         self.notify.notify_waiters();
     }
 
+    /// Place a peer into a short soft cooldown after a transient RPC failure
+    /// so concurrent and subsequent retrievals prefer healthy peers while
+    /// still allowing fallback when every candidate is cooling.
+    pub fn mark_peer_failed(&self, peer: AccountAddress) {
+        self.mark_peer_failed_for(peer, PEER_FAILURE_COOLDOWN);
+    }
+
+    fn mark_peer_failed_for(&self, peer: AccountAddress, cooldown: Duration) {
+        let now = tokio::time::Instant::now();
+        let mut state = self.state.lock();
+        state.cooldown_until.retain(|_, &mut until| until > now);
+        state.cooldown_until.insert(peer, now + cooldown);
+    }
+
     #[cfg(test)]
     async fn acquire(
         &self, preferred: Option<AccountAddress>,
@@ -133,7 +149,16 @@ impl PeerInFlightTracker {
             let notified = self.notify.notified();
             tokio::pin!(notified);
             let acquired = {
+                let now = tokio::time::Instant::now();
                 let mut state = self.state.lock();
+                state.cooldown_until.retain(|_, &mut until| until > now);
+                let is_cooling = |p: &AccountAddress,
+                                  cooldowns: &HashMap<
+                    AccountAddress,
+                    tokio::time::Instant,
+                >| {
+                    cooldowns.get(p).is_some_and(|&until| until > now)
+                };
                 let is_priority =
                     is_priority_epoch(request_epoch, state.current_epoch);
                 if is_priority {
@@ -142,22 +167,51 @@ impl PeerInFlightTracker {
                             candidates.iter().position(|p| *p == pref)
                         })
                         .filter(|&pos| {
-                            !state.in_flight.contains_key(&candidates[pos])
+                            let peer = &candidates[pos];
+                            !state.in_flight.contains_key(peer)
+                                && !is_cooling(peer, &state.cooldown_until)
                         })
                         .or_else(|| {
-                            let avail: Vec<usize> = candidates
+                            let healthy_avail: Vec<usize> = candidates
                                 .iter()
                                 .enumerate()
                                 .filter_map(|(idx, p)| {
-                                    (!state.in_flight.contains_key(p))
-                                        .then_some(idx)
+                                    (!state.in_flight.contains_key(p)
+                                        && !is_cooling(
+                                            p,
+                                            &state.cooldown_until,
+                                        ))
+                                    .then_some(idx)
                                 })
                                 .collect();
-                            if avail.is_empty() {
-                                None
-                            } else {
-                                Some(avail[rng().random_range(0..avail.len())])
+                            if !healthy_avail.is_empty() {
+                                return Some(
+                                    healthy_avail[rng()
+                                        .random_range(0..healthy_avail.len())],
+                                );
                             }
+                            preferred
+                                .and_then(|pref| {
+                                    candidates.iter().position(|p| *p == pref)
+                                })
+                                .filter(|&pos| {
+                                    !state
+                                        .in_flight
+                                        .contains_key(&candidates[pos])
+                                })
+                                .or_else(|| {
+                                    let avail: Vec<usize> = candidates
+                                        .iter()
+                                        .enumerate()
+                                        .filter_map(|(idx, p)| {
+                                            (!state.in_flight.contains_key(p))
+                                                .then_some(idx)
+                                        })
+                                        .collect();
+                                    (!avail.is_empty()).then(|| {
+                                        avail[rng().random_range(0..avail.len())]
+                                    })
+                                })
                         });
                     if let Some(pos) = chosen {
                         let peer = candidates.remove(pos);
@@ -217,21 +271,32 @@ impl PeerInFlightTracker {
                         if avail.is_empty() {
                             None
                         } else {
+                            let healthy_avail: Vec<usize> = avail
+                                .iter()
+                                .copied()
+                                .filter(|&idx| {
+                                    !is_cooling(
+                                        &candidates[idx],
+                                        &state.cooldown_until,
+                                    )
+                                })
+                                .collect();
+                            let pool = if healthy_avail.is_empty() {
+                                &avail
+                            } else {
+                                &healthy_avail
+                            };
                             let pref_pos = if state.current_epoch_fetched {
-                                preferred
-                                    .and_then(|pref| {
-                                        avail
-                                            .iter()
-                                            .copied()
-                                            .find(|&idx| {
-                                                candidates[idx] == pref
-                                            })
-                                    })
+                                preferred.and_then(|pref| {
+                                    pool.iter()
+                                        .copied()
+                                        .find(|&idx| candidates[idx] == pref)
+                                })
                             } else {
                                 None
                             };
                             Some(pref_pos.unwrap_or_else(|| {
-                                avail[rng().random_range(0..avail.len())]
+                                pool[rng().random_range(0..pool.len())]
                             }))
                         }
                     } else {
@@ -1006,7 +1071,9 @@ where
                     max_total_wait
                 );
             }
-            let timeout = retrieval_timeout(total_failures + 1).min(remaining);
+            let timeout =
+                retrieval_timeout(total_failures + 1, current_batch_size)
+                    .min(remaining);
             round_attempt += 1;
             total_attempts += 1;
 
@@ -1049,6 +1116,9 @@ where
                     );
                 }
                 Ok(result) => {
+                    if let Some(tracker) = in_flight_peers {
+                        tracker.mark_peer_failed(peer);
+                    }
                     size_failures += 1;
                     total_failures += 1;
                     diem_warn!(
@@ -1065,13 +1135,16 @@ where
                     }
                 }
                 Err(e) => {
+                    if let Some(tracker) = in_flight_peers {
+                        tracker.mark_peer_failed(peer);
+                    }
                     size_failures += 1;
                     total_failures += 1;
                     diem_warn!(
                         remote_peer = peer,
                         block_id = block_id,
                         batch_size = current_batch_size,
-                        error = ?e,
+                        error = %e,
                         "Failed to fetch block, trying another peer",
                     );
                     if next_smaller_batch_size(current_batch_size).is_some()
@@ -1128,19 +1201,33 @@ fn pick_peer_from_list(
     peers.remove(peer_idx)
 }
 
-// Max timeout is 16s=RETRIEVAL_INITIAL_TIMEOUT*(2^RETRIEVAL_MAX_EXP)
+// Max timeout is 16s=RETRIEVAL_MAX_TIMEOUT
 const RETRIEVAL_INITIAL_TIMEOUT: Duration = Duration::from_millis(1000);
+const RETRIEVAL_BATCH_INITIAL_TIMEOUT: Duration = Duration::from_millis(3000);
+const RETRIEVAL_BATCH_TIMEOUT_THRESHOLD: u64 = 4;
+const RETRIEVAL_MAX_TIMEOUT: Duration = Duration::from_secs(16);
 const RETRIEVAL_MAX_EXP: u32 = 4;
 const RETRIEVAL_MAX_TOTAL_WAIT: Duration = Duration::from_secs(32);
 const MAX_FAILURES_BEFORE_SHRINK: u32 = 2;
+const PEER_FAILURE_COOLDOWN: Duration = Duration::from_secs(3);
 
-/// Returns exponentially increasing timeout with
-/// limit of RETRIEVAL_INITIAL_TIMEOUT*(2^RETRIEVAL_MAX_EXP)
-#[allow(clippy::trivially_copy_pass_by_ref)]
-fn retrieval_timeout(attempt: u32) -> Duration {
+/// Returns exponentially increasing timeout capped at `RETRIEVAL_MAX_TIMEOUT`.
+/// Catch-up batches larger than `RETRIEVAL_BATCH_TIMEOUT_THRESHOLD` use
+/// `RETRIEVAL_BATCH_INITIAL_TIMEOUT` as a floor on the standard backoff so
+/// healthy WAN peers are not aborted prematurely (producing `RequestNotFound`
+/// responses when replies arrive) while still reserving budget within
+/// `RETRIEVAL_MAX_TOTAL_WAIT` to shrink down to smaller batches.
+fn retrieval_timeout(attempt: u32, batch_size: u64) -> Duration {
     assert!(attempt > 0, "retrieval_timeout attempt can't be 0");
     let exp = RETRIEVAL_MAX_EXP.min(attempt - 1); // [0..RETRIEVAL_MAX_EXP]
-    RETRIEVAL_INITIAL_TIMEOUT * 2_u32.pow(exp)
+    let timeout = RETRIEVAL_INITIAL_TIMEOUT
+        .saturating_mul(2_u32.pow(exp))
+        .min(RETRIEVAL_MAX_TIMEOUT);
+    if batch_size > RETRIEVAL_BATCH_TIMEOUT_THRESHOLD {
+        timeout.max(RETRIEVAL_BATCH_INITIAL_TIMEOUT)
+    } else {
+        timeout
+    }
 }
 
 #[cfg(test)]
@@ -2521,11 +2608,11 @@ mod tests {
         assert_eq!(
             *calls.lock(),
             vec![
-                (128, retrieval_timeout(1)),
-                (128, retrieval_timeout(2)),
-                (64, retrieval_timeout(3)),
-                (64, retrieval_timeout(4)),
-                (32, retrieval_timeout(5)),
+                (128, retrieval_timeout(1, 128)),
+                (128, retrieval_timeout(2, 128)),
+                (64, retrieval_timeout(3, 64)),
+                (64, retrieval_timeout(4, 64)),
+                (32, retrieval_timeout(5, 32)),
             ]
         );
 
@@ -2859,6 +2946,168 @@ mod tests {
             .block_hash;
         pow_store.maybe_wait_for_pow(last_qc.ledger_info()).await;
         assert_eq!(pow.waited(), vec![expected_hash]);
+        Ok(())
+    }
+
+    #[test]
+    fn retrieval_timeout_scales_for_large_batches() {
+        for small in [1, 2, 4] {
+            assert_eq!(retrieval_timeout(1, small), Duration::from_secs(1));
+            assert_eq!(retrieval_timeout(2, small), Duration::from_secs(2));
+            assert_eq!(retrieval_timeout(3, small), Duration::from_secs(4));
+            assert_eq!(retrieval_timeout(4, small), Duration::from_secs(8));
+            assert_eq!(retrieval_timeout(5, small), Duration::from_secs(16));
+            assert_eq!(retrieval_timeout(10, small), Duration::from_secs(16));
+        }
+        for large in [5, 60, 128] {
+            assert_eq!(retrieval_timeout(1, large), Duration::from_secs(3));
+            assert_eq!(retrieval_timeout(2, large), Duration::from_secs(3));
+            assert_eq!(retrieval_timeout(3, large), Duration::from_secs(4));
+            assert_eq!(retrieval_timeout(4, large), Duration::from_secs(8));
+            assert_eq!(retrieval_timeout(5, large), Duration::from_secs(16));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn request_block_fallback_recovers_at_32_after_full_timeouts(
+    ) -> anyhow::Result<()> {
+        let peers: Vec<AccountAddress> =
+            (1u8..=6).map(|i| AccountAddress::new([i; 32])).collect();
+        let p1 = peers[0];
+        let block_id = HashValue::zero();
+        let calls = Arc::new(Mutex::new(Vec::<(u64, Duration)>::new()));
+        let calls_ref = Arc::clone(&calls);
+
+        let (_blocks, used_batch_size) = request_block_with_fallback(
+            &peers,
+            p1,
+            None,
+            None,
+            128,
+            block_id,
+            RETRIEVAL_MAX_TOTAL_WAIT,
+            move |_peer, batch_size, timeout| {
+                let calls = Arc::clone(&calls_ref);
+                async move {
+                    calls.lock().push((batch_size, timeout));
+                    if batch_size > 60 {
+                        tokio::time::sleep(timeout).await;
+                        Err(format_err!("timeout"))
+                    } else {
+                        Ok(BlockRetrievalResponse::new(
+                            BlockRetrievalStatus::Succeeded,
+                            vec![],
+                        ))
+                    }
+                }
+            },
+        )
+        .await?;
+
+        assert_eq!(used_batch_size, 32);
+        assert_eq!(
+            *calls.lock(),
+            vec![
+                (128, Duration::from_secs(3)),
+                (128, Duration::from_secs(3)),
+                (64, Duration::from_secs(4)),
+                (64, Duration::from_secs(8)),
+                (32, Duration::from_secs(14)),
+            ]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn peer_tracker_soft_cooldown_prefers_healthy_and_falls_back(
+    ) -> anyhow::Result<()> {
+        let p1 = AccountAddress::new([1u8; 32]);
+        let p2 = AccountAddress::new([2u8; 32]);
+        let tracker = PeerInFlightTracker::with_preferred_peer(10, p1);
+        tracker.mark_peer_failed_for(p1, Duration::from_secs(5));
+
+        // Priority acquisition skips cooling preferred peer p1 for healthy p2.
+        let mut candidates = vec![p1, p2];
+        let (picked, guard) = tracker
+            .acquire_for_epoch(Some(p1), &mut candidates, 2, Some(10), None)
+            .await
+            .expect("should pick healthy peer");
+        assert_eq!(picked, p2);
+        drop(guard);
+
+        // Speculative acquisition (after current epoch fetched) also prefers
+        // healthy p2 even when p1 is preferred.
+        tracker.set_current_epoch_fetched(true);
+        let mut candidates = vec![p1, p2];
+        let (picked, guard) = tracker
+            .acquire_for_epoch(Some(p1), &mut candidates, 2, Some(11), None)
+            .await
+            .expect("speculative should pick healthy peer");
+        assert_eq!(picked, p2);
+        drop(guard);
+
+        // When all candidates are cooling, soft fallback still succeeds.
+        tracker.mark_peer_failed_for(p2, Duration::from_secs(5));
+        let mut candidates = vec![p1, p2];
+        let (picked, guard) = tracker
+            .acquire_for_epoch(Some(p1), &mut candidates, 2, Some(10), None)
+            .await
+            .expect("should fall back when all peers cooling");
+        assert_eq!(picked, p1);
+        drop(guard);
+
+        let mut candidates = vec![p1, p2];
+        let (picked, guard) = tracker
+            .acquire_for_epoch(Some(p1), &mut candidates, 2, Some(11), None)
+            .await
+            .expect("speculative should fall back when all peers cooling");
+        assert_eq!(picked, p1);
+        drop(guard);
+
+        // request_block_with_fallback marks failing peer in cooldown before
+        // releasing its lease.
+        let tracker = PeerInFlightTracker::with_preferred_peer(20, p1);
+        let block_id = HashValue::zero();
+        let attempted = Arc::new(Mutex::new(Vec::<AccountAddress>::new()));
+        let attempted_ref = Arc::clone(&attempted);
+        let (_blocks, _used) = request_block_with_fallback(
+            &[p1, p2],
+            p1,
+            Some(&tracker),
+            Some(20),
+            60,
+            block_id,
+            Duration::from_secs(5),
+            move |peer, _batch_size, _timeout| {
+                let attempted = Arc::clone(&attempted_ref);
+                async move {
+                    attempted.lock().push(peer);
+                    if peer == p1 {
+                        Err(format_err!("simulated rpc timeout"))
+                    } else {
+                        Ok(BlockRetrievalResponse::new(
+                            BlockRetrievalStatus::Succeeded,
+                            vec![],
+                        ))
+                    }
+                }
+            },
+        )
+        .await?;
+        assert_eq!(*attempted.lock(), vec![p1, p2]);
+        assert!(tracker
+            .state
+            .lock()
+            .cooldown_until
+            .contains_key(&p1));
+
+        // Next acquisition immediately steers away from p1.
+        let mut candidates = vec![p1, p2];
+        let (picked, _guard) = tracker
+            .acquire_for_epoch(Some(p1), &mut candidates, 2, Some(20), None)
+            .await
+            .expect("should steer away from cooled p1");
+        assert_eq!(picked, p2);
         Ok(())
     }
 }

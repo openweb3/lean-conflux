@@ -367,6 +367,16 @@ impl BlockDataManager {
                 }
             };
 
+        if let Some((diff_era_hash, target_diff)) =
+            data_man.db_manager.checkpoint_target_difficulty_from_db()
+        {
+            if diff_era_hash == cur_era_genesis_hash && !target_diff.is_zero() {
+                data_man
+                    .target_difficulty_manager
+                    .set(diff_era_hash, target_diff);
+            }
+        }
+
         debug!(
             "BlockDataManager::new() cur_era_genesis_hash: {:?}",
             &cur_era_genesis_hash
@@ -1898,10 +1908,23 @@ impl BlockDataManager {
         self.db_manager
             .insert_checkpoint_hashes_to_db(cur_era_hash, next_era_hash);
 
+        self.set_cur_consensus_era_genesis_hash_in_memory(
+            cur_era_hash,
+            next_era_hash,
+        );
+    }
+
+    pub fn set_cur_consensus_era_genesis_hash_in_memory(
+        &self, cur_era_hash: &H256, next_era_hash: &H256,
+    ) {
         let mut era_hash = self.cur_consensus_era_genesis_hash.write();
         let mut stable_hash = self.cur_consensus_era_stable_hash.write();
         *era_hash = cur_era_hash.clone();
         *stable_hash = next_era_hash.clone();
+    }
+
+    pub fn set_gc_progress_in_memory(&self, next_to_process: u64) {
+        self.gc_progress.lock().next_to_process = next_to_process;
     }
 
     pub fn get_cur_consensus_era_genesis_hash(&self) -> H256 {

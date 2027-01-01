@@ -2544,6 +2544,7 @@ name = "client"
 version = "3.0.0"
 dependencies = [
  "app_dirs",
+ "axum",
  "blockgen",
  "cfx-bytes",
  "cfx-config",
@@ -2583,6 +2584,7 @@ dependencies = [
  "parking_lot 0.12.1",
  "primitives",
  "rand 0.8.6",
+ "reqwest",
  "rlp 0.6.1",
  "rpassword",
  "secret-store",
