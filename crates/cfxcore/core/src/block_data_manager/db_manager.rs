@@ -40,6 +40,7 @@ const EPOCH_SKIPPED_BLOCK_SET_SUFFIX_BYTE: u8 = 7;
 const BLOCK_REWARD_RESULT_SUFFIX_BYTE: u8 = 8;
 const BLOCK_TERMINAL_KEY: &[u8] = b"block_terminals";
 const GC_PROGRESS_KEY: &[u8] = b"gc_progress";
+const PROTECTED_POS_PIVOT_KEY: &[u8] = b"protected_pos_pivot_decision";
 
 #[derive(Clone, Copy, Hash, Ord, PartialOrd, Eq, PartialEq, EnumIter)]
 enum DBTable {
@@ -763,6 +764,30 @@ impl DBManager {
 
     pub fn gc_progress_from_db(&self) -> Option<u64> {
         self.load_decodable_val(DBTable::Misc, GC_PROGRESS_KEY)
+    }
+
+    pub fn insert_protected_pos_pivot_decision_to_db(
+        &self, hash: &H256, height: u64,
+    ) {
+        let mut encoded = Vec::with_capacity(H256::len_bytes() + 8);
+        encoded.extend_from_slice(hash.as_bytes());
+        encoded.extend_from_slice(&height.to_be_bytes());
+        self.insert_to_db(DBTable::Misc, PROTECTED_POS_PIVOT_KEY, encoded);
+    }
+
+    pub fn protected_pos_pivot_decision_from_db(&self) -> Option<(H256, u64)> {
+        let encoded =
+            self.load_from_db(DBTable::Misc, PROTECTED_POS_PIVOT_KEY)?;
+        if encoded.len() != H256::len_bytes() + 8 {
+            return None;
+        }
+        let hash = H256::from_slice(&encoded[..H256::len_bytes()]);
+        let height = u64::from_be_bytes(
+            encoded[H256::len_bytes()..]
+                .try_into()
+                .expect("length checked"),
+        );
+        Some((hash, height))
     }
 
     pub fn insert_pos_reward(

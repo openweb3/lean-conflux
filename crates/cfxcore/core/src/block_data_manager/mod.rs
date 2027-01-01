@@ -167,6 +167,8 @@ pub struct BlockDataManager {
     cache_man: Arc<Mutex<CacheManager<CacheId>>>,
     pub target_difficulty_manager: TargetDifficultyManager,
     gc_progress: Arc<Mutex<GCProgress>>,
+    #[ignore_malloc_size_of = "atomic counter"]
+    gc_pruned_base_epoch_end: AtomicU64,
     #[ignore_malloc_size_of = "condvar"]
     freeze_state: (Mutex<FreezeWorkerState>, Condvar),
     #[ignore_malloc_size_of = "atomic counter"]
@@ -244,6 +246,8 @@ impl BlockDataManager {
         }
         let previous_db_progress =
             db_manager.gc_progress_from_db().unwrap_or(0);
+        let protected_pos_pivot_decision =
+            db_manager.protected_pos_pivot_decision_from_db();
 
         let data_man = Self {
             block_headers: RwLock::new(HashMap::new()),
@@ -271,7 +275,9 @@ impl BlockDataManager {
             ),
             cur_consensus_era_genesis_hash: RwLock::new(true_genesis.hash()),
             cur_consensus_era_stable_hash: RwLock::new(true_genesis.hash()),
-            protected_pos_pivot_decision: RwLock::new(None),
+            protected_pos_pivot_decision: RwLock::new(
+                protected_pos_pivot_decision,
+            ),
             tx_data_manager,
             db_manager,
             pow,
@@ -286,6 +292,7 @@ impl BlockDataManager {
             gc_progress: Arc::new(Mutex::new(GCProgress::new(
                 previous_db_progress,
             ))),
+            gc_pruned_base_epoch_end: AtomicU64::new(previous_db_progress),
             freeze_state: (Mutex::new(FreezeWorkerState::default()), Condvar::new()),
             tx_index_gen: AtomicU64::new(0),
             block_number_gen: AtomicU64::new(0),
@@ -2009,6 +2016,8 @@ impl BlockDataManager {
         }
         let mut guard = self.protected_pos_pivot_decision.write();
         if guard.map_or(true, |(_, cur_height)| height > cur_height) {
+            self.db_manager
+                .insert_protected_pos_pivot_decision_to_db(&hash, height);
             *guard = Some((hash, height));
         }
     }
@@ -2020,27 +2029,27 @@ impl BlockDataManager {
     /// Return whether old-era metadata (headers, `local_block_info`, epoch sets)
     /// for `height` may have been pruned by DB GC (`prune_old_era_metadata`).
     pub fn is_old_era_metadata_pruned(&self, height: u64) -> bool {
-        if !self.config.prune_old_era_metadata {
+        if !self.config.prune_old_era_metadata || height == 0 {
             return false;
         }
         let era_len = self.config.static_files_era_epoch_count;
         if era_len == 0 {
             return false;
         }
+        let Some(threshold) = era_len.checked_mul(2) else {
+            return false;
+        };
         let cur_era_genesis_height = self
             .block_height_by_hash(&self.get_cur_consensus_era_genesis_hash())
             .unwrap_or(0);
         if height >= cur_era_genesis_height {
             return false;
         }
-        let threshold = 2 * era_len;
-        let gc_watermark = {
-            let gc_progress = self.gc_progress.lock();
-            gc_progress
-                .next_to_process
-                .max(gc_progress.gc_end)
-                .max(cur_era_genesis_height)
-        };
+        let gc_watermark = self
+            .gc_progress
+            .lock()
+            .next_to_process
+            .max(self.gc_pruned_base_epoch_end.load(Ordering::Acquire));
         height < gc_watermark.saturating_sub(threshold)
     }
 
@@ -2455,6 +2464,8 @@ impl BlockDataManager {
             gc_progress.last_consensus_best_epoch = best_epoch;
             gc_progress.next_to_process = effective_end;
             self.db_manager.insert_gc_progress_to_db(effective_end);
+            self.gc_pruned_base_epoch_end
+                .fetch_max(effective_end, Ordering::Release);
             debug!("Database GC progress: {:?}", gc_progress);
             drop(gc_progress);
 
@@ -2603,57 +2614,70 @@ impl BlockDataManager {
         );
 
         if self.config.prune_old_era_metadata {
-            if era_len > 0 && base_epoch > 2 * era_len {
-                let threshold = 2 * era_len;
-                let epoch_to_prune = base_epoch - threshold;
-                // Only drop the epoch set index when EVERY retention setting is
-                // finite (`Some(defer)`) and within `threshold`.
-                let safe_to_remove_epoch_set = [
-                    self.config.additional_maintained_block_body_epoch_count,
-                    self.config
-                        .additional_maintained_execution_result_epoch_count,
-                    self.config.additional_maintained_reward_epoch_count,
-                    self.config.additional_maintained_trace_epoch_count,
-                    self.config
-                        .additional_maintained_transaction_index_epoch_count,
-                ]
-                .into_iter()
-                .all(|opt| matches!(opt, Some(defer) if (defer as u64) <= threshold));
+            if let Some(threshold) = era_len.checked_mul(2) {
+                if era_len > 0 && base_epoch > threshold {
+                    let epoch_to_prune = base_epoch - threshold;
+                    // Only drop the epoch set index when EVERY retention setting is
+                    // finite (`Some(defer)`) and within `threshold`.
+                    let safe_to_remove_epoch_set = [
+                        self.config.additional_maintained_block_body_epoch_count,
+                        self.config
+                            .additional_maintained_execution_result_epoch_count,
+                        self.config.additional_maintained_reward_epoch_count,
+                        self.config.additional_maintained_trace_epoch_count,
+                        self.config
+                            .additional_maintained_transaction_index_epoch_count,
+                    ]
+                    .into_iter()
+                    .all(|opt| {
+                        matches!(opt, Some(defer) if (defer as u64) <= threshold)
+                    });
 
-                if let Some(epoch_blocks) =
-                    self.all_epoch_set_hashes_from_db(epoch_to_prune)
-                {
-                    let true_genesis = self.true_genesis.hash();
-                    let cur_era_genesis =
-                        self.get_cur_consensus_era_genesis_hash();
-                    let cur_era_stable =
-                        self.get_cur_consensus_era_stable_hash();
-                    let protected_pos_pivot =
-                        self.get_protected_pos_pivot_decision_hash();
-                    let mut has_protected = false;
-                    for h in epoch_blocks {
-                        if h == true_genesis
-                            || h == cur_era_genesis
-                            || h == cur_era_stable
-                            || Some(h) == protected_pos_pivot
-                        {
-                            has_protected = true;
-                            continue;
+                    if let Some(epoch_blocks) =
+                        self.all_epoch_set_hashes_from_db(epoch_to_prune)
+                    {
+                        let true_genesis = self.true_genesis.hash();
+                        let cur_era_genesis =
+                            self.get_cur_consensus_era_genesis_hash();
+                        let cur_era_stable =
+                            self.get_cur_consensus_era_stable_hash();
+                        let protected_pos_pivot =
+                            self.get_protected_pos_pivot_decision_hash();
+                        let mut has_protected = false;
+                        self.gc_pruned_base_epoch_end
+                            .fetch_max(base_epoch.saturating_add(1), Ordering::Release);
+                        for h in epoch_blocks {
+                            if h == true_genesis
+                                || h == cur_era_genesis
+                                || h == cur_era_stable
+                                || Some(h) == protected_pos_pivot
+                            {
+                                has_protected = true;
+                                continue;
+                            }
+                            self.remove_epoch_execution_context(&h);
+                            self.remove_epoch_execution_context_from_db(&h);
+                            self.remove_epoch_execution_commitment(&h);
+                            self.remove_epoch_execution_commitment_from_db(&h);
+                            self.remove_local_block_info(
+                                &h,
+                                true, /* remove_db */
+                            );
+                            if self.config.prune_old_era_headers {
+                                self.remove_block_header(
+                                    &h,
+                                    true, /* remove_db */
+                                );
+                            }
+                            deleted_blocks = true;
                         }
-                        self.remove_epoch_execution_context(&h);
-                        self.remove_epoch_execution_context_from_db(&h);
-                        self.remove_epoch_execution_commitment(&h);
-                        self.remove_epoch_execution_commitment_from_db(&h);
-                        self.remove_local_block_info(&h, true /* remove_db */);
-                        if self.config.prune_old_era_headers {
-                            self.remove_block_header(&h, true /* remove_db */);
+                        if !has_protected && safe_to_remove_epoch_set {
+                            self.db_manager
+                                .remove_all_epoch_set_hashes_from_db(
+                                    epoch_to_prune,
+                                );
+                            deleted_epoch_num = true;
                         }
-                        deleted_blocks = true;
-                    }
-                    if !has_protected && safe_to_remove_epoch_set {
-                        self.db_manager
-                            .remove_all_epoch_set_hashes_from_db(epoch_to_prune);
-                        deleted_epoch_num = true;
                     }
                 }
             }
@@ -2931,81 +2955,96 @@ mod tests {
 
     #[test]
     fn test_gc_protects_active_pos_pivot_decision_and_pruned_lookup() {
-        let make_dm = |name: &str, prune_old_era_metadata: bool| {
-            let dir = TempDir::new(name);
-            let db_dir = dir.0.join("block_db");
-            let storage_dir = dir.0.join("storage");
-            std::fs::create_dir_all(&db_dir).unwrap();
-            std::fs::create_dir_all(&storage_dir).unwrap();
+        let make_dm_with_era_len =
+            |name: &str, prune_old_era_metadata: bool, era_len: u64| {
+                let dir = TempDir::new(name);
+                let db_dir = dir.0.join("block_db");
+                let storage_dir = dir.0.join("storage");
+                std::fs::create_dir_all(&db_dir).unwrap();
+                std::fs::create_dir_all(&storage_dir).unwrap();
 
-            let ledger_db = db::open_database(
-                db_dir.to_str().unwrap(),
-                &db::db_config(
-                    &db_dir,
-                    Some(32),
-                    db::DatabaseCompactionProfile::default(),
-                    crate::db::NUM_COLUMNS,
-                    false,
-                ),
-            )
-            .unwrap();
-            let storage_manager = Arc::new(
-                StorageManager::new(StorageConfiguration::new_default(
-                    storage_dir.to_str().unwrap(),
-                    10,
-                    4,
-                ))
-                .unwrap(),
-            );
-            let worker_pool = Arc::new(Mutex::new(ThreadPool::with_name(
-                "gc_pos_pivot_test".into(),
-                1,
-            )));
-            let machine =
-                Arc::new(cfx_executor::machine::Machine::new_with_builtin(
+                let ledger_db = db::open_database(
+                    db_dir.to_str().unwrap(),
+                    &db::db_config(
+                        &db_dir,
+                        Some(32),
+                        db::DatabaseCompactionProfile::default(),
+                        crate::db::NUM_COLUMNS,
+                        false,
+                    ),
+                )
+                .unwrap();
+                let storage_manager = Arc::new(
+                    StorageManager::new(StorageConfiguration::new_default(
+                        storage_dir.to_str().unwrap(),
+                        10,
+                        4,
+                    ))
+                    .unwrap(),
+                );
+                let worker_pool = Arc::new(Mutex::new(ThreadPool::with_name(
+                    "gc_pos_pivot_test".into(),
+                    1,
+                )));
+                let machine =
+                    Arc::new(cfx_executor::machine::Machine::new_with_builtin(
+                        Default::default(),
+                        cfx_executor::machine::VmFactory::default(),
+                    ));
+                let genesis = Arc::new(crate::genesis_block::genesis_block(
+                    &storage_manager,
                     Default::default(),
-                    cfx_executor::machine::VmFactory::default(),
+                    cfx_types::Address::zero(),
+                    cfx_types::U256::from(10),
+                    machine,
+                    false,
+                    None,
+                    &Some(crate::genesis_block::GenesisPosState {
+                        initial_nodes: vec![],
+                        initial_committee: vec![],
+                        initial_seed: Default::default(),
+                    }),
                 ));
-            let genesis = Arc::new(crate::genesis_block::genesis_block(
-                &storage_manager,
-                Default::default(),
-                cfx_types::Address::zero(),
-                cfx_types::U256::from(10),
-                machine,
-                false,
-                None,
-                &Some(crate::genesis_block::GenesisPosState {
-                    initial_nodes: vec![],
-                    initial_committee: vec![],
-                    initial_seed: Default::default(),
-                }),
-            ));
-            let mut config = DataManagerConfiguration::new(
-                false,
-                false,
-                Duration::from_secs(60),
-                DbType::Rocksdb,
-            );
-            config.additional_maintained_block_body_epoch_count = Some(0);
-            config.additional_maintained_execution_result_epoch_count = Some(0);
-            config.additional_maintained_reward_epoch_count = Some(0);
-            config.additional_maintained_trace_epoch_count = Some(0);
-            config.additional_maintained_transaction_index_epoch_count = Some(0);
-            config.static_files_era_epoch_count = 4;
-            config.prune_old_era_metadata = prune_old_era_metadata;
-            config.prune_old_era_headers = prune_old_era_metadata;
+                let make_config = || {
+                    let mut config = DataManagerConfiguration::new(
+                        false,
+                        false,
+                        Duration::from_secs(60),
+                        DbType::Rocksdb,
+                    );
+                    config.additional_maintained_block_body_epoch_count =
+                        Some(0);
+                    config.additional_maintained_execution_result_epoch_count =
+                        Some(0);
+                    config.additional_maintained_reward_epoch_count = Some(0);
+                    config.additional_maintained_trace_epoch_count = Some(0);
+                    config.additional_maintained_transaction_index_epoch_count =
+                        Some(0);
+                    config.static_files_era_epoch_count = era_len;
+                    config.prune_old_era_metadata = prune_old_era_metadata;
+                    config.prune_old_era_headers = prune_old_era_metadata;
+                    config
+                };
 
-            let dm = BlockDataManager::new(
-                CacheConfig::default(),
-                genesis.clone(),
-                ledger_db,
-                storage_manager,
-                worker_pool,
-                config,
-                Arc::new(PowComputer::new(true)),
-            );
-            (dir, genesis, dm)
-        };
+                let dm = BlockDataManager::new(
+                    CacheConfig::default(),
+                    genesis.clone(),
+                    ledger_db.clone(),
+                    storage_manager.clone(),
+                    worker_pool.clone(),
+                    make_config(),
+                    Arc::new(PowComputer::new(true)),
+                );
+                (
+                    dir,
+                    genesis,
+                    ledger_db,
+                    storage_manager,
+                    worker_pool,
+                    make_config(),
+                    dm,
+                )
+            };
 
         let populate_epoch = |dm: &BlockDataManager, ep: u64| -> H256 {
             let header = BlockHeaderBuilder::new().with_height(ep).build();
@@ -3015,6 +3054,13 @@ mod tests {
                 &hash,
                 LocalBlockInfo::new(BlockStatus::Valid, ep, dm.get_instance_id()),
             );
+            dm.insert_epoch_execution_context(
+                hash,
+                EpochExecutionContext {
+                    start_block_number: ep,
+                },
+                true,
+            );
             dm.db_manager
                 .insert_executed_epoch_set_hashes_to_db(ep, &vec![hash]);
             dm.db_manager
@@ -3023,7 +3069,15 @@ mod tests {
         };
 
         // Case 1: pruning enabled.
-        let (_dir, genesis, dm) = make_dm("cfx_gc_pos_pivot_pruned", true);
+        let (
+            _dir,
+            genesis,
+            ledger_db,
+            storage_manager,
+            worker_pool,
+            config,
+            dm,
+        ) = make_dm_with_era_len("cfx_gc_pos_pivot_pruned", true, 4);
         let h2_unprotected = populate_epoch(&dm, 2);
         let h3_pos_pivot = populate_epoch(&dm, 3);
         let h12_era_genesis = populate_epoch(&dm, 12);
@@ -3042,8 +3096,17 @@ mod tests {
             Some(h3_pos_pivot)
         );
 
+        // Scheduled `gc_end` alone must NOT report metadata as pruned before deletion.
+        dm.gc_progress.lock().gc_end = 15;
+        assert!(!dm.is_old_era_metadata_pruned(0));
+        assert!(!dm.is_old_era_metadata_pruned(2));
+        assert!(!dm.is_old_era_metadata_pruned(5));
+        assert!(!dm.is_old_era_metadata_pruned(6));
+        dm.gc_progress.lock().gc_end = 0;
+
         // era_len = 4 => threshold = 8.
-        // Pruning epoch 2 (base_epoch = 10) removes unprotected epoch 2.
+        // Pruning epoch 2 (base_epoch = 10) removes unprotected epoch 2 and advances
+        // actual pruned base epoch end to 11 (11 - 8 = 3).
         dm.gc_base_epoch(10);
         assert!(dm.db_manager.block_header_from_db(&h2_unprotected).is_none());
         assert!(dm
@@ -3051,45 +3114,82 @@ mod tests {
             .local_block_info_from_db(&h2_unprotected)
             .is_none());
         assert!(dm.all_epoch_set_hashes_from_db(2).is_none());
+        assert!(dm.is_old_era_metadata_pruned(2));
+        assert!(!dm.is_old_era_metadata_pruned(3));
+
+        // Reopen BlockDataManager on the same DB to verify protected decision survives restart.
+        drop(dm);
+        let dm_reopened = BlockDataManager::new(
+            CacheConfig::default(),
+            genesis.clone(),
+            ledger_db,
+            storage_manager,
+            worker_pool,
+            config,
+            Arc::new(PowComputer::new(true)),
+        );
+        assert_eq!(
+            dm_reopened.get_protected_pos_pivot_decision_hash(),
+            Some(h3_pos_pivot)
+        );
 
         // Pruning epoch 3 (base_epoch = 11) preserves protected PoS pivot decision.
-        dm.gc_base_epoch(11);
-        assert!(dm.db_manager.block_header_from_db(&h3_pos_pivot).is_some());
-        assert!(dm
+        dm_reopened.gc_base_epoch(11);
+        assert!(dm_reopened
+            .db_manager
+            .block_header_from_db(&h3_pos_pivot)
+            .is_some());
+        assert!(dm_reopened
             .db_manager
             .local_block_info_from_db(&h3_pos_pivot)
             .is_some());
-        assert!(dm.all_epoch_set_hashes_from_db(3).is_some());
+        assert!(dm_reopened.all_epoch_set_hashes_from_db(3).is_some());
 
-        // With cur_era_genesis_height = 12 and threshold = 8, watermark - threshold = 4.
-        assert!(dm.is_old_era_metadata_pruned(3));
-        assert!(!dm.is_old_era_metadata_pruned(4)); // exact boundary
-        assert!(!dm.is_old_era_metadata_pruned(5)); // recent unpruned
-        assert!(!dm.is_old_era_metadata_pruned(12)); // current era genesis
-        assert!(!dm.is_old_era_metadata_pruned(20)); // future
+        // After base_epoch = 11, actual watermark is 12 => watermark - threshold = 4.
+        assert!(dm_reopened.is_old_era_metadata_pruned(3));
+        assert!(!dm_reopened.is_old_era_metadata_pruned(4)); // exact boundary
+        assert!(!dm_reopened.is_old_era_metadata_pruned(5)); // recent unpruned
+        assert!(!dm_reopened.is_old_era_metadata_pruned(12)); // current era genesis
+        assert!(!dm_reopened.is_old_era_metadata_pruned(20)); // future
 
-        // gc_progress watermark advances pruning boundary when gc_end > cur_era_genesis_height.
-        dm.gc_progress.lock().gc_end = 15; // watermark - threshold = 7
-        assert!(dm.is_old_era_metadata_pruned(6));
-        assert!(!dm.is_old_era_metadata_pruned(7));
+        // Scheduled `gc_end = 15` must NOT move the watermark ahead of completed `next_to_process`.
+        dm_reopened.gc_progress.lock().gc_end = 15;
+        assert!(!dm_reopened.is_old_era_metadata_pruned(6));
+        // Once completed `next_to_process` reaches 15 => watermark - threshold = 7.
+        dm_reopened.gc_progress.lock().next_to_process = 15;
+        assert!(dm_reopened.is_old_era_metadata_pruned(6));
+        assert!(!dm_reopened.is_old_era_metadata_pruned(7));
 
         // PoS pivot decision helpers.
         let fake_hash = H256::from_low_u64_be(0xdeadbeef);
-        assert!(!dm.is_pruned_pos_pivot_decision(&genesis.hash(), 0, 1));
-        assert!(dm.is_pruned_pos_pivot_decision(&fake_hash, 3, 1));
-        assert!(!dm.is_pruned_pos_pivot_decision(&fake_hash, 7, 1));
-        assert!(!dm.is_pruned_pos_pivot_decision(&fake_hash, 12, 1));
+        assert!(!dm_reopened.is_pruned_pos_pivot_decision(&genesis.hash(), 0, 1));
+        assert!(dm_reopened.is_pruned_pos_pivot_decision(&fake_hash, 3, 1));
+        assert!(!dm_reopened.is_pruned_pos_pivot_decision(&fake_hash, 7, 1));
+        assert!(!dm_reopened.is_pruned_pos_pivot_decision(&fake_hash, 12, 1));
         // PoS genesis (pivot_height == 0 with non-genesis hash) uses pos_enable_height.
-        assert!(!dm.is_pruned_pos_pivot_decision(&fake_hash, 0, 7));
-        assert!(dm.is_pruned_pos_pivot_decision(&fake_hash, 0, 6));
+        assert!(!dm_reopened.is_pruned_pos_pivot_decision(&fake_hash, 0, 7));
+        assert!(dm_reopened.is_pruned_pos_pivot_decision(&fake_hash, 0, 6));
 
         // Case 2: pruning disabled => never reports metadata as pruned.
-        let (_dir2, _genesis2, dm_no_prune) =
-            make_dm("cfx_gc_pos_pivot_no_prune", false);
+        let (_dir2, _genesis2, _, _, _, _, dm_no_prune) =
+            make_dm_with_era_len("cfx_gc_pos_pivot_no_prune", false, 4);
         let h12_no_prune = populate_epoch(&dm_no_prune, 12);
-        dm_no_prune.set_cur_consensus_era_genesis_hash(&h12_no_prune, &h12_no_prune);
+        dm_no_prune
+            .set_cur_consensus_era_genesis_hash(&h12_no_prune, &h12_no_prune);
         assert!(!dm_no_prune.is_old_era_metadata_pruned(1));
         assert!(!dm_no_prune.is_pruned_pos_pivot_decision(&fake_hash, 1, 1));
+
+        // Case 3: huge static_files_era_epoch_count (> u64::MAX / 2) does not overflow.
+        let (_dir3, _genesis3, _, _, _, _, dm_huge_era) = make_dm_with_era_len(
+            "cfx_gc_pos_pivot_huge_era",
+            true,
+            u64::MAX / 2 + 1,
+        );
+        let h12_huge = populate_epoch(&dm_huge_era, 12);
+        dm_huge_era.set_cur_consensus_era_genesis_hash(&h12_huge, &h12_huge);
+        dm_huge_era.gc_progress.lock().next_to_process = 100;
+        assert!(!dm_huge_era.is_old_era_metadata_pruned(1));
+        dm_huge_era.gc_base_epoch(100);
     }
 
     #[test]
