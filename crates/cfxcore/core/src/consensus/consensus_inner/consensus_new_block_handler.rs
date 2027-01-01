@@ -1941,7 +1941,7 @@ impl ConsensusNewBlockHandler {
             inner.header_only, &block_header
         );
         let parent_hash = block_header.parent_hash();
-        let parent_index = inner.hash_to_arena_indices.get(&parent_hash);
+        let parent_index = inner.hash_to_arena_indices.get(parent_hash);
         let me = if parent_index.is_none()
             || inner.arena[*parent_index.unwrap()].era_block == NULL
         {
