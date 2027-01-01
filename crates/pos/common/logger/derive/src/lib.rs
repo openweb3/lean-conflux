@@ -9,9 +9,10 @@ use proc_macro::TokenStream;
 use proc_macro2::Ident;
 use quote::{format_ident, quote};
 use syn::{
-    parse_macro_input, AngleBracketedGenericArguments, Attribute, Data,
-    DataStruct, DeriveInput, Fields, FieldsNamed, GenericArgument, Meta,
-    MetaList, NestedMeta, Path, PathArguments, PathSegment, Type, TypePath,
+    parse_macro_input, punctuated::Punctuated, AngleBracketedGenericArguments,
+    Attribute, Data, DataStruct, DeriveInput, Fields, FieldsNamed,
+    GenericArgument, MacroDelimiter, Meta, Path, PathArguments, PathSegment,
+    Token, Type, TypePath,
 };
 
 #[proc_macro_derive(Schema, attributes(schema))]
@@ -29,21 +30,25 @@ pub fn derive(input: TokenStream) -> TokenStream {
     let (impl_generics, ty_generics, where_clause) =
         input.generics.split_for_impl();
 
-    let fields: Vec<StructField> = fields
+    let fields: syn::Result<Vec<StructField>> = fields
         .iter()
         .map(|f| {
             let ty = f.ty.clone();
-            let value_type = extract_attr(&f.attrs);
+            let value_type = extract_attr(&f.attrs)?;
 
             let inner_ty = extract_internal_type(&ty).cloned();
-            StructField {
+            Ok(StructField {
                 value_type,
                 ident: f.ident.clone(),
                 ty: f.ty.clone(),
                 inner_ty,
-            }
+            })
         })
         .collect();
+    let fields = match fields {
+        Ok(fields) => fields,
+        Err(err) => return err.to_compile_error().into(),
+    };
 
     let setters = fields.iter().map(|f| {
         let ident = &f.ident;
@@ -131,6 +136,7 @@ fn extract_internal_type(ty: &Type) -> Option<&Type> {
     if let Type::Path(TypePath {
         qself: None,
         path: Path { segments, .. },
+        ..
     }) = ty
     {
         if let Some(PathSegment { ident, arguments }) = segments.first() {
@@ -151,15 +157,30 @@ fn extract_internal_type(ty: &Type) -> Option<&Type> {
     None
 }
 
-fn extract_attr(attrs: &[Attribute]) -> Option<ValueType> {
+fn extract_attr(attrs: &[Attribute]) -> syn::Result<Option<ValueType>> {
+    let unsupported =
+        |attr| syn::Error::new_spanned(attr, "unsupported schema attribute");
+
     for attr in attrs {
-        if let Meta::List(MetaList { path, nested, .. }) =
-            attr.parse_meta().unwrap()
-        {
-            for segment in path.segments {
+        if let Meta::List(meta_list) = &attr.meta {
+            for segment in &meta_list.path.segments {
                 // Only handle schema attrs
                 if segment.ident != "schema" {
                     continue;
+                }
+
+                if !matches!(meta_list.delimiter, MacroDelimiter::Paren(_)) {
+                    return Err(unsupported(attr));
+                }
+
+                let nested = meta_list
+                    .parse_args_with(
+                        Punctuated::<Meta, Token![,]>::parse_terminated,
+                    )
+                    .map_err(|_| unsupported(attr))?;
+
+                if nested.len() > 1 {
+                    return Err(unsupported(attr));
                 }
 
                 let meta = if let Some(meta) = nested.first() {
@@ -168,10 +189,10 @@ fn extract_attr(attrs: &[Attribute]) -> Option<ValueType> {
                     continue;
                 };
 
-                let path = if let NestedMeta::Meta(Meta::Path(path)) = meta {
+                let path = if let Meta::Path(path) = meta {
                     path
                 } else {
-                    panic!("unsupported schema attribute");
+                    return Err(unsupported(attr));
                 };
 
                 let answer = match path
@@ -185,13 +206,13 @@ fn extract_attr(attrs: &[Attribute]) -> Option<ValueType> {
                     "debug" => ValueType::Debug,
                     "display" => ValueType::Display,
                     "serde" => ValueType::Serde,
-                    _ => panic!("unsupported schema attribute"),
+                    _ => return Err(unsupported(attr)),
                 };
 
-                return Some(answer);
+                return Ok(Some(answer));
             }
         }
     }
 
-    None
+    Ok(None)
 }

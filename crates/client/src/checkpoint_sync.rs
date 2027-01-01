@@ -184,9 +184,9 @@ fn build_checkpoint_http_client(
     if initial_is_loopback {
         client_builder = client_builder.no_proxy();
     }
-    client_builder
-        .build()
-        .map_err(|e| format!("failed to build HTTP client: {}", e.without_url()))
+    client_builder.build().map_err(|e| {
+        format!("failed to build HTTP client: {}", e.without_url())
+    })
 }
 
 /// Normalize a user-supplied checkpoint sync URL.
@@ -194,7 +194,9 @@ fn build_checkpoint_http_client(
 /// Accepts `http://` or `https://` URLs with a host and no embedded
 /// credentials. Fragments are cleared. If the path is empty or `/`, it is
 /// rewritten to [`CHECKPOINT_LATEST_PATH`]; otherwise the path is preserved.
-pub fn normalize_checkpoint_bundle_url(raw_url: &str) -> Result<String, String> {
+pub fn normalize_checkpoint_bundle_url(
+    raw_url: &str,
+) -> Result<String, String> {
     let trimmed = raw_url.trim();
     if trimmed.is_empty() {
         return Err("checkpoint_sync_url must not be empty".into());
@@ -296,13 +298,14 @@ async fn fetch_checkpoint_bundle_with_limit(
         allow_remote_http,
     )?;
 
-    let mut response = client.get(&normalized_url).send().await.map_err(|e| {
-        format!(
-            "failed to fetch checkpoint bundle from {}: {}",
-            display_url,
-            e.without_url()
-        )
-    })?;
+    let mut response =
+        client.get(&normalized_url).send().await.map_err(|e| {
+            format!(
+                "failed to fetch checkpoint bundle from {}: {}",
+                display_url,
+                e.without_url()
+            )
+        })?;
 
     let status = response.status();
     if !status.is_success() {
@@ -312,14 +315,14 @@ async fn fetch_checkpoint_bundle_with_limit(
         ));
     }
 
-    let body = read_body_with_limit(&mut response, max_bytes).await.map_err(
-        |e| {
+    let body = read_body_with_limit(&mut response, max_bytes)
+        .await
+        .map_err(|e| {
             format!(
                 "failed to read checkpoint bundle body from {}: {}",
                 display_url, e
             )
-        },
-    )?;
+        })?;
     serde_json::from_slice::<EraCheckpointBundle>(&body).map_err(|e| {
         format!(
             "failed to decode checkpoint bundle JSON from {}: {:?} at line {} column {}",
@@ -353,7 +356,9 @@ pub fn bootstrap_from_checkpoint_sync_url(
         return Ok(false);
     };
     if !matches!(node_type, NodeType::Full) {
-        return Err("checkpoint_sync_url is only supported for Full nodes".into());
+        return Err(
+            "checkpoint_sync_url is only supported for Full nodes".into()
+        );
     }
     if conf.raw_conf.weak_subjectivity_era_epoch.is_some() {
         return Err(
@@ -461,10 +466,8 @@ async fn get_or_build_latest_bundle(
     let true_genesis = state.data_man.true_genesis.hash();
 
     let mut rx = {
-        let mut guard = state
-            .latest_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut guard =
+            state.latest_cache.lock().unwrap_or_else(|e| e.into_inner());
         if target_era_pivot == true_genesis {
             guard.cached = None;
             guard.last_not_ready = None;
@@ -481,12 +484,11 @@ async fn get_or_build_latest_bundle(
         {
             return LatestBundleOutcome::Ready(entry.clone());
         }
-        if let Some((_, _, outcome)) = guard.last_not_ready.as_ref().filter(
-            |(pivot, at, _)| {
-                *pivot == target_era_pivot
-                    && at.elapsed() < NOT_READY_CACHE_TTL
-            },
-        ) {
+        if let Some((_, _, outcome)) =
+            guard.last_not_ready.as_ref().filter(|(pivot, at, _)| {
+                *pivot == target_era_pivot && at.elapsed() < NOT_READY_CACHE_TTL
+            })
+        {
             return outcome.clone();
         }
         if let Some((_, existing_rx)) = guard
@@ -713,12 +715,11 @@ pub async fn start_checkpoint_sync_server(
     );
     task_executor.spawn_with_graceful_shutdown_signal(|shutdown| async move {
         let (guard_tx, guard_rx) = tokio::sync::oneshot::channel();
-        let server = axum::serve(listener, router).with_graceful_shutdown(
-            async move {
+        let server =
+            axum::serve(listener, router).with_graceful_shutdown(async move {
                 let guard = shutdown.await;
                 let _ = guard_tx.send(guard);
-            },
-        );
+            });
         if let Err(e) = server.await {
             warn!("Checkpoint sync HTTP server stopped with error: {}", e);
         }
@@ -757,11 +758,15 @@ mod tests {
             Self(path)
         }
 
-        fn path(&self) -> &std::path::Path { &self.0 }
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
     }
 
     impl Drop for TempDir {
-        fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
     }
 
     fn make_data_man(dir: &std::path::Path) -> Arc<BlockDataManager> {
@@ -917,8 +922,10 @@ mod tests {
             era_epoch_count + 1,
             &vec![child_hash],
         );
-        data_man
-            .insert_skipped_epoch_set_hashes_to_db(era_epoch_count + 1, &vec![]);
+        data_man.insert_skipped_epoch_set_hashes_to_db(
+            era_epoch_count + 1,
+            &vec![],
+        );
 
         let (stable_hash, stable_block) = create_simple_block_impl(
             child_hash,
@@ -966,10 +973,10 @@ mod tests {
         );
         assert!(normalize_checkpoint_bundle_url("").is_err());
         assert!(normalize_checkpoint_bundle_url("ftp://example.com").is_err());
-        assert!(
-            normalize_checkpoint_bundle_url("http://user:pass@example.com")
-                .is_err()
-        );
+        assert!(normalize_checkpoint_bundle_url(
+            "http://user:pass@example.com"
+        )
+        .is_err());
     }
 
     #[test]
@@ -1014,9 +1021,8 @@ mod tests {
                 CHECKPOINT_LATEST_PATH,
                 get(|| async { "x".repeat(2048) }),
             );
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-                .await
-                .unwrap();
+            let listener =
+                tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let (tx, rx) = tokio::sync::oneshot::channel::<()>();
             let handle = tokio::spawn(async move {
@@ -1057,17 +1063,16 @@ mod tests {
         let base_url = format!("http://{}", addr);
 
         // Before anchoring: status is ready=false, latest returns 503.
-        let status: CheckpointStatus = rt
-            .block_on(async {
-                client
-                    .get(format!("{}{}", base_url, CHECKPOINT_STATUS_PATH))
-                    .send()
-                    .await
-                    .unwrap()
-                    .json()
-                    .await
-                    .unwrap()
-            });
+        let status: CheckpointStatus = rt.block_on(async {
+            client
+                .get(format!("{}{}", base_url, CHECKPOINT_STATUS_PATH))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap()
+        });
         assert!(!status.ready);
         assert!(status.bundle_hash.is_none());
         let resp = rt.block_on(async {
@@ -1082,17 +1087,16 @@ mod tests {
         // Anchor source DB and verify status flips to ready=true.
         let (era_hash, _stable_hash) =
             anchor_sample_source(&src_dm, era_epoch_count);
-        let status: CheckpointStatus = rt
-            .block_on(async {
-                client
-                    .get(format!("{}{}", base_url, CHECKPOINT_STATUS_PATH))
-                    .send()
-                    .await
-                    .unwrap()
-                    .json()
-                    .await
-                    .unwrap()
-            });
+        let status: CheckpointStatus = rt.block_on(async {
+            client
+                .get(format!("{}{}", base_url, CHECKPOINT_STATUS_PATH))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap()
+        });
         assert!(status.ready);
         assert_eq!(status.era_pivot_hash, era_hash);
         let bundle_hash = status
@@ -1149,16 +1153,14 @@ mod tests {
         let mut conf = Configuration::default();
         conf.raw_conf.era_epoch_count = era_epoch_count;
         conf.raw_conf.checkpoint_sync_url = Some(format!("http://{}", addr));
-        conf.raw_conf.checkpoint_sync_trusted_hash = Some(format!(
-            "0x{:x}",
-            H256::from_low_u64_be(0xdeadbeef)
-        ));
+        conf.raw_conf.checkpoint_sync_trusted_hash =
+            Some(format!("0x{:x}", H256::from_low_u64_be(0xdeadbeef)));
 
         let err = bootstrap_from_checkpoint_sync_url(
             &rt,
             &dst_dm,
             &conf,
-            NodeType::Full
+            NodeType::Full,
         )
         .expect_err("trusted hash mismatch must fail");
         assert!(err.contains("mismatch"), "unexpected error: {}", err);
@@ -1175,8 +1177,7 @@ mod tests {
         let rt = TokioRuntime::new().unwrap();
 
         let mut conf = Configuration::default();
-        conf.raw_conf.checkpoint_sync_listen_addr =
-            Some("127.0.0.1:0".into());
+        conf.raw_conf.checkpoint_sync_listen_addr = Some("127.0.0.1:0".into());
         let err = bootstrap_from_checkpoint_sync_url(
             &rt,
             &data_man,
@@ -1199,7 +1200,10 @@ mod tests {
             redact_url_for_display("http://127.0.0.1:12540/path?key=abc"),
             "http://127.0.0.1:12540"
         );
-        assert_eq!(redact_url_for_display("ftp://example.com/x"), "<invalid-url>");
+        assert_eq!(
+            redact_url_for_display("ftp://example.com/x"),
+            "<invalid-url>"
+        );
         assert_eq!(redact_url_for_display("not-a-url"), "<invalid-url>");
     }
 
@@ -1224,12 +1228,17 @@ mod tests {
         let ftp_url = Url::parse("ftp://example.com/x").unwrap();
         let file_url = Url::parse("file:///etc/passwd").unwrap();
 
-        assert!(validate_redirect_target(true, &https_url, false, &https_url)
-            .is_ok());
         assert!(
-            validate_redirect_target(true, &https_url, false, &cdn_https_url)
+            validate_redirect_target(true, &https_url, false, &https_url)
                 .is_ok()
         );
+        assert!(validate_redirect_target(
+            true,
+            &https_url,
+            false,
+            &cdn_https_url
+        )
+        .is_ok());
         assert!(validate_redirect_target(
             true,
             &https_url,
@@ -1253,10 +1262,8 @@ mod tests {
             &loopback_http_url
         )
         .is_err());
-        assert!(
-            validate_redirect_target(true, &https_url, false, &ftp_url)
-                .is_err()
-        );
+        assert!(validate_redirect_target(true, &https_url, false, &ftp_url)
+            .is_err());
         // Loopback HTTP must never redirect to remote HTTP even when
         // allow_remote_http is true.
         assert!(validate_redirect_target(
@@ -1352,9 +1359,8 @@ mod tests {
                     )
                 }),
             );
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-                .await
-                .unwrap();
+            let listener =
+                tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let (tx, rx) = tokio::sync::oneshot::channel::<()>();
             let handle = tokio::spawn(async move {
@@ -1467,10 +1473,7 @@ mod tests {
                 .route(
                     "/start",
                     get(|| async {
-                        (
-                            StatusCode::FOUND,
-                            [(header::LOCATION, "/final")],
-                        )
+                        (StatusCode::FOUND, [(header::LOCATION, "/final")])
                     }),
                 )
                 .route(
@@ -1501,9 +1504,8 @@ mod tests {
                         }
                     }),
                 );
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-                .await
-                .unwrap();
+            let listener =
+                tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let (tx, rx) = tokio::sync::oneshot::channel::<()>();
             let handle = tokio::spawn(async move {
@@ -1524,7 +1526,11 @@ mod tests {
             !saw_referer.load(std::sync::atomic::Ordering::SeqCst),
             "Referer header must not be sent on redirect"
         );
-        assert!(err.contains("500"), "expected status code in error: {}", err);
+        assert!(
+            err.contains("500"),
+            "expected status code in error: {}",
+            err
+        );
         assert!(
             !err.contains("supersecret") && !err.contains("echoed"),
             "error must omit response body: {}",
@@ -1699,10 +1705,7 @@ mod tests {
                 guard.cached.as_ref().map(|c| c.era_pivot_hash),
                 Some(era_b)
             );
-            assert_eq!(
-                guard.in_flight.as_ref().map(|(p, _)| *p),
-                Some(era_b)
-            );
+            assert_eq!(guard.in_flight.as_ref().map(|(p, _)| *p), Some(era_b));
         });
     }
 
@@ -1791,8 +1794,10 @@ mod tests {
             assert_eq!(calls.load(Ordering::SeqCst), 1);
 
             // Switching pivot bypasses the negative cache immediately.
-            src_dm
-                .set_cur_consensus_era_genesis_hash(&fake_pivot_b, &fake_pivot_b);
+            src_dm.set_cur_consensus_era_genesis_hash(
+                &fake_pivot_b,
+                &fake_pivot_b,
+            );
             assert!(matches!(
                 get_or_build_latest_bundle(&state).await,
                 LatestBundleOutcome::NotReady { .. }
@@ -1857,11 +1862,7 @@ mod tests {
         .expect("extract valid bundle");
         let err = serialize_bundle_with_limit(&bundle, 16)
             .expect_err("oversized serialized bundle must be rejected");
-        assert!(
-            err.contains("exceeds limit"),
-            "unexpected error: {}",
-            err
-        );
+        assert!(err.contains("exceeds limit"), "unexpected error: {}", err);
     }
 
     #[test]
@@ -1899,11 +1900,7 @@ mod tests {
             NodeType::Full,
         )
         .expect_err("archive storage_profile must be rejected");
-        assert!(
-            err.contains("archive"),
-            "unexpected error: {}",
-            err
-        );
+        assert!(err.contains("archive"), "unexpected error: {}", err);
         assert!(is_fresh_for_checkpoint_sync(&data_man));
     }
 }

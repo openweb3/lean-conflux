@@ -54,7 +54,7 @@ impl MaybeOwnedTrieNodeAsCowCallParam {
     unsafe fn owned_as_mut_unchecked<'a>(
         &mut self,
     ) -> &'a mut TrieNodeDeltaMpt {
-        &mut *self.trie_node
+        unsafe { &mut *self.trie_node }
     }
 
     /// Do not implement in a trait to keep the call private.
@@ -102,7 +102,7 @@ impl<'a> MaybeOwnedTrieNode<'a> {
     pub unsafe fn owned_as_mut_unchecked(
         &mut self,
     ) -> &'a mut TrieNodeDeltaMpt {
-        self.trie_node.get_as_mut()
+        unsafe { self.trie_node.get_as_mut() }
     }
 }
 
@@ -1132,10 +1132,12 @@ impl CowNodeRef {
         &mut self, mut trie_node: GuardedMaybeOwnedTrieNodeAsCowCallParam,
     ) -> Box<[u8]> {
         if self.owned {
-            trie_node
-                .as_mut()
-                .owned_as_mut_unchecked()
-                .delete_value_unchecked()
+            unsafe {
+                trie_node
+                    .as_mut()
+                    .owned_as_mut_unchecked()
+                    .delete_value_unchecked()
+            }
         } else {
             trie_node.as_ref().as_ref().value_clone().unwrap()
         }
@@ -1180,14 +1182,18 @@ impl CowNodeRef {
             &node_memory_manager.get_allocator(),
             owned_node_set,
             trie_node,
-            |owned_trie_node| owned_trie_node.delete_value_unchecked(),
+            |owned_trie_node| unsafe {
+                owned_trie_node.delete_value_unchecked()
+            },
             |read_only_trie_node| {
                 (
-                    read_only_trie_node.copy_and_replace_fields(
-                        Some(None),
-                        None,
-                        None,
-                    ),
+                    unsafe {
+                        read_only_trie_node.copy_and_replace_fields(
+                            Some(None),
+                            None,
+                            None,
+                        )
+                    },
                     read_only_trie_node.value_clone().unwrap(),
                 )
             },

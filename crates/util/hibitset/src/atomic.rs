@@ -170,7 +170,7 @@ impl BitSetLike for AtomicBitSet {
         let (o1, o0) = (i >> BITS, i & ((1 << BITS) - 1));
         self.layer1[o1]
             .atom
-            .get()
+            .get(Ordering::Acquire)
             .map(|l0| l0[o0].load(Ordering::Relaxed))
             .unwrap_or(0)
     }
@@ -214,21 +214,21 @@ impl AtomicBlock {
     }
 
     fn add(&self, id: Index) -> bool {
-        if self.atom.is_none() {
+        if self.atom.is_none(Ordering::Relaxed) {
             const ZERO: AtomicUsize = AtomicUsize::new(0);
             let v = Box::new([ZERO; 1 << BITS]);
-            self.atom.set_if_none(v);
+            self.atom.set_if_none(v, Ordering::Release);
         }
 
         let (i, m) = (id.row(SHIFT1), id.mask(SHIFT0));
-        let old = self.atom.get().unwrap()[i].fetch_or(m, Ordering::Relaxed);
+        let old = self.atom.get(Ordering::Acquire).unwrap()[i].fetch_or(m, Ordering::Relaxed);
         self.mask.fetch_or(id.mask(SHIFT1), Ordering::Relaxed);
         old & m != 0
     }
 
     fn contains(&self, id: Index) -> bool {
         self.atom
-            .get()
+            .get(Ordering::Acquire)
             .map(|l0| {
                 l0[id.row(SHIFT1)].load(Ordering::Relaxed) & id.mask(SHIFT0)
                     != 0
@@ -237,7 +237,7 @@ impl AtomicBlock {
     }
 
     fn remove(&mut self, id: Index) -> bool {
-        if let Some(l0) = self.atom.get_mut() {
+        if let Some(l0) = self.atom.get_mut(Ordering::Acquire) {
             let (i, m) = (id.row(SHIFT1), !id.mask(SHIFT0));
             let v = l0[i].load(Ordering::Relaxed);
             l0[i].store(v & m, Ordering::Relaxed);
@@ -253,7 +253,7 @@ impl AtomicBlock {
 
     fn clear(&mut self) {
         self.mask.store(0, Ordering::Relaxed);
-        self.atom.get().map(|l0| {
+        self.atom.get(Ordering::Acquire).map(|l0| {
             for l in &l0[..] {
                 l.store(0, Ordering::Relaxed);
             }
@@ -265,7 +265,7 @@ impl Debug for AtomicBlock {
     fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
         f.debug_struct("AtomicBlock")
             .field("mask", &self.mask)
-            .field("atom", &self.atom.get().unwrap().iter())
+            .field("atom", &self.atom.get(Ordering::Acquire).unwrap().iter())
             .finish()
     }
 }

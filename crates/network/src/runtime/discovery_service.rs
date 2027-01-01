@@ -677,20 +677,20 @@ mod tests {
 
     #[test]
     fn merge_refresh_flags_preserves_active_classes() {
-        let mut gen = false;
+        let mut r#gen = false;
         let mut arch = false;
 
         // Idle: sets flags directly and requests starting a round.
-        assert!(merge_refresh_flags(false, &mut gen, &mut arch, false, true));
-        assert!(!gen && arch);
+        assert!(merge_refresh_flags(false, &mut r#gen, &mut arch, false, true));
+        assert!(!r#gen && arch);
 
         // Active: OR-merges so slow tick cannot clear active archive flag.
-        assert!(!merge_refresh_flags(true, &mut gen, &mut arch, true, false));
-        assert!(gen && arch);
+        assert!(!merge_refresh_flags(true, &mut r#gen, &mut arch, true, false));
+        assert!(r#gen && arch);
 
         // Idle again: replaces stale flags.
-        assert!(merge_refresh_flags(false, &mut gen, &mut arch, true, false));
-        assert!(gen && !arch);
+        assert!(merge_refresh_flags(false, &mut r#gen, &mut arch, true, false));
+        assert!(r#gen && !arch);
     }
 
     #[test]

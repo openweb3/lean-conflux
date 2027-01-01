@@ -64,7 +64,7 @@ pub use self::{
 
 lazy_static! {
     /// The scalar `1` as a `SecretKey`.
-    pub(crate) static ref ONE_KEY: SecretKey = SecretKey::from_slice(&[
+    pub(crate) static ref ONE_KEY: SecretKey = SecretKey::from_byte_array([
         0, 0, 0, 0, 0, 0, 0, 0,
         0, 0, 0, 0, 0, 0, 0, 0,
         0, 0, 0, 0, 0, 0, 0, 0,
