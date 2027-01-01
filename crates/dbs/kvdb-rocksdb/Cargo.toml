@@ -9,7 +9,6 @@ edition = "2024"
 
 [dependencies]
 cfx-types = { workspace = true }
-fs-swap = { workspace = true }
 kvdb = { workspace = true }
 log = { workspace = true }
 num_cpus = { workspace = true }
