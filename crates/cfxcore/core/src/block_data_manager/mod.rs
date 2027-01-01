@@ -93,6 +93,27 @@ fn should_trigger_manual_compaction(
         .is_some_and(|window| effective_end / window > start / window)
 }
 
+#[derive(Default)]
+struct GcCacheInvalidations {
+    bodies: Vec<H256>,
+    results: Vec<H256>,
+    contexts: Vec<H256>,
+    commitments: Vec<H256>,
+    local_block_infos: Vec<H256>,
+    headers: Vec<H256>,
+}
+
+impl GcCacheInvalidations {
+    fn is_empty(&self) -> bool {
+        self.bodies.is_empty()
+            && self.results.is_empty()
+            && self.contexts.is_empty()
+            && self.commitments.is_empty()
+            && self.local_block_infos.is_empty()
+            && self.headers.is_empty()
+    }
+}
+
 #[derive(DeriveMallocSizeOf)]
 pub struct InvalidBlockSet {
     capacity: usize,
@@ -2597,6 +2618,48 @@ impl BlockDataManager {
         }
     }
 
+    fn flush_gc_batch_and_invalidate(
+        &self, gc_batch: &mut GcDbBatch,
+        invalidations: &mut GcCacheInvalidations,
+    ) {
+        self.db_manager.flush_gc_batch(gc_batch);
+        if invalidations.is_empty() {
+            return;
+        }
+        // Evict in-memory caches only after the DB delete batch has committed
+        // so concurrent RPC reads cannot reload pre-delete rows back into cache.
+        for h in invalidations.bodies.drain(..) {
+            self.remove_block_body(&h, false /* remove_db */);
+        }
+        for h in invalidations.results.drain(..) {
+            self.remove_block_result(&h, false /* remove_db */);
+        }
+        for h in invalidations.contexts.drain(..) {
+            self.remove_epoch_execution_context(&h);
+        }
+        for h in invalidations.commitments.drain(..) {
+            self.remove_epoch_execution_commitment(&h);
+        }
+        for h in invalidations.local_block_infos.drain(..) {
+            self.remove_local_block_info(&h, false /* remove_db */);
+        }
+        for h in invalidations.headers.drain(..) {
+            self.remove_block_header(&h, false /* remove_db */);
+        }
+    }
+
+    fn ensure_gc_batch_capacity(
+        &self, gc_batch: &mut GcDbBatch,
+        invalidations: &mut GcCacheInvalidations, max_ops: usize,
+        incoming_ops: usize,
+    ) {
+        if !gc_batch.is_empty()
+            && gc_batch.op_count().saturating_add(incoming_ops) > max_ops
+        {
+            self.flush_gc_batch_and_invalidate(gc_batch, invalidations);
+        }
+    }
+
     pub fn database_gc(&self, best_epoch: u64) {
         let maybe_range = self.gc_progress.lock().get_gc_base_range(best_epoch);
         debug!("Start database GC, range={:?}", maybe_range);
@@ -2624,23 +2687,30 @@ impl BlockDataManager {
             let mut deleted_epoch_num = false;
             let mut deleted_traces = false;
             let mut gc_batch = GcDbBatch::new();
+            let mut invalidations = GcCacheInvalidations::default();
             for base_epoch in start..effective_end {
-                let (db, dt, de, dr) =
-                    self.gc_base_epoch_batched(base_epoch, &mut gc_batch);
+                let (db, dt, de, dr) = self.gc_base_epoch_batched(
+                    base_epoch,
+                    &mut gc_batch,
+                    &mut invalidations,
+                    GC_WRITE_BATCH_MAX_OPS,
+                );
                 deleted_blocks |= db;
                 deleted_tx_idx |= dt;
                 deleted_epoch_num |= de;
                 deleted_traces |= dr;
-                if gc_batch.len() >= GC_WRITE_BATCH_MAX_OPS {
-                    self.db_manager.flush_gc_batch(&mut gc_batch);
-                }
             }
+            // Commit all remaining deletes and invalidate caches BEFORE taking
+            // `gc_progress` lock so SQLite deletes or large RocksDB flushes do
+            // not stall `new_checkpoint` or RPC retention queries.
+            self.flush_gc_batch_and_invalidate(
+                &mut gc_batch,
+                &mut invalidations,
+            );
             let mut gc_progress = self.gc_progress.lock();
             gc_progress.last_consensus_best_epoch = best_epoch;
             gc_progress.next_to_process = effective_end;
-            self.db_manager
-                .batch_set_gc_progress(&mut gc_batch, effective_end);
-            self.db_manager.flush_gc_batch(&mut gc_batch);
+            self.db_manager.insert_gc_progress_to_db(effective_end);
             debug!("Database GC progress: {:?}", gc_progress);
             drop(gc_progress);
 
@@ -2696,13 +2766,20 @@ impl BlockDataManager {
     #[cfg(test)]
     fn gc_base_epoch(&self, base_epoch: u64) -> (bool, bool, bool, bool) {
         let mut gc_batch = GcDbBatch::new();
-        let res = self.gc_base_epoch_batched(base_epoch, &mut gc_batch);
-        self.db_manager.flush_gc_batch(&mut gc_batch);
+        let mut invalidations = GcCacheInvalidations::default();
+        let res = self.gc_base_epoch_batched(
+            base_epoch,
+            &mut gc_batch,
+            &mut invalidations,
+            GC_WRITE_BATCH_MAX_OPS,
+        );
+        self.flush_gc_batch_and_invalidate(&mut gc_batch, &mut invalidations);
         res
     }
 
     fn gc_base_epoch_batched(
         &self, base_epoch: u64, gc_batch: &mut GcDbBatch,
+        invalidations: &mut GcCacheInvalidations, max_ops: usize,
     ) -> (bool, bool, bool, bool) {
         let mut deleted_blocks = false;
         let mut deleted_tx_idx = false;
@@ -2779,6 +2856,12 @@ impl BlockDataManager {
             };
             for tx in transaction_set {
                 if should_remove(tx) {
+                    self.ensure_gc_batch_capacity(
+                        gc_batch,
+                        invalidations,
+                        max_ops,
+                        1,
+                    );
                     self.db_manager
                         .batch_remove_transaction_index(gc_batch, &tx);
                     deleted_tx_idx = true;
@@ -2792,8 +2875,14 @@ impl BlockDataManager {
             base_epoch,
             self.config.additional_maintained_block_body_epoch_count,
             |h| {
-                self.remove_block_body(h, false /* remove_db */);
+                self.ensure_gc_batch_capacity(
+                    gc_batch,
+                    invalidations,
+                    max_ops,
+                    1,
+                );
                 self.db_manager.batch_remove_block_body(gc_batch, h);
+                invalidations.bodies.push(*h);
                 deleted_blocks = true;
             },
         );
@@ -2802,11 +2891,17 @@ impl BlockDataManager {
             self.config
                 .additional_maintained_execution_result_epoch_count,
             |h| {
-                self.remove_block_result(h, false /* remove_db */);
+                self.ensure_gc_batch_capacity(
+                    gc_batch,
+                    invalidations,
+                    max_ops,
+                    2,
+                );
                 self.db_manager
                     .batch_remove_block_execution_result(gc_batch, h);
                 self.db_manager
                     .batch_remove_block_reward_result(gc_batch, h);
+                invalidations.results.push(*h);
                 deleted_blocks = true;
             },
         );
@@ -2814,6 +2909,12 @@ impl BlockDataManager {
             base_epoch,
             self.config.additional_maintained_reward_epoch_count,
             |h| {
+                self.ensure_gc_batch_capacity(
+                    gc_batch,
+                    invalidations,
+                    max_ops,
+                    1,
+                );
                 self.db_manager
                     .batch_remove_block_reward_result(gc_batch, h);
                 deleted_blocks = true;
@@ -2823,6 +2924,12 @@ impl BlockDataManager {
             base_epoch,
             self.config.additional_maintained_trace_epoch_count,
             |h| {
+                self.ensure_gc_batch_capacity(
+                    gc_batch,
+                    invalidations,
+                    max_ops,
+                    1,
+                );
                 self.db_manager.batch_remove_block_trace(gc_batch, h);
                 deleted_traces = true;
             },
@@ -2874,39 +2981,54 @@ impl BlockDataManager {
                                 has_protected = true;
                                 continue;
                             }
+                            let incoming_ops = 3
+                                + usize::from(self.config.prune_old_era_headers)
+                                + usize::from(
+                                    Some(h) == epoch_pivot_hash
+                                        && !gc_batch
+                                            .has_pending_pruned_epoch_end(),
+                                );
+                            self.ensure_gc_batch_capacity(
+                                gc_batch,
+                                invalidations,
+                                max_ops,
+                                incoming_ops,
+                            );
                             if Some(h) == epoch_pivot_hash {
                                 self.advance_pruned_metadata_epoch_end_batched(
                                     gc_batch,
                                     epoch_to_prune.saturating_add(1),
                                 );
                             }
-                            self.remove_epoch_execution_context(&h);
                             self.db_manager
                                 .batch_remove_epoch_execution_context(
                                     gc_batch, &h,
                                 );
-                            self.remove_epoch_execution_commitment(&h);
+                            invalidations.contexts.push(h);
                             self.db_manager
                                 .batch_remove_epoch_execution_commitment(
                                     gc_batch, &h,
                                 );
-                            self.remove_local_block_info(
-                                &h,
-                                false, /* remove_db */
-                            );
+                            invalidations.commitments.push(h);
                             self.db_manager
                                 .batch_remove_local_block_info(gc_batch, &h);
+                            invalidations.local_block_infos.push(h);
                             if self.config.prune_old_era_headers {
-                                self.remove_block_header(
-                                    &h,
-                                    false, /* remove_db */
-                                );
                                 self.db_manager
                                     .batch_remove_block_header(gc_batch, &h);
+                                invalidations.headers.push(h);
                             }
                             deleted_blocks = true;
                         }
                         if !has_protected && safe_to_remove_epoch_set {
+                            // Keep executed and skipped epoch-set deletes in
+                            // the same batch.
+                            self.ensure_gc_batch_capacity(
+                                gc_batch,
+                                invalidations,
+                                max_ops,
+                                2,
+                            );
                             self.db_manager.batch_remove_all_epoch_set_hashes(
                                 gc_batch,
                                 epoch_to_prune,
@@ -3860,5 +3982,75 @@ mod tests {
         dm.database_gc(40);
         assert_eq!(dm.db_manager.gc_progress_from_db(), Some(40));
         assert_eq!(dm.pending_compaction_cols.load(Ordering::Acquire), 0);
+
+        // Verify mid-epoch capacity flushing (including pending watermark put)
+        // and disk-before-cache invalidation ordering with a small max_ops.
+        let h_cap = BlockHeaderBuilder::new().with_height(13).build();
+        let h_cap_hash = h_cap.hash();
+        dm.insert_block_header(h_cap_hash, Arc::new(h_cap), true);
+        dm.insert_local_block_info(
+            &h_cap_hash,
+            LocalBlockInfo::new(BlockStatus::Valid, 13, dm.get_instance_id()),
+        );
+        dm.insert_epoch_execution_context(
+            h_cap_hash,
+            EpochExecutionContext {
+                start_block_number: 13,
+            },
+            true,
+        );
+        dm.db_manager
+            .insert_executed_epoch_set_hashes_to_db(13, &vec![h_cap_hash]);
+        dm.db_manager
+            .insert_skipped_epoch_set_hashes_to_db(13, &vec![]);
+
+        let mut small_batch = GcDbBatch::new();
+        let mut small_inv = GcCacheInvalidations::default();
+        // Queueing epoch 13 metadata (5 ops: watermark + 3 metadata + header)
+        // plus 2 epoch-set deletes exceeds max_ops = 6, so the batch must flush
+        // before queueing the epoch-set pair.
+        dm.gc_base_epoch_batched(21, &mut small_batch, &mut small_inv, 6);
+        assert_eq!(small_batch.op_count(), 2);
+        assert!(dm.block_headers.read().contains_key(&h_cap_hash) == false);
+        assert!(dm.db_manager.block_header_from_db(&h_cap_hash).is_none());
+        assert!(dm.all_epoch_set_hashes_from_db(13).is_some());
+        dm.flush_gc_batch_and_invalidate(&mut small_batch, &mut small_inv);
+        assert!(dm.all_epoch_set_hashes_from_db(13).is_none());
+
+        // Verify disk-before-cache ordering while batch is still buffered.
+        let h_ord = BlockHeaderBuilder::new().with_height(14).build();
+        let h_ord_hash = h_ord.hash();
+        dm.insert_block_header(h_ord_hash, Arc::new(h_ord), true);
+        dm.insert_local_block_info(
+            &h_ord_hash,
+            LocalBlockInfo::new(BlockStatus::Valid, 14, dm.get_instance_id()),
+        );
+        dm.insert_epoch_execution_context(
+            h_ord_hash,
+            EpochExecutionContext {
+                start_block_number: 14,
+            },
+            true,
+        );
+        dm.db_manager
+            .insert_executed_epoch_set_hashes_to_db(14, &vec![h_ord_hash]);
+        dm.db_manager
+            .insert_skipped_epoch_set_hashes_to_db(14, &vec![]);
+        let mut buffered_batch = GcDbBatch::new();
+        let mut buffered_inv = GcCacheInvalidations::default();
+        dm.gc_base_epoch_batched(
+            22,
+            &mut buffered_batch,
+            &mut buffered_inv,
+            GC_WRITE_BATCH_MAX_OPS,
+        );
+        assert!(dm.block_headers.read().contains_key(&h_ord_hash));
+        assert!(dm.db_manager.block_header_from_db(&h_ord_hash).is_some());
+        dm.flush_gc_batch_and_invalidate(
+            &mut buffered_batch,
+            &mut buffered_inv,
+        );
+        assert!(!dm.block_headers.read().contains_key(&h_ord_hash));
+        assert!(dm.db_manager.block_header_from_db(&h_ord_hash).is_none());
     }
 }

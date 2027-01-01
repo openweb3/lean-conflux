@@ -145,18 +145,21 @@ impl EpochDbBatch {
 pub struct GcDbBatch {
     deletes: Vec<(DBTable, Vec<u8>)>,
     pending_pruned_epoch_end: Option<u64>,
-    pending_gc_progress: Option<u64>,
 }
 
 impl GcDbBatch {
     pub fn new() -> Self { Self::default() }
 
-    pub fn len(&self) -> usize { self.deletes.len() }
+    pub fn op_count(&self) -> usize {
+        self.deletes.len() + usize::from(self.pending_pruned_epoch_end.is_some())
+    }
+
+    pub fn has_pending_pruned_epoch_end(&self) -> bool {
+        self.pending_pruned_epoch_end.is_some()
+    }
 
     pub fn is_empty(&self) -> bool {
-        self.deletes.is_empty()
-            && self.pending_pruned_epoch_end.is_none()
-            && self.pending_gc_progress.is_none()
+        self.deletes.is_empty() && self.pending_pruned_epoch_end.is_none()
     }
 
     fn push_delete(&mut self, table: DBTable, key: Vec<u8>) {
@@ -1043,28 +1046,20 @@ impl DBManager {
         );
     }
 
-    pub fn batch_set_gc_progress(
-        &self, batch: &mut GcDbBatch, next_to_process: u64,
-    ) {
-        batch.pending_gc_progress = Some(next_to_process);
-    }
-
     /// Flush queued GC deletes and watermark updates.
     ///
-    /// On RocksDB, `pruned_old_era_metadata_epoch_end`, all deletes, and
-    /// `gc_progress` are committed atomically in a single `WriteBatch`.
+    /// On RocksDB, `pruned_old_era_metadata_epoch_end` and all deletes are
+    /// committed atomically in a single `WriteBatch`.
     /// On SQLite, `pruned_old_era_metadata_epoch_end` is persisted first,
-    /// followed by deletes, and `gc_progress` is persisted last.
+    /// followed by deletes.
     pub fn flush_gc_batch(&self, batch: &mut GcDbBatch) {
         if batch.is_empty() {
             return;
         }
         let pending_pruned = batch.pending_pruned_epoch_end.take();
-        let pending_progress = batch.pending_gc_progress.take();
         let deletes = std::mem::take(&mut batch.deletes);
         if let Some(ref db) = self.system_db {
-            let extra =
-                usize::from(pending_pruned.is_some()) + usize::from(pending_progress.is_some());
+            let extra = usize::from(pending_pruned.is_some());
             let mut ops = Vec::with_capacity(deletes.len() + extra);
             if let Some(epoch_end) = pending_pruned {
                 ops.push(DbBatchOp::Put(
@@ -1076,13 +1071,6 @@ impl DBManager {
             for (table, key) in deletes {
                 ops.push(DbBatchOp::Delete(rocks_db_col(table), key));
             }
-            if let Some(next_to_process) = pending_progress {
-                ops.push(DbBatchOp::Put(
-                    rocks_db_col(DBTable::Misc),
-                    GC_PROGRESS_KEY.to_vec(),
-                    next_to_process.db_encode(),
-                ));
-            }
             db.write_batch_ops(ops).expect("db gc batch failure");
         } else {
             if let Some(epoch_end) = pending_pruned {
@@ -1090,9 +1078,6 @@ impl DBManager {
             }
             for (table, key) in deletes {
                 self.remove_from_db(table, &key);
-            }
-            if let Some(next_to_process) = pending_progress {
-                self.insert_gc_progress_to_db(next_to_process);
             }
         }
     }
