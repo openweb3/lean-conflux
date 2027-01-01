@@ -262,7 +262,9 @@ unsafe fn scan_nonces_avx2(
         keccak_f1600!(a, v_xor, v_andnot, v_rotl, v_splat);
 
         let mut l0 = [0u64; 4];
-        _mm256_storeu_si256(l0.as_mut_ptr().cast::<__m256i>(), a[0]);
+        unsafe {
+            _mm256_storeu_si256(l0.as_mut_ptr().cast::<__m256i>(), a[0])
+        };
 
         let mut extracted = false;
         let mut l1 = [0u64; 4];
@@ -275,9 +277,15 @@ unsafe fn scan_nonces_avx2(
                 continue;
             }
             if !extracted {
-                _mm256_storeu_si256(l1.as_mut_ptr().cast::<__m256i>(), a[1]);
-                _mm256_storeu_si256(l2.as_mut_ptr().cast::<__m256i>(), a[2]);
-                _mm256_storeu_si256(l3.as_mut_ptr().cast::<__m256i>(), a[3]);
+                unsafe {
+                    _mm256_storeu_si256(l1.as_mut_ptr().cast::<__m256i>(), a[1])
+                };
+                unsafe {
+                    _mm256_storeu_si256(l2.as_mut_ptr().cast::<__m256i>(), a[2])
+                };
+                unsafe {
+                    _mm256_storeu_si256(l3.as_mut_ptr().cast::<__m256i>(), a[3])
+                };
                 extracted = true;
             }
             on_candidate(
