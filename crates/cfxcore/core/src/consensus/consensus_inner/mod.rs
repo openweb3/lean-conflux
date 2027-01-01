@@ -4217,7 +4217,9 @@ impl ConsensusGraphInner {
         let resolved_height = self
             .data_man
             .resolve_pos_pivot_decision_height(pivot_hash, pivot_height);
-        match self.pivot_block_processed_status(pivot_hash, resolved_height) {
+        let check_height =
+            resolved_height.or_else(|| (pivot_height > 0).then_some(pivot_height));
+        match self.pivot_block_processed_status(pivot_hash, check_height) {
             PivotBlockProcessedStatus::Processed => true,
             PivotBlockProcessedStatus::Mismatched => false,
             PivotBlockProcessedStatus::Missing => {

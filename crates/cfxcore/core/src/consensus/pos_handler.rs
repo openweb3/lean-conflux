@@ -234,20 +234,11 @@ impl PosHandler {
             pos_drop_handle.consensus_db.clone(),
             pos_drop_handle.cached_db.clone(),
         );
-        let pos_genesis_pivot = self.conf.protocol_conf.pos_genesis_pivot_decision;
-        if pos_genesis_pivot != consensus.data_man.true_genesis.hash() {
-            if let Some(height) = consensus
-                .data_man
-                .block_height_by_hash(&pos_genesis_pivot)
-            {
-                consensus
-                    .data_man
-                    .record_pos_genesis_pivot_decision(
-                        pos_genesis_pivot,
-                        height,
-                    );
-            }
-        }
+        consensus
+            .data_man
+            .set_pos_genesis_pivot_decision_hash(
+                self.conf.protocol_conf.pos_genesis_pivot_decision,
+            );
         pos_drop_handle.pow_handler.initialize(consensus);
         if self.pos.set(Box::new(pos_connection)).is_err() {
             bail!("PoS initialized twice!");

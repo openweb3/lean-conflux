@@ -151,6 +151,8 @@ pub struct BlockDataManager {
     #[ignore_malloc_size_of = "small fixed option"]
     protected_pos_pivot_decision: RwLock<Option<(H256, u64)>>,
     #[ignore_malloc_size_of = "small fixed option"]
+    pos_genesis_pivot_hash: OnceLock<H256>,
+    #[ignore_malloc_size_of = "small fixed option"]
     pos_genesis_pivot_decision: RwLock<Option<(H256, u64)>>,
     instance_id: Mutex<u64>,
 
@@ -284,6 +286,7 @@ impl BlockDataManager {
             protected_pos_pivot_decision: RwLock::new(
                 protected_pos_pivot_decision,
             ),
+            pos_genesis_pivot_hash: OnceLock::new(),
             pos_genesis_pivot_decision: RwLock::new(pos_genesis_pivot_decision),
             tx_data_manager,
             db_manager,
@@ -682,6 +685,7 @@ impl BlockDataManager {
     pub fn insert_block_header(
         &self, hash: H256, header: Arc<BlockHeader>, persistent: bool,
     ) {
+        let height = header.height();
         self.insert(
             hash,
             header,
@@ -691,7 +695,10 @@ impl BlockDataManager {
             },
             Some(CacheId::BlockHeader(hash)),
             persistent,
-        )
+        );
+        if persistent && self.is_configured_pos_genesis_pivot(&hash) {
+            self.record_pos_genesis_pivot_decision(hash, height);
+        }
     }
 
     /// remove block header in memory cache and db
@@ -2035,12 +2042,35 @@ impl BlockDataManager {
         self.protected_pos_pivot_decision.read().map(|(h, _)| h)
     }
 
+    pub fn set_pos_genesis_pivot_decision_hash(&self, hash: H256) {
+        let _ = self.pos_genesis_pivot_hash.set(hash);
+        if hash != self.true_genesis.hash() {
+            if let Some(height) = self.block_height_by_hash(&hash) {
+                self.record_pos_genesis_pivot_decision(hash, height);
+            }
+        }
+    }
+
+    fn is_configured_pos_genesis_pivot(&self, hash: &H256) -> bool {
+        self.pos_genesis_pivot_hash.get() == Some(hash)
+    }
+
     pub fn record_pos_genesis_pivot_decision(&self, hash: H256, height: u64) {
         if hash == self.true_genesis.hash() {
             return;
         }
+        if let Some(configured) = self.pos_genesis_pivot_hash.get() {
+            if *configured != hash {
+                return;
+            }
+        }
         let mut guard = self.pos_genesis_pivot_decision.write();
         if *guard == Some((hash, height)) {
+            return;
+        }
+        if self.pos_genesis_pivot_hash.get().is_none()
+            && guard.as_ref().is_some_and(|(h, _)| *h != hash)
+        {
             return;
         }
         self.db_manager.insert_pos_genesis_pivot_to_db(&hash, height);
@@ -2048,24 +2078,48 @@ impl BlockDataManager {
     }
 
     pub fn get_pos_genesis_pivot_decision_hash(&self) -> Option<H256> {
-        self.pos_genesis_pivot_decision.read().map(|(h, _)| h)
+        self.pos_genesis_pivot_hash
+            .get()
+            .copied()
+            .or_else(|| self.pos_genesis_pivot_decision.read().map(|(h, _)| h))
     }
 
     /// Resolve the real PoW height of a PoS pivot decision.
     ///
     /// PoS genesis stores `height == 0` even when `pivot_hash` is at a non-zero
-    /// PoW height. Never substitute sentinel `0` when the height is unknown.
+    /// PoW height. Never substitute sentinel `0` when the height is unknown,
+    /// and never accept an unvalidated positive height when metadata conflicts
+    /// or the epoch has not been pruned.
     pub fn resolve_pos_pivot_decision_height(
         &self, pivot_hash: &H256, pos_pivot_height: u64,
     ) -> Option<u64> {
         if let Some(height) = self.block_height_by_hash(pivot_hash) {
-            if pos_pivot_height == 0 && *pivot_hash != self.true_genesis.hash()
+            if pos_pivot_height > 0 && height != pos_pivot_height {
+                return None;
+            }
+            if pos_pivot_height == 0
+                && self.is_configured_pos_genesis_pivot(pivot_hash)
             {
                 self.record_pos_genesis_pivot_decision(*pivot_hash, height);
             }
             return Some(height);
         }
         if pos_pivot_height > 0 {
+            if self
+                .local_block_info_by_hash(pivot_hash)
+                .is_some_and(|info| info.get_status() == BlockStatus::Invalid)
+            {
+                return None;
+            }
+            if self
+                .executed_epoch_set_hashes_from_db(pos_pivot_height)
+                .is_some_and(|hashes| hashes.last() != Some(pivot_hash))
+            {
+                return None;
+            }
+            if !self.is_old_era_metadata_pruned(pos_pivot_height) {
+                return None;
+            }
             return Some(pos_pivot_height);
         }
         if *pivot_hash == self.true_genesis.hash() {
@@ -2121,40 +2175,48 @@ impl BlockDataManager {
     /// is strictly behind the current consensus era and within the window whose
     /// metadata may have been pruned by DB GC.
     ///
-    /// Rejects explicit mismatches (invalid local status, mismatched header
-    /// height, or retained epoch set with a different canonical pivot hash).
+    /// Rejects retained `local_block_info`, header-height mismatches, retained
+    /// epoch sets with a different canonical pivot hash, and unresolved
+    /// non-genesis decisions.
     pub fn is_pruned_pos_pivot_decision(
         &self, pivot_hash: &H256, pivot_height: u64, pos_enable_height: u64,
     ) -> bool {
         if *pivot_hash == self.true_genesis.hash() {
             return false;
         }
-        if let Some(local_info) = self.local_block_info_by_hash(pivot_hash) {
-            if local_info.get_status() == BlockStatus::Invalid {
-                return false;
-            }
+        // `gc_base_epoch` always deletes `local_block_info` when pruning a
+        // block (in both minimal and full profiles), so its presence proves
+        // this block's metadata was not pruned.
+        if self.local_block_info_by_hash(pivot_hash).is_some() {
+            return false;
         }
-        if pivot_height > 0 {
-            if let Some(header_height) = self.block_height_by_hash(pivot_hash) {
-                if header_height != pivot_height {
+        if pivot_height > 0
+            && self
+                .block_height_by_hash(pivot_hash)
+                .is_some_and(|h| h != pivot_height)
+        {
+            return false;
+        }
+        match self.resolve_pos_pivot_decision_height(pivot_hash, pivot_height) {
+            Some(height) => {
+                if self
+                    .executed_epoch_set_hashes_from_db(height)
+                    .is_some_and(|hashes| hashes.last() != Some(pivot_hash))
+                {
                     return false;
                 }
+                self.is_old_era_metadata_pruned(height)
             }
-        }
-        let resolved_height =
-            self.resolve_pos_pivot_decision_height(pivot_hash, pivot_height);
-        if let Some(height) = resolved_height {
-            if let Some(executed_hashes) =
-                self.executed_epoch_set_hashes_from_db(height)
+            // Only fall back to `pos_enable_height` for the configured PoS
+            // genesis pivot when its header was already pruned before its real
+            // height could be persisted.
+            None if pivot_height == 0
+                && self.is_configured_pos_genesis_pivot(pivot_hash) =>
             {
-                if executed_hashes.last() != Some(pivot_hash) {
-                    return false;
-                }
+                self.is_old_era_metadata_pruned(pos_enable_height)
             }
+            None => false,
         }
-        self.is_old_era_metadata_pruned(
-            resolved_height.unwrap_or(pos_enable_height),
-        )
     }
 
     pub fn earliest_epoch_with_block_body(&self) -> u64 {
@@ -2717,6 +2779,9 @@ impl BlockDataManager {
                     if let Some(epoch_blocks) =
                         self.all_epoch_set_hashes_from_db(epoch_to_prune)
                     {
+                        let epoch_pivot_hash = self
+                            .executed_epoch_set_hashes_from_db(epoch_to_prune)
+                            .and_then(|hashes| hashes.last().copied());
                         let true_genesis = self.true_genesis.hash();
                         let cur_era_genesis =
                             self.get_cur_consensus_era_genesis_hash();
@@ -2727,7 +2792,6 @@ impl BlockDataManager {
                         let pos_genesis_pivot =
                             self.get_pos_genesis_pivot_decision_hash();
                         let mut has_protected = false;
-                        let mut recorded_pruned_epoch = false;
                         for h in epoch_blocks {
                             if h == true_genesis
                                 || h == cur_era_genesis
@@ -2738,11 +2802,10 @@ impl BlockDataManager {
                                 has_protected = true;
                                 continue;
                             }
-                            if !recorded_pruned_epoch {
+                            if Some(h) == epoch_pivot_hash {
                                 self.advance_pruned_metadata_epoch_end(
                                     epoch_to_prune.saturating_add(1),
                                 );
-                                recorded_pruned_epoch = true;
                             }
                             self.remove_epoch_execution_context(&h);
                             self.remove_epoch_execution_context_from_db(&h);
@@ -3260,8 +3323,8 @@ mod tests {
         assert!(dm_reopened.is_pruned_pos_pivot_decision(&fake_hash, 2, 1));
         assert!(!dm_reopened.is_pruned_pos_pivot_decision(&fake_hash, 7, 1));
         assert!(!dm_reopened.is_pruned_pos_pivot_decision(&fake_hash, 12, 1));
-        // PoS genesis (pivot_height == 0 with non-genesis hash) uses pos_enable_height
-        // only when its real height is unknown; never substitutes sentinel 0.
+        // Unresolved non-genesis pivot with sentinel height 0 must NOT fall back
+        // to pos_enable_height or sentinel 0.
         assert_eq!(
             dm_reopened.resolve_pos_pivot_decision_height(&fake_hash, 0),
             None
@@ -3271,14 +3334,38 @@ mod tests {
             Some(0)
         );
         assert!(!dm_reopened.is_pruned_pos_pivot_decision(&fake_hash, 0, 7));
+        assert!(!dm_reopened.is_pruned_pos_pivot_decision(&fake_hash, 0, 6));
+        // Configured PoS genesis pivot missing its header still falls back to
+        // pos_enable_height only for that configured hash.
+        dm_reopened.set_pos_genesis_pivot_decision_hash(fake_hash);
+        assert!(!dm_reopened.is_pruned_pos_pivot_decision(&fake_hash, 0, 7));
         assert!(dm_reopened.is_pruned_pos_pivot_decision(&fake_hash, 0, 6));
+        let other_fake_hash = H256::from_low_u64_be(0xfeedface);
+        assert!(!dm_reopened
+            .is_pruned_pos_pivot_decision(&other_fake_hash, 0, 6));
 
-        // Retained epoch set with mismatched canonical hash must NOT be treated
-        // as pruned even inside the pruned window.
-        assert!(!dm_reopened.is_pruned_pos_pivot_decision(&fake_hash, 3, 1));
-        // Header height mismatch must NOT be treated as pruned.
+        // Positive height with missing header is rejected when unpruned or when
+        // retained epoch set disagrees.
+        assert_eq!(
+            dm_reopened.resolve_pos_pivot_decision_height(&other_fake_hash, 2),
+            Some(2)
+        );
+        assert_eq!(
+            dm_reopened.resolve_pos_pivot_decision_height(&other_fake_hash, 7),
+            None
+        );
+        assert_eq!(
+            dm_reopened.resolve_pos_pivot_decision_height(&other_fake_hash, 3),
+            None
+        );
+        // Header height mismatch must be rejected by both helpers.
+        assert_eq!(
+            dm_reopened.resolve_pos_pivot_decision_height(&h3_pos_pivot, 2),
+            None
+        );
+        assert!(!dm_reopened.is_pruned_pos_pivot_decision(&other_fake_hash, 3, 1));
         assert!(!dm_reopened.is_pruned_pos_pivot_decision(&h3_pos_pivot, 2, 1));
-        // Explicit invalid local_block_info must NOT be treated as pruned.
+        // Any retained local_block_info (valid or invalid) proves metadata was not pruned.
         let invalid_hash = H256::from_low_u64_be(0xbadc0de);
         dm_reopened.insert_local_block_info(
             &invalid_hash,
@@ -3289,6 +3376,17 @@ mod tests {
             ),
         );
         assert!(!dm_reopened.is_pruned_pos_pivot_decision(&invalid_hash, 2, 1));
+        let retained_valid_hash = H256::from_low_u64_be(0xc0ffee);
+        dm_reopened.insert_local_block_info(
+            &retained_valid_hash,
+            LocalBlockInfo::new(
+                BlockStatus::Valid,
+                2,
+                dm_reopened.get_instance_id(),
+            ),
+        );
+        assert!(!dm_reopened
+            .is_pruned_pos_pivot_decision(&retained_valid_hash, 2, 1));
 
         // Case 2: pruning disabled => never advances pruned boundary or reports pruned.
         let (
@@ -3333,25 +3431,86 @@ mod tests {
             dm_toggle,
         ) = make_dm_with_era_len("cfx_gc_pos_pivot_toggle", true, 4);
         let h2_toggle = populate_epoch(&dm_toggle, 2);
-        let h3_pos_genesis = populate_epoch(&dm_toggle, 3);
+        // Set configured PoS genesis hash BEFORE its header arrives, then insert
+        // the header via insert_block_header to verify deferred persistence.
+        let h3_header = BlockHeaderBuilder::new().with_height(3).build();
+        let h3_pos_genesis = h3_header.hash();
+        let h3_referee_header = BlockHeaderBuilder::new()
+            .with_height(2)
+            .with_nonce(99.into())
+            .build();
+        let h3_referee = h3_referee_header.hash();
+        dm_toggle.set_pos_genesis_pivot_decision_hash(h3_pos_genesis);
+        dm_toggle.insert_block_header(
+            h3_pos_genesis,
+            Arc::new(h3_header),
+            true,
+        );
+        dm_toggle.insert_local_block_info(
+            &h3_pos_genesis,
+            LocalBlockInfo::new(
+                BlockStatus::Valid,
+                3,
+                dm_toggle.get_instance_id(),
+            ),
+        );
+        dm_toggle.insert_epoch_execution_context(
+            h3_pos_genesis,
+            EpochExecutionContext {
+                start_block_number: 3,
+            },
+            true,
+        );
+        dm_toggle.insert_block_header(
+            h3_referee,
+            Arc::new(h3_referee_header),
+            true,
+        );
+        dm_toggle.insert_local_block_info(
+            &h3_referee,
+            LocalBlockInfo::new(
+                BlockStatus::Valid,
+                2,
+                dm_toggle.get_instance_id(),
+            ),
+        );
+        dm_toggle.db_manager.insert_executed_epoch_set_hashes_to_db(
+            3,
+            &vec![h3_referee, h3_pos_genesis],
+        );
+        dm_toggle
+            .db_manager
+            .insert_skipped_epoch_set_hashes_to_db(3, &vec![]);
         let h4_unpruned = populate_epoch(&dm_toggle, 4);
         let h12_toggle = populate_epoch(&dm_toggle, 12);
         dm_toggle.set_cur_consensus_era_genesis_hash(&h12_toggle, &h12_toggle);
-        // Resolving PoS genesis while header exists records & persists its real height.
+        // Unrelated non-genesis pivot with height 0 must NOT overwrite configured
+        // PoS genesis mapping.
+        let spoof_header = BlockHeaderBuilder::new().with_height(4).build();
+        let spoof_hash = spoof_header.hash();
+        dm_toggle.insert_block_header(spoof_hash, Arc::new(spoof_header), true);
         assert_eq!(
-            dm_toggle.resolve_pos_pivot_decision_height(&h3_pos_genesis, 0),
-            Some(3)
+            dm_toggle.resolve_pos_pivot_decision_height(&spoof_hash, 0),
+            Some(4)
+        );
+        assert_eq!(
+            dm_toggle.db_manager.pos_genesis_pivot_from_db(),
+            Some((h3_pos_genesis, 3))
         );
         // Pruning epoch 2 removes h2_toggle and records pruned_metadata_epoch_end = 3.
         dm_toggle.gc_base_epoch(10);
         assert!(dm_toggle.db_manager.block_header_from_db(&h2_toggle).is_none());
         assert_eq!(*dm_toggle.pruned_metadata_epoch_end.lock(), 3);
-        // Pruning epoch 3 preserves the recorded PoS genesis pivot header.
+        // Pruning epoch 3 removes unprotected referee h3_referee, preserves
+        // protected PoS genesis pivot h3_pos_genesis, and does NOT advance
+        // pruned_metadata_epoch_end past epoch 3.
         dm_toggle.gc_base_epoch(11);
+        assert!(dm_toggle.db_manager.block_header_from_db(&h3_referee).is_none());
         assert!(dm_toggle
             .db_manager
             .block_header_from_db(&h3_pos_genesis)
             .is_some());
+        assert_eq!(*dm_toggle.pruned_metadata_epoch_end.lock(), 3);
         drop(dm_toggle);
         let mut config_toggle_off = config_toggle_on;
         config_toggle_off.prune_old_era_metadata = false;
