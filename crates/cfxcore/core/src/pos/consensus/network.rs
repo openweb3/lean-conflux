@@ -144,7 +144,7 @@ impl ConsensusNetworkSender {
             .network_sender
             .send_rpc(Some(peer_id), Box::new(request))
             .await
-            .map_err(|_| format_err!("rpc call failed"))?;
+            .map_err(|e| format_err!("rpc call failed: {}", e))?;
         let response = match rpc_response
             .as_any()
             .downcast_ref::<BlockRetrievalRpcResponse>()
