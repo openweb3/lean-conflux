@@ -22,7 +22,7 @@ use cfx_storage::{
     storage_db::KeyValueDbTrait, KvdbRocksdb, KvdbSqlite, KvdbSqliteStatements,
 };
 use cfx_types::H256;
-use db::SystemDB;
+use db::{DbBatchOp, SystemDB};
 use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
 use primitives::{Block, BlockHeader, SignedTransaction, TransactionIndex};
 use rlp::Rlp;
@@ -135,6 +135,32 @@ impl EpochDbBatch {
         &mut self, table: DBTable, key: Vec<u8>, value: &V,
     ) {
         self.push_raw(table, key, value.db_encode());
+    }
+}
+
+/// Collects GC deletes and metadata watermark updates so they can be committed
+/// in chunked RocksDB `WriteBatch` calls instead of one synchronous write per
+/// deleted key.
+#[derive(Default)]
+pub struct GcDbBatch {
+    deletes: Vec<(DBTable, Vec<u8>)>,
+    pending_pruned_epoch_end: Option<u64>,
+    pending_gc_progress: Option<u64>,
+}
+
+impl GcDbBatch {
+    pub fn new() -> Self { Self::default() }
+
+    pub fn len(&self) -> usize { self.deletes.len() }
+
+    pub fn is_empty(&self) -> bool {
+        self.deletes.is_empty()
+            && self.pending_pruned_epoch_end.is_none()
+            && self.pending_gc_progress.is_none()
+    }
+
+    fn push_delete(&mut self, table: DBTable, key: Vec<u8>) {
+        self.deletes.push((table, key));
     }
 }
 
@@ -937,6 +963,136 @@ impl DBManager {
         } else {
             for (table, key, value) in batch.ops {
                 self.insert_to_db(table, &key, value);
+            }
+        }
+    }
+
+    pub fn batch_remove_transaction_index(
+        &self, batch: &mut GcDbBatch, hash: &H256,
+    ) {
+        batch.push_delete(DBTable::Transactions, hash.as_bytes().to_vec());
+    }
+
+    pub fn batch_remove_block_body(&self, batch: &mut GcDbBatch, hash: &H256) {
+        batch.push_delete(DBTable::Blocks, block_body_key(hash));
+    }
+
+    pub fn batch_remove_block_execution_result(
+        &self, batch: &mut GcDbBatch, hash: &H256,
+    ) {
+        batch.push_delete(DBTable::Blocks, block_execution_result_key(hash));
+    }
+
+    pub fn batch_remove_block_reward_result(
+        &self, batch: &mut GcDbBatch, hash: &H256,
+    ) {
+        batch.push_delete(DBTable::Blocks, block_reward_result_key(hash));
+    }
+
+    pub fn batch_remove_block_trace(&self, batch: &mut GcDbBatch, hash: &H256) {
+        batch.push_delete(DBTable::BlockTraces, hash.as_bytes().to_vec());
+    }
+
+    pub fn batch_remove_epoch_execution_context(
+        &self, batch: &mut GcDbBatch, hash: &H256,
+    ) {
+        batch.push_delete(DBTable::Blocks, epoch_execution_context_key(hash));
+    }
+
+    pub fn batch_remove_epoch_execution_commitment(
+        &self, batch: &mut GcDbBatch, hash: &H256,
+    ) {
+        batch.push_delete(
+            DBTable::Blocks,
+            epoch_consensus_epoch_execution_commitment_key(hash),
+        );
+    }
+
+    pub fn batch_remove_local_block_info(
+        &self, batch: &mut GcDbBatch, hash: &H256,
+    ) {
+        batch.push_delete(DBTable::Blocks, local_block_info_key(hash));
+    }
+
+    pub fn batch_remove_block_header(
+        &self, batch: &mut GcDbBatch, hash: &H256,
+    ) {
+        batch.push_delete(DBTable::Blocks, hash.as_bytes().to_vec());
+    }
+
+    pub fn batch_remove_all_epoch_set_hashes(
+        &self, batch: &mut GcDbBatch, epoch: u64,
+    ) {
+        batch.push_delete(
+            DBTable::EpochNumbers,
+            executed_epoch_set_key(epoch).to_vec(),
+        );
+        batch.push_delete(
+            DBTable::EpochNumbers,
+            skipped_epoch_set_key(epoch).to_vec(),
+        );
+    }
+
+    pub fn batch_set_pruned_old_era_metadata_epoch_end(
+        &self, batch: &mut GcDbBatch, epoch_end: u64,
+    ) {
+        batch.pending_pruned_epoch_end = Some(
+            batch
+                .pending_pruned_epoch_end
+                .map_or(epoch_end, |prev| prev.max(epoch_end)),
+        );
+    }
+
+    pub fn batch_set_gc_progress(
+        &self, batch: &mut GcDbBatch, next_to_process: u64,
+    ) {
+        batch.pending_gc_progress = Some(next_to_process);
+    }
+
+    /// Flush queued GC deletes and watermark updates.
+    ///
+    /// On RocksDB, `pruned_old_era_metadata_epoch_end`, all deletes, and
+    /// `gc_progress` are committed atomically in a single `WriteBatch`.
+    /// On SQLite, `pruned_old_era_metadata_epoch_end` is persisted first,
+    /// followed by deletes, and `gc_progress` is persisted last.
+    pub fn flush_gc_batch(&self, batch: &mut GcDbBatch) {
+        if batch.is_empty() {
+            return;
+        }
+        let pending_pruned = batch.pending_pruned_epoch_end.take();
+        let pending_progress = batch.pending_gc_progress.take();
+        let deletes = std::mem::take(&mut batch.deletes);
+        if let Some(ref db) = self.system_db {
+            let extra =
+                usize::from(pending_pruned.is_some()) + usize::from(pending_progress.is_some());
+            let mut ops = Vec::with_capacity(deletes.len() + extra);
+            if let Some(epoch_end) = pending_pruned {
+                ops.push(DbBatchOp::Put(
+                    rocks_db_col(DBTable::Misc),
+                    PRUNED_OLD_ERA_METADATA_EPOCH_END_KEY.to_vec(),
+                    epoch_end.to_be_bytes().to_vec(),
+                ));
+            }
+            for (table, key) in deletes {
+                ops.push(DbBatchOp::Delete(rocks_db_col(table), key));
+            }
+            if let Some(next_to_process) = pending_progress {
+                ops.push(DbBatchOp::Put(
+                    rocks_db_col(DBTable::Misc),
+                    GC_PROGRESS_KEY.to_vec(),
+                    next_to_process.db_encode(),
+                ));
+            }
+            db.write_batch_ops(ops).expect("db gc batch failure");
+        } else {
+            if let Some(epoch_end) = pending_pruned {
+                self.insert_pruned_old_era_metadata_epoch_end_to_db(epoch_end);
+            }
+            for (table, key) in deletes {
+                self.remove_from_db(table, &key);
+            }
+            if let Some(next_to_process) = pending_progress {
+                self.insert_gc_progress_to_db(next_to_process);
             }
         }
     }
