@@ -1,25 +1,111 @@
 use std::{
+    io,
     sync::{Arc, Weak},
     thread,
     time::{Duration, Instant},
 };
 
-use ctrlc::CtrlC;
 use log::{debug, warn};
 use parking_lot::{Condvar, Mutex};
 
 use super::ClientTrait;
 
+#[cfg(unix)]
+mod signals {
+    use std::io;
+    use tokio::signal::unix::{signal, Signal, SignalKind};
+
+    /// SIGHUP is deliberately left out, so that nodes started with `nohup`
+    /// survive a closed terminal.
+    pub struct ShutdownSignals {
+        interrupt: Signal,
+        terminate: Signal,
+    }
+
+    impl ShutdownSignals {
+        pub fn register() -> io::Result<Self> {
+            Ok(Self {
+                interrupt: signal(SignalKind::interrupt())?,
+                terminate: signal(SignalKind::terminate())?,
+            })
+        }
+
+        pub async fn recv(&mut self) {
+            tokio::select! {
+                _ = self.interrupt.recv() => {}
+                _ = self.terminate.recv() => {}
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+mod signals {
+    use std::io;
+    use tokio::signal::windows::*;
+
+    pub struct ShutdownSignals {
+        c: CtrlC,
+        r#break: CtrlBreak,
+        close: CtrlClose,
+        logoff: CtrlLogoff,
+        shutdown: CtrlShutdown,
+    }
+
+    impl ShutdownSignals {
+        pub fn register() -> io::Result<Self> {
+            Ok(Self {
+                c: ctrl_c()?,
+                r#break: ctrl_break()?,
+                close: ctrl_close()?,
+                logoff: ctrl_logoff()?,
+                shutdown: ctrl_shutdown()?,
+            })
+        }
+
+        pub async fn recv(&mut self) {
+            tokio::select! {
+                _ = self.c.recv() => {}
+                _ = self.r#break.recv() => {}
+                _ = self.close.recv() => {}
+                _ = self.logoff.recv() => {}
+                _ = self.shutdown.recv() => {}
+            }
+        }
+    }
+}
+
+/// Sets the exit flag on every shutdown signal. The handlers stay installed, so
+/// a repeated signal does not kill the process while it is shutting down.
+fn register_signal_handler(
+    exit_cond_var: Arc<(Mutex<bool>, Condvar)>,
+) -> io::Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let mut signals = {
+        let _guard = runtime.enter();
+        signals::ShutdownSignals::register()?
+    };
+    thread::Builder::new()
+        .name("signal-handler".into())
+        .spawn(move || {
+            runtime.block_on(async move {
+                loop {
+                    signals.recv().await;
+                    *exit_cond_var.0.lock() = true;
+                    exit_cond_var.1.notify_all();
+                }
+            })
+        })?;
+    Ok(())
+}
+
 pub fn run(
     this: Box<dyn ClientTrait>, exit_cond_var: Arc<(Mutex<bool>, Condvar)>,
 ) -> bool {
-    CtrlC::set_handler({
-        let e = exit_cond_var.clone();
-        move || {
-            *e.0.lock() = true;
-            e.1.notify_all();
-        }
-    });
+    register_signal_handler(exit_cond_var.clone())
+        .expect("failed to install the shutdown signal handlers");
 
     let mut lock = exit_cond_var.0.lock();
     if !*lock {
@@ -84,4 +170,45 @@ fn check_graceful_shutdown<T>(blockdata_manager_weak_ptr: Weak<T>) -> bool {
     }
     eprintln!("Shutdown timeout reached, exiting uncleanly.");
     false
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    fn send_signal(sig: &str) {
+        let status = Command::new("kill")
+            .args(["-s", sig, &std::process::id().to_string()])
+            .status()
+            .expect("failed to invoke kill");
+        assert!(status.success(), "kill -s {sig} failed: {status}");
+    }
+
+    fn wait_for_signal_notification(
+        exit_cond_var: &Arc<(Mutex<bool>, Condvar)>, timeout: Duration,
+    ) {
+        let mut lock = exit_cond_var.0.lock();
+        let deadline = Instant::now() + timeout;
+        while !*lock {
+            if exit_cond_var.1.wait_until(&mut lock, deadline).timed_out()
+                && !*lock
+            {
+                panic!("timed out waiting for shutdown signal notification");
+            }
+        }
+        *lock = false;
+    }
+
+    #[test]
+    fn shutdown_signal_handler_notifies_on_sigterm_and_sigint() {
+        let exit_cond_var = Arc::new((Mutex::new(false), Condvar::new()));
+        register_signal_handler(exit_cond_var.clone()).unwrap();
+
+        send_signal("TERM");
+        wait_for_signal_notification(&exit_cond_var, Duration::from_secs(5));
+
+        send_signal("INT");
+        wait_for_signal_notification(&exit_cond_var, Duration::from_secs(5));
+    }
 }

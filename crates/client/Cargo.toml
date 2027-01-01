@@ -18,7 +18,6 @@ cfx-storage = { workspace = true }
 cfx-vm-types = { workspace = true }
 app_dirs = { workspace = true }
 dir = { workspace = true }
-ctrlc = { workspace = true }
 log = { workspace = true }
 cfx-types = { workspace = true }
 cfx-bytes = { workspace = true }
