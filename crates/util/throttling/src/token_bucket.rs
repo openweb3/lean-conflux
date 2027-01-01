@@ -277,8 +277,7 @@ impl TokenBucketManager {
     ) -> Result<Self, String> {
         let content = read_to_string(toml_file)
             .map_err(|e| format!("failed to read toml file: {:?}", e))?;
-        let toml_val = content
-            .parse::<toml::Value>()
+        let toml_val = toml::from_str::<toml::Value>(&content)
             .map_err(|e| format!("failed to parse toml file: {:?}", e))?;
 
         let val = match section {
@@ -440,5 +439,27 @@ mod tests {
 
         // already throttled
         assert_eq!(bucket.throttle(1, 1), ThrottleResult::AlreadyThrottled);
+    }
+
+    #[test]
+    fn test_token_bucket_manager_load_multiline() {
+        use crate::token_bucket::TokenBucketManager;
+        use std::io::Write;
+
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(
+            b"# throttling config\n\
+              [rpc]\n\
+              cfx_gasPrice = \"20,20,5,1,5\"\n\
+              cfx_epochNumber = \"10,10,2,1,1\"\n",
+        )
+        .unwrap();
+
+        let manager =
+            TokenBucketManager::load(file.path().to_str().unwrap(), Some("rpc"))
+                .unwrap();
+        assert!(manager.get("cfx_gasPrice").is_some());
+        assert!(manager.get("cfx_epochNumber").is_some());
+        assert!(manager.get("missing").is_none());
     }
 }

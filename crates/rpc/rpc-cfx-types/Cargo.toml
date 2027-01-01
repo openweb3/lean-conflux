@@ -22,6 +22,7 @@ primitives = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_derive = { workspace = true }
+strum = { workspace = true }
 strum_macros = { workspace = true }
 cfx-util-macros = { workspace = true }
 log = { workspace = true }

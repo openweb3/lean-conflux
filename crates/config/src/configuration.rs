@@ -2212,4 +2212,26 @@ mod tests {
         );
         assert!(conf.checkpoint_sync_trusted_hash().is_err());
     }
+
+    #[test]
+    fn test_raw_configuration_from_file_multiline() {
+        use std::io::Write;
+
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(
+            b"# conflux config\n\
+              mode = \"dev\"\n\
+              chain_id = 1234\n\
+              metrics_enabled = true\n",
+        )
+        .unwrap();
+
+        let raw = super::RawConfiguration::from_file(
+            file.path().to_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(raw.mode.as_deref(), Some("dev"));
+        assert_eq!(raw.chain_id, Some(1234));
+        assert!(raw.metrics_enabled);
+    }
 }

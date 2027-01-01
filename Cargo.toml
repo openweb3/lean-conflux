@@ -279,7 +279,7 @@ hyper = "1.8"
 hyper-util = "0.1"
 async-trait = "0.1"
 pin-project = "1.1"
-reqwest = "0.12.24"
+reqwest = { version = "0.13", default-features = false, features = ["charset", "http2", "native-tls-no-alpn", "system-proxy"] }
 axum = "0.8"
 mockito = "1.5.0"
 
@@ -339,9 +339,9 @@ lazy_static = "1.4"
 itertools = "0.14"
 once_cell = "1.21"
 byteorder = "1.5"
-strum = "0.26"
-strum_macros = "0.26"
-toml = "0.8"
+strum = "0.28"
+strum_macros = "0.28"
+toml = "1"
 app_dirs = "1.2.1"
 slab = "0.4"
 rpassword = "7.5"
@@ -417,7 +417,7 @@ ethcore-bytes = "0.1.1"
 
 # misc-testing
 similar-asserts = "1.7"
-criterion = "0.6"
+criterion = "0.8"
 proptest = "1.0"
 proptest-derive = "0.5"
 
@@ -425,7 +425,7 @@ proptest-derive = "0.5"
 sqlite = "0.25"
 sqlite3-sys = "0.12"
 kvdb = "0.13"
-influx_db_client = "0.6.1"
+influx_db_client = { version = "0.7", default-features = false, features = ["native-tls-no-alpn"] }
 # conflux forked crates
 rocksdb = { git = "https://github.com/Conflux-Chain/rust-rocksdb.git", rev = "4e6110aff206c97c9c8fb706feb3790476e8b03c" }
 
