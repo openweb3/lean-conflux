@@ -9,6 +9,7 @@
 use cfxkey as keylib;
 
 pub mod accounts;
+pub mod checkpoint_sync;
 pub mod common;
 mod node_types;
 pub use cfx_config as configuration;

@@ -21,7 +21,7 @@ use cfx_internal_common::{
 use cfx_storage::{
     storage_db::KeyValueDbTrait, KvdbRocksdb, KvdbSqlite, KvdbSqliteStatements,
 };
-use cfx_types::H256;
+use cfx_types::{H256, U256};
 use db::SystemDB;
 use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
 use primitives::{Block, BlockHeader, SignedTransaction, TransactionIndex};
@@ -639,6 +639,28 @@ impl DBManager {
         Some((checkpoints.prev_hash, checkpoints.cur_hash))
     }
 
+    pub fn insert_checkpoint_target_difficulty_to_db(
+        &self, era_hash: &H256, target_difficulty: &U256,
+    ) {
+        let mut buf = Vec::with_capacity(64);
+        buf.extend_from_slice(era_hash.as_bytes());
+        buf.extend_from_slice(&target_difficulty.to_big_endian());
+        self.insert_to_db(DBTable::Misc, b"checkpoint_target_difficulty", buf);
+    }
+
+    pub fn checkpoint_target_difficulty_from_db(&self) -> Option<(H256, U256)> {
+        let bytes = self
+            .load_from_db(DBTable::Misc, b"checkpoint_target_difficulty")?;
+        if bytes.len() != 64 {
+            return None;
+        }
+        let era_hash = H256::from_slice(&bytes[..32]);
+        let target_difficulty = U256::from_big_endian(&bytes[32..64]);
+        Some((era_hash, target_difficulty))
+    }
+
+    pub fn supports_atomic_batch(&self) -> bool { self.system_db.is_some() }
+
     pub fn insert_executed_epoch_set_hashes_to_db(
         &self, epoch: u64, executed_hashes: &Vec<H256>,
     ) {
@@ -921,6 +943,116 @@ impl DBManager {
             epoch_consensus_epoch_execution_commitment_key(hash),
             ctx,
         );
+    }
+
+    pub fn batch_insert_block_header(
+        &self, batch: &mut EpochDbBatch, header: &BlockHeader,
+    ) {
+        batch.push_encodable(
+            DBTable::Blocks,
+            header.hash().as_bytes().to_vec(),
+            header,
+        );
+    }
+
+    pub fn batch_insert_local_block_info(
+        &self, batch: &mut EpochDbBatch, block_hash: &H256,
+        info: &LocalBlockInfo,
+    ) {
+        batch.push_encodable(
+            DBTable::Blocks,
+            local_block_info_key(block_hash),
+            info,
+        );
+    }
+
+    pub fn batch_insert_execution_context(
+        &self, batch: &mut EpochDbBatch, hash: &H256,
+        ctx: &EpochExecutionContext,
+    ) {
+        batch.push_encodable(
+            DBTable::Blocks,
+            epoch_execution_context_key(hash),
+            ctx,
+        );
+    }
+
+    pub fn batch_insert_executed_epoch_set_hashes(
+        &self, batch: &mut EpochDbBatch, epoch: u64,
+        executed_hashes: &Vec<H256>,
+    ) {
+        batch.push_raw(
+            DBTable::EpochNumbers,
+            executed_epoch_set_key(epoch)[0..9].to_vec(),
+            db_encode_list(executed_hashes),
+        );
+    }
+
+    pub fn batch_insert_skipped_epoch_set_hashes(
+        &self, batch: &mut EpochDbBatch, epoch: u64,
+        skipped_hashes: &Vec<H256>,
+    ) {
+        batch.push_raw(
+            DBTable::EpochNumbers,
+            skipped_epoch_set_key(epoch)[0..9].to_vec(),
+            db_encode_list(skipped_hashes),
+        );
+    }
+
+    pub fn batch_insert_checkpoint_target_difficulty(
+        &self, batch: &mut EpochDbBatch, era_hash: &H256,
+        target_difficulty: &U256,
+    ) {
+        let mut buf = Vec::with_capacity(64);
+        buf.extend_from_slice(era_hash.as_bytes());
+        buf.extend_from_slice(&target_difficulty.to_big_endian());
+        batch.push_raw(
+            DBTable::Misc,
+            b"checkpoint_target_difficulty".to_vec(),
+            buf,
+        );
+    }
+
+    pub fn batch_insert_checkpoint_hashes(
+        &self, batch: &mut EpochDbBatch, checkpoint_prev: &H256,
+        checkpoint_cur: &H256,
+    ) {
+        batch.push_encodable(
+            DBTable::Misc,
+            b"checkpoint".to_vec(),
+            &CheckpointHashes::new(*checkpoint_prev, *checkpoint_cur),
+        );
+    }
+
+    pub fn batch_insert_gc_progress(
+        &self, batch: &mut EpochDbBatch, next_to_process: u64,
+    ) {
+        batch.push_encodable(
+            DBTable::Misc,
+            GC_PROGRESS_KEY.to_vec(),
+            &next_to_process,
+        );
+    }
+
+    pub fn try_flush_epoch_batch(
+        &self, batch: EpochDbBatch,
+    ) -> Result<(), String> {
+        if batch.ops.is_empty() {
+            return Ok(());
+        }
+        let Some(ref db) = self.system_db else {
+            return Err(
+                "checkpoint sync requires RocksDB for atomic batch import"
+                    .into(),
+            );
+        };
+        let col_ops = batch
+            .ops
+            .into_iter()
+            .map(|(table, key, value)| (rocks_db_col(table), key, value))
+            .collect();
+        db.write_puts(col_ops)
+            .map_err(|e| format!("db batch insertion failure: {:?}", e))
     }
 
     pub fn flush_epoch_batch(&self, batch: EpochDbBatch) {
