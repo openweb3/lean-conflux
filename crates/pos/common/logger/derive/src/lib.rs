@@ -9,9 +9,10 @@ use proc_macro::TokenStream;
 use proc_macro2::Ident;
 use quote::{format_ident, quote};
 use syn::{
-    parse_macro_input, AngleBracketedGenericArguments, Attribute, Data,
-    DataStruct, DeriveInput, Fields, FieldsNamed, GenericArgument, Meta,
-    MetaList, NestedMeta, Path, PathArguments, PathSegment, Type, TypePath,
+    parse_macro_input, punctuated::Punctuated, AngleBracketedGenericArguments,
+    Attribute, Data, DataStruct, DeriveInput, Fields, FieldsNamed,
+    GenericArgument, MacroDelimiter, Meta, Path, PathArguments, PathSegment,
+    Token, Type, TypePath,
 };
 
 #[proc_macro_derive(Schema, attributes(schema))]
@@ -131,6 +132,7 @@ fn extract_internal_type(ty: &Type) -> Option<&Type> {
     if let Type::Path(TypePath {
         qself: None,
         path: Path { segments, .. },
+        ..
     }) = ty
     {
         if let Some(PathSegment { ident, arguments }) = segments.first() {
@@ -153,14 +155,22 @@ fn extract_internal_type(ty: &Type) -> Option<&Type> {
 
 fn extract_attr(attrs: &[Attribute]) -> Option<ValueType> {
     for attr in attrs {
-        if let Meta::List(MetaList { path, nested, .. }) =
-            attr.parse_meta().unwrap()
-        {
-            for segment in path.segments {
+        if let Meta::List(meta_list) = &attr.meta {
+            for segment in &meta_list.path.segments {
                 // Only handle schema attrs
                 if segment.ident != "schema" {
                     continue;
                 }
+
+                if !matches!(meta_list.delimiter, MacroDelimiter::Paren(_)) {
+                    panic!("unsupported schema attribute");
+                }
+
+                let nested = meta_list
+                    .parse_args_with(
+                        Punctuated::<Meta, Token![,]>::parse_terminated,
+                    )
+                    .unwrap_or_else(|_| panic!("unsupported schema attribute"));
 
                 let meta = if let Some(meta) = nested.first() {
                     meta
@@ -168,7 +178,7 @@ fn extract_attr(attrs: &[Attribute]) -> Option<ValueType> {
                     continue;
                 };
 
-                let path = if let NestedMeta::Meta(Meta::Path(path)) = meta {
+                let path = if let Meta::Path(path) = meta {
                     path
                 } else {
                     panic!("unsupported schema attribute");

@@ -24,9 +24,9 @@ fn malloc_size_of_derive(
 ) -> proc_macro2::TokenStream {
     let match_body = s.each(|binding| {
         let ignore = binding.ast().attrs.iter().any(|attr| {
-            match attr.parse_meta().unwrap() {
-                syn::Meta::Path(ref path)
-                | syn::Meta::List(syn::MetaList { ref path, .. })
+            match &attr.meta {
+                syn::Meta::Path(path)
+                | syn::Meta::List(syn::MetaList { path, .. })
                     if path.is_ident("ignore_malloc_size_of") =>
                 {
                     panic!(
@@ -35,8 +35,18 @@ fn malloc_size_of_derive(
                     );
                 }
                 syn::Meta::NameValue(syn::MetaNameValue {
-                    ref path, ..
+                    path,
+                    value: syn::Expr::Lit(_),
+                    ..
                 }) if path.is_ident("ignore_malloc_size_of") => true,
+                syn::Meta::NameValue(syn::MetaNameValue { path, .. })
+                    if path.is_ident("ignore_malloc_size_of") =>
+                {
+                    panic!(
+                        "#[ignore_malloc_size_of] should have an explanation, \
+                         e.g. #[ignore_malloc_size_of = \"because reasons\"]"
+                    );
+                }
                 _ => false,
             }
         });
