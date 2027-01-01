@@ -1646,9 +1646,7 @@ version = "2.0.2"
 dependencies = [
  "bls-signatures",
  "blst",
- "byteorder",
  "cfx-bytes",
- "cfx-crypto",
  "cfx-internal-common",
  "cfx-math",
  "cfx-parameters",
@@ -5583,15 +5581,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "memory-cache"
-version = "0.1.0"
-dependencies = [
- "cfx-mallocator-utils",
- "lru-cache",
- "malloc_size_of",
-]
-
-[[package]]
 name = "metrics"
 version = "0.1.0"
 dependencies = [
@@ -5911,7 +5900,7 @@ checksum = "e4e98dc3b890f6c23a0f9d3d491a2823d0dea0fa656302a13dd225fa924112a8"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.2",
+ "syn 3.0.15",
 ]
 
 [[package]]
@@ -6769,7 +6758,7 @@ checksum = "587d11bad8340bf431e47b2ca2a3f11ecac3b09ecbf2f6e17dcf6655eead1ca9"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.2",
+ "syn 3.0.15",
 ]
 
 [[package]]

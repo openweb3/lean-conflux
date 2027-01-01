@@ -7,9 +7,7 @@ version = "2.0.2"
 edition = "2021"
 
 [dependencies]
-byteorder = { workspace = true }
 cfxkey = { workspace = true }
-cfx-crypto = { workspace = true }
 cfx-bytes = { workspace = true }
 cfx-math = { workspace = true }
 cfx-internal-common = { workspace = true }
