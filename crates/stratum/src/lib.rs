@@ -23,16 +23,16 @@
 use keccak_hash as hash;
 use log::{debug, trace, warn};
 
+mod tcp_server;
 mod traits;
 
 pub use traits::{Error, JobDispatcher, PushWorkHandler, ServiceConfiguration};
 
+use crate::tcp_server::{
+    Dispatcher, PushMessageError, Server as JsonRpcServer,
+};
 use jsonrpc_core::{
     to_value, Compatibility, IoDelegate, MetaIoHandler, Metadata, Params, Value,
-};
-use jsonrpc_tcp_server::{
-    Dispatcher, MetaExtractor, PushMessageError, RequestContext,
-    Server as JsonRpcServer, ServerBuilder as JsonRpcServerBuilder,
 };
 use std::sync::Arc;
 
@@ -101,12 +101,14 @@ impl Stratum {
         );
         handler.extend_with(delegate);
 
-        let server_builder = JsonRpcServerBuilder::new(handler);
-        let tcp_dispatcher = server_builder.dispatcher();
-        let server_builder = server_builder.session_meta_extractor(
-            PeerMetaExtractor::new(tcp_dispatcher.clone()),
-        );
-        let server = server_builder.start(addr)?;
+        let (server, tcp_dispatcher) = JsonRpcServer::start(
+            addr,
+            handler,
+            |peer_addr, tcp_dispatcher| SocketMetadata {
+                addr: peer_addr,
+                tcp_dispatcher: Some(tcp_dispatcher.clone()),
+            },
+        )?;
 
         let stratum = Arc::new(Stratum {
             rpc_server: Some(server),
@@ -273,25 +275,6 @@ impl SocketMetadata {
 }
 
 impl Metadata for SocketMetadata {}
-
-pub struct PeerMetaExtractor {
-    tcp_dispatcher: Dispatcher,
-}
-
-impl PeerMetaExtractor {
-    fn new(tcp_dispatcher: Dispatcher) -> Self {
-        PeerMetaExtractor { tcp_dispatcher }
-    }
-}
-
-impl MetaExtractor<SocketMetadata> for PeerMetaExtractor {
-    fn extract(&self, context: &RequestContext) -> SocketMetadata {
-        SocketMetadata {
-            addr: context.peer_addr,
-            tcp_dispatcher: Some(self.tcp_dispatcher.clone()),
-        }
-    }
-}
 
 #[cfg(test)]
 mod tests {

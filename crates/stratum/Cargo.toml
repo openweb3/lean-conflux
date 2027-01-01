@@ -10,9 +10,9 @@ edition = "2024"
 cfx-types = { workspace = true }
 keccak-hash = { workspace = true }
 jsonrpc-core = "18.0"
-jsonrpc-tcp-server = "18.0"
 log = { workspace = true }
 parking_lot = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 
 [dev-dependencies]
 env_logger = { workspace = true }
