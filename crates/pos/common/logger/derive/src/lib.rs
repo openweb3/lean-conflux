@@ -30,21 +30,25 @@ pub fn derive(input: TokenStream) -> TokenStream {
     let (impl_generics, ty_generics, where_clause) =
         input.generics.split_for_impl();
 
-    let fields: Vec<StructField> = fields
+    let fields: syn::Result<Vec<StructField>> = fields
         .iter()
         .map(|f| {
             let ty = f.ty.clone();
-            let value_type = extract_attr(&f.attrs);
+            let value_type = extract_attr(&f.attrs)?;
 
             let inner_ty = extract_internal_type(&ty).cloned();
-            StructField {
+            Ok(StructField {
                 value_type,
                 ident: f.ident.clone(),
                 ty: f.ty.clone(),
                 inner_ty,
-            }
+            })
         })
         .collect();
+    let fields = match fields {
+        Ok(fields) => fields,
+        Err(err) => return err.to_compile_error().into(),
+    };
 
     let setters = fields.iter().map(|f| {
         let ident = &f.ident;
@@ -153,7 +157,10 @@ fn extract_internal_type(ty: &Type) -> Option<&Type> {
     None
 }
 
-fn extract_attr(attrs: &[Attribute]) -> Option<ValueType> {
+fn extract_attr(attrs: &[Attribute]) -> syn::Result<Option<ValueType>> {
+    let unsupported =
+        |attr| syn::Error::new_spanned(attr, "unsupported schema attribute");
+
     for attr in attrs {
         if let Meta::List(meta_list) = &attr.meta {
             for segment in &meta_list.path.segments {
@@ -163,14 +170,14 @@ fn extract_attr(attrs: &[Attribute]) -> Option<ValueType> {
                 }
 
                 if !matches!(meta_list.delimiter, MacroDelimiter::Paren(_)) {
-                    panic!("unsupported schema attribute");
+                    return Err(unsupported(attr));
                 }
 
                 let nested = meta_list
                     .parse_args_with(
                         Punctuated::<Meta, Token![,]>::parse_terminated,
                     )
-                    .unwrap_or_else(|_| panic!("unsupported schema attribute"));
+                    .map_err(|_| unsupported(attr))?;
 
                 let meta = if let Some(meta) = nested.first() {
                     meta
@@ -181,7 +188,7 @@ fn extract_attr(attrs: &[Attribute]) -> Option<ValueType> {
                 let path = if let Meta::Path(path) = meta {
                     path
                 } else {
-                    panic!("unsupported schema attribute");
+                    return Err(unsupported(attr));
                 };
 
                 let answer = match path
@@ -195,13 +202,13 @@ fn extract_attr(attrs: &[Attribute]) -> Option<ValueType> {
                     "debug" => ValueType::Debug,
                     "display" => ValueType::Display,
                     "serde" => ValueType::Serde,
-                    _ => panic!("unsupported schema attribute"),
+                    _ => return Err(unsupported(attr)),
                 };
 
-                return Some(answer);
+                return Ok(Some(answer));
             }
         }
     }
 
-    None
+    Ok(None)
 }
