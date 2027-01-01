@@ -41,6 +41,7 @@ const BLOCK_REWARD_RESULT_SUFFIX_BYTE: u8 = 8;
 const BLOCK_TERMINAL_KEY: &[u8] = b"block_terminals";
 const GC_PROGRESS_KEY: &[u8] = b"gc_progress";
 const PROTECTED_POS_PIVOT_KEY: &[u8] = b"protected_pos_pivot_decision";
+const OLD_ERA_METADATA_PRUNED_END_KEY: &[u8] = b"old_era_metadata_pruned_end";
 
 #[derive(Clone, Copy, Hash, Ord, PartialOrd, Eq, PartialEq, EnumIter)]
 enum DBTable {
@@ -764,6 +765,18 @@ impl DBManager {
 
     pub fn gc_progress_from_db(&self) -> Option<u64> {
         self.load_decodable_val(DBTable::Misc, GC_PROGRESS_KEY)
+    }
+
+    pub fn insert_old_era_metadata_pruned_end_to_db(&self, base_epoch_end: u64) {
+        self.insert_encodable_val(
+            DBTable::Misc,
+            OLD_ERA_METADATA_PRUNED_END_KEY,
+            &base_epoch_end,
+        );
+    }
+
+    pub fn old_era_metadata_pruned_end_from_db(&self) -> Option<u64> {
+        self.load_decodable_val(DBTable::Misc, OLD_ERA_METADATA_PRUNED_END_KEY)
     }
 
     pub fn insert_protected_pos_pivot_decision_to_db(
