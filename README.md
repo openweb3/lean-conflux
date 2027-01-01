@@ -72,7 +72,7 @@ For general node operation and network setup, see the [Conflux Documentation](ht
 
 ## Building from Source
 
-The Minimum Supported Rust Version (MSRV) of this project is `1.100`.
+The Minimum Supported Rust Version (MSRV) of this project is `1.101`.
 
 ```bash
 cargo build --release --bin conflux
