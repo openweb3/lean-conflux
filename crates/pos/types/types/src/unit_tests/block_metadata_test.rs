@@ -6,7 +6,7 @@
 // See http://www.gnu.org/licenses/
 
 use crate::block_metadata::BlockMetadata;
-use bcs::test_helpers::assert_canonical_encode_decode;
+use crate::unit_tests::assert_canonical_encode_decode;
 use proptest::prelude::*;
 
 proptest! {

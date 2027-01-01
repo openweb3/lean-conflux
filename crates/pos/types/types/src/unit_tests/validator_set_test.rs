@@ -6,7 +6,7 @@
 // See http://www.gnu.org/licenses/
 
 use crate::on_chain_config::ValidatorSet;
-use bcs::test_helpers::assert_canonical_encode_decode;
+use crate::unit_tests::assert_canonical_encode_decode;
 use proptest::prelude::*;
 
 proptest! {
