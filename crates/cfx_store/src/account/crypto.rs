@@ -193,7 +193,6 @@ impl Crypto {
 mod tests {
     use super::{Crypto, Error};
     use cfxkey::{Generator, Random};
-    use matches::assert_matches;
 
     #[test]
     fn crypto_with_secret_create() {
@@ -214,10 +213,10 @@ mod tests {
             10240,
         )
         .unwrap();
-        assert_matches!(
+        assert!(matches!(
             crypto.secret(&"this is sparta!".into()),
             Err(Error::InvalidPassword)
-        )
+        ));
     }
 
     #[test]

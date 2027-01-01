@@ -14,4 +14,3 @@ license-file.workspace = true
 cfx-types = { workspace = true }
 cfx-rpc-eth-types = { workspace = true }
 cfx-parity-trace-types = { workspace = true }
-slice-group-by = { workspace = true }
