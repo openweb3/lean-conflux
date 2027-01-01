@@ -18,7 +18,7 @@ ipnetwork = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 serde_derive = { workspace = true }
-igd = { workspace = true }
+igd-next = { workspace = true }
 libc = { workspace = true }
 rand = { workspace = true }
 parity-path = { workspace = true }
