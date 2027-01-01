@@ -56,7 +56,9 @@ impl StateManager {
         debug!("Storage conf {:?}", conf);
         // Make sure sqlite temp directory is using the data disk instead of the
         // system disk.
-        std::env::set_var("SQLITE_TMPDIR", conf.path_snapshot_dir.clone());
+        unsafe {
+            std::env::set_var("SQLITE_TMPDIR", conf.path_snapshot_dir.clone());
+        }
 
         let v2_manager = if conf.storage_engine == StorageEngine::V2 {
             Some(Arc::new(V2StateManager::new(&conf)?))

@@ -774,9 +774,11 @@ impl<'trie, 'db: 'trie> SubTrieVisitor<'trie, 'db> {
                 child_index,
             } => {
                 drop(trie_node_ref);
-                let result = self
-                    .new_visitor_for_subtree(child_node.clone().into())
-                    .insert_checked_value(key_remaining, value);
+                let sub_visitor =
+                    self.new_visitor_for_subtree(child_node.clone().into());
+                let result = unsafe {
+                    sub_visitor.insert_checked_value(key_remaining, value)
+                };
                 if result.is_err() {
                     node_cow.into_child();
                     return result;
@@ -791,13 +793,17 @@ impl<'trie, 'db: 'trie> SubTrieVisitor<'trie, 'db> {
                             &allocator,
                             &mut *self.db.get_mut().to_owned_read()?,
                         )?);
-                    node_cow
-                        .cow_modify(
-                            &allocator,
-                            self.owned_node_set.get_mut(),
-                            trie_node,
-                        )?
-                        .replace_child_unchecked(child_index, new_child_node);
+                    let node_mut = node_cow.cow_modify(
+                        &allocator,
+                        self.owned_node_set.get_mut(),
+                        trie_node,
+                    )?;
+                    unsafe {
+                        node_mut.replace_child_unchecked(
+                            child_index,
+                            new_child_node,
+                        );
+                    }
 
                     Ok((node_ref_changed, node_cow.into_child().unwrap()))
                 } else {
@@ -836,11 +842,12 @@ impl<'trie, 'db: 'trie> SubTrieVisitor<'trie, 'db> {
                 )?;
 
                 // It's safe because we know that this is the first child.
-                new_node.set_first_child_unchecked(
-                    unmatched_child_index,
-                    // It's safe to unwrap because we know that it's not none.
-                    node_cow.into_child().unwrap(),
-                );
+                // It's safe to unwrap because we know that it's not none.
+                let child = node_cow.into_child().unwrap();
+                unsafe {
+                    new_node
+                        .set_first_child_unchecked(unmatched_child_index, child);
+                }
 
                 // TODO(yz): remove duplicated code.
                 match key_child_index {
@@ -866,12 +873,12 @@ impl<'trie, 'db: 'trie> SubTrieVisitor<'trie, 'db> {
 
                         // It's safe because it's guaranteed that
                         // key_child_index != unmatched_child_index
-                        new_node.add_new_child_unchecked(
-                            child_index,
-                            // It's safe to unwrap here because it's not null
-                            // node.
-                            child_node_cow.into_child().unwrap(),
-                        );
+                        // It's safe to unwrap here because it's not null node.
+                        let child = child_node_cow.into_child().unwrap();
+                        unsafe {
+                            new_node
+                                .add_new_child_unchecked(child_index, child);
+                        }
                     }
                 }
                 new_node_entry.insert(&new_node);
@@ -897,16 +904,15 @@ impl<'trie, 'db: 'trie> SubTrieVisitor<'trie, 'db> {
 
                 let node_ref_changed = !is_owned;
                 let trie_node = GuardedValue::take(trie_node_ref);
-                node_cow
-                    .cow_modify(
-                        &allocator,
-                        self.owned_node_set.get_mut(),
-                        trie_node,
-                    )?
-                    .add_new_child_unchecked(
-                        child_index,
-                        child_node_cow.into_child().unwrap(),
-                    );
+                let node_mut = node_cow.cow_modify(
+                    &allocator,
+                    self.owned_node_set.get_mut(),
+                    trie_node,
+                )?;
+                let child = child_node_cow.into_child().unwrap();
+                unsafe {
+                    node_mut.add_new_child_unchecked(child_index, child);
+                }
 
                 Ok((node_ref_changed, node_cow.into_child().unwrap()))
             }

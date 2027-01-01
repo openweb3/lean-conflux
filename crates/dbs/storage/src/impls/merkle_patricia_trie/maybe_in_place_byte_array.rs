@@ -47,7 +47,9 @@ pub trait MaybeInPlaceByteArrayMemoryManagerTrait: Drop {
     unsafe fn drop_value(&mut self) {
         let size = self.get_size();
         if size > MaybeInPlaceByteArray::MAX_INPLACE_SIZE {
-            self.get_in_place_byte_array_mut().ptr_into_vec(size);
+            unsafe {
+                self.get_in_place_byte_array_mut().ptr_into_vec(size);
+            }
         }
     }
 
@@ -62,11 +64,10 @@ pub trait MaybeInPlaceByteArrayMemoryManagerTrait: Drop {
     ) {
         self.set_size(0);
 
-        std::ptr::copy_nonoverlapping(
-            self.get_in_place_byte_array(),
-            free_dest,
-            1,
-        );
+        let src = self.get_in_place_byte_array();
+        unsafe {
+            std::ptr::copy_nonoverlapping(src, free_dest, 1);
+        }
     }
 
     fn move_to<T: MaybeInPlaceByteArrayMemoryManagerTrait>(
@@ -127,39 +128,38 @@ impl<
 impl MaybeInPlaceByteArray {
     /// Take ptr out and clear ptr.
     pub unsafe fn ptr_into_vec(&mut self, size: usize) -> Vec<u8> {
-        debug_assert!(!self.ptr.is_null() || size == 0);
-        let ptr = if self.ptr.is_null() {
+        let raw_ptr = unsafe { self.ptr };
+        debug_assert!(!raw_ptr.is_null() || size == 0);
+        let ptr = if raw_ptr.is_null() {
             NonNull::dangling().as_ptr()
         } else {
-            self.ptr
+            raw_ptr
         };
-        let vec = Vec::from_raw_parts(ptr, size, size);
+        let vec = unsafe { Vec::from_raw_parts(ptr, size, size) };
         self.ptr = null_mut();
         vec
     }
 
     unsafe fn ptr_slice(&self, size: usize) -> &[u8] {
-        debug_assert!(!self.ptr.is_null() || size == 0);
-        slice::from_raw_parts(
-            if self.ptr.is_null() {
-                NonNull::dangling().as_ptr()
-            } else {
-                self.ptr
-            },
-            size,
-        )
+        let raw_ptr = unsafe { self.ptr };
+        debug_assert!(!raw_ptr.is_null() || size == 0);
+        let ptr = if raw_ptr.is_null() {
+            NonNull::dangling().as_ptr()
+        } else {
+            raw_ptr
+        };
+        unsafe { slice::from_raw_parts(ptr, size) }
     }
 
     unsafe fn ptr_slice_mut(&mut self, size: usize) -> &mut [u8] {
-        debug_assert!(!self.ptr.is_null() || size == 0);
-        slice::from_raw_parts_mut(
-            if self.ptr.is_null() {
-                NonNull::dangling().as_ptr()
-            } else {
-                self.ptr
-            },
-            size,
-        )
+        let raw_ptr = unsafe { self.ptr };
+        debug_assert!(!raw_ptr.is_null() || size == 0);
+        let ptr = if raw_ptr.is_null() {
+            NonNull::dangling().as_ptr()
+        } else {
+            raw_ptr
+        };
+        unsafe { slice::from_raw_parts_mut(ptr, size) }
     }
 
     pub fn get_slice_mut(&mut self, size: usize) -> &mut [u8] {
