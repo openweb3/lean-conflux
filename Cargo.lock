@@ -59,12 +59,6 @@ dependencies = [
 
 [[package]]
 name = "ahash"
-version = "0.3.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e8fd72866655d1904d6b0997d0b07ba561047d070fbe29de039031c641b61217"
-
-[[package]]
-name = "ahash"
 version = "0.8.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e89da841a80418a9b391ebaea17f5c112ffaaa96f621d2c285b5174da76b9011"
@@ -623,7 +617,7 @@ version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8352a2b2aedf6ba2cc38f7520fc51191d518dde96175c729af19f2d059f191c4"
 dependencies = [
- "ahash 0.8.11",
+ "ahash",
  "ark-ff 0.6.0",
  "ark-poly",
  "ark-serialize 0.6.0",
@@ -810,7 +804,7 @@ version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "75f55af10b672002b8d953e230282c51206842e20e5791a94432219b4201de5c"
 dependencies = [
- "ahash 0.8.11",
+ "ahash",
  "ark-ff 0.6.0",
  "ark-serialize 0.6.0",
  "ark-std 0.6.0",
@@ -2059,7 +2053,7 @@ dependencies = [
  "cfx-storage",
  "cfx-types",
  "cfx-util-macros",
- "hashbrown 0.7.2",
+ "hashbrown 0.17.1",
  "log",
  "parking_lot 0.12.1",
  "primitives",
@@ -2081,7 +2075,7 @@ dependencies = [
  "fallible-iterator",
  "fs_extra",
  "futures",
- "hashbrown 0.7.2",
+ "hashbrown 0.17.1",
  "keccak-hash",
  "kvdb",
  "kvdb-rocksdb",
@@ -2222,7 +2216,7 @@ dependencies = [
  "flate2",
  "futures",
  "geth-tracer",
- "hashbrown 0.7.2",
+ "hashbrown 0.17.1",
  "heap-map",
  "hex",
  "hibitset",
@@ -4238,16 +4232,6 @@ checksum = "65043da274378d68241eb9a8f8f8aa54e349136f7b8e12f63e3ef44043cc30e1"
 
 [[package]]
 name = "hashbrown"
-version = "0.7.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "96282e96bfcd3da0d3aa9938bedf1e50df3269b6db08b4876d2da0bb1a0841cf"
-dependencies = [
- "ahash 0.3.8",
- "autocfg",
-]
-
-[[package]]
-name = "hashbrown"
 version = "0.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a9ee70c43aaf417c914396645a0fa852624801b24ebb7ae78fe8272889ac888"
@@ -4265,6 +4249,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
 dependencies = [
  "allocator-api2",
+ "equivalent",
  "foldhash 0.2.0",
  "serde",
  "serde_core",
@@ -4808,7 +4793,7 @@ version = "0.12.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2c05b9ae050366b3363927f59d2c07f922a746e97e2e96f70d479a3c7dbbbe5"
 dependencies = [
- "ahash 0.8.11",
+ "ahash",
  "clap",
  "crossbeam-channel",
  "crossbeam-utils",
@@ -5541,7 +5526,7 @@ version = "0.0.1"
 dependencies = [
  "cfg-if 1.0.0",
  "cfx-types",
- "hashbrown 0.7.2",
+ "hashbrown 0.17.1",
  "parking_lot 0.12.1",
  "slab",
  "smallvec",
