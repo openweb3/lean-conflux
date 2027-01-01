@@ -13,7 +13,7 @@ use crate::{
         TransactionInfo, TransactionPayload, TransactionWithProof,
     },
 };
-use bcs::test_helpers::assert_canonical_encode_decode;
+use crate::unit_tests::assert_canonical_encode_decode;
 use diem_crypto::{
     bls::{self, BLSPrivateKey},
     PrivateKey, SigningKey, Uniform,
