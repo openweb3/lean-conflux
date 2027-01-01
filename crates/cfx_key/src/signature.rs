@@ -187,9 +187,9 @@ impl DerefMut for Signature {
 }
 
 pub fn sign(secret: &Secret, message: &Message) -> Result<Signature, Error> {
-    let sec = SecretKey::from_slice(secret.as_ref())?;
+    let sec = SecretKey::from_byte_array(secret.to_fixed_bytes())?;
     let s = SECP256K1.sign_ecdsa_recoverable(
-        &SecpMessage::from_digest(message.to_fixed_bytes()),
+        SecpMessage::from_digest(message.to_fixed_bytes()),
         &sec,
     );
     let (rec_id, data) = s.serialize_compact();
@@ -211,7 +211,7 @@ pub fn verify_public(
     let sig = rsig.to_standard();
     let publ = public_to_pubkey(public)?;
     match SECP256K1.verify_ecdsa(
-        &SecpMessage::from_digest(message.to_fixed_bytes()),
+        SecpMessage::from_digest(message.to_fixed_bytes()),
         &sig,
         &publ,
     ) {
@@ -237,7 +237,7 @@ pub fn recover(
         RecoveryId::try_from(signature[64] as i32)?,
     )?;
     let pubkey = SECP256K1.recover_ecdsa(
-        &SecpMessage::from_digest(message.to_fixed_bytes()),
+        SecpMessage::from_digest(message.to_fixed_bytes()),
         &rsig,
     )?;
     Ok(pubkey_to_public(&pubkey))

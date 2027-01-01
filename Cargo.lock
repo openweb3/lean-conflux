@@ -1599,7 +1599,7 @@ dependencies = [
  "pbkdf2",
  "ripemd",
  "scrypt",
- "secp256k1 0.30.0",
+ "secp256k1 0.31.1",
  "sha2 0.11.3",
  "subtle",
  "thiserror 2.0.18",
@@ -2373,7 +2373,7 @@ dependencies = [
  "malloc_size_of_derive",
  "parity-wordlist",
  "rustc-hex",
- "secp256k1 0.30.0",
+ "secp256k1 0.31.1",
  "serde",
  "sha2 0.11.3",
  "zeroize",
@@ -5913,7 +5913,7 @@ checksum = "e4e98dc3b890f6c23a0f9d3d491a2823d0dea0fa656302a13dd225fa924112a8"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.2",
+ "syn 3.0.15",
 ]
 
 [[package]]
@@ -6771,7 +6771,7 @@ checksum = "587d11bad8340bf431e47b2ca2a3f11ecac3b09ecbf2f6e17dcf6655eead1ca9"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.2",
+ "syn 3.0.15",
 ]
 
 [[package]]

@@ -15,7 +15,10 @@
 // along with Parity Ethereum.  If not, see <http://www.gnu.org/licenses/>.
 
 use super::{KeyPair, KeyPairGenerator};
-use secp256k1::{generate_keypair, rand::rngs::OsRng};
+use secp256k1::{
+    generate_keypair,
+    rand::{rngs::OsRng, TryRngCore},
+};
 
 /// Randomly generates new keypair, instantiating the RNG each time.
 pub struct Random;
@@ -35,7 +38,7 @@ impl KeyPairGenerator for OsRng {
     type Error = crate::Void;
 
     fn generate(&mut self) -> Result<KeyPair, Self::Error> {
-        let (sec, publ) = generate_keypair(self);
+        let (sec, publ) = generate_keypair(&mut OsRng.unwrap_err());
 
         Ok(KeyPair::from_keypair(sec, publ))
     }

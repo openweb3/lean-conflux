@@ -71,7 +71,7 @@ impl fmt::Display for KeyPair {
 impl KeyPair {
     /// Create a pair from secret key
     pub fn from_secret(secret: Secret) -> Result<KeyPair, Error> {
-        let s = SecretKey::from_slice(&secret[..])?;
+        let s = SecretKey::from_byte_array(secret.to_fixed_bytes())?;
         let public =
             pubkey_to_public(&PublicKey::from_secret_key(SECP256K1, &s));
         Ok(KeyPair { secret, public })

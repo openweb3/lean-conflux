@@ -87,7 +87,10 @@ impl Secret {
 
     /// Imports and validates the key.
     pub fn from_unsafe_slice(key: &[u8]) -> Result<Self, Error> {
-        let secret = SecretKey::from_slice(key)?;
+        let bytes: [u8; SECP256K1_SECRET_KEY_SIZE] = key
+            .try_into()
+            .map_err(|_| secp256k1::Error::InvalidSecretKey)?;
+        let secret = SecretKey::from_byte_array(bytes)?;
         Ok(secret.into())
     }
 
@@ -207,7 +210,7 @@ impl Secret {
 
     /// Create `secp256k1::SecretKey` based on this secret
     pub fn to_secp256k1_secret(&self) -> Result<SecretKey, Error> {
-        Ok(SecretKey::from_slice(&self[..])?)
+        Ok(SecretKey::from_byte_array(self.inner.to_fixed_bytes())?)
     }
 
     pub fn to_hex(&self) -> String { format!("{:x}", self.inner) }
