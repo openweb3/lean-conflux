@@ -303,7 +303,7 @@ blst = "0.3"
 secp256k1 = { version = "0.31", features = ["recovery", "global-context", "rand"] }
 #rustls = "0.21"
 hashbrown = "0.17"
-vrf = "0.2"
+vrf = "0.2.5"
 hmac = "0.13"
 aes = "0.9"
 ctr = "0.10"
@@ -426,6 +426,4 @@ influx_db_client = { version = "0.7", default-features = false, features = ["nat
 rocksdb = { git = "https://github.com/Conflux-Chain/rust-rocksdb.git", rev = "4e6110aff206c97c9c8fb706feb3790476e8b03c" }
 
 [patch.crates-io]
-# use a forked version to fix a vulnerability(introduced by failure) in vrf-rs, can be removed after the upstream is fixed
-vrf = { git = "https://github.com/andrcmdr/vrf-rs.git", rev = "f7bdb21f7f5d1858a3bb0183f194440f9a4199b3" }
 sqlite3-sys = { git = "https://github.com/Conflux-Chain/sqlite3-sys.git", rev = "1de8e5998f7c2d919336660b8ef4e8f52ac43844" }
