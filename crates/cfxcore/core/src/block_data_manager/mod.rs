@@ -1214,7 +1214,7 @@ impl BlockDataManager {
     }
 
     fn get_with_gen<K, V, LoadF>(
-        &self, key: &K, in_mem: &RwLock<HashMap<K, V>>, gen: &AtomicU64,
+        &self, key: &K, in_mem: &RwLock<HashMap<K, V>>, r#gen: &AtomicU64,
         load_f: LoadF, maybe_cache_id: Option<CacheId>,
     ) -> Option<V>
     where
@@ -1225,11 +1225,11 @@ impl BlockDataManager {
         if let Some(value) = in_mem.read().get(key) {
             return Some(value.clone());
         }
-        let observed_gen = gen.load(Ordering::Acquire);
+        let observed_gen = r#gen.load(Ordering::Acquire);
         load_f(key).map(|value| {
             if let Some(cache_id) = maybe_cache_id {
                 let mut write = in_mem.write();
-                if gen.load(Ordering::Acquire) == observed_gen {
+                if r#gen.load(Ordering::Acquire) == observed_gen {
                     write.insert(key.clone(), value.clone());
                     self.cache_man.lock().note_used(cache_id);
                 }
