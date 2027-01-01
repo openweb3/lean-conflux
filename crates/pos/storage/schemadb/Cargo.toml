@@ -10,11 +10,11 @@ publish = false
 edition = "2018"
 
 [dependencies]
-anyhow = "1.0.38"
+anyhow = { workspace = true }
 diem-logger = { workspace = true }
 rocksdb = { workspace = true }
 
 [dev-dependencies]
-byteorder = "1.4.3"
-proptest = "1.0.0"
+byteorder = { workspace = true }
+proptest = { workspace = true }
 tempfile = { workspace = true }

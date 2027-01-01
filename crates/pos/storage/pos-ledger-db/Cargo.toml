@@ -12,14 +12,14 @@ edition = "2018"
 [dependencies]
 anyhow = { workspace = true }
 arc-swap = "1.2.0"
-byteorder = "1.4.3"
+byteorder = { workspace = true }
 itertools = { workspace = true }
-proptest = { version = "1.0.0", optional = true }
-proptest-derive = { version = "0.5.1", optional = true }
+proptest = { workspace = true, optional = true }
+proptest-derive = { workspace = true, optional = true }
 thiserror = { workspace = true }
 
 accumulator = { workspace = true }
-bcs = "0.1.2"
+bcs = { workspace = true }
 diem-config = { workspace = true }
 diem-crypto = { workspace = true }
 diem-logger = { workspace = true }
@@ -29,8 +29,8 @@ storage-interface = { workspace = true }
 tempfile = { workspace = true, optional = true }
 
 [dev-dependencies]
-proptest = "1.0.0"
-proptest-derive = "0.5.1"
+proptest = { workspace = true }
+proptest-derive = { workspace = true }
 tempfile = { workspace = true }
 
 diem-types = { workspace = true, features = ["fuzzing"] }

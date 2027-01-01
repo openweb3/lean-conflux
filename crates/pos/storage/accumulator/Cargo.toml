@@ -10,14 +10,14 @@ publish = false
 edition = "2018"
 
 [dependencies]
-anyhow = "1.0.38"
+anyhow = { workspace = true }
 diem-crypto = { workspace = true }
-mirai-annotations = "1.10.1"
+mirai-annotations = { workspace = true }
 diem-types = { workspace = true }
-proptest = { version = "1.0.0", optional = true }
+proptest = { workspace = true, optional = true }
 
 [dev-dependencies]
-proptest = "1.0.0"
+proptest = { workspace = true }
 
 diem-crypto = { workspace = true, features = ["fuzzing"] }
 

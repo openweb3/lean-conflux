@@ -10,11 +10,11 @@ publish = false
 edition = "2018"
 
 [dependencies]
-serde = { version = "1.0.124", features = ["rc"], default-features = false }
+serde = { workspace = true, features = ["rc"] }
 yaml_serde = "0.10.7"
 thiserror = "1.0.24"
 
-bcs = "0.1.2"
+bcs = { workspace = true }
 diem-crypto = { workspace = true }
 diem-logger = { workspace = true }
 diem-secure-storage = { workspace = true }

@@ -10,10 +10,10 @@ publish = false
 edition = "2018"
 
 [dependencies]
-anyhow = "1.0.38"
+anyhow = { workspace = true }
 serde = { workspace = true, default-features = false }
 thiserror = "1.0.24"
-bcs = "0.1.2"
+bcs = { workspace = true }
 diem-crypto = { workspace = true }
 diem-state-view = { workspace = true }
 diem-types = { workspace = true }
