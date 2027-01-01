@@ -16,7 +16,7 @@ rand_08 = { workspace = true }
 serde = { workspace = true, features = ["rc"] }
 serde_json = { workspace = true, features = ["std"] }
 tempfile = { workspace = true }
-thiserror = "1.0.24"
+thiserror = { workspace = true }
 
 bcs = { workspace = true }
 diem-crypto = { workspace = true }

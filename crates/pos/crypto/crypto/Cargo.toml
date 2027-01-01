@@ -22,7 +22,7 @@ serde = { workspace = true, features = ["derive", "std"] }
 serde_bytes = "0.11.5"
 serde-name = "0.1.1"
 static_assertions = { workspace = true }
-thiserror = "1.0.24"
+thiserror = { workspace = true }
 tiny-keccak = { workspace = true, features = ["sha3"] }
 diem-crypto-derive = { workspace = true }
 bcs = { workspace = true }

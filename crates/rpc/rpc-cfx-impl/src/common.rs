@@ -5,6 +5,7 @@
 use std::{
     collections::{BTreeMap, HashSet},
     net::SocketAddr,
+    str::FromStr,
     sync::Arc,
     time::Duration,
 };
@@ -225,20 +226,7 @@ impl CommonRpcImpl {
         let result = consensus_graph
             .confirmation_meter
             .confirmation_risk_by_hash(inner, block_hash.into());
-        if result.is_none() {
-            Ok(None)
-        } else {
-            let risk: BigDecimal = result.expect("checked above").into();
-            let scale = BigInt::parse_bytes(b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF", 16)
-                .expect("failed to unwrap U256::max into bigInt");
-            let scaled_risk: BigInt = (risk * scale)
-                .to_bigint()
-                .expect("failed to convert scaled risk to bigInt");
-            let (sign, big_endian_bytes) = scaled_risk.to_bytes_be();
-            assert_ne!(sign, num_bigint::Sign::Minus);
-            let rpc_result = U256::from_big_endian(big_endian_bytes.as_slice());
-            Ok(Some(rpc_result.into()))
-        }
+        Ok(result.map(scale_confirmation_risk))
     }
 
     pub fn block_by_hash(
@@ -1380,6 +1368,81 @@ impl CommonRpcImpl {
                 .map_err(|_| internal_error())?;
                 Ok(Some(reward_info))
             }
+        }
+    }
+}
+
+pub(crate) fn scale_confirmation_risk(risk: f64) -> U256 {
+    // Go through decimal text to keep RPC results unchanged: TryFrom<f64> in
+    // bigdecimal 0.4 converts the exact binary value instead.
+    let risk = BigDecimal::from_str(&format!(
+        "{:.PRECISION$e}",
+        risk,
+        PRECISION = f64::DIGITS as usize
+    ))
+    .expect("failed to parse formatted f64 into BigDecimal");
+    let scale = BigInt::parse_bytes(
+        b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+        16,
+    )
+    .expect("failed to unwrap U256::max into bigInt");
+    let scaled_risk: BigInt = (risk * scale)
+        .to_bigint()
+        .expect("failed to convert scaled risk to bigInt");
+    let (sign, big_endian_bytes) = scaled_risk.to_bytes_be();
+    assert_ne!(sign, num_bigint::Sign::Minus);
+    U256::from_big_endian(big_endian_bytes.as_slice())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_scale_confirmation_risk() {
+        let cases = [
+            (0.0, "0x0"),
+            (
+                1.0,
+                "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+            ),
+            (
+                0.5,
+                "0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+            ),
+            (
+                0.1,
+                "0x1999999999999999999999999999999999999999999999999999999999999999",
+            ),
+            (
+                1e-8,
+                "0x2af31dc4611873bf3f70834acdae9f0f4f534f5d60585a5f1c1a3ced1b",
+            ),
+            (
+                0.0001234567890123456789,
+                "0x81742df0c05ba878a292c78b3594fde9e2e6bd50a40f88edba2db5b0c668f",
+            ),
+            (
+                1e-20,
+                "0x2f3942192484456659f3fbf4428997a53bf00655c669c0f4",
+            ),
+            (
+                0.9999999999999999,
+                "0xfffffffffffff8cb535a09dd90f5259e8a0cbc33b2b26204749f2916c07bd6e0",
+            ),
+        ];
+
+        for (risk, expected_hex) in cases {
+            let expected = U256::from_str_radix(
+                expected_hex.strip_prefix("0x").unwrap(),
+                16,
+            )
+            .unwrap();
+            assert_eq!(
+                scale_confirmation_risk(risk),
+                expected,
+                "mismatch for risk={risk}"
+            );
         }
     }
 }

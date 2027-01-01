@@ -22,7 +22,7 @@ rayon = { workspace = true }
 serde = { workspace = true, default-features = false }
 serde_json = { workspace = true, features = ["std"] }
 serde_bytes = "0.11.5"
-thiserror = "1.0.24"
+thiserror = { workspace = true }
 tiny-keccak = { workspace = true, features = [
     "sha3",
 ] }
