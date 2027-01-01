@@ -250,8 +250,8 @@ threadpool = "1.7"
 atom = "0.3"
 
 # alloy & revm
-alloy-sol-types = "1.4.1"
-alloy-primitives = "1.4.1"
+alloy-sol-types = "1.8"
+alloy-primitives = "1.8"
 alloy-rlp = "0.3"
 alloy-rpc-types = "2.0.5"
 alloy-rpc-types-trace = "2.0.5"
@@ -362,7 +362,7 @@ target_info = "0.1"
 typenum = "1.17.0"
 typemap = { package = "typemap-ors", version = "1.0" }
 impl-trait-for-tuples = "0.2"
-impl-tools = "0.11"
+impl-tools = "0.13"
 derive_more = { version = "2.0.1", features = ["full"] }
 strfmt = "0.2"
 smart-default = "0.6.0"
