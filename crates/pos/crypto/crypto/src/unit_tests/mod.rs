@@ -7,3 +7,4 @@
 
 mod cryptohasher;
 mod hash_test;
+mod key_file_test;
