@@ -245,7 +245,7 @@ anyhow = "1.0"
 parking_lot = "0.12"
 rayon = "1.10"
 threadpool = "1.7"
-atom = "0.3"
+atom = "0.4"
 
 # alloy & revm
 alloy-sol-types = "1.8"
@@ -364,8 +364,8 @@ delegate = "0.13"
 impl-tools = "0.13"
 derive_more = { version = "2.0.1", features = ["full"] }
 strfmt = "0.2"
-smart-default = "0.6.0"
-num-derive = { version = "0.4.2", default-features = false }
+smart-default = "0.7"
+num-derive = { version = "0.5", default-features = false }
 mirai-annotations = { version = "1.10.1", default-features = false }
 rangetools = "0.1.4"
 # prometheus = { version = "0.7.0", default-features = false }
@@ -383,7 +383,7 @@ winapi = { version = "0.3", features = ["heapapi"] }
 synstructure = "0.12"
 lru-cache = "0.1"
 linked-hash-map = "0.5.6"
-lru_time_cache = "0.9.0"
+lru_time_cache = "0.11"
 auto_impl = "1"
 dyn-clone = "1.0"
 enumn = "0.1"
@@ -415,10 +415,10 @@ ctrlc = { git = "https://github.com/paritytech/rust-ctrlc.git", rev = "b52301710
 ethcore-bytes = "0.1.1"
 
 # misc-testing
-similar-asserts = "1.7"
+similar-asserts = "2"
 criterion = "0.8"
 proptest = "1.0"
-proptest-derive = "0.5"
+proptest-derive = "0.9"
 
 # dbs
 sqlite = "0.25"
