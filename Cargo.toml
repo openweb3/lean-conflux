@@ -265,7 +265,7 @@ jsonrpsee = "0.26"
 
 http = "1.0"
 tower = "0.5"
-tower-http = "0.6"
+tower-http = "0.7"
 
 # async
 # Patched for RUSTSEC-2026-0386 (AsyncFd I/O safety).
@@ -342,7 +342,7 @@ strum_macros = "0.28"
 toml = "1"
 app_dirs = "1.2.1"
 slab = "0.4"
-rpassword = "7.5"
+rpassword = "8"
 static_assertions = "1.1.0"
 transient-hashmap = "0.4"
 num_cpus = "1.17"
@@ -355,7 +355,7 @@ igd-next = "0.18"
 ipnetwork = "0.22"
 edit-distance = "2"
 zeroize = "1"
-vergen-git2 = "1.0.7"
+vergen-git2 = "10"
 target_info = "0.1"
 typenum = "1.17.0"
 typemap = { package = "typemap-ors", version = "1.0" }
@@ -399,7 +399,7 @@ num-traits = { version = "0.2.8", default-features = false }
 timer = "0.2"
 time = "0.3.47"
 chrono = "0.4"
-duration-str = "0.17"
+duration-str = "0.21"
 
 # parity crates
 rlp = "0.6"
