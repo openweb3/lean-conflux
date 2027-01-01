@@ -9,7 +9,7 @@ use crate::proof::{
     AccumulatorConsistencyProof, TestAccumulatorProof,
     TestAccumulatorRangeProof, TransactionInfoWithProof, TransactionListProof,
 };
-use bcs::test_helpers::assert_canonical_encode_decode;
+use crate::unit_tests::assert_canonical_encode_decode;
 use diem_crypto::{
     hash::{CryptoHash, CryptoHasher},
     HashValue,
