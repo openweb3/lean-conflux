@@ -8,3 +8,6 @@ parking_lot = { workspace = true }
 toml = { workspace = true }
 malloc_size_of = { workspace = true }
 malloc_size_of_derive = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
