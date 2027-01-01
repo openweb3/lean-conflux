@@ -105,7 +105,7 @@ fn check_all_fields(data: &DataStruct) -> Result<bool> {
         if field
             .attrs
             .iter()
-            .any(|attr| attr.path.is_ident("skip_tracer"))
+            .any(|attr| attr.path().is_ident("skip_tracer"))
         {
             skipped_field = true;
             continue;
@@ -144,7 +144,9 @@ fn get_field_names<'a>(
             .named
             .iter()
             .filter(|f| {
-                !f.attrs.iter().any(|attr| attr.path.is_ident("skip_tracer"))
+                !f.attrs
+                    .iter()
+                    .any(|attr| attr.path().is_ident("skip_tracer"))
             })
             .map(|f| &f.ident)
             .collect::<Vec<_>>()),
