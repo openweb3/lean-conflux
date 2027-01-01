@@ -6,5 +6,6 @@
 // See http://www.gnu.org/licenses/
 
 mod cryptohasher;
+mod ec_vrf_test;
 mod hash_test;
 mod key_file_test;
