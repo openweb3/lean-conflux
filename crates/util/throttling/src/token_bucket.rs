@@ -444,29 +444,19 @@ mod tests {
     #[test]
     fn test_token_bucket_manager_load_multiline() {
         use crate::token_bucket::TokenBucketManager;
-        use std::path::PathBuf;
+        use std::io::Write;
 
-        struct TempFileGuard(PathBuf);
-        impl Drop for TempFileGuard {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_file(&self.0);
-            }
-        }
-
-        let path = std::env::temp_dir()
-            .join(format!("throttling_test_{}.toml", std::process::id()));
-        let _guard = TempFileGuard(path.clone());
-        std::fs::write(
-            &path,
-            "# throttling config\n\
-             [rpc]\n\
-             cfx_gasPrice = \"20,20,5,1,5\"\n\
-             cfx_epochNumber = \"10,10,2,1,1\"\n",
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(
+            b"# throttling config\n\
+              [rpc]\n\
+              cfx_gasPrice = \"20,20,5,1,5\"\n\
+              cfx_epochNumber = \"10,10,2,1,1\"\n",
         )
         .unwrap();
 
         let manager =
-            TokenBucketManager::load(path.to_str().unwrap(), Some("rpc"))
+            TokenBucketManager::load(file.path().to_str().unwrap(), Some("rpc"))
                 .unwrap();
         assert!(manager.get("cfx_gasPrice").is_some());
         assert!(manager.get("cfx_epochNumber").is_some());

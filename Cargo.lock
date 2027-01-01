@@ -1554,6 +1554,7 @@ dependencies = [
  "parking_lot 0.12.1",
  "primitives",
  "rand 0.9.3",
+ "tempfile",
  "toml",
  "txgen",
 ]
@@ -8807,6 +8808,7 @@ dependencies = [
  "malloc_size_of",
  "malloc_size_of_derive",
  "parking_lot 0.12.1",
+ "tempfile",
  "toml",
 ]
 

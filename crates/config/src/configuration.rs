@@ -2215,27 +2215,21 @@ mod tests {
 
     #[test]
     fn test_raw_configuration_from_file_multiline() {
-        struct TempFileGuard(std::path::PathBuf);
-        impl Drop for TempFileGuard {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_file(&self.0);
-            }
-        }
+        use std::io::Write;
 
-        let path = std::env::temp_dir()
-            .join(format!("cfx_config_test_{}.toml", std::process::id()));
-        let _guard = TempFileGuard(path.clone());
-        std::fs::write(
-            &path,
-            "# conflux config\n\
-             mode = \"dev\"\n\
-             chain_id = 1234\n\
-             metrics_enabled = true\n",
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(
+            b"# conflux config\n\
+              mode = \"dev\"\n\
+              chain_id = 1234\n\
+              metrics_enabled = true\n",
         )
         .unwrap();
 
-        let raw =
-            super::RawConfiguration::from_file(path.to_str().unwrap()).unwrap();
+        let raw = super::RawConfiguration::from_file(
+            file.path().to_str().unwrap(),
+        )
+        .unwrap();
         assert_eq!(raw.mode.as_deref(), Some("dev"));
         assert_eq!(raw.chain_id, Some(1234));
         assert!(raw.metrics_enabled);
