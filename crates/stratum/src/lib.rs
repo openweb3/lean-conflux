@@ -150,11 +150,10 @@ struct StratumImpl {
     /// Dispatch notify couinter
     notify_counter: RwLock<u32>,
     /// Serializes `dispatcher.submit` before `spawn_blocking`.
-    /// The real dispatcher holds a lock throughout validation and runs
-    /// serially anyway; acquiring this permit first keeps at most one submit
-    /// in the blocking pool while others wait in their connection futures
-    /// (bounded by max connections) and leave no queued task if dropped
-    /// (e.g. on write timeout or server shutdown).
+    /// Validation is serial anyway, so acquiring this permit first keeps at
+    /// most one submit in the blocking pool. Waiting runs in an independent
+    /// task so a connection stalled on socket writes cannot hold the permit,
+    /// and queued tasks are aborted if the request future is dropped.
     submit_semaphore: Arc<Semaphore>,
 }
 
@@ -178,76 +177,66 @@ impl StratumImpl {
 
     /// rpc method `mining.submit`
     async fn submit(&self, params: Params, _meta: SocketMetadata) -> RpcResult {
-        match params {
-            Params::Array(vals) => {
-                // first two elements are service messages (worker_id & job_id)
-                let payload = vals
-                    .iter()
-                    .filter_map(|val| match *val {
-                        Value::String(ref s) => Some(s.to_owned()),
-                        _ => None,
-                    })
-                    .collect::<Vec<String>>();
+        let Params::Array(vals) = params else {
+            trace!(
+                target: "stratum",
+                "Invalid submit work format {:?}",
+                params
+            );
+            return Ok(Value::Array(vec![
+                to_value(false).expect("serializable"),
+            ]));
+        };
 
-                let permit = match self
-                    .submit_semaphore
-                    .clone()
-                    .acquire_owned()
-                    .await
-                {
-                    Ok(permit) => permit,
-                    Err(err) => {
-                        warn!(
-                            "Submit semaphore closed unexpectedly: {:?}",
-                            err
-                        );
-                        return Err(jsonrpc_core::Error::internal_error());
-                    }
-                };
+        // first two elements are service messages (worker_id & job_id)
+        let payload = vals
+            .into_iter()
+            .filter_map(|val| match val {
+                Value::String(s) => Some(s),
+                _ => None,
+            })
+            .collect::<Vec<String>>();
 
-                let dispatcher = self.dispatcher.clone();
-                let submit_res = tokio::task::spawn_blocking(move || {
-                    let _permit = permit;
-                    dispatcher.submit(payload)
-                })
-                .await;
+        let semaphore = self.submit_semaphore.clone();
+        let dispatcher = self.dispatcher.clone();
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(async move {
+            let permit = semaphore
+                .acquire_owned()
+                .await
+                .map_err(|err| format!("semaphore closed: {:?}", err))?;
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                dispatcher.submit(payload)
+            })
+            .await
+            .map_err(|err| format!("blocking task failed: {:?}", err))
+        });
 
-                match submit_res {
-                    Ok(Ok(())) => Ok(Value::Array(vec![
-                        to_value(true).expect("serializable"),
-                    ])),
-                    Ok(Err(InvalidSolution(msg))) => {
-                        // When we have invalid solution, we propagate the
-                        // reason to the client
-                        warn!("Error because of invalid solution: {:?}", msg);
-                        Ok(Value::Array(vec![
-                            to_value(false).expect("serializable"),
-                            to_value(msg).expect("serializable"),
-                        ]))
-                    }
-                    Ok(Err(submit_err)) => {
-                        warn!("Error while submitting share: {:?}", submit_err);
-                        Ok(Value::Array(vec![
-                            to_value(false).expect("serializable"),
-                        ]))
-                    }
-                    Err(join_err) => {
-                        warn!("Submit blocking task failed: {:?}", join_err);
-                        Err(jsonrpc_core::Error::internal_error())
-                    }
-                }
+        let submit_res = match tasks.join_next().await {
+            Some(Ok(Ok(res))) => res,
+            other => {
+                warn!("Submit task failed: {:?}", other);
+                return Err(jsonrpc_core::Error::internal_error());
             }
-            _ => {
-                trace!(
-                    target: "stratum",
-                    "Invalid submit work format {:?}",
-                    params
-                );
-                Ok(Value::Array(vec![
+        };
+
+        Ok(Value::Array(match submit_res {
+            Ok(()) => vec![to_value(true).expect("serializable")],
+            Err(InvalidSolution(msg)) => {
+                // When we have invalid solution, we propagate the
+                // reason to the client
+                warn!("Error because of invalid solution: {:?}", msg);
+                vec![
                     to_value(false).expect("serializable"),
-                ]))
+                    to_value(msg).expect("serializable"),
+                ]
             }
-        }
+            Err(submit_err) => {
+                warn!("Error while submitting share: {:?}", submit_err);
+                vec![to_value(false).expect("serializable")]
+            }
+        }))
     }
 
     fn push_work_all(
@@ -779,6 +768,201 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(ok, Value::Array(vec![Value::Bool(true)]));
+        });
+    }
+
+    struct GateDispatcher {
+        entered_tx:
+            parking_lot::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        release_rx: parking_lot::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        calls: parking_lot::Mutex<Vec<String>>,
+    }
+
+    impl JobDispatcher for GateDispatcher {
+        fn submit(&self, payload: Vec<String>) -> Result<(), Error> {
+            let tag = payload.first().cloned().unwrap_or_default();
+            self.calls.lock().push(tag);
+            if let Some(tx) = self.entered_tx.lock().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.release_rx.lock().take() {
+                let _ = rx.recv_timeout(std::time::Duration::from_secs(10));
+            }
+            Ok(())
+        }
+    }
+
+    struct GateRelease(Option<std::sync::mpsc::Sender<()>>);
+
+    impl GateRelease {
+        fn release(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    impl Drop for GateRelease {
+        fn drop(&mut self) { self.release(); }
+    }
+
+    fn make_gate_stratum() -> (
+        Arc<StratumImpl>,
+        Arc<GateDispatcher>,
+        tokio::sync::oneshot::Receiver<()>,
+        GateRelease,
+    ) {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let dispatcher = Arc::new(GateDispatcher {
+            entered_tx: parking_lot::Mutex::new(Some(entered_tx)),
+            release_rx: parking_lot::Mutex::new(Some(release_rx)),
+            calls: parking_lot::Mutex::new(Vec::new()),
+        });
+        let implementation = Arc::new(StratumImpl {
+            dispatcher: dispatcher.clone(),
+            workers: Arc::new(RwLock::default()),
+            secret: None,
+            notify_counter: RwLock::new(NOTIFY_COUNTER_INITIAL),
+            submit_semaphore: Arc::new(Semaphore::new(1)),
+        });
+        (implementation, dispatcher, entered_rx, GateRelease(Some(release_tx)))
+    }
+
+    fn submit_params(tag: &str) -> Params {
+        Params::Array(vec![Value::String(tag.to_owned())])
+    }
+
+    #[test]
+    fn test_submit_unpolled_waiter_does_not_stall_later_submit() {
+        use std::{
+            future::Future,
+            task::{Context, Waker},
+            time::Duration,
+        };
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (imp, dispatcher, entered_rx, mut release) = make_gate_stratum();
+
+        rt.block_on(async {
+            let timeout = Duration::from_secs(5);
+
+            // A enters dispatcher.submit and holds the semaphore permit.
+            let imp_a = imp.clone();
+            let a_task = tokio::spawn(async move {
+                imp_a
+                    .submit(submit_params("A"), SocketMetadata::default())
+                    .await
+            });
+            tokio::time::timeout(timeout, entered_rx)
+                .await
+                .expect("A should enter dispatcher")
+                .unwrap();
+
+            // Poll B once so its independent task queues on the semaphore,
+            // then stop polling B (simulating a stalled push write).
+            let mut b_fut = Box::pin(
+                imp.submit(submit_params("B"), SocketMetadata::default()),
+            );
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(b_fut.as_mut().poll(&mut cx).is_pending());
+            tokio::task::yield_now().await;
+            tokio::task::yield_now().await;
+
+            // C queues behind B.
+            let imp_c = imp.clone();
+            let c_task = tokio::spawn(async move {
+                imp_c
+                    .submit(submit_params("C"), SocketMetadata::default())
+                    .await
+            });
+            tokio::task::yield_now().await;
+            tokio::task::yield_now().await;
+
+            // Release A; C must finish without B ever being polled again.
+            release.release();
+
+            let a_res = tokio::time::timeout(timeout, a_task)
+                .await
+                .expect("A should finish")
+                .unwrap()
+                .unwrap();
+            let c_res = tokio::time::timeout(timeout, c_task)
+                .await
+                .expect("C should finish without polling B")
+                .unwrap()
+                .unwrap();
+            assert_eq!(a_res, Value::Array(vec![Value::Bool(true)]));
+            assert_eq!(c_res, Value::Array(vec![Value::Bool(true)]));
+            assert_eq!(*dispatcher.calls.lock(), vec!["A", "B", "C"]);
+            drop(b_fut);
+        });
+    }
+
+    #[test]
+    fn test_submit_dropped_waiter_is_cancelled_before_dispatcher() {
+        use std::{
+            future::Future,
+            task::{Context, Waker},
+            time::Duration,
+        };
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (imp, dispatcher, entered_rx, mut release) = make_gate_stratum();
+
+        rt.block_on(async {
+            let timeout = Duration::from_secs(5);
+
+            // A enters dispatcher.submit and holds the semaphore permit.
+            let imp_a = imp.clone();
+            let a_task = tokio::spawn(async move {
+                imp_a
+                    .submit(submit_params("A"), SocketMetadata::default())
+                    .await
+            });
+            tokio::time::timeout(timeout, entered_rx)
+                .await
+                .expect("A should enter dispatcher")
+                .unwrap();
+
+            // Queue B on the semaphore, then drop B's future.
+            let mut b_fut = Box::pin(
+                imp.submit(submit_params("B"), SocketMetadata::default()),
+            );
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(b_fut.as_mut().poll(&mut cx).is_pending());
+            tokio::task::yield_now().await;
+            tokio::task::yield_now().await;
+            drop(b_fut);
+            tokio::task::yield_now().await;
+            tokio::task::yield_now().await;
+
+            // Release A, then submit C; dispatcher must only see A and C.
+            release.release();
+
+            let a_res = tokio::time::timeout(timeout, a_task)
+                .await
+                .expect("A should finish")
+                .unwrap()
+                .unwrap();
+            let c_res = tokio::time::timeout(
+                timeout,
+                imp.submit(submit_params("C"), SocketMetadata::default()),
+            )
+            .await
+            .expect("C should finish")
+            .unwrap();
+            assert_eq!(a_res, Value::Array(vec![Value::Bool(true)]));
+            assert_eq!(c_res, Value::Array(vec![Value::Bool(true)]));
+            assert_eq!(*dispatcher.calls.lock(), vec!["A", "C"]);
         });
     }
 }
