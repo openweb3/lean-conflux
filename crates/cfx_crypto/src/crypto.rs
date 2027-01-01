@@ -234,7 +234,7 @@ pub mod aes {
         key: &[u8], iv: &[u8], plain: &[u8], ciphertext: &mut [u8],
     ) -> Result<(), Error> {
         let mut cipher = Aes128Ctr::new_from_slices(key, iv)
-            .expect("invalid key or iv length");
+            .map_err(|_| Error::Aes)?;
         ciphertext[..plain.len()].copy_from_slice(plain);
         cipher
             .try_apply_keystream(ciphertext)
@@ -246,7 +246,7 @@ pub mod aes {
         key: &[u8], iv: &[u8], ciphertext: &[u8], plain: &mut [u8],
     ) -> Result<(), Error> {
         let mut cipher = Aes128Ctr::new_from_slices(key, iv)
-            .expect("invalid key or iv length");
+            .map_err(|_| Error::Aes)?;
         plain[..ciphertext.len()].copy_from_slice(ciphertext);
         cipher.try_apply_keystream(plain).map_err(|_| Error::Aes)?;
         Ok(())
