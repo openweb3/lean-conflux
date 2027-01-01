@@ -85,7 +85,7 @@ pub mod ecies {
         ecdh, is_equal, Error, KeyPair, RandomKeyPairGenerator, SecretKey,
     };
     use cfx_types::H128;
-    use hmac::{Hmac, Mac};
+    use hmac::{Hmac, KeyInit, Mac};
     use sha2::{Digest, Sha256};
 
     type HmacSha256 = Hmac<Sha256>;
@@ -221,7 +221,7 @@ pub mod ecies {
 pub mod aes {
     use super::Error;
     use aes::Aes128;
-    use cbc::{cipher::BlockDecryptMut, Decryptor};
+    use cbc::{cipher::BlockModeDecrypt, Decryptor};
     use ctr::{
         cipher::{KeyIvInit as CtrKeyIvInit, StreamCipher},
         Ctr128BE,
@@ -233,7 +233,8 @@ pub mod aes {
     pub fn encrypt_128_ctr(
         key: &[u8], iv: &[u8], plain: &[u8], ciphertext: &mut [u8],
     ) -> Result<(), Error> {
-        let mut cipher = Aes128Ctr::new(key.into(), iv.into());
+        let mut cipher = Aes128Ctr::new_from_slices(key, iv)
+            .map_err(|_| Error::Aes)?;
         ciphertext[..plain.len()].copy_from_slice(plain);
         cipher
             .try_apply_keystream(ciphertext)
@@ -244,7 +245,8 @@ pub mod aes {
     pub fn decrypt_128_ctr(
         key: &[u8], iv: &[u8], ciphertext: &[u8], plain: &mut [u8],
     ) -> Result<(), Error> {
-        let mut cipher = Aes128Ctr::new(key.into(), iv.into());
+        let mut cipher = Aes128Ctr::new_from_slices(key, iv)
+            .map_err(|_| Error::Aes)?;
         plain[..ciphertext.len()].copy_from_slice(ciphertext);
         cipher.try_apply_keystream(plain).map_err(|_| Error::Aes)?;
         Ok(())
@@ -272,12 +274,13 @@ pub mod aes {
         }
 
         // Create decryptor
-        let decryptor = Aes128CbcDec::new(key.into(), iv.into());
+        let decryptor = Aes128CbcDec::new_from_slices(key, iv)
+            .expect("key and iv length checked above");
         dest[..data.len()].copy_from_slice(data);
 
         // Decrypt and remove PKCS7 padding
         let plaintext = decryptor
-            .decrypt_padded_mut::<cbc::cipher::block_padding::Pkcs7>(dest)
+            .decrypt_padded::<cbc::cipher::block_padding::Pkcs7>(dest)
             .map_err(|e| format!("Decryption failed: {}", e))?;
 
         Ok(plaintext)
@@ -324,7 +327,7 @@ pub mod scrypt {
 
         let mut derived_key = vec![0u8; KEY_LENGTH];
         let scrypt_params =
-            Params::new(log_n, r, p, KEY_LENGTH).map_err(|e| e.to_string())?;
+            Params::new(log_n, r, p).map_err(|e| e.to_string())?;
         scrypt(pass, salt, &scrypt_params, &mut derived_key)
             .map_err(|e| e.to_string())?;
         let derived_right_bits = &derived_key[0..KEY_LENGTH_AES];
@@ -370,9 +373,9 @@ pub mod pbkdf2 {
 pub mod digest {
     use std::{marker::PhantomData, ops::Deref};
 
-    use digest::generic_array::{
+    use digest::{
+        array::Array,
         typenum::{U20, U32, U64},
-        GenericArray,
     };
     use ripemd;
     use sha2::Digest as RDigest;
@@ -381,9 +384,9 @@ pub mod digest {
     pub struct Digest<T>(InnerDigest, PhantomData<T>);
 
     enum InnerDigest {
-        Sha256(GenericArray<u8, U32>),
-        Sha512(GenericArray<u8, U64>),
-        Ripemd160(GenericArray<u8, U20>),
+        Sha256(Array<u8, U32>),
+        Sha512(Array<u8, U64>),
+        Ripemd160(Array<u8, U20>),
     }
 
     impl<T> Deref for Digest<T> {
