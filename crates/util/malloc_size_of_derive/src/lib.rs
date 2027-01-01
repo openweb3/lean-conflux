@@ -25,23 +25,12 @@ fn malloc_size_of_derive(
     let match_body = s.each(|binding| {
         let ignore = binding.ast().attrs.iter().any(|attr| {
             match &attr.meta {
-                syn::Meta::Path(path)
-                | syn::Meta::List(syn::MetaList { path, .. })
-                    if path.is_ident("ignore_malloc_size_of") =>
-                {
-                    panic!(
-                        "#[ignore_malloc_size_of] should have an explanation, \
-                         e.g. #[ignore_malloc_size_of = \"because reasons\"]"
-                    );
-                }
                 syn::Meta::NameValue(syn::MetaNameValue {
                     path,
                     value: syn::Expr::Lit(_),
                     ..
                 }) if path.is_ident("ignore_malloc_size_of") => true,
-                syn::Meta::NameValue(syn::MetaNameValue { path, .. })
-                    if path.is_ident("ignore_malloc_size_of") =>
-                {
+                meta if meta.path().is_ident("ignore_malloc_size_of") => {
                     panic!(
                         "#[ignore_malloc_size_of] should have an explanation, \
                          e.g. #[ignore_malloc_size_of = \"because reasons\"]"

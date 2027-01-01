@@ -179,6 +179,10 @@ fn extract_attr(attrs: &[Attribute]) -> syn::Result<Option<ValueType>> {
                     )
                     .map_err(|_| unsupported(attr))?;
 
+                if nested.len() > 1 {
+                    return Err(unsupported(attr));
+                }
+
                 let meta = if let Some(meta) = nested.first() {
                     meta
                 } else {
