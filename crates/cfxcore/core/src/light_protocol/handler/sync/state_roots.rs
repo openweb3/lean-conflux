@@ -245,7 +245,7 @@ impl StateRoots {
         let snapshot_epoch_count = self.snapshot_epoch_count;
 
         match maybe_prev_snapshot_state_root {
-            Some(ref root) => {
+            Some(root) => {
                 // root provided for non-existent epoch
                 if current_epoch <= snapshot_epoch_count {
                     // previous root should not have been provided

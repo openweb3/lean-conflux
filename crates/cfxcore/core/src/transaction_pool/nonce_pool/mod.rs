@@ -79,7 +79,7 @@ impl TxWithReadyInfo {
             // executed locally
             return Ok("tx has been executed");
         }
-        if let (Transaction::Native(ref tx), Transaction::Native(ref other)) =
+        if let (Transaction::Native(tx), Transaction::Native(other)) =
             (&self.unsigned, &x.unsigned)
         {
             if *tx.epoch_height()
