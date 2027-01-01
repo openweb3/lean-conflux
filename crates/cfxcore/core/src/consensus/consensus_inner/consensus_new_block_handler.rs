@@ -868,13 +868,10 @@ impl ConsensusNewBlockHandler {
                 // Pivot decision is before checkpoint or fake.
                 // Check if it's on the pivot chain.
                 None => {
-                    if inner.pivot_block_processed(&pivot_decision)
-                        || inner.data_man.is_pruned_pos_pivot_decision(
-                            &pivot_decision,
-                            pivot_decision_height,
-                            self.pos_verifier.enable_height(),
-                        )
-                    {
+                    if inner.is_pos_pivot_decision_processed(
+                        &pivot_decision,
+                        pivot_decision_height,
+                    ) {
                         return true;
                     }
                     warn!("Possibly partial invalid due to pos_reference's pivot decision not in consensus graph");

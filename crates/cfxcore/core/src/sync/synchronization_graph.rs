@@ -728,14 +728,22 @@ impl SynchronizationGraphInner {
                         // Check if this pivot_decision is graph_ready.
                         match self.hash_to_arena_indices.get(&pivot_decision) {
                             None => {
-                                self.is_graph_ready_in_db(
-                                    &pivot_decision,
-                                    genesis_seq_num,
-                                ) || self.data_man.is_pruned_pos_pivot_decision(
-                                    &pivot_decision,
-                                    pivot_decision_height,
-                                    self.pos_verifier.enable_height(),
-                                )
+                                if self
+                                    .data_man
+                                    .local_block_info_by_hash(&pivot_decision)
+                                    .is_some()
+                                {
+                                    self.is_graph_ready_in_db(
+                                        &pivot_decision,
+                                        genesis_seq_num,
+                                    )
+                                } else {
+                                    self.data_man.is_pruned_pos_pivot_decision(
+                                        &pivot_decision,
+                                        pivot_decision_height,
+                                        self.pos_verifier.enable_height(),
+                                    )
+                                }
                             }
                             Some(index) => {
                                 self.arena[*index].graph_status

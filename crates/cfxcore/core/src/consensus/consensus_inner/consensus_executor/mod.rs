@@ -2504,8 +2504,9 @@ impl ConsensusExecutionHandler {
             pos_id.and_then(|id| self.pos_verifier.get_pos_view(id));
         let pivot_decision_epoch = pos_id
             .and_then(|id| self.pos_verifier.get_pivot_decision_with_height(id))
-            .map(|(hash, height)| {
-                self.data_man.block_height_by_hash(&hash).unwrap_or(height)
+            .and_then(|(hash, height)| {
+                self.data_man
+                    .resolve_pos_pivot_decision_height(&hash, height)
             });
 
         let start_block_number = match self.data_man.get_epoch_execution_context(epoch_id) {
