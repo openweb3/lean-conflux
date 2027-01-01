@@ -261,6 +261,8 @@ unsafe fn scan_nonces_avx2(
 
         keccak_f1600!(a, v_xor, v_andnot, v_rotl, v_splat);
 
+        // SAFETY (all four stores): each `[u64; 4]` has room for the 32 bytes
+        // written, and `storeu` needs no alignment.
         let mut l0 = [0u64; 4];
         unsafe {
             _mm256_storeu_si256(l0.as_mut_ptr().cast::<__m256i>(), a[0])
