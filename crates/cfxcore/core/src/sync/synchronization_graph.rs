@@ -718,16 +718,33 @@ impl SynchronizationGraphInner {
             // TODO(lpl): Should we check if the pos reference will never be
             // committed?
             Some(pos_reference) => {
-                match self.pos_verifier.get_pivot_decision(pos_reference) {
+                match self
+                    .pos_verifier
+                    .get_pivot_decision_with_height(pos_reference)
+                {
                     // The pos reference has not been committed.
                     None => false,
-                    Some(pivot_decision) => {
+                    Some((pivot_decision, pivot_decision_height)) => {
                         // Check if this pivot_decision is graph_ready.
                         match self.hash_to_arena_indices.get(&pivot_decision) {
-                            None => self.is_graph_ready_in_db(
-                                &pivot_decision,
-                                genesis_seq_num,
-                            ),
+                            None => {
+                                if self
+                                    .data_man
+                                    .local_block_info_by_hash(&pivot_decision)
+                                    .is_some()
+                                {
+                                    self.is_graph_ready_in_db(
+                                        &pivot_decision,
+                                        genesis_seq_num,
+                                    )
+                                } else {
+                                    self.data_man.is_pruned_pos_pivot_decision(
+                                        &pivot_decision,
+                                        pivot_decision_height,
+                                        self.pos_verifier.enable_height(),
+                                    )
+                                }
+                            }
                             Some(index) => {
                                 self.arena[*index].graph_status
                                     >= minimal_status

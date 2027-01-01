@@ -107,6 +107,13 @@ impl ConsensusInnerConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PivotBlockProcessedStatus {
+    Processed,
+    Mismatched,
+    Missing,
+}
+
 #[derive(Copy, Clone, Debug, DeriveMallocSizeOf)]
 pub struct StateBlameInfo {
     pub blame: u32,
@@ -1764,19 +1771,20 @@ impl ConsensusGraphInner {
         match pos_reference {
             None => timer_chain_choice,
             Some(pos_reference) => {
-                let pos_pivot_decision = self
+                let (pos_pivot_decision, pos_pivot_height) = self
                     .pos_verifier
-                    .get_pivot_decision(&pos_reference)
+                    .get_pivot_decision_with_height(&pos_reference)
                     .expect("pos_reference checked");
-                self.compute_force_confirm(
-                    timer_chain_choice,
-                    &(
-                        pos_pivot_decision,
-                        self.data_man
-                            .block_height_by_hash(&pos_pivot_decision)
-                            .expect("pos pivot decision checked"),
+                match self.data_man.resolve_pos_pivot_decision_height(
+                    &pos_pivot_decision,
+                    pos_pivot_height,
+                ) {
+                    Some(pos_pivot_height) => self.compute_force_confirm(
+                        timer_chain_choice,
+                        &(pos_pivot_decision, pos_pivot_height),
                     ),
-                )
+                    None => timer_chain_choice,
+                }
             }
         }
     }
@@ -3976,27 +3984,37 @@ impl ConsensusGraphInner {
     /// pos_reference or the pos_reference does not exist.
     fn get_pos_reference_pivot_decision(
         &self, block_hash: &H256,
-    ) -> Result<H256, String> {
+    ) -> Result<(H256, u64), String> {
         let pos_reference = self
             .data_man
             .pos_reference_by_hash(block_hash)
             .ok_or("header exist".to_string())?
             .ok_or("pos reference checked in sync graph".to_string())?;
         self.pos_verifier
-            .get_pivot_decision(&pos_reference)
+            .get_pivot_decision_with_height(&pos_reference)
             .ok_or("pos validity checked in sync graph".to_string())
     }
 
     fn update_pos_pivot_decision(&mut self, me: usize) {
         let h = self.arena[me].hash;
-        if let Ok(pivot_decision) = self.get_pos_reference_pivot_decision(&h) {
-            let pivot_decision_height = self
+        if let Ok((pivot_decision, pos_pivot_height)) =
+            self.get_pos_reference_pivot_decision(&h)
+        {
+            if let Some(pivot_decision_height) = self
                 .data_man
-                .block_height_by_hash(&pivot_decision)
-                .expect("pos_reference checked");
-            if pivot_decision_height > self.best_pos_pivot_decision.1 {
-                self.best_pos_pivot_decision =
-                    (pivot_decision, pivot_decision_height);
+                .resolve_pos_pivot_decision_height(
+                    &pivot_decision,
+                    pos_pivot_height,
+                )
+            {
+                self.data_man.maybe_update_protected_pos_pivot_decision(
+                    pivot_decision,
+                    pivot_decision_height,
+                );
+                if pivot_decision_height > self.best_pos_pivot_decision.1 {
+                    self.best_pos_pivot_decision =
+                        (pivot_decision, pivot_decision_height);
+                }
             }
         }
     }
@@ -4141,26 +4159,77 @@ impl ConsensusGraphInner {
         new_parent
     }
 
-    pub fn pivot_block_processed(&self, pivot_hash: &H256) -> bool {
-        if let Some(height) = self.data_man.block_height_by_hash(pivot_hash) {
-            if let Ok(epoch_hash) =
-                self.get_pivot_hash_from_epoch_number(height)
-            {
-                if epoch_hash == *pivot_hash {
-                    return true;
-                } else {
+    pub fn pivot_block_processed_status(
+        &self, pivot_hash: &H256, known_height: Option<u64>,
+    ) -> PivotBlockProcessedStatus {
+        let height = self
+            .data_man
+            .block_height_by_hash(pivot_hash)
+            .or(known_height);
+        match height {
+            Some(height) => match self.get_pivot_hash_from_epoch_number(height) {
+                Ok(epoch_hash) if epoch_hash == *pivot_hash => {
+                    PivotBlockProcessedStatus::Processed
+                }
+                Ok(_) => {
                     debug!(
                         "pivot_block_processed: {:?} is not on pivot chain",
                         pivot_hash
                     );
+                    PivotBlockProcessedStatus::Mismatched
                 }
-            } else {
-                debug!("pivot_block_processed: epoch not processed height={:?} pivot={:?}", height, pivot_hash);
+                Err(_) => {
+                    debug!(
+                        "pivot_block_processed: epoch not processed height={:?} pivot={:?}",
+                        height, pivot_hash
+                    );
+                    PivotBlockProcessedStatus::Missing
+                }
+            },
+            None => {
+                debug!("pivot_block_processed: {:?} is not processed", pivot_hash);
+                PivotBlockProcessedStatus::Missing
             }
-        } else {
-            debug!("pivot_block_processed: {:?} is not processed", pivot_hash);
         }
-        false
+    }
+
+    pub fn pivot_block_processed(&self, pivot_hash: &H256) -> bool {
+        self.pivot_block_processed_status(pivot_hash, None)
+            == PivotBlockProcessedStatus::Processed
+    }
+
+    pub fn is_pos_pivot_decision_processed(
+        &self, pivot_hash: &H256, pivot_height: u64,
+    ) -> bool {
+        if pivot_height > 0 {
+            if let Some(header_height) =
+                self.data_man.block_height_by_hash(pivot_hash)
+            {
+                if header_height != pivot_height {
+                    debug!(
+                        "is_pos_pivot_decision_processed: height mismatch for {:?} (header={}, pos={})",
+                        pivot_hash, header_height, pivot_height
+                    );
+                    return false;
+                }
+            }
+        }
+        let resolved_height = self
+            .data_man
+            .resolve_pos_pivot_decision_height(pivot_hash, pivot_height);
+        let check_height =
+            resolved_height.or_else(|| (pivot_height > 0).then_some(pivot_height));
+        match self.pivot_block_processed_status(pivot_hash, check_height) {
+            PivotBlockProcessedStatus::Processed => true,
+            PivotBlockProcessedStatus::Mismatched => false,
+            PivotBlockProcessedStatus::Missing => {
+                self.data_man.is_pruned_pos_pivot_decision(
+                    pivot_hash,
+                    pivot_height,
+                    self.pos_verifier.enable_height(),
+                )
+            }
+        }
     }
 
     /// Return if a block has been confirmed by the pivot decision by the latest

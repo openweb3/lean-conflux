@@ -165,9 +165,11 @@ impl ConsensusExecutionHandler {
 
         let pos_id = pivot_block_header.pos_reference().as_ref();
         let pivot_decision_epoch = pos_id
-            .and_then(|id| self.pos_verifier.get_pivot_decision(id))
-            .and_then(|hash| self.data_man.block_header_by_hash(&hash))
-            .map(|header| header.height());
+            .and_then(|id| self.pos_verifier.get_pivot_decision_with_height(id))
+            .and_then(|(hash, height)| {
+                self.data_man
+                    .resolve_pos_pivot_decision_height(&hash, height)
+            });
 
         if let (Some(finalized_epoch), Some(confirm_offset)) = (
             pivot_decision_epoch,
@@ -259,9 +261,11 @@ impl ConsensusExecutionHandler {
         let pos_view_number =
             pos_id.and_then(|id| self.pos_verifier.get_pos_view(id));
         let pivot_decision_epoch = pos_id
-            .and_then(|id| self.pos_verifier.get_pivot_decision(id))
-            .and_then(|hash| self.data_man.block_header_by_hash(&hash))
-            .map(|header| header.height());
+            .and_then(|id| self.pos_verifier.get_pivot_decision_with_height(id))
+            .and_then(|(hash, height)| {
+                self.data_man
+                    .resolve_pos_pivot_decision_height(&hash, height)
+            });
 
         let epoch_height = pivot_block.block_header.height();
         let chain_id = self.machine.params().chain_id_map(epoch_height);
