@@ -37,7 +37,6 @@ members = [
     "crates/util/cfx_math",
     "crates/execution/cfx-vm-tracer-derive",
     "crates/util/dag",
-    "crates/util/delegate",
     "crates/util/heap-map",
     "crates/util/hibitset",
     "crates/util/link-cut-tree",
@@ -133,7 +132,6 @@ heap-map = { path = "./crates/util/heap-map" }
 treap-map = { path = "./crates/util/treap-map" }
 hibitset = { path = "./crates/util/hibitset" }
 malloc_size_of = { path = "./crates/util/malloc_size_of" }
-delegate = { path = "./crates/util/delegate" }
 throttling = { path = "./crates/util/throttling" }
 malloc_size_of_derive = { path = "./crates/util/malloc_size_of_derive" }
 link-cut-tree = { path = "./crates/util/link-cut-tree" }
@@ -362,6 +360,7 @@ target_info = "0.1"
 typenum = "1.17.0"
 typemap = { package = "typemap-ors", version = "1.0" }
 impl-trait-for-tuples = "0.2"
+delegate = "0.13"
 impl-tools = "0.13"
 derive_more = { version = "2.0.1", features = ["full"] }
 strfmt = "0.2"
