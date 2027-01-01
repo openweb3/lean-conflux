@@ -10,7 +10,7 @@ publish = false
 edition = "2018"
 
 [dependencies]
-base64 = "0.13.0"
+base64 = "0.22"
 chrono = { workspace = true }
 rand_08 = { workspace = true }
 serde = { workspace = true, features = ["rc"] }
