@@ -65,8 +65,7 @@ where T: Clone + Debug + Default + PartialEq + Encodable + Decodable + Copy
 impl ChainIdParamsOneChainInner {
     pub fn parse_config_str(config: &str) -> std::result::Result<Self, String> {
         let mut parsed = Self::default();
-        let value = config
-            .parse::<toml::Value>()
+        let value = toml::from_str::<toml::Value>(config)
             .map_err(|e| format!("{}", e))?;
         if let toml::Value::Table(table) = &value {
             if let Some(height_to_chain_ids) = table.get("height_to_chain_ids")
@@ -195,6 +194,25 @@ mod test {
             ChainIdParamsInner {
                 heights: vec![0],
                 chain_ids: vec![1024],
+            }
+        );
+    }
+
+    #[test]
+    fn test_parse_config_str_multiline() {
+        let config_str = "\
+# chain id transitions
+height_to_chain_ids = [
+    [0, 10],
+    [10000, 20],
+]
+";
+        let config = ChainIdParamsInner::parse_config_str(config_str).unwrap();
+        assert_eq!(
+            config,
+            ChainIdParamsInner {
+                heights: vec![0, 10000],
+                chain_ids: vec![10, 20],
             }
         );
     }

@@ -514,8 +514,7 @@ pub fn load_file(
         .map_err(|e| format!("failed to open file: {:?}", e))?;
     file.read_to_string(&mut content)
         .map_err(|e| format!("failed to read file content: {:?}", e))?;
-    let account_values = content
-        .parse::<toml::Value>()
+    let account_values = toml::from_str::<toml::Value>(&content)
         .map_err(|e| format!("failed to parse toml file: {:?}", e))?;
 
     let mut accounts: HashMap<AddressWithSpace, U256> = HashMap::new();
@@ -567,4 +566,48 @@ pub struct GenesisPosState {
     pub initial_nodes: Vec<GenesisPosNodeInfo>,
     pub initial_committee: Vec<(AccountAddress, u64)>,
     pub initial_seed: H256,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use tempfile::NamedTempFile;
+
+    #[test]
+    fn test_load_file_multiline_toml() {
+        let mut file = NamedTempFile::new().unwrap();
+        writeln!(
+            file,
+            "# genesis accounts\n\
+             \"0x1000000000000000000000000000000000000001\" = \"1000\"\n\
+             \"0x1000000000000000000000000000000000000002\" = \"2000\""
+        )
+        .unwrap();
+        let path = file.path().to_str().unwrap().to_string();
+
+        let accounts = load_file(&path, |s| {
+            cfx_types::parse_hex_string::<Address>(s)
+                .map_err(|e| format!("{:?}", e))
+        })
+        .unwrap();
+
+        let addr1: Address = cfx_types::parse_hex_string(
+            "0x1000000000000000000000000000000000000001",
+        )
+        .unwrap();
+        let addr2: Address = cfx_types::parse_hex_string(
+            "0x1000000000000000000000000000000000000002",
+        )
+        .unwrap();
+        assert_eq!(accounts.len(), 2);
+        assert_eq!(
+            accounts.get(&addr1.with_native_space()),
+            Some(&U256::from(1000))
+        );
+        assert_eq!(
+            accounts.get(&addr2.with_native_space()),
+            Some(&U256::from(2000))
+        );
+    }
 }

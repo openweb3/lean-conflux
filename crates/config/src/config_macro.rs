@@ -114,7 +114,7 @@ macro_rules! build_config{
                     .read_to_string(&mut config_str)
                     .map_err(|e| format!("failed to read configuration file: {:?}", e))?;
 
-                let config_value = config_str.parse::<toml::Value>()
+                let config_value = toml::from_str::<toml::Value>(&config_str)
                     .map_err(|e| format!("failed to parse configuration file: {:?}", e))?;
                 $(
                     if let Some(value) = config_value.get(stringify!($name)) {
