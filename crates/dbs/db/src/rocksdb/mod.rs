@@ -21,6 +21,11 @@
 use kvdb_rocksdb::{CompactionProfile, Database, DatabaseConfig};
 use std::{io, path::Path, str::FromStr, sync::Arc};
 
+pub enum DbBatchOp {
+    Put(u32, Vec<u8>, Vec<u8>),
+    Delete(u32, Vec<u8>),
+}
+
 pub struct SystemDB {
     // This is the general db that will be shared and used by
     // all the special db at upper layer.
@@ -44,6 +49,27 @@ impl SystemDB {
         tx.ops.reserve(ops.len());
         for (col, key, value) in ops {
             tx.put_vec(col, &key, value);
+        }
+        self.key_value.write(tx)
+    }
+
+    /// Write a batch of mixed puts and deletes in a single RocksDB
+    /// `WriteBatch`.
+    pub fn write_batch_ops(&self, ops: Vec<DbBatchOp>) -> io::Result<()> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.key_value.transaction();
+        tx.ops.reserve(ops.len());
+        for op in ops {
+            match op {
+                DbBatchOp::Put(col, key, value) => {
+                    tx.put_vec(col, &key, value);
+                }
+                DbBatchOp::Delete(col, key) => {
+                    tx.delete(col, &key);
+                }
+            }
         }
         self.key_value.write(tx)
     }

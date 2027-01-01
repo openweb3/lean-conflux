@@ -24,7 +24,7 @@
 extern crate log;
 
 pub use self::impls::{
-    db_config, open_database, DatabaseCompactionProfile, SystemDB,
+    db_config, open_database, DatabaseCompactionProfile, DbBatchOp, SystemDB,
 };
 
 #[path = "rocksdb/mod.rs"]
