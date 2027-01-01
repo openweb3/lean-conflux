@@ -2173,19 +2173,6 @@ impl BlockDataManager {
             .map(|(_, height)| height)
     }
 
-    fn advance_pruned_metadata_epoch_end_batched(
-        &self, gc_batch: &mut GcDbBatch, epoch_end: u64,
-    ) {
-        let mut cur = self.pruned_metadata_epoch_end.lock();
-        if epoch_end > *cur {
-            self.db_manager
-                .batch_set_pruned_old_era_metadata_epoch_end(
-                    gc_batch, epoch_end,
-                );
-            *cur = epoch_end;
-        }
-    }
-
     /// Return whether old-era metadata (headers, `local_block_info`, epoch sets)
     /// for `height` may have been pruned by DB GC (`prune_old_era_metadata`).
     pub fn is_old_era_metadata_pruned(&self, height: u64) -> bool {
@@ -2622,7 +2609,8 @@ impl BlockDataManager {
         &self, gc_batch: &mut GcDbBatch,
         invalidations: &mut GcCacheInvalidations,
     ) {
-        self.db_manager.flush_gc_batch(gc_batch);
+        self.db_manager
+            .flush_gc_batch(gc_batch, &self.pruned_metadata_epoch_end);
         if invalidations.is_empty() {
             return;
         }
@@ -2995,10 +2983,11 @@ impl BlockDataManager {
                                 incoming_ops,
                             );
                             if Some(h) == epoch_pivot_hash {
-                                self.advance_pruned_metadata_epoch_end_batched(
-                                    gc_batch,
-                                    epoch_to_prune.saturating_add(1),
-                                );
+                                self.db_manager
+                                    .batch_set_pruned_old_era_metadata_epoch_end(
+                                        gc_batch,
+                                        epoch_to_prune.saturating_add(1),
+                                    );
                             }
                             self.db_manager
                                 .batch_remove_epoch_execution_context(
@@ -4046,11 +4035,33 @@ mod tests {
         );
         assert!(dm.block_headers.read().contains_key(&h_ord_hash));
         assert!(dm.db_manager.block_header_from_db(&h_ord_hash).is_some());
+        assert_eq!(*dm.pruned_metadata_epoch_end.lock(), 14);
+        assert_eq!(
+            dm.db_manager.pruned_old_era_metadata_epoch_end_from_db(),
+            Some(14)
+        );
+        // Simulate an overlapping GC pass committing a higher watermark before
+        // `buffered_batch` (carrying stale candidate 15) flushes.
+        let mut newer_batch = GcDbBatch::new();
+        let mut newer_inv = GcCacheInvalidations::default();
+        dm.db_manager
+            .batch_set_pruned_old_era_metadata_epoch_end(&mut newer_batch, 20);
+        dm.flush_gc_batch_and_invalidate(&mut newer_batch, &mut newer_inv);
+        assert_eq!(*dm.pruned_metadata_epoch_end.lock(), 20);
+        assert_eq!(
+            dm.db_manager.pruned_old_era_metadata_epoch_end_from_db(),
+            Some(20)
+        );
         dm.flush_gc_batch_and_invalidate(
             &mut buffered_batch,
             &mut buffered_inv,
         );
         assert!(!dm.block_headers.read().contains_key(&h_ord_hash));
         assert!(dm.db_manager.block_header_from_db(&h_ord_hash).is_none());
+        assert_eq!(*dm.pruned_metadata_epoch_end.lock(), 20);
+        assert_eq!(
+            dm.db_manager.pruned_old_era_metadata_epoch_end_from_db(),
+            Some(20)
+        );
     }
 }

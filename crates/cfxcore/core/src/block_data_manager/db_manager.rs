@@ -24,6 +24,7 @@ use cfx_storage::{
 use cfx_types::H256;
 use db::{DbBatchOp, SystemDB};
 use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
+use parking_lot::Mutex;
 use primitives::{Block, BlockHeader, SignedTransaction, TransactionIndex};
 use rlp::Rlp;
 use std::{collections::HashMap, fs, path::Path, sync::Arc};
@@ -1048,33 +1049,65 @@ impl DBManager {
 
     /// Flush queued GC deletes and watermark updates.
     ///
+    /// Candidate `pruned_old_era_metadata_epoch_end` updates are compared
+    /// against `committed_pruned_epoch_end`, persisted, and published only
+    /// after a successful write while holding the mutex, preventing overlapping
+    /// GC passes from regressing the durable watermark or a caught write panic
+    /// from suppressing a retry.
+    ///
     /// On RocksDB, `pruned_old_era_metadata_epoch_end` and all deletes are
     /// committed atomically in a single `WriteBatch`.
     /// On SQLite, `pruned_old_era_metadata_epoch_end` is persisted first,
-    /// followed by deletes.
-    pub fn flush_gc_batch(&self, batch: &mut GcDbBatch) {
+    /// followed by deletes after releasing the watermark mutex.
+    pub fn flush_gc_batch(
+        &self, batch: &mut GcDbBatch, committed_pruned_epoch_end: &Mutex<u64>,
+    ) {
         if batch.is_empty() {
             return;
         }
-        let pending_pruned = batch.pending_pruned_epoch_end.take();
+        let candidate_pruned = batch.pending_pruned_epoch_end.take();
         let deletes = std::mem::take(&mut batch.deletes);
         if let Some(ref db) = self.system_db {
-            let extra = usize::from(pending_pruned.is_some());
-            let mut ops = Vec::with_capacity(deletes.len() + extra);
-            if let Some(epoch_end) = pending_pruned {
-                ops.push(DbBatchOp::Put(
-                    rocks_db_col(DBTable::Misc),
-                    PRUNED_OLD_ERA_METADATA_EPOCH_END_KEY.to_vec(),
-                    epoch_end.to_be_bytes().to_vec(),
-                ));
+            if let Some(candidate) = candidate_pruned {
+                let mut cur = committed_pruned_epoch_end.lock();
+                let write_watermark = candidate > *cur;
+                let mut ops = Vec::with_capacity(
+                    deletes.len() + usize::from(write_watermark),
+                );
+                if write_watermark {
+                    ops.push(DbBatchOp::Put(
+                        rocks_db_col(DBTable::Misc),
+                        PRUNED_OLD_ERA_METADATA_EPOCH_END_KEY.to_vec(),
+                        candidate.to_be_bytes().to_vec(),
+                    ));
+                }
+                for (table, key) in deletes {
+                    ops.push(DbBatchOp::Delete(rocks_db_col(table), key));
+                }
+                if !ops.is_empty() {
+                    db.write_batch_ops(ops).expect("db gc batch failure");
+                }
+                if write_watermark {
+                    *cur = candidate;
+                }
+            } else {
+                let ops = deletes
+                    .into_iter()
+                    .map(|(table, key)| {
+                        DbBatchOp::Delete(rocks_db_col(table), key)
+                    })
+                    .collect();
+                db.write_batch_ops(ops).expect("db gc batch failure");
             }
-            for (table, key) in deletes {
-                ops.push(DbBatchOp::Delete(rocks_db_col(table), key));
-            }
-            db.write_batch_ops(ops).expect("db gc batch failure");
         } else {
-            if let Some(epoch_end) = pending_pruned {
-                self.insert_pruned_old_era_metadata_epoch_end_to_db(epoch_end);
+            if let Some(candidate) = candidate_pruned {
+                let mut cur = committed_pruned_epoch_end.lock();
+                if candidate > *cur {
+                    self.insert_pruned_old_era_metadata_epoch_end_to_db(
+                        candidate,
+                    );
+                    *cur = candidate;
+                }
             }
             for (table, key) in deletes {
                 self.remove_from_db(table, &key);
