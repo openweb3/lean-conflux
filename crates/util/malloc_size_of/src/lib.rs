@@ -74,7 +74,7 @@ impl MallocSizeOfOps {
         if MallocSizeOfOps::is_empty(ptr) {
             0
         } else {
-            (self.size_of_op)(ptr as *const c_void)
+            unsafe { (self.size_of_op)(ptr as *const c_void) }
         }
     }
 
@@ -87,7 +87,7 @@ impl MallocSizeOfOps {
     /// must not be empty.
     pub unsafe fn malloc_enclosing_size_of<T>(&self, ptr: *const T) -> usize {
         assert!(!MallocSizeOfOps::is_empty(ptr));
-        (self.enclosing_size_of_op.unwrap())(ptr as *const c_void)
+        unsafe { (self.enclosing_size_of_op.unwrap())(ptr as *const c_void) }
     }
 }
 
@@ -538,33 +538,33 @@ mod usable_size {
             /// Call windows allocator through `winapi` crate
             pub unsafe extern "C" fn malloc_usable_size(mut ptr: *const c_void) -> usize {
 
-                let heap = GetProcessHeap();
+                let heap = unsafe { GetProcessHeap() };
 
-                if HeapValidate(heap, 0, ptr) == 0 {
-                    ptr = *(ptr as *const *const c_void).offset(-1);
+                if unsafe { HeapValidate(heap, 0, ptr) } == 0 {
+                    ptr = unsafe { *(ptr as *const *const c_void).offset(-1) };
                 }
 
-                HeapSize(heap, 0, ptr) as usize
+                unsafe { HeapSize(heap, 0, ptr) as usize }
             }
 
         } else if #[cfg(feature = "jemalloc")] {
 
             /// Use of jemalloc usable size C function through jemallocator crate call.
             pub unsafe extern "C" fn malloc_usable_size(ptr: *const c_void) -> usize {
-                tikv_jemallocator::usable_size(ptr)
+                unsafe { tikv_jemallocator::usable_size(ptr) }
             }
 
         } else if #[cfg(target_os = "linux")] {
 
             // Linux call system allocator (currently malloc).
-            extern "C" {
+            unsafe extern "C" {
                 pub fn malloc_usable_size(ptr: *const c_void) -> usize;
             }
 
         } else if #[cfg(target_os = "macos")] {
 
             // Linux call system allocator (currently malloc).
-            extern "C" {
+            unsafe extern "C" {
                 #[link_name = "malloc_size"]
                 pub fn malloc_usable_size(ptr: *const c_void) -> usize;
             }
