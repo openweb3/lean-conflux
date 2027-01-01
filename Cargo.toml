@@ -300,7 +300,7 @@ bls-signatures = { git = "https://github.com/Conflux-Chain/bls-signatures.git", 
     "blst",
 ] }
 blst = "0.3"
-secp256k1 = { version = "0.30", features = ["recovery", "global-context", "rand"] }
+secp256k1 = { version = "0.31", features = ["recovery", "global-context", "rand"] }
 #rustls = "0.21"
 hashbrown = "0.17"
 vrf = "0.2"

@@ -273,8 +273,9 @@ mod derivation {
     where T: Label {
         let mut data = vec![0u8; 33 + T::len()];
 
-        let sec_private = SecretKey::from_slice(private_key.as_bytes())
-            .expect("Caller should provide valid private key");
+        let sec_private =
+            SecretKey::from_byte_array(private_key.to_fixed_bytes())
+                .expect("Caller should provide valid private key");
         let sec_public = PublicKey::from_secret_key(SECP256K1, &sec_private);
         let public_serialized = sec_public.serialize();
 
@@ -351,7 +352,9 @@ mod derivation {
         if curve_order() <= new_private.into_uint() {
             return Err(Error::MissingIndex);
         }
-        let new_private_sec = SecretKey::from_slice(new_private.as_bytes())
+        let new_private_sec = SecretKey::from_byte_array(
+            new_private.to_fixed_bytes(),
+        )
 			.expect("Private key belongs to the field [0..CURVE_ORDER) (checked above); So initializing can never fail; qed");
         let new_public =
             PublicKey::from_secret_key(SECP256K1, &new_private_sec);
@@ -376,7 +379,7 @@ mod derivation {
     }
 
     pub fn point(secret: H256) -> Result<H512, Error> {
-        let sec = SecretKey::from_slice(secret.as_bytes())
+        let sec = SecretKey::from_byte_array(secret.to_fixed_bytes())
             .map_err(|_| Error::InvalidPoint)?;
         Ok(pubkey_to_public(&PublicKey::from_secret_key(
             SECP256K1, &sec,

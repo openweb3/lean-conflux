@@ -71,7 +71,11 @@ pub mod ecdh {
         };
 
         let publ = PublicKey::from_slice(&pdata)?;
-        let sec = secp256k1::SecretKey::from_slice(secret.as_ref())?;
+        let sec_bytes: [u8; 32] = secret
+            .as_ref()
+            .try_into()
+            .map_err(|_| secp256k1::Error::InvalidSecretKey)?;
+        let sec = secp256k1::SecretKey::from_byte_array(sec_bytes)?;
         let xy = ecdh::shared_secret_point(&publ, &sec);
 
         S::from_unsafe_slice(&xy[0..32])
