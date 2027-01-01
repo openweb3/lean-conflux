@@ -74,11 +74,9 @@ pub fn into_eth_localized_traces(
 pub fn primitive_traces_to_eth_localized_traces(
     primitive_traces: &[PrimitiveLocalizedTrace],
 ) -> Result<Vec<EthLocalizedTrace>, String> {
-    use slice_group_by::GroupBy;
-
     let mut traces = vec![];
-    for tx_traces in
-        primitive_traces.linear_group_by_key(|x| x.transaction_hash)
+    for tx_traces in primitive_traces
+        .chunk_by(|a, b| a.transaction_hash == b.transaction_hash)
     {
         let first_tx = tx_traces.first().unwrap();
         let tx_exec_traces: Vec<_> = tx_traces

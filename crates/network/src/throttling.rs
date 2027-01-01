@@ -3,7 +3,6 @@
 // See http://www.gnu.org/licenses/
 
 use crate::{Error, ThrottlingReason};
-use byte_unit::n_mb_bytes;
 use cfx_util_macros::bail;
 use lazy_static::lazy_static;
 use log::{debug, error, info, trace};
@@ -139,12 +138,14 @@ impl<'de> Deserialize<'de> for Service {
     }
 }
 
+const MB: usize = 1_000_000;
+
 impl Service {
     fn new() -> Service {
         Service {
-            queue_capacity: n_mb_bytes!(256) as usize,
-            min_throttle_queue_size: n_mb_bytes!(10) as usize,
-            max_throttle_queue_size: n_mb_bytes!(64) as usize,
+            queue_capacity: 256 * MB,
+            min_throttle_queue_size: 10 * MB,
+            max_throttle_queue_size: 64 * MB,
             counters: Mutex::new(QueueCounters::default()),
         }
     }
@@ -160,16 +161,15 @@ impl Service {
         assert!(min_throttle_mb > 0);
 
         // capacity cannot overflow with usize type.
-        let mb = n_mb_bytes!(1) as usize;
-        assert!(usize::MAX / mb >= cap_mb);
+        assert!(usize::MAX / MB >= cap_mb);
 
         // ensure the current queue size will not exceed the capacity.
-        let cap = cap_mb * mb;
+        let cap = cap_mb * MB;
         assert!(self.counters.lock().cur <= cap);
 
         self.queue_capacity = cap;
-        self.min_throttle_queue_size = min_throttle_mb * mb;
-        self.max_throttle_queue_size = max_throttle_mb * mb;
+        self.min_throttle_queue_size = min_throttle_mb * MB;
+        self.max_throttle_queue_size = max_throttle_mb * MB;
 
         info!(
             "throttling.initialize: min = {}M, max = {}M, cap = {}M",

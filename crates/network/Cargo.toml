@@ -27,7 +27,6 @@ enum-map = { workspace = true }
 strum = { workspace = true }
 strum_macros = { workspace = true }
 lazy_static = { workspace = true }
-byte-unit = { workspace = true }
 priority-send-queue = { workspace = true }
 metrics = { workspace = true }
 throttling = { workspace = true }

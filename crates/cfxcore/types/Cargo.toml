@@ -25,7 +25,7 @@ primitives = { workspace = true }
 cfx-execute-helper = { workspace = true }
 smart-default = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
-futures = { workspace = true, features = ["compat"] }
+futures = { workspace = true }
 log = { workspace = true }
 cfx-bytes = { workspace = true }
 thiserror = { workspace = true }
