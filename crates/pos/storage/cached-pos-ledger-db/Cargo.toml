@@ -5,8 +5,8 @@ edition = "2018"
 license-file.workspace = true
 
 [dependencies]
-anyhow = "1.0.38"
-serde = { version = "1.0.124", features = ["derive"] }
+anyhow = { workspace = true }
+serde = { workspace = true, features = ["derive", "std"] }
 
 consensus-types = { workspace = true }
 diem-crypto = { workspace = true }
