@@ -17,21 +17,30 @@ use jsonrpc_core::{MetaIoHandler, Metadata};
 use log::{debug, trace, warn};
 use parking_lot::Mutex;
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
+    io::{
+        AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt,
+        BufReader,
+    },
     net::{TcpListener, TcpStream},
     runtime::{Builder as RuntimeBuilder, Handle, Runtime},
     sync::{mpsc, watch, Semaphore},
 };
 
 const MAX_CONNECTIONS: usize = 1024;
+const MAX_REQUEST_BYTES: usize = 1024 * 1024;
+const MAX_QUEUED_PUSHES: usize = 1024;
 const INITIAL_ACCEPT_BACKOFF: Duration = Duration::from_millis(20);
 const MAX_ACCEPT_BACKOFF: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
-pub(crate) struct SendError(#[allow(dead_code)] mpsc::error::SendError<String>);
+pub(crate) struct SendError(
+    #[allow(dead_code)] mpsc::error::TrySendError<String>,
+);
 
 impl SendError {
-    /// Unbounded tokio mpsc sends only fail when the receiving half is closed.
+    /// Both `Closed` and `Full` disconnect the peer: on `Full`, `push_message`
+    /// removes the peer so `push_work_all` evicts the worker and the connection
+    /// closes after draining queued pushes.
     pub(crate) fn is_disconnected(&self) -> bool { true }
 }
 
@@ -44,15 +53,15 @@ pub(crate) enum PushMessageError {
     Send(SendError),
 }
 
-impl From<mpsc::error::SendError<String>> for PushMessageError {
-    fn from(err: mpsc::error::SendError<String>) -> Self {
+impl From<mpsc::error::TrySendError<String>> for PushMessageError {
+    fn from(err: mpsc::error::TrySendError<String>) -> Self {
         PushMessageError::Send(SendError(err))
     }
 }
 
 struct PeerEntry {
     id: u64,
-    sender: mpsc::UnboundedSender<String>,
+    sender: mpsc::Sender<String>,
 }
 
 type SenderChannels = Mutex<HashMap<SocketAddr, PeerEntry>>;
@@ -74,19 +83,22 @@ impl Dispatcher {
     pub(crate) fn push_message(
         &self, peer_addr: &SocketAddr, msg: String,
     ) -> Result<(), PushMessageError> {
-        let channels = self.channels.lock();
+        let mut channels = self.channels.lock();
         match channels.get(peer_addr) {
-            Some(entry) => {
-                entry.sender.send(msg).map_err(PushMessageError::from)?;
-                Ok(())
-            }
+            Some(entry) => match entry.sender.try_send(msg) {
+                Ok(()) => Ok(()),
+                Err(err) => {
+                    channels.remove(peer_addr);
+                    Err(PushMessageError::from(err))
+                }
+            },
             None => Err(PushMessageError::NoSuchPeer),
         }
     }
 
     fn insert(
         &self, peer_addr: SocketAddr, conn_id: u64,
-        sender: mpsc::UnboundedSender<String>,
+        sender: mpsc::Sender<String>,
     ) {
         self.channels
             .lock()
@@ -297,7 +309,7 @@ async fn accept_loop<M, F>(
             "Accepted incoming connection from {}",
             &peer_addr
         );
-        let (push_tx, push_rx) = mpsc::unbounded_channel();
+        let (push_tx, push_rx) = mpsc::channel(MAX_QUEUED_PUSHES);
         let conn_id = next_conn_id.fetch_add(1, Ordering::Relaxed);
         dispatcher.insert(peer_addr, conn_id, push_tx);
         let peer_guard = PeerGuard {
@@ -328,7 +340,7 @@ async fn accept_loop<M, F>(
 async fn run_connection<M: Metadata>(
     mut socket: TcpStream, peer_addr: SocketAddr,
     handler: Arc<MetaIoHandler<M>>, meta: M,
-    mut push_rx: mpsc::UnboundedReceiver<String>, peer_guard: PeerGuard,
+    mut push_rx: mpsc::Receiver<String>, peer_guard: PeerGuard,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let res = {
@@ -374,7 +386,7 @@ async fn write_line<W: AsyncWrite + Unpin>(
 async fn handle_connection<R, W, M>(
     read_half: R, mut writer: W, peer_addr: SocketAddr,
     handler: &MetaIoHandler<M>, meta: M,
-    push_rx: &mut mpsc::UnboundedReceiver<String>,
+    push_rx: &mut mpsc::Receiver<String>,
     mut peer_guard: Option<PeerGuard>, shutdown_rx: &mut watch::Receiver<bool>,
 ) -> io::Result<()>
 where
@@ -387,10 +399,13 @@ where
     let mut push_open = true;
 
     loop {
+        let remaining =
+            (MAX_REQUEST_BYTES + 1).saturating_sub(line_buf.len()) as u64;
+        let mut limited_reader = (&mut reader).take(remaining);
         let line = tokio::select! {
             biased;
             _ = wait_shutdown(shutdown_rx) => return Ok(()),
-            res = reader.read_until(b'\n', &mut line_buf) => {
+            res = limited_reader.read_until(b'\n', &mut line_buf) => {
                 res?;
                 if line_buf.last() == Some(&b'\n') {
                     line_buf.pop();
@@ -398,6 +413,11 @@ where
                     String::from_utf8(raw).map_err(|_| {
                         io::Error::new(io::ErrorKind::Other, "invalid UTF-8")
                     })?
+                } else if line_buf.len() > MAX_REQUEST_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "request exceeds maximum size",
+                    ));
                 } else if line_buf.is_empty() {
                     // Clean EOF from client: stop accepting new pushes for this
                     // connection, drain already-queued push messages, and close.
@@ -409,13 +429,13 @@ where
                     ));
                 }
             }
-            msg = push_rx.recv(), if push_open => {
+            msg = push_rx.recv() => {
                 match msg {
                     Some(msg) => {
                         write_line(&mut writer, msg).await?;
                     }
                     None => {
-                        push_open = false;
+                        break;
                     }
                 }
                 continue;
@@ -424,8 +444,9 @@ where
 
         trace!(
             target: "tcp",
-            "Accepted request from peer {}: {}",
-            &peer_addr, line
+            "Accepted request from peer {} ({} bytes)",
+            &peer_addr,
+            line.len()
         );
 
         let fut = handler.handle_request(&line, meta.clone());
@@ -459,6 +480,10 @@ where
             }
         };
         write_line(&mut writer, response_data).await?;
+
+        if !push_open {
+            break;
+        }
     }
 
     // Remove peer before draining so no new pushes race past EOF and any caller
@@ -483,7 +508,7 @@ mod tests {
         io::{Read, Write},
         sync::atomic::AtomicUsize,
     };
-    use tokio::{io::AsyncReadExt, sync::Notify};
+    use tokio::sync::Notify;
 
     #[derive(Clone)]
     struct TestMeta {
@@ -857,8 +882,8 @@ mod tests {
         // must not remove the new connection's entry.
         let peer_addr: SocketAddr = "127.0.0.1:45678".parse().unwrap();
         let d = Dispatcher::new();
-        let (tx1, _rx1) = mpsc::unbounded_channel();
-        let (tx2, mut rx2) = mpsc::unbounded_channel();
+        let (tx1, _rx1) = mpsc::channel(MAX_QUEUED_PUSHES);
+        let (tx2, mut rx2) = mpsc::channel(MAX_QUEUED_PUSHES);
 
         d.insert(peer_addr, 1, tx1);
         let guard1 = PeerGuard {
@@ -1021,7 +1046,7 @@ mod tests {
                               peer_addr: SocketAddr,
                               conn_id: u64| {
                 let (client, server) = tokio::io::duplex(4096);
-                let (push_tx, mut push_rx) = mpsc::unbounded_channel();
+                let (push_tx, mut push_rx) = mpsc::channel(MAX_QUEUED_PUSHES);
                 dispatcher.insert(peer_addr, conn_id, push_tx);
                 let peer_guard = PeerGuard {
                     dispatcher,
@@ -1131,8 +1156,8 @@ mod tests {
             ));
 
             // 6 (same-addr reconnect guard): old PeerGuard drop does not clobber new entry.
-            let (tx_old, _rx_old) = mpsc::unbounded_channel();
-            let (tx_new, mut rx_new) = mpsc::unbounded_channel();
+            let (tx_old, _rx_old) = mpsc::channel(MAX_QUEUED_PUSHES);
+            let (tx_new, mut rx_new) = mpsc::channel(MAX_QUEUED_PUSHES);
             dispatcher.insert(peer, 10, tx_old);
             let old_guard = PeerGuard {
                 dispatcher: dispatcher.clone(),
@@ -1151,6 +1176,265 @@ mod tests {
             drop(new_guard);
             assert!(matches!(
                 dispatcher.push_message(&peer, "gone".to_owned()),
+                Err(PushMessageError::NoSuchPeer)
+            ));
+        });
+    }
+
+    #[test]
+    fn in_memory_request_size_limit() {
+        let rt = RuntimeBuilder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let mut handler = MetaIoHandler::<TestMeta>::with_compatibility(
+                Compatibility::Both,
+            );
+            {
+                let calls = calls.clone();
+                handler.add_method_with_meta(
+                    "echo",
+                    move |params: Params, _meta: TestMeta| {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        async move { Ok(params.into()) }
+                    },
+                );
+            }
+            let handler = Arc::new(handler);
+
+            let run_duplex = |handler: Arc<MetaIoHandler<TestMeta>>,
+                              dispatcher: Dispatcher,
+                              peer_addr: SocketAddr,
+                              conn_id: u64| {
+                let (client, server) = tokio::io::duplex(64 * 1024);
+                let (push_tx, mut push_rx) = mpsc::channel(MAX_QUEUED_PUSHES);
+                dispatcher.insert(peer_addr, conn_id, push_tx);
+                let peer_guard = PeerGuard {
+                    dispatcher,
+                    peer_addr,
+                    conn_id,
+                };
+                let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+                let task = tokio::spawn(async move {
+                    let _keep_shutdown = _shutdown_tx;
+                    let (r, w) = tokio::io::split(server);
+                    handle_connection(
+                        r,
+                        w,
+                        peer_addr,
+                        &handler,
+                        TestMeta { addr: peer_addr },
+                        &mut push_rx,
+                        Some(peer_guard),
+                        &mut shutdown_rx,
+                    )
+                    .await
+                });
+                (client, task)
+            };
+
+            let dispatcher = Dispatcher::new();
+            let peer: SocketAddr = "127.0.0.1:40002".parse().unwrap();
+
+            // 1. Exactly MAX_REQUEST_BYTES (excluding `\n`) is accepted, even
+            // when `read_until` is cancelled mid-line in `select!` to write a
+            // push message and then resumed.
+            let body = r#"{"jsonrpc":"2.0","method":"echo","params":["ok"],"id":1}"#;
+            let mut exact_req = vec![b' '; MAX_REQUEST_BYTES - body.len()];
+            exact_req.extend_from_slice(body.as_bytes());
+            assert_eq!(exact_req.len(), MAX_REQUEST_BYTES);
+            exact_req.push(b'\n');
+
+            let (mut client, task) =
+                run_duplex(handler.clone(), dispatcher.clone(), peer, 1);
+            let split_at = MAX_REQUEST_BYTES / 2;
+            client.write_all(&exact_req[..split_at]).await.unwrap();
+            dispatcher
+                .push_message(&peer, "mid_line_push".to_owned())
+                .unwrap();
+            let mut push_buf = vec![0u8; "mid_line_push\n".len()];
+            client.read_exact(&mut push_buf).await.unwrap();
+            assert_eq!(push_buf.as_slice(), b"mid_line_push\n");
+
+            client.write_all(&exact_req[split_at..]).await.unwrap();
+            client.shutdown().await.unwrap();
+
+            let mut out = String::new();
+            client.read_to_string(&mut out).await.unwrap();
+            task.await.unwrap().unwrap();
+            assert_eq!(out, "{\"jsonrpc\":\"2.0\",\"result\":[\"ok\"],\"id\":1}\n");
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+            // 2. MAX_REQUEST_BYTES + 1 bytes split across `select!` cancellation
+            // (with neither `\n` nor EOF) fails immediately and closes the
+            // connection without invoking jsonrpc-core.
+            let (mut client, task) =
+                run_duplex(handler.clone(), dispatcher.clone(), peer, 2);
+            let first_half = vec![b' '; split_at];
+            client.write_all(&first_half).await.unwrap();
+            dispatcher
+                .push_message(&peer, "mid_oversize_push".to_owned())
+                .unwrap();
+            let mut push_buf = vec![0u8; "mid_oversize_push\n".len()];
+            client.read_exact(&mut push_buf).await.unwrap();
+            assert_eq!(push_buf.as_slice(), b"mid_oversize_push\n");
+
+            let second_half = vec![b' '; MAX_REQUEST_BYTES - split_at + 1];
+            client.write_all(&second_half).await.unwrap();
+
+            let mut rest = Vec::new();
+            client.read_to_end(&mut rest).await.unwrap();
+            let err = task.await.unwrap().unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert!(rest.is_empty());
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert!(matches!(
+                dispatcher.push_message(&peer, "after".to_owned()),
+                Err(PushMessageError::NoSuchPeer)
+            ));
+
+            // 3. Oversized valid JSON line (MAX_REQUEST_BYTES + 1 + `\n`) is
+            // rejected while reading and never reaches jsonrpc-core.
+            let mut over_req = vec![b' '; MAX_REQUEST_BYTES + 1 - body.len()];
+            over_req.extend_from_slice(body.as_bytes());
+            over_req.push(b'\n');
+
+            let (mut client, task) =
+                run_duplex(handler.clone(), dispatcher.clone(), peer, 3);
+            let _ = client.write_all(&over_req).await;
+            let mut rest = Vec::new();
+            client.read_to_end(&mut rest).await.unwrap();
+            let err = task.await.unwrap().unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert!(rest.is_empty());
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        });
+    }
+
+    #[test]
+    fn in_memory_bounded_push_queue_overflow_drains_and_closes() {
+        let rt = RuntimeBuilder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let handler = Arc::new(
+                MetaIoHandler::<TestMeta>::with_compatibility(
+                    Compatibility::Both,
+                ),
+            );
+
+            let run_duplex = |handler: Arc<MetaIoHandler<TestMeta>>,
+                              dispatcher: Dispatcher,
+                              peer_addr: SocketAddr,
+                              conn_id: u64| {
+                let (client, server) = tokio::io::duplex(4096);
+                let (push_tx, mut push_rx) = mpsc::channel(MAX_QUEUED_PUSHES);
+                dispatcher.insert(peer_addr, conn_id, push_tx);
+                let peer_guard = PeerGuard {
+                    dispatcher,
+                    peer_addr,
+                    conn_id,
+                };
+                let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+                let task = tokio::spawn(async move {
+                    let _keep_shutdown = _shutdown_tx;
+                    let (r, w) = tokio::io::split(server);
+                    handle_connection(
+                        r,
+                        w,
+                        peer_addr,
+                        &handler,
+                        TestMeta { addr: peer_addr },
+                        &mut push_rx,
+                        Some(peer_guard),
+                        &mut shutdown_rx,
+                    )
+                    .await
+                });
+                (client, task)
+            };
+
+            let dispatcher = Dispatcher::new();
+            let peer: SocketAddr = "127.0.0.1:40003".parse().unwrap();
+
+            let (mut client1, task1) =
+                run_duplex(handler.clone(), dispatcher.clone(), peer, 1);
+
+            // Fill the bounded push queue without yielding so the connection
+            // task has not drained yet.
+            for i in 0..MAX_QUEUED_PUSHES {
+                dispatcher
+                    .push_message(&peer, format!("job_{}", i))
+                    .unwrap();
+            }
+
+            // Overflowing push must not block, must remove the peer from
+            // Dispatcher, and must return Send(e) with e.is_disconnected() == true.
+            match dispatcher.push_message(&peer, "job_overflow".to_owned()) {
+                Err(PushMessageError::Send(err)) => {
+                    assert!(err.is_disconnected());
+                }
+                other => {
+                    panic!("expected PushMessageError::Send, got: {:?}", other)
+                }
+            }
+            assert!(matches!(
+                dispatcher.push_message(&peer, "after_overflow".to_owned()),
+                Err(PushMessageError::NoSuchPeer)
+            ));
+
+            // Reconnect from the same address before the old connection drains
+            // and drops its PeerGuard.
+            let (mut client2, task2) =
+                run_duplex(handler.clone(), dispatcher.clone(), peer, 2);
+
+            // Old connection must drain all queued pushes and then close cleanly
+            // without waiting for client1 EOF.
+            let mut out1 = String::new();
+            client1.read_to_string(&mut out1).await.unwrap();
+            task1.await.unwrap().unwrap();
+            let lines1: Vec<&str> = out1.lines().collect();
+            assert_eq!(lines1.len(), MAX_QUEUED_PUSHES);
+            assert_eq!(lines1[0], "job_0");
+            assert_eq!(
+                lines1[MAX_QUEUED_PUSHES - 1],
+                format!("job_{}", MAX_QUEUED_PUSHES - 1)
+            );
+
+            // Reconnected peer must remain registered and functional.
+            dispatcher
+                .push_message(&peer, "to_reconnected".to_owned())
+                .unwrap();
+            let mut buf2 = vec![0u8; "to_reconnected\n".len()];
+            client2.read_exact(&mut buf2).await.unwrap();
+            assert_eq!(buf2.as_slice(), b"to_reconnected\n");
+
+            // Normal same-address reconnect (replacing an active connection):
+            // conn 2 drains its queued push and closes, while conn 3 stays live.
+            dispatcher
+                .push_message(&peer, "before_replace".to_owned())
+                .unwrap();
+            let (mut client3, task3) =
+                run_duplex(handler.clone(), dispatcher.clone(), peer, 3);
+
+            let mut out2 = String::new();
+            client2.read_to_string(&mut out2).await.unwrap();
+            task2.await.unwrap().unwrap();
+            assert_eq!(out2, "before_replace\n");
+
+            dispatcher
+                .push_message(&peer, "to_conn3".to_owned())
+                .unwrap();
+            client3.shutdown().await.unwrap();
+            let mut out3 = String::new();
+            client3.read_to_string(&mut out3).await.unwrap();
+            task3.await.unwrap().unwrap();
+            assert_eq!(out3, "to_conn3\n");
+            assert!(matches!(
+                dispatcher.push_message(&peer, "after_conn3".to_owned()),
                 Err(PushMessageError::NoSuchPeer)
             ));
         });
