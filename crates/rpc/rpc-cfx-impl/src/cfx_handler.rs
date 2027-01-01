@@ -5,7 +5,6 @@
 use std::{sync::Arc, thread, time::Duration};
 
 use async_trait::async_trait;
-use bigdecimal::BigDecimal;
 use blockgen::BlockGeneratorTestApi;
 use cfx_addr::Network;
 use cfx_execute_helper::estimation::{
@@ -78,7 +77,6 @@ use cfxkey::Password;
 use diem_crypto::hash::HashValue;
 use jsonrpsee::{core::RpcResult, types::ErrorObjectOwned};
 use log::{debug, info, trace, warn};
-use num_bigint::{BigInt, ToBigInt};
 use primitives::{
     filter::LogFilter, Account, Block, BlockHeader, BlockReceipts, DepositInfo,
     EpochNumber as PrimitiveEpochNumber, StorageKey, StorageRoot, StorageValue,
@@ -89,7 +87,7 @@ use rustc_hex::ToHex;
 use storage_interface::DBReaderForPoW;
 
 use crate::{
-    eth_data_hash, helpers::build_block,
+    common::scale_confirmation_risk, eth_data_hash, helpers::build_block,
     pos_handler::convert_to_pos_epoch_reward,
 };
 
@@ -1552,22 +1550,7 @@ impl CfxRpcServer for CfxHandler {
         let result = consensus_graph
             .confirmation_meter
             .confirmation_risk_by_hash(inner, block_hash.into());
-        if result.is_none() {
-            return Ok(None);
-        }
-        let risk: BigDecimal = result.unwrap().into();
-        let scale = BigInt::parse_bytes(
-            b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
-            16,
-        )
-        .expect("failed to unwrap U256::max into bigInt");
-        let scaled_risk: BigInt = (risk * scale)
-            .to_bigint()
-            .expect("failed to convert scaled risk to bigInt");
-        let (sign, big_endian_bytes) = scaled_risk.to_bytes_be();
-        assert_ne!(sign, num_bigint::Sign::Minus);
-        let rpc_result = U256::from_big_endian(big_endian_bytes.as_slice());
-        Ok(Some(rpc_result.into()))
+        Ok(result.map(scale_confirmation_risk))
     }
 
     async fn get_status(&self) -> RpcResult<RpcStatus> {
