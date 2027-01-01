@@ -101,7 +101,7 @@ pub struct PosBlock {
     hash: PosBlockId,
     epoch: u64,
     round: u64,
-    pivot_decision: H256,
+    pivot_decision: PivotBlockDecision,
     version: u64,
     view: u64,
     /* parent: PosBlockId,
@@ -296,7 +296,16 @@ impl PosHandler {
         self.pos
             .get()?
             .get_committed_block(h)
-            .map(|b| b.pivot_decision)
+            .map(|b| b.pivot_decision.block_hash)
+    }
+
+    pub fn get_pivot_decision_with_height(
+        &self, h: &PosBlockId,
+    ) -> Option<(H256, u64)> {
+        // Return None if `pos` has not been initialized
+        self.pos.get()?.get_committed_block(h).map(|b| {
+            (b.pivot_decision.block_hash, b.pivot_decision.height)
+        })
     }
 
     pub fn get_latest_pos_reference(&self) -> PosBlockId {
@@ -308,7 +317,7 @@ impl PosHandler {
     pub fn latest_committed_summary(&self) -> Option<(u64, u64, H256)> {
         let pos = self.pos.get()?;
         let block = pos.get_committed_block(&pos.latest_block())?;
-        Some((block.epoch, block.round, block.pivot_decision))
+        Some((block.epoch, block.round, block.pivot_decision.block_hash))
     }
 
     pub fn get_pos_view(&self, h: &PosBlockId) -> Option<u64> {
@@ -558,7 +567,7 @@ impl PosInterface for PosConnection {
             hash: *h,
             epoch: committed_block.epoch,
             round: committed_block.round,
-            pivot_decision: committed_block.pivot_decision.block_hash,
+            pivot_decision: committed_block.pivot_decision,
             view: committed_block.view,
             /* parent,
              * author,

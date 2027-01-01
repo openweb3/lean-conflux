@@ -1764,18 +1764,17 @@ impl ConsensusGraphInner {
         match pos_reference {
             None => timer_chain_choice,
             Some(pos_reference) => {
-                let pos_pivot_decision = self
+                let (pos_pivot_decision, pos_pivot_height) = self
                     .pos_verifier
-                    .get_pivot_decision(&pos_reference)
+                    .get_pivot_decision_with_height(&pos_reference)
                     .expect("pos_reference checked");
+                let pos_pivot_height = self
+                    .data_man
+                    .block_height_by_hash(&pos_pivot_decision)
+                    .unwrap_or(pos_pivot_height);
                 self.compute_force_confirm(
                     timer_chain_choice,
-                    &(
-                        pos_pivot_decision,
-                        self.data_man
-                            .block_height_by_hash(&pos_pivot_decision)
-                            .expect("pos pivot decision checked"),
-                    ),
+                    &(pos_pivot_decision, pos_pivot_height),
                 )
             }
         }
@@ -3976,24 +3975,30 @@ impl ConsensusGraphInner {
     /// pos_reference or the pos_reference does not exist.
     fn get_pos_reference_pivot_decision(
         &self, block_hash: &H256,
-    ) -> Result<H256, String> {
+    ) -> Result<(H256, u64), String> {
         let pos_reference = self
             .data_man
             .pos_reference_by_hash(block_hash)
             .ok_or("header exist".to_string())?
             .ok_or("pos reference checked in sync graph".to_string())?;
         self.pos_verifier
-            .get_pivot_decision(&pos_reference)
+            .get_pivot_decision_with_height(&pos_reference)
             .ok_or("pos validity checked in sync graph".to_string())
     }
 
     fn update_pos_pivot_decision(&mut self, me: usize) {
         let h = self.arena[me].hash;
-        if let Ok(pivot_decision) = self.get_pos_reference_pivot_decision(&h) {
+        if let Ok((pivot_decision, pos_pivot_height)) =
+            self.get_pos_reference_pivot_decision(&h)
+        {
             let pivot_decision_height = self
                 .data_man
                 .block_height_by_hash(&pivot_decision)
-                .expect("pos_reference checked");
+                .unwrap_or(pos_pivot_height);
+            self.data_man.maybe_update_protected_pos_pivot_decision(
+                pivot_decision,
+                pivot_decision_height,
+            );
             if pivot_decision_height > self.best_pos_pivot_decision.1 {
                 self.best_pos_pivot_decision =
                     (pivot_decision, pivot_decision_height);

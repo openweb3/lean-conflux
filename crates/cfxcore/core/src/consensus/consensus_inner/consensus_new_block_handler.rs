@@ -861,15 +861,24 @@ impl ConsensusNewBlockHandler {
             .pos_verifier
             .is_enabled_at_height(inner.arena[new].height)
         {
-            let pivot_decision = inner
+            let (pivot_decision, pivot_decision_height) = inner
                 .get_pos_reference_pivot_decision(&inner.arena[new].hash)
                 .expect("pos reference checked");
             match inner.hash_to_arena_indices.get(&pivot_decision) {
                 // Pivot decision is before checkpoint or fake.
                 // Check if it's on the pivot chain.
                 None => {
+                    if inner.pivot_block_processed(&pivot_decision)
+                        || inner.data_man.is_pruned_pos_pivot_decision(
+                            &pivot_decision,
+                            pivot_decision_height,
+                            self.pos_verifier.enable_height(),
+                        )
+                    {
+                        return true;
+                    }
                     warn!("Possibly partial invalid due to pos_reference's pivot decision not in consensus graph");
-                    return inner.pivot_block_processed(&pivot_decision);
+                    return false;
                 }
                 Some(pivot_decision_arena_index) => {
                     if inner.lca(new, *pivot_decision_arena_index)

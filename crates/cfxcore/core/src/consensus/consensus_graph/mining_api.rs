@@ -80,12 +80,17 @@ impl ConsensusGraph {
             if let Some(pos_ref) = &pos_reference {
                 loop {
                     let inner = self.inner.read();
-                    let pivot_decision = inner
+                    let (pivot_decision, pivot_decision_height) = inner
                         .pos_verifier
-                        .get_pivot_decision(pos_ref)
+                        .get_pivot_decision_with_height(pos_ref)
                         .expect("pos ref committed");
                     if inner.hash_to_arena_indices.contains_key(&pivot_decision)
                         || inner.pivot_block_processed(&pivot_decision)
+                        || inner.data_man.is_pruned_pos_pivot_decision(
+                            &pivot_decision,
+                            pivot_decision_height,
+                            inner.pos_verifier.enable_height(),
+                        )
                     {
                         // If this pos ref is processed in catching-up, its
                         // pivot decision may have not been processed
