@@ -424,9 +424,11 @@ impl ScopedStatement {
     /// infinity.
     unsafe fn new<'a>(scoped_statement: Statement<'a>) -> Self {
         Self {
-            stmt: std::mem::transmute::<Statement<'a>, Statement<'static>>(
-                scoped_statement,
-            ),
+            stmt: unsafe {
+                std::mem::transmute::<Statement<'a>, Statement<'static>>(
+                    scoped_statement,
+                )
+            },
         }
     }
 
