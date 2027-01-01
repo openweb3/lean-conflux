@@ -19,9 +19,7 @@ use rand_08::{prelude::StdRng, rngs::OsRng, SeedableRng};
 use threadpool::ThreadPool;
 
 use blockgen::BlockGenerator;
-use cfx_executor::machine::{
-    Machine, VmFactory, DEFAULT_BYTECODE_CACHE_BYTES,
-};
+use cfx_executor::machine::{Machine, VmFactory, DEFAULT_BYTECODE_CACHE_BYTES};
 use cfx_parameters::genesis::{
     DEV_GENESIS_KEY_PAIR_2, GENESIS_ACCOUNT_ADDRESS,
 };

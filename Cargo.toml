@@ -409,7 +409,6 @@ unexpected = { git = "https://github.com/Conflux-Chain/conflux-parity-deps.git",
 ethereum-types = "0.16.0"
 parity-wordlist = { git = "https://github.com/Conflux-Chain/conflux-parity-deps.git", rev = "08d6a6df3caa0a169177e22a7d082ce97b2830ae" }
 parity-path = "0.1"
-ctrlc = { git = "https://github.com/paritytech/rust-ctrlc.git", rev = "b523017108bb2d571a7a69bd97bc406e63bc7a9d" }
 ethcore-bytes = "0.1.1"
 
 # misc-testing
