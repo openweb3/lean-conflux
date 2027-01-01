@@ -1567,6 +1567,7 @@ dependencies = [
  "rlp 0.6.1",
  "rlp-derive",
  "serde",
+ "strum 0.28.0",
  "strum_macros 0.28.0",
 ]
 
@@ -1617,6 +1618,7 @@ dependencies = [
  "serde",
  "serde_derive",
  "serde_json",
+ "strum 0.28.0",
  "strum_macros 0.28.0",
 ]
 
