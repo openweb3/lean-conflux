@@ -247,12 +247,11 @@ impl SynchronizationPhaseTrait for CatchUpSyncBlockHeaderPhase {
         &self, _io: &dyn NetworkContext,
         _sync_handler: &SynchronizationProtocolHandler,
     ) -> SyncPhaseType {
-        if !self.graph.consensus.has_snapshot_sync_ancestry() {
-            return self.phase_type();
-        }
         let median_epoch = match self.syn.median_epoch_from_normal_peers() {
             None => {
-                return if self.syn.allow_phase_change_without_peer() {
+                return if self.syn.allow_phase_change_without_peer()
+                    && self.graph.consensus.has_snapshot_sync_ancestry()
+                {
                     SyncPhaseType::CatchUpCheckpoint
                 } else {
                     self.phase_type()

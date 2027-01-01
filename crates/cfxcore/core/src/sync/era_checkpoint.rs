@@ -21,7 +21,14 @@ use std::{
 use tiny_keccak::{Hasher, Keccak};
 
 pub const CHECKPOINT_BUNDLE_VERSION: u32 = 1;
-pub const DEFAULT_BOUNDARY_HEADER_WINDOW: u64 = 64;
+/// Number of epochs before `era_epoch` included in checkpoint boundary headers
+/// and epoch sets. Sized to cover worst-case PoS pivot decision lookback
+/// (`pos_pivot_decision_defer_epoch_count` up to 50 + up to 2
+/// `POS_TERM_EPOCHS` of 60 = 170 epochs) while staying within
+/// `MAX_EXECUTED_EPOCH_SETS = 256`, so `block_header_by_hash`,
+/// `local_block_info_by_hash`, and `executed_epoch_set_hashes_from_db` are all
+/// present for pre-checkpoint PoS pivot decisions.
+pub const DEFAULT_BOUNDARY_HEADER_WINDOW: u64 = 180;
 pub const MAX_BOUNDARY_HEADERS: usize = 8_192;
 pub const MAX_EXECUTED_EPOCH_SETS: usize = 256;
 pub const MAX_EPOCH_SET_HASHES: usize = 4_096;
@@ -1636,6 +1643,7 @@ mod tests {
             parent = hash;
         }
 
+        let era_seq = DEFAULT_BOUNDARY_HEADER_WINDOW + 100;
         let (era_hash, era_block) = create_simple_block_impl(
             parent,
             vec![],
@@ -1654,7 +1662,7 @@ mod tests {
             &era_hash,
             LocalBlockInfo::new(
                 BlockStatus::Valid,
-                100,
+                era_seq,
                 data_man.get_instance_id(),
             ),
         );
@@ -1690,7 +1698,7 @@ mod tests {
             &child_hash,
             LocalBlockInfo::new(
                 BlockStatus::Valid,
-                101,
+                era_seq + 1,
                 data_man.get_instance_id(),
             ),
         );
@@ -1722,7 +1730,7 @@ mod tests {
             &stable_hash,
             LocalBlockInfo::new(
                 BlockStatus::Valid,
-                105,
+                era_seq + 5,
                 data_man.get_instance_id(),
             ),
         );
@@ -2695,6 +2703,8 @@ mod tests {
             &era2,
             LocalBlockInfo::new(era_info.get_status(), 5_000, 9),
         );
+        let boundary_start =
+            *required_boundary_header_epochs(era_epoch_count).start();
         for epoch in required_boundary_header_epochs(era_epoch_count) {
             if epoch == era_epoch_count {
                 continue;
@@ -2705,7 +2715,7 @@ mod tests {
                     &h,
                     LocalBlockInfo::new(
                         info.get_status(),
-                        4_000 - (epoch - 19_900),
+                        4_000 - (epoch - boundary_start),
                         9,
                     ),
                 );
@@ -2765,7 +2775,7 @@ mod tests {
             &tall_hash,
             LocalBlockInfo::new(
                 BlockStatus::Valid,
-                80,
+                DEFAULT_BOUNDARY_HEADER_WINDOW + 80,
                 dm.get_instance_id(),
             ),
         );
@@ -2834,7 +2844,7 @@ mod tests {
             &new_era_hash,
             LocalBlockInfo::new(
                 BlockStatus::Valid,
-                100,
+                DEFAULT_BOUNDARY_HEADER_WINDOW + 100,
                 dm.get_instance_id(),
             ),
         );
@@ -3124,5 +3134,219 @@ mod tests {
             );
         assert!(consensus.has_snapshot_sync_ancestry());
         assert!(consensus.catch_up_completed(4));
+    }
+
+    #[test]
+    fn test_multi_block_era_epoch_survives_pivot_extension_and_reopen() {
+        primitives::block_header::CIP112_TRANSITION_HEIGHT
+            .get_or_init(|| u64::MAX);
+        let era_epoch_count = 20_000;
+        let era_seq = DEFAULT_BOUNDARY_HEADER_WINDOW + 100;
+        let src_dir = TempDir::new();
+        let src_dm = make_data_man(src_dir.path());
+        let (_genesis, era_hash, _) =
+            populate_source_db(&src_dm, era_epoch_count);
+
+        let era_parent = *src_dm
+            .block_header_by_hash(&era_hash)
+            .unwrap()
+            .parent_hash();
+        let (extra_exec_hash, extra_exec_block) = create_simple_block_impl(
+            era_parent,
+            vec![],
+            era_epoch_count,
+            U256::from(201),
+            U256::from(10),
+            (DEFAULT_BOUNDARY_HEADER_WINDOW + 2) as u32,
+            false,
+        );
+        src_dm.insert_block_header(
+            extra_exec_hash,
+            Arc::new(extra_exec_block.block_header.clone()),
+            true,
+        );
+        src_dm.insert_local_block_info(
+            &extra_exec_hash,
+            LocalBlockInfo::new(
+                BlockStatus::Valid,
+                era_seq - 1,
+                src_dm.get_instance_id(),
+            ),
+        );
+
+        let (extra_skip_hash, extra_skip_block) = create_simple_block_impl(
+            era_parent,
+            vec![],
+            era_epoch_count,
+            U256::from(202),
+            U256::from(10),
+            (DEFAULT_BOUNDARY_HEADER_WINDOW + 2) as u32,
+            false,
+        );
+        src_dm.insert_block_header(
+            extra_skip_hash,
+            Arc::new(extra_skip_block.block_header.clone()),
+            true,
+        );
+        src_dm.insert_local_block_info(
+            &extra_skip_hash,
+            LocalBlockInfo::new(
+                BlockStatus::PartialInvalid,
+                era_seq - 1,
+                src_dm.get_instance_id(),
+            ),
+        );
+
+        src_dm.insert_executed_epoch_set_hashes_to_db(
+            era_epoch_count,
+            &vec![extra_exec_hash, era_hash],
+        );
+        src_dm.insert_skipped_epoch_set_hashes_to_db(
+            era_epoch_count,
+            &vec![extra_skip_hash],
+        );
+
+        let bundle = EraCheckpointBundle::extract_from_data_manager(
+            &src_dm,
+            era_epoch_count,
+            &test_pow_config(),
+        )
+        .expect("extract multi-block era bundle");
+        let bundle_hash = bundle.bundle_hash();
+
+        // PoS pivot decision lookback heights must be covered by the widened window.
+        for pos_height in [19_920u64, 19_860u64] {
+            let (_, exec_hashes) = bundle
+                .executed_epoch_sets
+                .iter()
+                .find(|(e, _)| *e == pos_height)
+                .unwrap_or_else(|| {
+                    panic!("missing executed_epoch_set for {pos_height}")
+                });
+            let pivot = exec_hashes
+                .last()
+                .expect("non-empty executed epoch set for PoS height");
+            assert!(
+                bundle.boundary_headers.iter().any(|entry| entry.hash == *pivot),
+                "missing boundary header for PoS height {pos_height}"
+            );
+        }
+
+        let target_dir = TempDir::new();
+        let pow = Arc::new(PowComputer::new(true));
+        let (target_dm, _genesis) = initialize_data_manager(
+            target_dir.path().to_str().unwrap(),
+            DbType::Rocksdb,
+            pow.clone(),
+            VmFactory::new(1024 * 32),
+        );
+        assert!(bundle
+            .apply_to_fresh_db(
+                &target_dm,
+                era_epoch_count,
+                &test_pow_config(),
+                bundle_hash,
+            )
+            .expect("apply multi-block era bundle"));
+
+        for pos_height in [19_920u64, 19_860u64] {
+            let exec_hashes = target_dm
+                .executed_epoch_set_hashes_from_db(pos_height)
+                .expect("PoS executed_epoch_set in db");
+            let pivot = exec_hashes.last().expect("non-empty PoS exec set");
+            assert!(target_dm.block_header_by_hash(pivot).is_some());
+            assert!(target_dm.local_block_info_by_hash(pivot).is_some());
+        }
+
+        let (sync_graph, consensus) =
+            initialize_synchronization_graph_with_data_manager(
+                target_dm.clone(),
+                1,
+                1,
+                1,
+                1,
+                era_epoch_count,
+                pow.clone(),
+                VmFactory::new(1024 * 32),
+            );
+
+        // Extend pivot_chain by 6 blocks so pivot_chain.len() passes
+        // EPOCH_SET_PERSISTENCE_DELAY (5) and hits start_pivot_index == 0.
+        let mut parent = bundle.era_pivot_hash;
+        for step in 1..=6u64 {
+            let difficulty = consensus.expected_difficulty(&parent);
+            let (child_hash, mut child_block) = create_simple_block_impl(
+                parent,
+                vec![],
+                era_epoch_count + step,
+                U256::from(200 + step),
+                difficulty,
+                (DEFAULT_BOUNDARY_HEADER_WINDOW + 10 + step) as u32,
+                false,
+            );
+            let (insert_res, _) = sync_graph.insert_block_header(
+                &mut child_block.block_header,
+                false,
+                false,
+                true,
+                true,
+            );
+            assert!(matches!(
+                insert_res,
+                crate::sync::synchronization_graph::BlockHeaderInsertionResult::NewValid
+            ));
+            let deadline =
+                std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while sync_graph.is_consensus_worker_busy() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for consensus worker on step {step}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            parent = child_hash;
+        }
+
+        assert_eq!(consensus.best_epoch_number(), era_epoch_count + 6);
+        assert_eq!(
+            target_dm.executed_epoch_set_hashes_from_db(era_epoch_count),
+            Some(vec![extra_exec_hash, era_hash])
+        );
+        assert_eq!(
+            target_dm.skipped_epoch_set_hashes_from_db(era_epoch_count),
+            Some(vec![extra_skip_hash])
+        );
+
+        let reexported = EraCheckpointBundle::extract_from_data_manager(
+            &target_dm,
+            era_epoch_count,
+            &test_pow_config(),
+        )
+        .expect("re-export after 6 pivot extensions must succeed");
+        assert_eq!(reexported.bundle_hash(), bundle_hash);
+        assert_eq!(reexported, bundle);
+
+        drop((sync_graph, consensus, target_dm));
+        let (reopened_dm, _genesis) = initialize_data_manager(
+            target_dir.path().to_str().unwrap(),
+            DbType::Rocksdb,
+            pow.clone(),
+            VmFactory::new(1024 * 32),
+        );
+        let (_reopened_sync, reopened_consensus) =
+            initialize_synchronization_graph_with_data_manager(
+                reopened_dm,
+                1,
+                1,
+                1,
+                1,
+                era_epoch_count,
+                pow,
+                VmFactory::new(1024 * 32),
+            );
+        assert_eq!(
+            reopened_consensus.inner.read().get_cur_era_genesis_height(),
+            era_epoch_count
+        );
     }
 }

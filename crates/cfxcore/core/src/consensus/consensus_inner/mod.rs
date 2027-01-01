@@ -746,6 +746,13 @@ impl ConsensusGraphInner {
     }
 
     fn persist_epoch_set_hashes(&mut self, pivot_index: usize) {
+        if pivot_index == 0 && self.cur_era_genesis_height > 0 {
+            // The era genesis epoch was already persisted before checkpoint
+            // formation (or imported via checkpoint sync). Its arena node no
+            // longer has pre-checkpoint blocks in the era epoch, so overwriting
+            // DB here would clobber multi-block executed/skipped epoch sets.
+            return;
+        }
         let height = self.pivot_index_to_height(pivot_index);
         let arena_index = self.pivot_chain[pivot_index];
         let epoch_set_hashes = self

@@ -120,10 +120,15 @@ fn is_loopback_url(parsed: &Url) -> bool {
 }
 
 fn validate_redirect_target(
-    seen_https: bool, initial_is_loopback: bool, allow_remote_http: bool,
+    seen_https: bool, initial_url: &Url, allow_remote_http: bool,
     target_url: &Url,
 ) -> Result<(), String> {
+    let initial_is_loopback = is_loopback_url(initial_url);
     match target_url.scheme() {
+        "https" if !initial_is_loopback && is_loopback_url(target_url) => Err(
+            "refusing checkpoint sync redirect from remote host to loopback"
+                .into(),
+        ),
         "https" => Ok(()),
         "http" if seen_https => Err(
             "refusing HTTPS-to-HTTP redirect downgrade for checkpoint sync URL"
@@ -136,6 +141,10 @@ fn validate_redirect_target(
         "http" if !allow_remote_http && !is_loopback_url(target_url) => Err(
             "refusing unpinned checkpoint sync redirect to remote HTTP".into(),
         ),
+        "http" if target_url.origin() != initial_url.origin() => Err(
+            "refusing cross-origin HTTP redirect for checkpoint sync URL"
+                .into(),
+        ),
         "http" => Ok(()),
         other => Err(format!(
             "refusing checkpoint sync redirect to unsupported scheme {:?}",
@@ -147,13 +156,10 @@ fn validate_redirect_target(
 fn build_checkpoint_http_client(
     normalized_url: &str, timeout: Duration, allow_remote_http: bool,
 ) -> Result<reqwest::Client, String> {
-    let parsed_initial = Url::parse(normalized_url).ok();
-    let initial_is_https = parsed_initial
-        .as_ref()
-        .is_some_and(|u| u.scheme() == "https");
-    let initial_is_loopback = parsed_initial
-        .as_ref()
-        .is_some_and(is_loopback_url);
+    let parsed_initial = Url::parse(normalized_url)
+        .map_err(|e| format!("invalid checkpoint sync URL: {}", e))?;
+    let initial_is_https = parsed_initial.scheme() == "https";
+    let initial_is_loopback = is_loopback_url(&parsed_initial);
     let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
         if attempt.previous().len() >= MAX_HTTP_REDIRECTS {
             return attempt.error("too many redirects");
@@ -162,7 +168,7 @@ fn build_checkpoint_http_client(
             || attempt.previous().iter().any(|u| u.scheme() == "https");
         match validate_redirect_target(
             seen_https,
-            initial_is_loopback,
+            &parsed_initial,
             allow_remote_http,
             attempt.url(),
         ) {
@@ -358,6 +364,18 @@ pub fn bootstrap_from_checkpoint_sync_url(
     if conf.raw_conf.sync_state_starting_epoch.is_some() {
         return Err(
             "checkpoint_sync_url cannot be combined with sync_state_starting_epoch"
+                .into(),
+        );
+    }
+    if conf.raw_conf.enable_static_files
+        || conf
+            .raw_conf
+            .storage_profile
+            .as_deref()
+            .is_some_and(|p| p.eq_ignore_ascii_case("archive"))
+    {
+        return Err(
+            "checkpoint_sync_url cannot be combined with enable_static_files or archive storage_profile"
                 .into(),
         );
     }
@@ -836,6 +854,7 @@ mod tests {
             parent = hash;
         }
 
+        let era_seq = DEFAULT_BOUNDARY_HEADER_WINDOW + 100;
         let (era_hash, era_block) = create_simple_block_impl(
             parent,
             vec![],
@@ -854,7 +873,7 @@ mod tests {
             &era_hash,
             LocalBlockInfo::new(
                 BlockStatus::Valid,
-                100,
+                era_seq,
                 data_man.get_instance_id(),
             ),
         );
@@ -890,7 +909,7 @@ mod tests {
             &child_hash,
             LocalBlockInfo::new(
                 BlockStatus::Valid,
-                101,
+                era_seq + 1,
                 data_man.get_instance_id(),
             ),
         );
@@ -919,7 +938,7 @@ mod tests {
             &stable_hash,
             LocalBlockInfo::new(
                 BlockStatus::Valid,
-                104,
+                era_seq + 4,
                 data_man.get_instance_id(),
             ),
         );
@@ -1188,62 +1207,124 @@ mod tests {
     fn test_redirect_scheme_and_https_only_client() {
         let https_url =
             Url::parse("https://example.com/v1/checkpoint/latest").unwrap();
+        let cdn_https_url =
+            Url::parse("https://cdn.example.com/v1/checkpoint/latest").unwrap();
+        let loopback_https_url =
+            Url::parse("https://127.0.0.1:8443/v1/checkpoint/latest").unwrap();
+        let remote_http_start = Url::parse("http://example.com/a").unwrap();
         let remote_http_url =
             Url::parse("http://example.com/v1/checkpoint/latest").unwrap();
+        let other_remote_http_url =
+            Url::parse("http://other.example.com/v1/checkpoint/latest")
+                .unwrap();
+        let metadata_http_url =
+            Url::parse("http://169.254.169.254/latest/meta-data/").unwrap();
         let loopback_http_url =
             Url::parse("http://127.0.0.1:12540/v1/checkpoint/latest").unwrap();
         let ftp_url = Url::parse("ftp://example.com/x").unwrap();
         let file_url = Url::parse("file:///etc/passwd").unwrap();
 
+        assert!(validate_redirect_target(true, &https_url, false, &https_url)
+            .is_ok());
         assert!(
-            validate_redirect_target(true, false, false, &https_url).is_ok()
+            validate_redirect_target(true, &https_url, false, &cdn_https_url)
+                .is_ok()
         );
-        assert!(
-            validate_redirect_target(true, false, true, &remote_http_url)
-                .is_err()
-        );
+        assert!(validate_redirect_target(
+            true,
+            &https_url,
+            false,
+            &loopback_https_url
+        )
+        .is_err());
+        assert!(validate_redirect_target(
+            true,
+            &https_url,
+            true,
+            &remote_http_url
+        )
+        .is_err());
         // Multi-hop HTTP -> HTTPS -> HTTP downgrade must also be rejected when
         // seen_https is true even if allow_remote_http is true.
+        assert!(validate_redirect_target(
+            true,
+            &remote_http_start,
+            true,
+            &loopback_http_url
+        )
+        .is_err());
         assert!(
-            validate_redirect_target(true, false, true, &loopback_http_url)
+            validate_redirect_target(true, &https_url, false, &ftp_url)
                 .is_err()
-        );
-        assert!(
-            validate_redirect_target(true, false, false, &ftp_url).is_err()
         );
         // Loopback HTTP must never redirect to remote HTTP even when
         // allow_remote_http is true.
         assert!(validate_redirect_target(
             false,
-            true,
+            &loopback_http_url,
             true,
             &remote_http_url
         )
         .is_err());
         assert!(validate_redirect_target(
             false,
-            true,
+            &loopback_http_url,
             false,
             &loopback_http_url
         )
         .is_ok());
-        assert!(
-            validate_redirect_target(false, true, false, &https_url).is_ok()
-        );
         assert!(validate_redirect_target(
             false,
+            &loopback_http_url,
             false,
+            &https_url
+        )
+        .is_ok());
+        assert!(validate_redirect_target(
+            false,
+            &remote_http_start,
             false,
             &remote_http_url
         )
         .is_err());
-        assert!(
-            validate_redirect_target(false, false, true, &remote_http_url)
-                .is_ok()
-        );
-        assert!(
-            validate_redirect_target(false, false, true, &file_url).is_err()
-        );
+        // Same-origin remote HTTP redirect is allowed when explicitly opted in.
+        assert!(validate_redirect_target(
+            false,
+            &remote_http_start,
+            true,
+            &remote_http_url
+        )
+        .is_ok());
+        // Remote HTTP must not redirect to loopback, metadata/private, or
+        // cross-origin HTTP even when allow_remote_http is true.
+        assert!(validate_redirect_target(
+            false,
+            &remote_http_start,
+            true,
+            &loopback_http_url
+        )
+        .is_err());
+        assert!(validate_redirect_target(
+            false,
+            &remote_http_start,
+            true,
+            &metadata_http_url
+        )
+        .is_err());
+        assert!(validate_redirect_target(
+            false,
+            &remote_http_start,
+            true,
+            &other_remote_http_url
+        )
+        .is_err());
+        assert!(validate_redirect_target(
+            false,
+            &remote_http_start,
+            true,
+            &file_url
+        )
+        .is_err());
 
         let rt = TokioRuntime::new().unwrap();
         let client = build_checkpoint_http_client(
@@ -1781,5 +1862,48 @@ mod tests {
             "unexpected error: {}",
             err
         );
+    }
+
+    #[test]
+    fn test_bootstrap_rejects_enable_static_files() {
+        let dir = TempDir::new();
+        let data_man = make_data_man(dir.path());
+        let rt = TokioRuntime::new().unwrap();
+
+        let mut conf_static = Configuration::default();
+        conf_static.raw_conf.checkpoint_sync_url =
+            Some("http://127.0.0.1:12540/v1/checkpoint/latest".into());
+        conf_static.raw_conf.enable_static_files = true;
+        let err = bootstrap_from_checkpoint_sync_url(
+            &rt,
+            &data_man,
+            &conf_static,
+            NodeType::Full,
+        )
+        .expect_err("enable_static_files must be rejected");
+        assert!(
+            err.contains("enable_static_files"),
+            "unexpected error: {}",
+            err
+        );
+        assert!(is_fresh_for_checkpoint_sync(&data_man));
+
+        let mut conf_archive = Configuration::default();
+        conf_archive.raw_conf.checkpoint_sync_url =
+            Some("http://127.0.0.1:12540/v1/checkpoint/latest".into());
+        conf_archive.raw_conf.storage_profile = Some("archive".into());
+        let err = bootstrap_from_checkpoint_sync_url(
+            &rt,
+            &data_man,
+            &conf_archive,
+            NodeType::Full,
+        )
+        .expect_err("archive storage_profile must be rejected");
+        assert!(
+            err.contains("archive"),
+            "unexpected error: {}",
+            err
+        );
+        assert!(is_fresh_for_checkpoint_sync(&data_man));
     }
 }
