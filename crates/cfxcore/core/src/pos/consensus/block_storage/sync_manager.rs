@@ -1212,18 +1212,22 @@ const MAX_FAILURES_BEFORE_SHRINK: u32 = 2;
 const PEER_FAILURE_COOLDOWN: Duration = Duration::from_secs(3);
 
 /// Returns exponentially increasing timeout capped at `RETRIEVAL_MAX_TIMEOUT`.
-/// Catch-up batches larger than `RETRIEVAL_BATCH_TIMEOUT_THRESHOLD` start at
-/// `RETRIEVAL_BATCH_INITIAL_TIMEOUT` so healthy WAN peers are not aborted
-/// prematurely (producing `RequestNotFound` responses when replies arrive).
+/// Catch-up batches larger than `RETRIEVAL_BATCH_TIMEOUT_THRESHOLD` use
+/// `RETRIEVAL_BATCH_INITIAL_TIMEOUT` as a floor on the standard backoff so
+/// healthy WAN peers are not aborted prematurely (producing `RequestNotFound`
+/// responses when replies arrive) while still reserving budget within
+/// `RETRIEVAL_MAX_TOTAL_WAIT` to shrink down to smaller batches.
 fn retrieval_timeout(attempt: u32, batch_size: u64) -> Duration {
     assert!(attempt > 0, "retrieval_timeout attempt can't be 0");
-    let base = if batch_size > RETRIEVAL_BATCH_TIMEOUT_THRESHOLD {
-        RETRIEVAL_BATCH_INITIAL_TIMEOUT
-    } else {
-        RETRIEVAL_INITIAL_TIMEOUT
-    };
     let exp = RETRIEVAL_MAX_EXP.min(attempt - 1); // [0..RETRIEVAL_MAX_EXP]
-    base.saturating_mul(2_u32.pow(exp)).min(RETRIEVAL_MAX_TIMEOUT)
+    let timeout = RETRIEVAL_INITIAL_TIMEOUT
+        .saturating_mul(2_u32.pow(exp))
+        .min(RETRIEVAL_MAX_TIMEOUT);
+    if batch_size > RETRIEVAL_BATCH_TIMEOUT_THRESHOLD {
+        timeout.max(RETRIEVAL_BATCH_INITIAL_TIMEOUT)
+    } else {
+        timeout
+    }
 }
 
 #[cfg(test)]
@@ -2957,11 +2961,61 @@ mod tests {
         }
         for large in [5, 60, 128] {
             assert_eq!(retrieval_timeout(1, large), Duration::from_secs(3));
-            assert_eq!(retrieval_timeout(2, large), Duration::from_secs(6));
-            assert_eq!(retrieval_timeout(3, large), Duration::from_secs(12));
-            assert_eq!(retrieval_timeout(4, large), Duration::from_secs(16));
+            assert_eq!(retrieval_timeout(2, large), Duration::from_secs(3));
+            assert_eq!(retrieval_timeout(3, large), Duration::from_secs(4));
+            assert_eq!(retrieval_timeout(4, large), Duration::from_secs(8));
             assert_eq!(retrieval_timeout(5, large), Duration::from_secs(16));
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn request_block_fallback_recovers_at_32_after_full_timeouts(
+    ) -> anyhow::Result<()> {
+        let peers: Vec<AccountAddress> =
+            (1u8..=6).map(|i| AccountAddress::new([i; 32])).collect();
+        let p1 = peers[0];
+        let block_id = HashValue::zero();
+        let calls = Arc::new(Mutex::new(Vec::<(u64, Duration)>::new()));
+        let calls_ref = Arc::clone(&calls);
+
+        let (_blocks, used_batch_size) = request_block_with_fallback(
+            &peers,
+            p1,
+            None,
+            None,
+            128,
+            block_id,
+            RETRIEVAL_MAX_TOTAL_WAIT,
+            move |_peer, batch_size, timeout| {
+                let calls = Arc::clone(&calls_ref);
+                async move {
+                    calls.lock().push((batch_size, timeout));
+                    if batch_size > 60 {
+                        tokio::time::sleep(timeout).await;
+                        Err(format_err!("timeout"))
+                    } else {
+                        Ok(BlockRetrievalResponse::new(
+                            BlockRetrievalStatus::Succeeded,
+                            vec![],
+                        ))
+                    }
+                }
+            },
+        )
+        .await?;
+
+        assert_eq!(used_batch_size, 32);
+        assert_eq!(
+            *calls.lock(),
+            vec![
+                (128, Duration::from_secs(3)),
+                (128, Duration::from_secs(3)),
+                (64, Duration::from_secs(4)),
+                (64, Duration::from_secs(8)),
+                (32, Duration::from_secs(14)),
+            ]
+        );
+        Ok(())
     }
 
     #[tokio::test]
