@@ -419,10 +419,9 @@ proptest-derive = "0.9"
 # dbs
 sqlite = "0.25"
 sqlite3-sys = "0.12"
+# Only here to build the bundled SQLite instead of linking the system library.
+sqlite3-src = { version = "0.2", features = ["bundled"] }
 kvdb = "0.13"
 influx_db_client = { version = "0.7", default-features = false, features = ["native-tls-no-alpn"] }
 # conflux forked crates
 rocksdb = { git = "https://github.com/Conflux-Chain/rust-rocksdb.git", rev = "4e6110aff206c97c9c8fb706feb3790476e8b03c" }
-
-[patch.crates-io]
-sqlite3-sys = { git = "https://github.com/Conflux-Chain/sqlite3-sys.git", rev = "1de8e5998f7c2d919336660b8ef4e8f52ac43844" }
