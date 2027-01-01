@@ -33,7 +33,7 @@ lazy_static = { workspace = true }
 parking_lot = { workspace = true }
 openssl = "0.10"
 diem-logger = { workspace = true }
-pkcs8 = {version = "0.7.5", features = ["encryption", "std"]}
+pkcs8 = { version = "0.11", features = ["encryption", "std"] }
 
 
 [dev-dependencies]
