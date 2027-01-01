@@ -21,7 +21,7 @@
 // See http://www.gnu.org/licenses/
 
 use crate::{node_table::NodeEndpoint, NatType};
-use igd::{search_gateway, PortMappingProtocol, SearchOptions};
+use igd_next::{search_gateway, PortMappingProtocol, SearchOptions};
 use ipnetwork::IpNetwork;
 use log::{debug, trace};
 use natpmp::{Natpmp, Protocol, Response};
@@ -334,13 +334,11 @@ fn search_upnp(local: &NodeEndpoint) -> Option<NodeEndpoint> {
     let local_port = local_addr.port();
     let local_udp_port = local.udp_port;
 
-    let search_options = SearchOptions {
-        timeout: Some(Duration::new(5, 0)),
-        // igd 0.7 used port 0 by default.
-        // Let's not change this behaviour
-        bind_addr: SocketAddr::V4(SocketAddrV4::new(local_ip, 0)),
-        ..Default::default()
-    };
+    let mut search_options = SearchOptions::default();
+    search_options.timeout = Some(Duration::new(5, 0));
+    // igd 0.7 used port 0 by default.
+    // Let's not change this behaviour
+    search_options.bind_addr = SocketAddr::V4(SocketAddrV4::new(local_ip, 0));
 
     ::std::thread::scope(|_| {
         let gateway = match search_gateway(search_options) {
@@ -356,7 +354,14 @@ fn search_upnp(local: &NodeEndpoint) -> Option<NodeEndpoint> {
                 debug!("IP request error: {}", err);
                 return None;
             }
-            Ok(external_addr) => external_addr,
+            Ok(IpAddr::V4(external_addr)) => external_addr,
+            Ok(IpAddr::V6(external_addr)) => {
+                debug!(
+                    "UPnP returned unsupported IPv6 external ip: {}",
+                    external_addr
+                );
+                return None;
+            }
         };
 
         debug!("UPnP gets external ip: {}", external_addr);
@@ -374,7 +379,7 @@ fn search_upnp(local: &NodeEndpoint) -> Option<NodeEndpoint> {
 
         let tcp_port = match gateway.add_any_port(
             PortMappingProtocol::TCP,
-            SocketAddrV4::new(client_ip, local_port),
+            SocketAddr::V4(SocketAddrV4::new(client_ip, local_port)),
             0,
             "Conflux Node/TCP",
         ) {
@@ -388,7 +393,7 @@ fn search_upnp(local: &NodeEndpoint) -> Option<NodeEndpoint> {
 
         let udp_port = match gateway.add_any_port(
             PortMappingProtocol::UDP,
-            SocketAddrV4::new(client_ip, local_udp_port),
+            SocketAddr::V4(SocketAddrV4::new(client_ip, local_udp_port)),
             0,
             "Conflux Node/UDP",
         ) {
