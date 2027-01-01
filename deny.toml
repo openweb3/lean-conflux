@@ -78,11 +78,6 @@ ignore = [
 
     # paste unmaintained; external transitive dep, no fix until upstream.
     "RUSTSEC-2024-0436",
-    # instant unmaintained; pulled by parking_lot 0.11, held by the abandoned
-    # jsonrpc-tcp-server 18 (via cfx-stratum). prometheus already moved to
-    # parking_lot 0.12 in 0.13+, but jsonrpc-tcp-server has no such release, so
-    # the instant edge stays until cfx-stratum drops parity jsonrpc.
-    "RUSTSEC-2024-0384",
     # log4rs 1.4 still requires serde_yaml 0.9 -> unsafe-libyaml. This is an
     # unmaintained advisory; there is no released log4rs backend migration.
     # Track https://github.com/estk/log4rs/issues/436 and remove this exception

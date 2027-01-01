@@ -1307,7 +1307,7 @@ dependencies = [
  "lazy_static",
  "log",
  "metrics",
- "parking_lot 0.12.1",
+ "parking_lot",
  "primitives",
  "rand 0.9.3",
  "txgen",
@@ -1479,7 +1479,7 @@ dependencies = [
  "diem-logger",
  "diem-types",
  "executor-types",
- "parking_lot 0.12.1",
+ "parking_lot",
  "serde",
  "storage-interface",
 ]
@@ -1590,7 +1590,7 @@ dependencies = [
  "log",
  "metrics",
  "network",
- "parking_lot 0.12.1",
+ "parking_lot",
  "primitives",
  "rand 0.9.3",
  "tempfile",
@@ -1680,7 +1680,7 @@ dependencies = [
  "keccak-hash",
  "lazy_static",
  "log",
- "parking_lot 0.12.1",
+ "parking_lot",
  "pow-types",
  "primitives",
  "rayon",
@@ -1705,7 +1705,7 @@ dependencies = [
  "log",
  "malloc_size_of",
  "malloc_size_of_derive",
- "parking_lot 0.12.1",
+ "parking_lot",
  "primitives",
  "rlp 0.6.1",
  "rlp-derive",
@@ -1805,7 +1805,7 @@ dependencies = [
  "keccak-hash",
  "log",
  "lru-cache",
- "parking_lot 0.12.1",
+ "parking_lot",
  "primitives",
  "revm-bytecode",
  "revm-context-interface",
@@ -1830,7 +1830,7 @@ dependencies = [
  "cfxcore-accounts",
  "jsonrpsee",
  "network",
- "parking_lot 0.12.1",
+ "parking_lot",
  "rand 0.9.3",
  "serde",
  "strum 0.28.0",
@@ -1892,7 +1892,7 @@ dependencies = [
  "network",
  "num-bigint",
  "parity-version",
- "parking_lot 0.12.1",
+ "parking_lot",
  "primitives",
  "random-crash",
  "rlp 0.6.1",
@@ -1991,7 +1991,7 @@ dependencies = [
  "jsonrpsee",
  "keccak-hash",
  "log",
- "parking_lot 0.12.1",
+ "parking_lot",
  "primitives",
  "rustc-hex",
  "solidity-abi",
@@ -2038,7 +2038,7 @@ dependencies = [
  "lazy_static",
  "log",
  "metrics",
- "parking_lot 0.12.1",
+ "parking_lot",
  "thiserror 2.0.18",
  "throttling",
  "tokio",
@@ -2085,7 +2085,7 @@ dependencies = [
  "cfx-util-macros",
  "hashbrown 0.7.2",
  "log",
- "parking_lot 0.12.1",
+ "parking_lot",
  "primitives",
  "rlp 0.6.1",
  "tiny-keccak",
@@ -2115,7 +2115,7 @@ dependencies = [
  "malloc_size_of",
  "malloc_size_of_derive",
  "memoffset",
- "parking_lot 0.12.1",
+ "parking_lot",
  "primitives",
  "rand 0.9.3",
  "rand_chacha 0.9.0",
@@ -2139,10 +2139,9 @@ dependencies = [
  "cfx-types",
  "env_logger",
  "jsonrpc-core",
- "jsonrpc-tcp-server",
  "keccak-hash",
  "log",
- "parking_lot 0.12.1",
+ "parking_lot",
  "tokio",
 ]
 
@@ -2269,7 +2268,7 @@ dependencies = [
  "num-derive",
  "num-traits",
  "once_cell",
- "parking_lot 0.12.1",
+ "parking_lot",
  "pos-ledger-db",
  "pow-types",
  "primitives",
@@ -2317,7 +2316,7 @@ dependencies = [
  "cfxkey",
  "cfxstore",
  "log",
- "parking_lot 0.12.1",
+ "parking_lot",
  "serde",
  "serde_derive",
  "serde_json",
@@ -2341,7 +2340,7 @@ dependencies = [
  "lru-cache",
  "malloc_size_of",
  "malloc_size_of_derive",
- "parking_lot 0.12.1",
+ "parking_lot",
  "primal",
  "primitives",
  "static_assertions",
@@ -2360,7 +2359,7 @@ dependencies = [
  "log",
  "malloc_size_of",
  "malloc_size_of_derive",
- "parking_lot 0.12.1",
+ "parking_lot",
  "primitives",
  "rand 0.9.3",
  "rlp 0.6.1",
@@ -2414,7 +2413,7 @@ dependencies = [
  "libc",
  "log",
  "parity-wordlist",
- "parking_lot 0.12.1",
+ "parking_lot",
  "rand 0.9.3",
  "rustc-hex",
  "serde",
@@ -2435,7 +2434,7 @@ dependencies = [
  "env_logger",
  "num_cpus",
  "panic_hook",
- "parking_lot 0.12.1",
+ "parking_lot",
  "tempfile",
 ]
 
@@ -2457,7 +2456,7 @@ dependencies = [
  "anyhow",
  "diem-types",
  "futures",
- "parking_lot 0.12.1",
+ "parking_lot",
  "tokio",
 ]
 
@@ -2617,7 +2616,7 @@ dependencies = [
  "malloc_size_of",
  "metrics",
  "network",
- "parking_lot 0.12.1",
+ "parking_lot",
  "primitives",
  "rand 0.8.6",
  "reqwest",
@@ -2708,7 +2707,7 @@ dependencies = [
  "mockito",
  "network",
  "parity-version",
- "parking_lot 0.12.1",
+ "parking_lot",
  "primitives",
  "rand 0.8.6",
  "rlp 0.6.1",
@@ -3160,7 +3159,7 @@ dependencies = [
  "hashbrown 0.14.3",
  "lock_api",
  "once_cell",
- "parking_lot_core 0.9.11",
+ "parking_lot_core",
 ]
 
 [[package]]
@@ -3343,7 +3342,7 @@ dependencies = [
  "mirai-annotations",
  "once_cell",
  "openssl",
- "parking_lot 0.12.1",
+ "parking_lot",
  "pkcs8 0.11.0",
  "proptest",
  "proptest-derive",
@@ -3389,7 +3388,7 @@ dependencies = [
  "erased-serde",
  "hostname",
  "once_cell",
- "parking_lot 0.12.1",
+ "parking_lot",
  "pipe-logger-lib",
  "prometheus",
  "serde",
@@ -4233,19 +4232,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2fabcfbdc87f4758337ca535fb41a6d701b65693ce38287d856d1674551ec9b"
 
 [[package]]
-name = "globset"
-version = "0.4.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "759c97c1e17c55525b57192c06a267cda0ac5210b222d6b82189a2338fa1c13d"
-dependencies = [
- "aho-corasick",
- "bstr",
- "fnv",
- "log",
- "regex",
-]
-
-[[package]]
 name = "group"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4273,7 +4259,7 @@ dependencies = [
  "indexmap 2.15.0",
  "slab",
  "tokio",
- "tokio-util 0.7.20",
+ "tokio-util",
  "tracing",
 ]
 
@@ -4915,15 +4901,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "instant"
-version = "0.1.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7a5bbe824c507c5da5956355e86a746d82e0e1464f65d862cc5e71da70e94b2c"
-dependencies = [
- "cfg-if 1.0.0",
-]
-
-[[package]]
 name = "ipnet"
 version = "2.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5050,37 +5027,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "jsonrpc-server-utils"
-version = "18.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fa4fdea130485b572c39a460d50888beb00afb3e35de23ccd7fad8ff19f0e0d4"
-dependencies = [
- "bytes",
- "futures",
- "globset",
- "jsonrpc-core",
- "lazy_static",
- "log",
- "tokio",
- "tokio-stream",
- "tokio-util 0.6.10",
- "unicase",
-]
-
-[[package]]
-name = "jsonrpc-tcp-server"
-version = "18.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "60a0a0d35558123e93743d467285196905da1368500378cb5352b71856377874"
-dependencies = [
- "jsonrpc-core",
- "jsonrpc-server-utils",
- "log",
- "parking_lot 0.11.2",
- "tower-service",
-]
-
-[[package]]
 name = "jsonrpsee"
 version = "0.26.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5114,7 +5060,7 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "tokio-rustls",
- "tokio-util 0.7.20",
+ "tokio-util",
  "tracing",
  "url",
 ]
@@ -5133,7 +5079,7 @@ dependencies = [
  "http-body",
  "http-body-util",
  "jsonrpsee-types",
- "parking_lot 0.12.1",
+ "parking_lot",
  "pin-project",
  "rand 0.9.3",
  "rustc-hash 2.1.1",
@@ -5204,7 +5150,7 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "tokio-stream",
- "tokio-util 0.7.20",
+ "tokio-util",
  "tower",
  "tracing",
 ]
@@ -5309,7 +5255,7 @@ dependencies = [
  "malloc_size_of",
  "malloc_size_of_derive",
  "num_cpus",
- "parking_lot 0.12.1",
+ "parking_lot",
  "regex",
  "rocksdb",
  "tempfile",
@@ -5456,7 +5402,7 @@ name = "link-cut-tree"
 version = "0.1.0"
 dependencies = [
  "malloc_size_of",
- "parking_lot 0.12.1",
+ "parking_lot",
  "rand 0.9.3",
 ]
 
@@ -5510,7 +5456,7 @@ dependencies = [
  "byteorder",
  "db",
  "kvdb",
- "parking_lot 0.12.1",
+ "parking_lot",
  "rand 0.9.3",
  "rlp 0.6.1",
  "rlp-derive",
@@ -5539,7 +5485,7 @@ dependencies = [
  "log",
  "log-mdc",
  "mock_instant",
- "parking_lot 0.12.1",
+ "parking_lot",
  "rand 0.9.3",
  "serde",
  "serde-value",
@@ -5608,7 +5554,7 @@ dependencies = [
  "cfg-if 1.0.0",
  "cfx-types",
  "hashbrown 0.7.2",
- "parking_lot 0.12.1",
+ "parking_lot",
  "slab",
  "smallvec",
  "tikv-jemallocator",
@@ -5698,7 +5644,7 @@ dependencies = [
  "influx_db_client",
  "lazy_static",
  "log",
- "parking_lot 0.12.1",
+ "parking_lot",
  "rand 0.9.3",
  "reqwest",
  "serde",
@@ -5905,7 +5851,7 @@ dependencies = [
  "metrics",
  "natpmp",
  "parity-path",
- "parking_lot 0.12.1",
+ "parking_lot",
  "priority-send-queue",
  "rand 0.8.6",
  "rand 0.9.3",
@@ -6291,37 +6237,12 @@ dependencies = [
 
 [[package]]
 name = "parking_lot"
-version = "0.11.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7d17b78036a60663b797adeaee46f5c9dfebb86948d1255007a1d6be0271ff99"
-dependencies = [
- "instant",
- "lock_api",
- "parking_lot_core 0.8.6",
-]
-
-[[package]]
-name = "parking_lot"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3742b2c103b9f06bc9fff0a37ff4912935851bee6d36f3c02bcc755bcfec228f"
 dependencies = [
  "lock_api",
- "parking_lot_core 0.9.11",
-]
-
-[[package]]
-name = "parking_lot_core"
-version = "0.8.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "60a2cfe6f0ad2bfc16aefa463b497d5c7a5ecd44a23efa72aa342d90177356dc"
-dependencies = [
- "cfg-if 1.0.0",
- "instant",
- "libc",
- "redox_syscall 0.2.16",
- "smallvec",
- "winapi 0.3.9",
+ "parking_lot_core",
 ]
 
 [[package]]
@@ -6842,7 +6763,7 @@ dependencies = [
  "fnv",
  "lazy_static",
  "memchr",
- "parking_lot 0.12.1",
+ "parking_lot",
  "thiserror 2.0.18",
 ]
 
@@ -7096,7 +7017,7 @@ version = "1.0.0"
 dependencies = [
  "lazy_static",
  "log",
- "parking_lot 0.12.1",
+ "parking_lot",
  "rand 0.9.3",
 ]
 
@@ -7250,7 +7171,7 @@ dependencies = [
  "sync_wrapper",
  "tokio",
  "tokio-native-tls",
- "tokio-util 0.7.20",
+ "tokio-util",
  "tower",
  "tower-http 0.7.1",
  "tower-service",
@@ -8013,7 +7934,7 @@ dependencies = [
  "cfxkey",
  "malloc_size_of",
  "malloc_size_of_derive",
- "parking_lot 0.12.1",
+ "parking_lot",
 ]
 
 [[package]]
@@ -8720,7 +8641,7 @@ dependencies = [
  "diem-config",
  "diem-crypto",
  "diem-types",
- "parking_lot 0.12.1",
+ "parking_lot",
  "primitives",
  "rand 0.8.6",
  "rayon",
@@ -8911,7 +8832,7 @@ version = "0.1.0"
 dependencies = [
  "malloc_size_of",
  "malloc_size_of_derive",
- "parking_lot 0.12.1",
+ "parking_lot",
  "tempfile",
  "toml",
 ]
@@ -9042,7 +8963,7 @@ dependencies = [
  "bytes",
  "libc",
  "mio",
- "parking_lot 0.12.1",
+ "parking_lot",
  "pin-project-lite",
  "signal-hook-registry",
  "socket2",
@@ -9090,21 +9011,7 @@ dependencies = [
  "futures-core",
  "pin-project-lite",
  "tokio",
- "tokio-util 0.7.20",
-]
-
-[[package]]
-name = "tokio-util"
-version = "0.6.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "36943ee01a6d67977dd3f84a5a1d2efeb4ada3a1ae771cadfaa535d9d9fc6507"
-dependencies = [
- "bytes",
- "futures-core",
- "futures-sink",
- "log",
- "pin-project-lite",
- "tokio",
+ "tokio-util",
 ]
 
 [[package]]
@@ -9366,7 +9273,7 @@ dependencies = [
  "lazy_static",
  "log",
  "metrics",
- "parking_lot 0.12.1",
+ "parking_lot",
  "primitives",
  "rand 0.9.3",
  "rlp 0.6.1",
@@ -9435,12 +9342,6 @@ checksum = "eaea85b334db583fe3274d12b4cd1880032beab409c0d774be044d4480ab9a94"
 name = "unexpected"
 version = "0.1.0"
 source = "git+https://github.com/Conflux-Chain/conflux-parity-deps.git?rev=08d6a6df3caa0a169177e22a7d082ce97b2830ae#08d6a6df3caa0a169177e22a7d082ce97b2830ae"
-
-[[package]]
-name = "unicase"
-version = "2.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dbc4bc3a9f746d862c45cb89d705aa10f187bb96c76001afab07a0d35ce60142"
 
 [[package]]
 name = "unicode-ident"

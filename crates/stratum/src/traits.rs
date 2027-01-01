@@ -18,8 +18,8 @@
 // You should have received a copy of the GNU General Public License
 // along with Parity Ethereum.  If not, see <http://www.gnu.org/licenses/>.
 
+use crate::tcp_server::PushMessageError;
 use cfx_types::H256;
-use jsonrpc_tcp_server::PushMessageError;
 
 #[derive(Debug, Clone)]
 pub enum Error {
