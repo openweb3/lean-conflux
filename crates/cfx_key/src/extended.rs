@@ -208,7 +208,7 @@ mod derivation {
     use crate::math::{curve_order, pubkey_to_public, public_to_pubkey};
     use cfx_crypto::crypto::keccak::Keccak256;
     use cfx_types::{BigEndianHash, H256, H512, U256, U512};
-    use hmac::{Hmac, Mac};
+    use hmac::{Hmac, KeyInit, Mac};
     use secp256k1::{PublicKey, SecretKey, SECP256K1};
     use sha2::Sha512;
     use std::convert::TryInto;
