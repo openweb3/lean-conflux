@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use log::{debug, warn};
+use log::{debug, error, warn};
 use parking_lot::{Condvar, Mutex};
 
 use super::ClientTrait;
@@ -104,8 +104,11 @@ fn register_signal_handler(
 pub fn run(
     this: Box<dyn ClientTrait>, exit_cond_var: Arc<(Mutex<bool>, Condvar)>,
 ) -> bool {
-    register_signal_handler(exit_cond_var.clone())
-        .expect("failed to install the shutdown signal handlers");
+    if let Err(e) = register_signal_handler(exit_cond_var.clone()) {
+        error!("Failed to listen for shutdown signals, stopping: {}", e);
+        shutdown(this);
+        return false;
+    }
 
     let mut lock = exit_cond_var.0.lock();
     if !*lock {
@@ -202,6 +205,19 @@ mod tests {
 
     #[test]
     fn shutdown_signal_handler_notifies_on_sigterm_and_sigint() {
+        // The handlers stay for the life of the process, so run in a child to
+        // keep Ctrl-C working for the test runner.
+        const CHILD: &str = "CFX_SIGNAL_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = Command::new(std::env::current_exe().unwrap())
+                .arg("shutdown_signal_handler_notifies_on_sigterm_and_sigint")
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+
         let exit_cond_var = Arc::new((Mutex::new(false), Condvar::new()));
         register_signal_handler(exit_cond_var.clone()).unwrap();
 
