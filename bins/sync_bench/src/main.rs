@@ -776,20 +776,23 @@ fn run_replay(
         }),
     ));
 
-    let data_man = Arc::new(BlockDataManager::new(
-        CacheConfig::default(),
-        genesis_block,
-        ledger_db,
-        storage_manager.clone(),
-        worker_thread_pool,
-        DataManagerConfiguration::new(
-            true, /* persist_tx_index */
-            true, /* persist_block_number_index */
-            Duration::from_millis(300_000),
-            DbType::Rocksdb,
-        ),
-        pow.clone(),
-    ));
+    let data_man = Arc::new(
+        BlockDataManager::new(
+            CacheConfig::default(),
+            genesis_block,
+            ledger_db,
+            storage_manager.clone(),
+            worker_thread_pool,
+            DataManagerConfiguration::new(
+                true, /* persist_tx_index */
+                true, /* persist_block_number_index */
+                Duration::from_millis(300_000),
+                DbType::Rocksdb,
+            ),
+            pow.clone(),
+        )
+        .expect("Failed to initialize block data manager"),
+    );
 
     let mut rng = StdRng::from_seed([0u8; 32]);
     let pos_verifier = Arc::new(PosVerifier::new(

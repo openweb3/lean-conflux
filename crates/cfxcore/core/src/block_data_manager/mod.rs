@@ -252,7 +252,7 @@ impl BlockDataManager {
         storage_manager: Arc<StorageManager>,
         worker_pool: Arc<Mutex<ThreadPool>>, config: DataManagerConfiguration,
         pow: Arc<PowComputer>,
-    ) -> Self {
+    ) -> Result<Self, String> {
         let mb = 1024 * 1024;
         let max_cache_size = cache_conf.ledger_mb() * mb;
         let pref_cache_size = max_cache_size * 3 / 4;
@@ -277,17 +277,16 @@ impl BlockDataManager {
                 .static_files_dir
                 .clone()
                 .unwrap_or_else(|| PathBuf::from("./static_files"));
-            match StaticFileStore::open(&sf_dir) {
-                Ok(store) => {
-                    db_manager.set_static_files(Arc::new(store));
-                }
-                Err(e) => {
-                    error!(
-                        "Failed to open static files store at {:?}: {:?}",
-                        sf_dir, e
-                    );
-                }
-            }
+            // Frozen eras may already be pruned from the block database, so
+            // running without the store would make that history look missing
+            // and silently stop freezing and GC.
+            let store = StaticFileStore::open(&sf_dir).map_err(|e| {
+                format!(
+                    "Failed to open static files store at {:?}: {}",
+                    sf_dir, e
+                )
+            })?;
+            db_manager.set_static_files(Arc::new(store));
         }
         let previous_db_progress =
             db_manager.gc_progress_from_db().unwrap_or(0);
@@ -452,7 +451,7 @@ impl BlockDataManager {
             // `construct_pivot_state` with other epochs
         }
 
-        data_man
+        Ok(data_man)
     }
 
     pub fn get_instance_id(&self) -> u64 { *self.instance_id.lock() }
@@ -2800,8 +2799,8 @@ impl BlockDataManager {
         let mut deleted_traces = false;
 
         // When static files are enabled, gate ALL archivable/metadata GC on
-        // the era having been durably frozen. If StaticFileStore::open failed,
-        // `frozen_end` is 0 so nothing is dropped.
+        // the era having been durably frozen. Without a store `frozen_end` is
+        // 0, so nothing is dropped.
         let era_len = self.config.static_files_era_epoch_count;
         if self.config.enable_static_files {
             let frozen_end = self
@@ -3246,7 +3245,8 @@ mod tests {
             worker_pool,
             config,
             Arc::new(PowComputer::new(true)),
-        );
+        )
+        .unwrap();
 
         let populate_epoch = |ep: u64| -> H256 {
             let header = BlockHeaderBuilder::new().with_height(ep).build();
@@ -3409,7 +3409,8 @@ mod tests {
                     worker_pool.clone(),
                     make_config(),
                     Arc::new(PowComputer::new(true)),
-                );
+                )
+                .unwrap();
                 (
                     dir,
                     genesis,
@@ -3502,7 +3503,8 @@ mod tests {
             worker_pool,
             config,
             Arc::new(PowComputer::new(true)),
-        );
+        )
+        .unwrap();
         assert_eq!(
             dm_reopened.get_protected_pos_pivot_decision_hash(),
             Some(h3_pos_pivot)
@@ -3638,7 +3640,8 @@ mod tests {
             worker_pool2,
             config2,
             Arc::new(PowComputer::new(true)),
-        );
+        )
+        .unwrap();
         assert_eq!(*dm_no_prune_reopened.pruned_metadata_epoch_end.lock(), 0);
         assert!(!dm_no_prune_reopened.is_old_era_metadata_pruned(1));
 
@@ -3746,7 +3749,8 @@ mod tests {
             worker_pool_toggle,
             config_toggle_off,
             Arc::new(PowComputer::new(true)),
-        );
+        )
+        .unwrap();
         assert!(dm_toggle_off.is_old_era_metadata_pruned(2));
         assert!(!dm_toggle_off.is_old_era_metadata_pruned(3));
         assert!(!dm_toggle_off.is_old_era_metadata_pruned(4));
@@ -3845,7 +3849,8 @@ mod tests {
             worker_pool,
             config,
             Arc::new(PowComputer::new(true)),
-        );
+        )
+        .unwrap();
         dm.gc_progress.lock().gc_end = 0;
         assert_eq!(dm.earliest_epoch_with_block_body(), 0);
         assert_eq!(dm.earliest_epoch_with_execution_result(), 0);
@@ -3941,7 +3946,8 @@ mod tests {
             worker_pool,
             config,
             Arc::new(PowComputer::new(true)),
-        );
+        )
+        .unwrap();
 
         let mut hashes = Vec::new();
         for epoch in 1..=12u64 {
@@ -4101,5 +4107,91 @@ mod tests {
             dm.db_manager.pruned_old_era_metadata_epoch_end_from_db(),
             Some(20)
         );
+    }
+
+    #[test]
+    fn test_new_fails_when_static_files_cannot_be_opened() {
+        let dir = TempDir::new("cfx_static_files_open_failure");
+        let db_dir = dir.0.join("block_db");
+        let storage_dir = dir.0.join("storage");
+        let static_files_dir = dir.0.join("static_files");
+        for d in [&db_dir, &storage_dir, &static_files_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+
+        let ledger_db = db::open_database(
+            db_dir.to_str().unwrap(),
+            &db::db_config(
+                &db_dir,
+                Some(32),
+                db::DatabaseCompactionProfile::default(),
+                crate::db::NUM_COLUMNS,
+                false,
+            ),
+        )
+        .unwrap();
+        let storage_manager = Arc::new(
+            StorageManager::new(StorageConfiguration::new_default(
+                storage_dir.to_str().unwrap(),
+                10,
+                4,
+            ))
+            .unwrap(),
+        );
+        let machine = Arc::new(cfx_executor::machine::Machine::new_with_builtin(
+            Default::default(),
+            cfx_executor::machine::VmFactory::default(),
+        ));
+        let genesis = Arc::new(crate::genesis_block::genesis_block(
+            &storage_manager,
+            Default::default(),
+            cfx_types::Address::zero(),
+            cfx_types::U256::from(10),
+            machine,
+            false,
+            None,
+            &Some(crate::genesis_block::GenesisPosState {
+                initial_nodes: vec![],
+                initial_committee: vec![],
+                initial_seed: Default::default(),
+            }),
+        ));
+        let worker_pool = Arc::new(Mutex::new(ThreadPool::with_name(
+            "test-static-files-open".into(),
+            1,
+        )));
+        let open = |enable_static_files| {
+            let mut config = DataManagerConfiguration::new(
+                false,
+                false,
+                Duration::from_secs(60),
+                DbType::Rocksdb,
+            );
+            config.enable_static_files = enable_static_files;
+            config.static_files_dir = Some(static_files_dir.clone());
+            BlockDataManager::new(
+                CacheConfig::default(),
+                genesis.clone(),
+                ledger_db.clone(),
+                storage_manager.clone(),
+                worker_pool.clone(),
+                config,
+                Arc::new(PowComputer::new(true)),
+            )
+        };
+
+        let meta = static_files_dir.join("frozen_era.meta");
+        std::fs::write(&meta, b"bad").unwrap();
+        let err = open(true).err().expect("corrupt store must be rejected");
+        assert!(
+            err.contains("static_files") && err.contains("frozen_era.meta"),
+            "{}",
+            err
+        );
+        // The store is not touched when static files are disabled.
+        assert!(open(false).unwrap().db_manager.static_files().is_none());
+
+        std::fs::write(&meta, 0u64.to_be_bytes()).unwrap();
+        assert!(open(true).unwrap().db_manager.static_files().is_some());
     }
 }
