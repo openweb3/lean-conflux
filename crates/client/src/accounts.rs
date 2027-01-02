@@ -5,7 +5,7 @@
 use app_dirs::{get_app_root, AppDataType, AppInfo};
 use cfxcore_accounts::{AccountProvider, AccountProviderSettings};
 use cfxstore::{accounts_dir::RootDiskDirectory, CfxStore};
-use dir::helpers::replace_home;
+use dir::replace_home;
 use std::{path::PathBuf, time::Duration};
 
 pub fn account_provider(

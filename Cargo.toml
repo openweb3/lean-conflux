@@ -37,6 +37,7 @@ members = [
     "crates/util/cfx_math",
     "crates/execution/cfx-vm-tracer-derive",
     "crates/util/dag",
+    "crates/util/dir",
     "crates/util/heap-map",
     "crates/util/hibitset",
     "crates/util/link-cut-tree",
@@ -405,7 +406,7 @@ rlp = "0.6"
 rlp_derive = { package = "rlp-derive", version = "0.2.0" }
 rlp-compat = { path = "./crates/util/rlp_compat" }
 panic_hook = { path = "./crates/util/panic_hook" }
-dir = { git = "https://github.com/Conflux-Chain/conflux-parity-deps.git", rev = "08d6a6df3caa0a169177e22a7d082ce97b2830ae" }
+dir = { path = "./crates/util/dir" }
 unexpected = { path = "./crates/util/unexpected" }
 ethereum-types = "0.16.0"
 parity-wordlist = { git = "https://github.com/Conflux-Chain/conflux-parity-deps.git", rev = "08d6a6df3caa0a169177e22a7d082ce97b2830ae" }
