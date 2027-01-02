@@ -44,6 +44,7 @@ members = [
     "crates/util/malloc_size_of",
     "crates/util/malloc_size_of_derive",
     "crates/util/metrics",
+    "crates/util/panic_hook",
     "crates/util/priority-send-queue",
     "crates/util/random_crash",
     "crates/util/rlp_compat",
@@ -402,7 +403,7 @@ duration-str = "0.21"
 rlp = "0.6"
 rlp_derive = { package = "rlp-derive", version = "0.2.0" }
 rlp-compat = { path = "./crates/util/rlp_compat" }
-panic_hook = { git = "https://github.com/Conflux-Chain/conflux-parity-deps.git", rev = "08d6a6df3caa0a169177e22a7d082ce97b2830ae" }
+panic_hook = { path = "./crates/util/panic_hook" }
 dir = { git = "https://github.com/Conflux-Chain/conflux-parity-deps.git", rev = "08d6a6df3caa0a169177e22a7d082ce97b2830ae" }
 unexpected = { git = "https://github.com/Conflux-Chain/conflux-parity-deps.git", rev = "08d6a6df3caa0a169177e22a7d082ce97b2830ae" }
 ethereum-types = "0.16.0"

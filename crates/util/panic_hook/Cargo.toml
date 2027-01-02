@@ -1,0 +1,9 @@
+[package]
+name = "panic_hook"
+description = "Panic hook that prints a bug report message and aborts"
+version = "0.1.0"
+authors = ["Parity Technologies <admin@parity.io>", "Conflux Foundation"]
+license = "GPL-3.0"
+edition = "2024"
+
+[dependencies]
