@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["DatabaseCompactionProfile","DbBatchOp"],"fn":["db_config","open_database"],"struct":["SystemDB"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["CHECKPOINT_LATEST_PATH","CHECKPOINT_STATUS_PATH"],"fn":["bootstrap_from_checkpoint_sync_url","build_checkpoint_sync_router","fetch_checkpoint_bundle","normalize_checkpoint_bundle_url","start_checkpoint_sync_server"]};

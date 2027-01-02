@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["STAGE_COUNT"],"enum":["Stage"],"fn":["format_report","is_enabled","record_ns","reset","scope","set_enabled","snapshot"],"struct":["ProfileGuard","StageSnapshot"]};

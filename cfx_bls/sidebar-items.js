@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["Error"],"struct":["PossessionProof","PrivateKey","PublicKey","Signature"]};

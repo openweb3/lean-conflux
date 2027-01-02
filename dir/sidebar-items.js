@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["geth","parity","replace_home"]};

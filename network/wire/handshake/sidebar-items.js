@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["ACK_OF_ACK_PACKET_SIZE","ACK_OF_AUTH_PACKET_SIZE","AUTH_PACKET_SIZE","HANDSHAKE_TIMEOUT"],"enum":["HandshakeRole","HandshakeStep"],"fn":["run_handshake"],"struct":["HandshakeMachine"]};

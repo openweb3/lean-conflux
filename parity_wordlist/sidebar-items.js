@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["WORDS"],"enum":["Error"],"fn":["random_phrase","validate_phrase"]};

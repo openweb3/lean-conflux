@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["cfx_jump","cfx_jumpi"]};

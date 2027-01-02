@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DATA_LEN_BYTES","MAX_DATA_LEN","MAX_PAYLOAD_SIZE"],"fn":["read_frame","read_frame_with_progress","write_frame"],"struct":["ConfluxFrameCodec"]};
