@@ -212,10 +212,11 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     path.into()
 }
 
-/// Creates a file with the given permissions, or the default ones.
+/// Creates a new file with the given permissions, or the default ones. Fails if
+/// it exists, so that the log never goes into a file made by someone else.
 fn create(path: &Path, permissions: Option<&Permissions>) -> io::Result<File> {
     let mut options = OpenOptions::new();
-    options.append(true).create(true);
+    options.append(true).create_new(true);
     let Some(permissions) = permissions else {
         return options.open(path);
     };
@@ -234,10 +235,18 @@ fn create(path: &Path, permissions: Option<&Permissions>) -> io::Result<File> {
 /// Replaces `path` with a compressed copy, or keeps it if that fails.
 fn compress(path: &Path) {
     let tmp_path = with_suffix(path, TMP);
-    let result = (|| {
-        let mut source = File::open(path)?;
+    let result = File::open(path).and_then(|source| {
         let permissions = source.metadata()?.permissions();
-        let target = create(&tmp_path, Some(&permissions))?;
+        Ok((source, create(&tmp_path, Some(&permissions))?))
+    });
+    let (mut source, target) = match result {
+        Ok(files) => files,
+        Err(e) => {
+            eprintln!("Unable to compress log file {path:?}: {e}");
+            return;
+        }
+    };
+    let result = (|| {
         let mut encoder = GzEncoder::new(target, Compression::default());
         io::copy(&mut source, &mut encoder)?;
         encoder.finish()?.sync_all()?;
@@ -430,6 +439,10 @@ mod tests {
                 .unwrap()
         };
         set_mode(0o300);
+        if fs::read_dir(dir.path()).is_ok() {
+            // Root is not limited by the mode.
+            return;
+        }
         write(&dir.path().join("pos.log"), 2, 0..25);
         set_mode(0o700);
         assert_eq!(contents(dir.path()), lines(0..25));
