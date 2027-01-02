@@ -13,11 +13,7 @@ use crate::{
     ValidCryptoMaterial, ValidCryptoMaterialStringExt, VerifyingKey,
 };
 use anyhow::{anyhow, Result};
-pub use bls_signatures::{
-    aggregate, hash as bls_hash, PrivateKey as RawPrivateKey,
-    PublicKey as RawPublicKey, Serialize as BLSSerialize,
-    Signature as RawSignature,
-};
+use cfx_bls::{PublicKey as RawPublicKey, Signature as RawSignature};
 use core::convert::TryFrom;
 use diem_crypto_derive::{
     DeserializeKey, SerializeKey, SilentDebug, SilentDisplay,
@@ -121,7 +117,7 @@ impl SigningKey for MultiBLSPrivateKey {
 
         MultiBLSSignature {
             bitmap: [255; BITMAP_NUM_OF_BYTES],
-            signature: aggregate(&signatures).unwrap(),
+            signature: RawSignature::aggregate(&signatures).unwrap(),
         }
     }
 
@@ -136,7 +132,7 @@ impl SigningKey for MultiBLSPrivateKey {
 
         MultiBLSSignature {
             bitmap: [255; BITMAP_NUM_OF_BYTES],
-            signature: aggregate(&signatures).unwrap(),
+            signature: RawSignature::aggregate(&signatures).unwrap(),
         }
     }
 }
@@ -149,8 +145,7 @@ impl Uniform for MultiBLSPrivateKey {
         let mut private_keys: Vec<BLSPrivateKey> =
             Vec::with_capacity(num_of_keys);
         for _ in 0..num_of_keys {
-            private_keys
-                .push(BLSPrivateKey::from(RawPrivateKey::generate(rng)));
+            private_keys.push(BLSPrivateKey::generate(rng));
         }
         MultiBLSPrivateKey { private_keys }
     }
@@ -315,7 +310,7 @@ impl MultiBLSSignature {
 
         let raw_signatures: Vec<RawSignature> =
             sigs.into_iter().map(|sig| sig.raw()).collect();
-        let signature = match aggregate(&raw_signatures) {
+        let signature = match RawSignature::aggregate(&raw_signatures) {
             Ok(signature) => Ok(signature),
             Err(_) => Err(CryptoMaterialError::AggregateError),
         }?;
@@ -329,7 +324,7 @@ impl MultiBLSSignature {
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut bytes: Vec<u8> = vec![];
         bytes.extend(&self.bitmap[..]);
-        bytes.extend(&self.signature.as_bytes()[..]);
+        bytes.extend(&self.signature.to_bytes()[..]);
         bytes
     }
 
@@ -465,11 +460,10 @@ impl Signature for MultiBLSSignature {
                 raw_public_keys.push(public_key.public_keys()[i].clone().raw())
             }
         }
-        match bls_signatures::verify_same_message(
-            &self.signature,
-            message,
-            &raw_public_keys,
-        ) {
+        match self
+            .signature
+            .verify_same_message(message, &raw_public_keys)
+        {
             true => Ok(()),
             false => Err(anyhow!("Invalid BLS signature!")),
         }

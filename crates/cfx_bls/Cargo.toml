@@ -1,0 +1,16 @@
+[package]
+description = "BLS signatures of the Conflux PoS chain"
+name = "cfx-bls"
+version = "0.1.0"
+edition = "2024"
+license-file.workspace = true
+
+[dependencies]
+bls-signatures = { workspace = true }
+rand_08 = { workspace = true }
+
+[dev-dependencies]
+hex = { workspace = true }
+
+[features]
+portable = ["bls-signatures/blst-portable"]

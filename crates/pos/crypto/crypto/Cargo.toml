@@ -27,7 +27,7 @@ tiny-keccak = { workspace = true, features = ["sha3"] }
 diem-crypto-derive = { workspace = true }
 bcs = { workspace = true }
 cfx-types = { workspace = true }
-bls-signatures = { workspace = true }
+cfx-bls = { workspace = true }
 vrf = { workspace = true }
 lazy_static = { workspace = true }
 parking_lot = { workspace = true }

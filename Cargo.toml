@@ -11,6 +11,7 @@ members = [
     "crates/cfx_bytes",
     "crates/cfx_types",
     "crates/cfx_addr",
+    "crates/cfx_bls",
     "crates/cfx_crypto",
     "crates/stratum",
     "crates/accounts",
@@ -158,6 +159,7 @@ cfx-statedb = { path = "./crates/dbs/statedb" }
 cfx-storage = { path = "./crates/dbs/storage" }
 kvdb-rocksdb = { path = "./crates/dbs/kvdb-rocksdb" }
 cfx-addr = { path = "./crates/cfx_addr" }
+cfx-bls = { path = "./crates/cfx_bls" }
 cfxcore-accounts = { path = "./crates/accounts" }
 secret-store = { path = "./crates/secret_store" }
 cfxstore = { path = "./crates/cfx_store" }

@@ -423,28 +423,13 @@ pub fn register_transaction(
     genesis_chain_id: u32, legacy: bool,
 ) -> NativeTransaction {
     /// TODO: test this function with new internal contracts.
-    use bls_signatures::{
-        sigma_protocol, PrivateKey as BlsPrivKey, PublicKey as BlsPubKey,
-        Serialize,
-    };
+    use cfx_bls::PossessionProof;
     use cfx_parameters::internal_contract_addresses::POS_REGISTER_CONTRACT_ADDRESS;
-    use rand_08::rngs::OsRng;
     use solidity_abi::ABIEncodable;
     use tiny_keccak::{Hasher, Keccak};
 
     let bls_pub_key = bls_priv_key.public_key();
-    let (commit, answer) =
-        sigma_protocol::prove(bls_priv_key.raw_key(), &mut OsRng, legacy);
-
-    let mut encoded_commit = Vec::<u8>::new();
-    BlsPubKey::from(commit)
-        .write_bytes(&mut encoded_commit)
-        .expect("write to Vec<u8> never fails");
-
-    let mut encoded_answer = Vec::<u8>::new();
-    BlsPrivKey::from(answer)
-        .write_bytes(&mut encoded_answer)
-        .expect("write to Vec<u8> never fails");
+    let proof = PossessionProof::prove(&bls_priv_key.raw_key(), legacy);
 
     let encoded_bls_pub_key = bls_pub_key.to_bytes();
 
@@ -461,7 +446,7 @@ pub fn register_transaction(
         power,
         encoded_bls_pub_key,
         encoded_vrf_pub_key,
-        [encoded_commit, encoded_answer],
+        proof.to_bytes(),
     );
 
     let mut call_data: Vec<u8> = "e335b451".from_hex().unwrap();

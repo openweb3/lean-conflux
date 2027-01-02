@@ -1413,6 +1413,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "cfx-bls"
+version = "0.1.0"
+dependencies = [
+ "bls-signatures",
+ "rand 0.8.6",
+]
+
+[[package]]
 name = "cfx-bytes"
 version = "0.1.0"
 dependencies = [
@@ -1506,8 +1514,8 @@ dependencies = [
 name = "cfx-executor"
 version = "2.0.2"
 dependencies = [
- "bls-signatures",
  "blst",
+ "cfx-bls",
  "cfx-bytes",
  "cfx-internal-common",
  "cfx-math",
@@ -1736,8 +1744,8 @@ dependencies = [
 name = "cfx-rpc-cfx-types"
 version = "3.0.0"
 dependencies = [
- "bls-signatures",
  "cfx-addr",
+ "cfx-bls",
  "cfx-parameters",
  "cfx-parity-trace-types",
  "cfx-rpc-primitives",
@@ -2027,11 +2035,11 @@ dependencies = [
  "anyhow",
  "async-trait",
  "bcs",
- "bls-signatures",
  "bounded-executor",
  "byteorder",
  "cached-pos-ledger-db",
  "cfx-addr",
+ "cfx-bls",
  "cfx-bytes",
  "cfx-execute-helper",
  "cfx-executor",
@@ -2882,8 +2890,8 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bcs",
- "bls-signatures",
  "bytes",
+ "cfx-bls",
  "cfx-types",
  "diem-crypto-derive",
  "diem-logger",
