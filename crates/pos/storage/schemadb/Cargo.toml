@@ -12,6 +12,7 @@ edition = "2024"
 [dependencies]
 anyhow = { workspace = true }
 diem-logger = { workspace = true }
+kvdb-rocksdb = { workspace = true }
 rocksdb = { workspace = true }
 
 [dev-dependencies]

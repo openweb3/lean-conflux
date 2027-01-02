@@ -66,7 +66,7 @@ fn get_column_families() -> Vec<ColumnFamilyName> {
 }
 
 fn open_db(dir: &tempfile::TempDir) -> DB {
-    let mut db_opts = rocksdb::DBOptions::default();
+    let mut db_opts = rocksdb::Options::default();
     db_opts.create_if_missing(true);
     db_opts.create_missing_column_families(true);
     DB::open(&dir.path(), "test", get_column_families(), db_opts)
@@ -78,7 +78,7 @@ fn open_db_read_only(dir: &tempfile::TempDir) -> DB {
         &dir.path(),
         "test",
         get_column_families(),
-        rocksdb::DBOptions::default(),
+        rocksdb::Options::default(),
     )
     .expect("Failed to open DB.")
 }
@@ -342,4 +342,22 @@ fn test_report_size() {
             .unwrap(),
         0
     );
+}
+
+/// See `kvdb_rocksdb::table_options`.
+#[test]
+fn all_column_families_keep_old_file_format() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(open_db(&dir));
+    let options = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|file| file.unwrap().path())
+        .filter(|path| path.to_str().unwrap().contains("OPTIONS-"))
+        .max()
+        .unwrap();
+    let options = std::fs::read_to_string(options).unwrap();
+    let count = |text| options.matches(text).count();
+    assert_eq!(count("[CFOptions "), get_column_families().len());
+    assert_eq!(count(" format_version=4\n"), count("[CFOptions "));
+    assert_eq!(count(" checksum=kCRC32c\n"), count("[CFOptions "));
 }

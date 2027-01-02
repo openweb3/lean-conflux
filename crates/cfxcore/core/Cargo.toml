@@ -132,7 +132,6 @@ consensus_bench = []
 # for every block. Very slow on a large consensus graph: for tests and replays.
 consensus_invariant_checks = []
 fuzzing = ["proptest", "proptest-derive"]
-portable = ["db/portable"]
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(mirai)'] }

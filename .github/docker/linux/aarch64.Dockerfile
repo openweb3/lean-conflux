@@ -74,12 +74,16 @@ ENV CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="\
   -C link-arg=--target=aarch64-linux-gnu \
   -C link-arg=-fuse-ld=lld \
   -C link-arg=-L/usr/lib/aarch64-linux-gnu \
+  -L native=/usr/lib/llvm-18/lib \
   -C link-arg=-lc++ \
   -C link-arg=-lc++abi"
 ENV PKG_CONFIG_ALLOW_CROSS=1
 
 ENV CFLAGS_aarch64_unknown_linux_gnu="--target=aarch64-linux-gnu -march=${AARCH64_MARCH}"
-ENV CXXFLAGS_aarch64_unknown_linux_gnu="--target=aarch64-linux-gnu -march=${AARCH64_MARCH} -stdlib=libc++"
+# RocksDB checks at run time if the CPU has the CRC instructions.
+ENV CXXFLAGS_aarch64_unknown_linux_gnu="--target=aarch64-linux-gnu -march=${AARCH64_MARCH}+crc -stdlib=libc++"
+# Link libc++ statically, because most systems do not have it.
+ENV CXXSTDLIB_aarch64_unknown_linux_gnu="static=c++"
 
 ENV OPENSSL_DIR_aarch64_unknown_linux_gnu=/opt/openssl-aarch64
 ENV OPENSSL_LIB_DIR_aarch64_unknown_linux_gnu=/opt/openssl-aarch64/lib

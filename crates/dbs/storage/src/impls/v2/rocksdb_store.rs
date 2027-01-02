@@ -4,7 +4,7 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
-    fs,
+    fs, mem,
     ops::Bound,
     path::Path,
 };
@@ -13,9 +13,9 @@ use fallible_iterator::FallibleIterator;
 use primitives::{EpochId, MerkleHash, MERKLE_NULL_NODE};
 use rlp::{Decodable, Encodable, Rlp};
 use rocksdb::{
-    rocksdb_options::ColumnFamilyDescriptor, BlockBasedOptions, CFHandle,
-    ColumnFamilyOptions, DBCompressionType, DBOptions, ReadOptions, SeekKey,
-    Writable, WriteBatch, WriteOptions, DB,
+    ColumnFamily, ColumnFamilyDescriptor, DBCompressionType, DBRawIterator,
+    FlushOptions, Options, ReadOptions, WriteBatch, WriteOptions, DB,
+    DEFAULT_COLUMN_FAMILY_NAME,
 };
 
 use super::{FlatStateStore, PathMptStore};
@@ -71,27 +71,27 @@ pub const META_RESTORED_INTERMEDIATE_ROOT: &[u8] = b"restored_intermediate_root"
 
 const V2_MAX_TOTAL_WAL_SIZE: u64 = 256 * 1024 * 1024;
 
-fn map_rdb_err(msg: String) -> Error {
-    Error::Msg(format!("v2 rocksdb error: {}", msg))
+fn map_rdb_err(err: rocksdb::Error) -> Error {
+    Error::Msg(format!("v2 rocksdb error: {}", err))
 }
 
-fn default_cf_options(block_size: usize) -> ColumnFamilyOptions {
-    let mut cf_opts = ColumnFamilyOptions::default();
-    let mut block_opts = BlockBasedOptions::default();
+fn default_cf_options(block_size: usize) -> Options {
+    let mut cf_opts = Options::default();
+    let mut block_opts = kvdb_rocksdb::table_options();
     block_opts.set_block_size(block_size);
     block_opts.set_cache_index_and_filter_blocks(true);
     cf_opts.set_block_based_table_factory(&block_opts);
     cf_opts.set_level_compaction_dynamic_level_bytes(true);
-    cf_opts.compression_per_level(&[
-        DBCompressionType::No,
-        DBCompressionType::No,
+    cf_opts.set_compression_per_level(&[
+        DBCompressionType::None,
+        DBCompressionType::None,
         DBCompressionType::Lz4,
         DBCompressionType::Lz4,
         DBCompressionType::Lz4,
         DBCompressionType::Zstd,
         DBCompressionType::Zstd,
     ]);
-    cf_opts.bottommost_compression(DBCompressionType::Zstd);
+    cf_opts.set_bottommost_compression_type(DBCompressionType::Zstd);
     cf_opts.set_write_buffer_size(64 * 1024 * 1024);
     cf_opts
 }
@@ -119,15 +119,17 @@ impl V2RocksDb {
     pub fn open(path: &Path) -> Result<Self> {
         fs::create_dir_all(path)?;
 
-        let mut db_opts = DBOptions::default();
+        let mut db_opts = Options::default();
         db_opts.create_if_missing(true);
         db_opts.create_missing_column_families(true);
         db_opts.set_max_open_files(2048);
         db_opts.set_max_total_wal_size(V2_MAX_TOTAL_WAL_SIZE);
         db_opts.set_keep_log_file_num(1);
 
+        // The default column family is not used, but it always exists.
         let cf_descriptors: Vec<ColumnFamilyDescriptor> = ALL_CFS
             .iter()
+            .chain(&[DEFAULT_COLUMN_FAMILY_NAME])
             .map(|name| {
                 let block_size = match *name {
                     CF_FLAT_STATE | CF_SNAPSHOT_KV => 8 * 1024,
@@ -142,43 +144,47 @@ impl V2RocksDb {
             .collect();
 
         let inner =
-            DB::open_cf(db_opts, path.to_str().unwrap(), cf_descriptors)
+            DB::open_cf_descriptors(&db_opts, path, cf_descriptors)
                 .map_err(map_rdb_err)?;
 
         Ok(Self { inner })
     }
 
-    fn cf(&self, name: &str) -> &CFHandle {
+    fn cf(&self, name: &str) -> &ColumnFamily {
         self.inner
             .cf_handle(name)
             .unwrap_or_else(|| panic!("missing v2 column family {}", name))
     }
 
-    pub fn get_cf(&self, cf_name: &str, key: &[u8]) -> Result<Option<Box<[u8]>>> {
+    pub fn get_cf(
+        &self, cf_name: &str, key: &[u8],
+    ) -> Result<Option<Box<[u8]>>> {
         let cf = self.cf(cf_name);
         self.inner
             .get_cf_opt(cf, key, &default_read_opts())
-            .map(|opt| opt.map(|v| v.to_vec().into_boxed_slice()))
+            .map(|opt| opt.map(Vec::into_boxed_slice))
             .map_err(map_rdb_err)
     }
 
     #[allow(dead_code)]
-    pub fn put_cf(&self, cf_name: &str, key: &[u8], value: &[u8]) -> Result<()> {
+    pub fn put_cf(
+        &self, cf_name: &str, key: &[u8], value: &[u8],
+    ) -> Result<()> {
         let cf = self.cf(cf_name);
-        let batch = WriteBatch::default();
-        batch.put_cf(cf, key, value).map_err(map_rdb_err)?;
+        let mut batch = WriteBatch::default();
+        batch.put_cf(cf, key, value);
         self.inner
-            .write_opt(&batch, &default_write_opts())
+            .write_opt(batch, &default_write_opts())
             .map_err(map_rdb_err)
     }
 
     #[allow(dead_code)]
     pub fn delete_cf(&self, cf_name: &str, key: &[u8]) -> Result<()> {
         let cf = self.cf(cf_name);
-        let batch = WriteBatch::default();
-        batch.delete_cf(cf, key).map_err(map_rdb_err)?;
+        let mut batch = WriteBatch::default();
+        batch.delete_cf(cf, key);
         self.inner
-            .write_opt(&batch, &default_write_opts())
+            .write_opt(batch, &default_write_opts())
             .map_err(map_rdb_err)
     }
 
@@ -186,22 +192,22 @@ impl V2RocksDb {
         &self, cf_name: &str, prefix: &[u8],
     ) -> Result<Vec<(Vec<u8>, Box<[u8]>)>> {
         let cf = self.cf(cf_name);
-        let mut iter = self.inner.iter_cf_opt(cf, ReadOptions::default());
+        let mut iter =
+            self.inner.raw_iterator_cf_opt(cf, ReadOptions::default());
         if prefix.is_empty() {
-            iter.seek(SeekKey::Start).map_err(map_rdb_err)?;
+            iter.seek_to_first();
         } else {
-            iter.seek(SeekKey::Key(prefix)).map_err(map_rdb_err)?;
+            iter.seek(prefix);
         }
         let mut out = Vec::new();
-        while iter.valid().map_err(map_rdb_err)? {
-            let k = iter.key();
+        while let Some((k, v)) = iter.item() {
             if !prefix.is_empty() && !k.starts_with(prefix) {
                 break;
             }
-            let v = iter.value();
             out.push((k.to_vec(), v.to_vec().into_boxed_slice()));
-            iter.next().map_err(map_rdb_err)?;
+            iter.next();
         }
+        iter.status().map_err(map_rdb_err)?;
         Ok(out)
     }
 
@@ -210,19 +216,20 @@ impl V2RocksDb {
         &self, cf_name: &str, start_excl: &[u8], end_excl: &[u8],
     ) -> Result<Vec<(Vec<u8>, Box<[u8]>)>> {
         let cf = self.cf(cf_name);
-        let mut iter = self.inner.iter_cf_opt(cf, ReadOptions::default());
-        iter.seek(SeekKey::Key(start_excl)).map_err(map_rdb_err)?;
+        let mut iter =
+            self.inner.raw_iterator_cf_opt(cf, ReadOptions::default());
+        iter.seek(start_excl);
         let mut out = Vec::new();
-        while iter.valid().map_err(map_rdb_err)? {
-            let k = iter.key();
+        while let Some((k, v)) = iter.item() {
             if k >= end_excl {
                 break;
             }
             if k > start_excl {
-                out.push((k.to_vec(), iter.value().to_vec().into_boxed_slice()));
+                out.push((k.to_vec(), v.to_vec().into_boxed_slice()));
             }
-            iter.next().map_err(map_rdb_err)?;
+            iter.next();
         }
+        iter.status().map_err(map_rdb_err)?;
         Ok(out)
     }
 
@@ -231,23 +238,24 @@ impl V2RocksDb {
         &self, cf_name: &str, lower_incl: &[u8], upper_excl: Option<&[u8]>,
     ) -> Result<Vec<(Vec<u8>, Box<[u8]>)>> {
         let cf = self.cf(cf_name);
-        let mut iter = self.inner.iter_cf_opt(cf, ReadOptions::default());
+        let mut iter =
+            self.inner.raw_iterator_cf_opt(cf, ReadOptions::default());
         if lower_incl.is_empty() {
-            iter.seek(SeekKey::Start).map_err(map_rdb_err)?;
+            iter.seek_to_first();
         } else {
-            iter.seek(SeekKey::Key(lower_incl)).map_err(map_rdb_err)?;
+            iter.seek(lower_incl);
         }
         let mut out = Vec::new();
-        while iter.valid().map_err(map_rdb_err)? {
-            let k = iter.key();
+        while let Some((k, v)) = iter.item() {
             if let Some(upper) = upper_excl {
                 if k >= upper {
                     break;
                 }
             }
-            out.push((k.to_vec(), iter.value().to_vec().into_boxed_slice()));
-            iter.next().map_err(map_rdb_err)?;
+            out.push((k.to_vec(), v.to_vec().into_boxed_slice()));
+            iter.next();
         }
+        iter.status().map_err(map_rdb_err)?;
         Ok(out)
     }
 
@@ -273,16 +281,18 @@ impl V2RocksDb {
     ) -> Result<()>
     where F: FnMut(&[u8]) {
         let cf = self.cf(cf_name);
-        let mut iter = self.inner.iter_cf_opt(cf, ReadOptions::default());
+        let mut iter =
+            self.inner.raw_iterator_cf_opt(cf, ReadOptions::default());
         if lower_incl.is_empty() {
-            iter.seek(SeekKey::Start).map_err(map_rdb_err)?;
+            iter.seek_to_first();
         } else {
-            iter.seek(SeekKey::Key(lower_incl)).map_err(map_rdb_err)?;
+            iter.seek(lower_incl);
         }
-        while iter.valid().map_err(map_rdb_err)? {
-            f(iter.key());
-            iter.next().map_err(map_rdb_err)?;
+        while let Some((k, _)) = iter.item() {
+            f(k);
+            iter.next();
         }
+        iter.status().map_err(map_rdb_err)?;
         Ok(())
     }
 
@@ -290,12 +300,14 @@ impl V2RocksDb {
     pub fn for_each_kv_cf<F>(&self, cf_name: &str, mut f: F) -> Result<()>
     where F: FnMut(&[u8], &[u8]) -> Result<()> {
         let cf = self.cf(cf_name);
-        let mut iter = self.inner.iter_cf_opt(cf, ReadOptions::default());
-        iter.seek(SeekKey::Start).map_err(map_rdb_err)?;
-        while iter.valid().map_err(map_rdb_err)? {
-            f(iter.key(), iter.value())?;
-            iter.next().map_err(map_rdb_err)?;
+        let mut iter =
+            self.inner.raw_iterator_cf_opt(cf, ReadOptions::default());
+        iter.seek_to_first();
+        while let Some((k, v)) = iter.item() {
+            f(k, v)?;
+            iter.next();
         }
+        iter.status().map_err(map_rdb_err)?;
         Ok(())
     }
 
@@ -303,32 +315,33 @@ impl V2RocksDb {
     /// in sorted key order (O(1) RAM).
     pub fn iter_kv_cf(&self, cf_name: &str) -> Result<RocksDbKvIter<'_>> {
         let cf = self.cf(cf_name);
-        let mut iter = self.inner.iter_cf_opt(cf, ReadOptions::default());
-        iter.seek(SeekKey::Start).map_err(map_rdb_err)?;
+        let mut iter =
+            self.inner.raw_iterator_cf_opt(cf, ReadOptions::default());
+        iter.seek_to_first();
         Ok(RocksDbKvIter { iter })
     }
 
-    /// Copy all entries from `src`'s `cf_name` into `self`'s `cf_name` in bounded batches.
+    /// Copy all entries from `src`'s `cf_name` into `self`'s `cf_name` in
+    /// bounded batches.
     pub fn copy_cf_from(&self, src: &V2RocksDb, cf_name: &str) -> Result<()> {
         const COPY_BATCH_OPS: usize = 8192;
         let dst_cf = self.cf(cf_name);
         let mut batch = WriteBatch::default();
         let mut pending = 0usize;
         src.for_each_kv_cf(cf_name, |k, v| {
-            batch.put_cf(dst_cf, k, v).map_err(map_rdb_err)?;
+            batch.put_cf(dst_cf, k, v);
             pending += 1;
             if pending >= COPY_BATCH_OPS {
                 self.inner
-                    .write_opt(&batch, &default_write_opts())
+                    .write_opt(mem::take(&mut batch), &default_write_opts())
                     .map_err(map_rdb_err)?;
-                batch = WriteBatch::default();
                 pending = 0;
             }
             Ok(())
         })?;
         if pending > 0 {
             self.inner
-                .write_opt(&batch, &default_write_opts())
+                .write_opt(batch, &default_write_opts())
                 .map_err(map_rdb_err)?;
         }
         Ok(())
@@ -336,19 +349,19 @@ impl V2RocksDb {
 
     pub fn put_meta(&self, key: &[u8], value: &[u8]) -> Result<()> {
         let cf = self.cf(CF_META);
-        let batch = WriteBatch::default();
-        batch.put_cf(cf, key, value).map_err(map_rdb_err)?;
+        let mut batch = WriteBatch::default();
+        batch.put_cf(cf, key, value);
         self.inner
-            .write_opt(&batch, &default_write_opts())
+            .write_opt(batch, &default_write_opts())
             .map_err(map_rdb_err)
     }
 
     pub fn delete_meta(&self, key: &[u8]) -> Result<()> {
         let cf = self.cf(CF_META);
-        let batch = WriteBatch::default();
-        batch.delete_cf(cf, key).map_err(map_rdb_err)?;
+        let mut batch = WriteBatch::default();
+        batch.delete_cf(cf, key);
         self.inner
-            .write_opt(&batch, &default_write_opts())
+            .write_opt(batch, &default_write_opts())
             .map_err(map_rdb_err)
     }
 
@@ -363,15 +376,15 @@ impl V2RocksDb {
             return Ok(());
         }
         let cf = self.cf(cf_name);
-        let batch = WriteBatch::default();
+        let mut batch = WriteBatch::default();
         for (k, v) in ops {
             match v {
-                Some(bytes) => batch.put_cf(cf, k, bytes).map_err(map_rdb_err)?,
-                None => batch.delete_cf(cf, k).map_err(map_rdb_err)?,
+                Some(bytes) => batch.put_cf(cf, k, bytes),
+                None => batch.delete_cf(cf, k),
             }
         }
         self.inner
-            .write_opt(&batch, &default_write_opts())
+            .write_opt(batch, &default_write_opts())
             .map_err(map_rdb_err)
     }
 
@@ -380,49 +393,51 @@ impl V2RocksDb {
     ) -> Result<()> {
         let cf_delta = self.cf(CF_WINDOW_DELTA);
         let cf_meta = self.cf(CF_META);
-        let batch = WriteBatch::default();
+        let mut batch = WriteBatch::default();
 
         // Remove previous window delta entries first.
-        let mut iter = self.inner.iter_cf_opt(cf_delta, ReadOptions::default());
-        iter.seek(SeekKey::Start).map_err(map_rdb_err)?;
-        while iter.valid().map_err(map_rdb_err)? {
-            batch.delete_cf(cf_delta, iter.key()).map_err(map_rdb_err)?;
-            iter.next().map_err(map_rdb_err)?;
+        let mut iter = self
+            .inner
+            .raw_iterator_cf_opt(cf_delta, ReadOptions::default());
+        iter.seek_to_first();
+        while let Some((k, _)) = iter.item() {
+            batch.delete_cf(cf_delta, k);
+            iter.next();
         }
+        iter.status().map_err(map_rdb_err)?;
 
         // Write new entries keyed by binary 8-byte big-endian RowNumber.
         for (row_num, value) in entries {
             batch
-                .put_cf(cf_delta, &row_num.to_be_bytes(), value)
-                .map_err(map_rdb_err)?;
+                .put_cf(cf_delta, &row_num.to_be_bytes(), value);
         }
         batch
-            .put_cf(cf_meta, META_WINDOW_CHECKPOINT, checkpoint_meta)
-            .map_err(map_rdb_err)?;
+            .put_cf(cf_meta, META_WINDOW_CHECKPOINT, checkpoint_meta);
         batch
-            .put_cf(cf_meta, META_STAGE_PROGRESS, b"window_flushed")
-            .map_err(map_rdb_err)?;
+            .put_cf(cf_meta, META_STAGE_PROGRESS, b"window_flushed");
 
         self.inner
-            .write_opt(&batch, &default_write_opts())
+            .write_opt(batch, &default_write_opts())
             .map_err(map_rdb_err)
     }
 
     pub fn load_window_delta_rows(&self) -> Result<Vec<(u64, Vec<u8>)>> {
         let cf_delta = self.cf(CF_WINDOW_DELTA);
-        let mut iter = self.inner.iter_cf_opt(cf_delta, ReadOptions::default());
-        iter.seek(SeekKey::Start).map_err(map_rdb_err)?;
+        let mut iter = self
+            .inner
+            .raw_iterator_cf_opt(cf_delta, ReadOptions::default());
+        iter.seek_to_first();
         let mut entries = Vec::new();
-        while iter.valid().map_err(map_rdb_err)? {
-            let k = iter.key();
+        while let Some((k, v)) = iter.item() {
             if k.len() == 8 {
                 let mut arr = [0u8; 8];
                 arr.copy_from_slice(k);
                 let row_num = u64::from_be_bytes(arr);
-                entries.push((row_num, iter.value().to_vec()));
+                entries.push((row_num, v.to_vec()));
             }
-            iter.next().map_err(map_rdb_err)?;
+            iter.next();
         }
+        iter.status().map_err(map_rdb_err)?;
         Ok(entries)
     }
 
@@ -459,26 +474,22 @@ impl V2RocksDb {
         }
     }
 
-    /// Atomically commit a snapshot transition: in-place `CF_SNAPSHOT_MPT` updates,
-    /// canonical `CF_FLAT_STATE` snapshot updates (single copy; no `CF_SNAPSHOT_KV`
-    /// duplication), bounded `CF_REVERSE_DIFF` rollback log (pruning expired
-    /// snapshot prefixes), and `CF_META` pointers.
+    /// Atomically commit a snapshot transition: in-place `CF_SNAPSHOT_MPT`
+    /// updates, canonical `CF_FLAT_STATE` snapshot updates (single copy; no
+    /// `CF_SNAPSHOT_KV` duplication), bounded `CF_REVERSE_DIFF` rollback
+    /// log (pruning expired snapshot prefixes), and `CF_META` pointers.
     ///
     /// Returns the previous snapshot values for every modified key so
-    /// `FlatStateManager::on_snapshot_advanced` can keep its in-memory tip overlay
-    /// consistent.
+    /// `FlatStateManager::on_snapshot_advanced` can keep its in-memory tip
+    /// overlay consistent.
     #[allow(clippy::too_many_arguments)]
     pub fn commit_snapshot_transition(
-        &self,
-        new_snapshot_epoch: &EpochId,
-        new_snapshot_root: &MerkleHash,
+        &self, new_snapshot_epoch: &EpochId, new_snapshot_root: &MerkleHash,
         mpt_overlay: BTreeMap<Vec<u8>, Option<Box<[u8]>>>,
         mpt_reverse_diff: BTreeMap<Vec<u8>, Option<Box<[u8]>>>,
-        kv_deletes: &[(Vec<u8>, ())],
-        kv_sets: &[(Vec<u8>, Box<[u8]>)],
+        kv_deletes: &[(Vec<u8>, ())], kv_sets: &[(Vec<u8>, Box<[u8]>)],
         prune_reverse_diff_epochs: &[EpochId],
-        encoded_reverse_diff_epochs: &[u8],
-        reverse_diff_base_epoch: &EpochId,
+        encoded_reverse_diff_epochs: &[u8], reverse_diff_base_epoch: &EpochId,
         clear_restored_intermediate_root: bool,
         encode_rebased_flat: impl FnOnce(
             &HashMap<Vec<u8>, Option<Box<[u8]>>>,
@@ -489,34 +500,34 @@ impl V2RocksDb {
         let cf_rev = self.cf(CF_REVERSE_DIFF);
         let cf_meta = self.cf(CF_META);
 
-        let batch = WriteBatch::default();
+        let mut batch = WriteBatch::default();
 
         // 1. Prune expired reverse_diff prefixes in the same atomic batch.
         for old_ep in prune_reverse_diff_epochs {
             let prefix = old_ep.as_bytes();
-            let mut iter = self.inner.iter_cf_opt(cf_rev, default_read_opts());
-            iter.seek(SeekKey::Key(prefix)).map_err(map_rdb_err)?;
-            while iter.valid().map_err(map_rdb_err)? {
-                let k = iter.key();
+            let mut iter = self.inner.raw_iterator_cf_opt(cf_rev, default_read_opts());
+            iter.seek(prefix);
+            while let Some((k, _)) = iter.item() {
                 if !k.starts_with(prefix) {
                     break;
                 }
-                batch.delete_cf(cf_rev, k).map_err(map_rdb_err)?;
-                iter.next().map_err(map_rdb_err)?;
+                batch.delete_cf(cf_rev, k);
+                iter.next();
             }
+            iter.status().map_err(map_rdb_err)?;
         }
 
         // 2. Snapshot MPT node updates & reverse diff.
         for (k, v) in mpt_overlay {
             match v {
-                Some(bytes) => batch.put_cf(cf_mpt, &k, &bytes).map_err(map_rdb_err)?,
-                None => batch.delete_cf(cf_mpt, &k).map_err(map_rdb_err)?,
+                Some(bytes) => batch.put_cf(cf_mpt, &k, &bytes),
+                None => batch.delete_cf(cf_mpt, &k),
             }
         }
         for (k, old_v) in mpt_reverse_diff {
             let rk = Self::reverse_diff_key(new_snapshot_epoch, b'm', &k);
             let rv = Self::encode_reverse_val(&old_v);
-            batch.put_cf(cf_rev, &rk, &rv).map_err(map_rdb_err)?;
+            batch.put_cf(cf_rev, &rk, &rv);
         }
 
         // 3. Single canonical snapshot KV update directly in CF_FLAT_STATE.
@@ -526,16 +537,16 @@ impl V2RocksDb {
             let old_v = self.get_cf(CF_FLAT_STATE, k)?;
             let rk = Self::reverse_diff_key(new_snapshot_epoch, b'k', k);
             let rv = Self::encode_reverse_val(&old_v);
-            batch.put_cf(cf_rev, &rk, &rv).map_err(map_rdb_err)?;
-            batch.delete_cf(cf_flat, k).map_err(map_rdb_err)?;
+            batch.put_cf(cf_rev, &rk, &rv);
+            batch.delete_cf(cf_flat, k);
             old_snapshot_vals.insert(k.clone(), old_v);
         }
         for (k, new_v) in kv_sets {
             let old_v = self.get_cf(CF_FLAT_STATE, k)?;
             let rk = Self::reverse_diff_key(new_snapshot_epoch, b'k', k);
             let rv = Self::encode_reverse_val(&old_v);
-            batch.put_cf(cf_rev, &rk, &rv).map_err(map_rdb_err)?;
-            batch.put_cf(cf_flat, k, new_v).map_err(map_rdb_err)?;
+            batch.put_cf(cf_rev, &rk, &rv);
+            batch.put_cf(cf_flat, k, new_v);
             old_snapshot_vals.insert(k.clone(), old_v);
         }
 
@@ -544,66 +555,54 @@ impl V2RocksDb {
         let (encoded_overlay, encoded_diffs, flat_tip_epoch) =
             encode_rebased_flat(&old_snapshot_vals);
         batch
-            .put_cf(cf_meta, META_CURRENT_SNAPSHOT_EPOCH, new_snapshot_epoch.as_bytes())
-            .map_err(map_rdb_err)?;
+            .put_cf(cf_meta, META_CURRENT_SNAPSHOT_EPOCH, new_snapshot_epoch.as_bytes());
         batch
-            .put_cf(cf_meta, META_CURRENT_SNAPSHOT_ROOT, new_snapshot_root.as_bytes())
-            .map_err(map_rdb_err)?;
+            .put_cf(cf_meta, META_CURRENT_SNAPSHOT_ROOT, new_snapshot_root.as_bytes());
         batch
-            .put_cf(cf_meta, META_FLAT_TIP_EPOCH, flat_tip_epoch.as_bytes())
-            .map_err(map_rdb_err)?;
+            .put_cf(cf_meta, META_FLAT_TIP_EPOCH, flat_tip_epoch.as_bytes());
         batch
-            .put_cf(cf_meta, META_FLAT_OVERLAY, &encoded_overlay)
-            .map_err(map_rdb_err)?;
+            .put_cf(cf_meta, META_FLAT_OVERLAY, &encoded_overlay);
         batch
-            .put_cf(cf_meta, META_FLAT_EPOCH_DIFFS, &encoded_diffs)
-            .map_err(map_rdb_err)?;
+            .put_cf(cf_meta, META_FLAT_EPOCH_DIFFS, &encoded_diffs);
         batch
-            .put_cf(cf_meta, META_REVERSE_DIFF_EPOCHS, encoded_reverse_diff_epochs)
-            .map_err(map_rdb_err)?;
+            .put_cf(cf_meta, META_REVERSE_DIFF_EPOCHS, encoded_reverse_diff_epochs);
         batch
             .put_cf(
                 cf_meta,
                 META_REVERSE_DIFF_BASE_EPOCH,
                 reverse_diff_base_epoch.as_bytes(),
-            )
-            .map_err(map_rdb_err)?;
+            );
         batch
             .put_cf(
                 cf_meta,
                 &Self::snapshot_root_meta_key(new_snapshot_epoch),
                 new_snapshot_root.as_bytes(),
-            )
-            .map_err(map_rdb_err)?;
+            );
         batch
-            .put_cf(cf_meta, META_STAGE_PROGRESS, b"snapshot_committed")
-            .map_err(map_rdb_err)?;
+            .put_cf(cf_meta, META_STAGE_PROGRESS, b"snapshot_committed");
         if clear_restored_intermediate_root {
             batch
-                .delete_cf(cf_meta, META_RESTORED_INTERMEDIATE_ROOT)
-                .map_err(map_rdb_err)?;
+                .delete_cf(cf_meta, META_RESTORED_INTERMEDIATE_ROOT);
         }
 
         self.inner
-            .write_opt(&batch, &default_write_opts())
+            .write_opt(batch, &default_write_opts())
             .map_err(map_rdb_err)?;
 
         Ok(old_snapshot_vals)
     }
 
-    /// Roll back a previously committed snapshot transition using `CF_REVERSE_DIFF`
-    /// and restore the previous snapshot metadata pointers atomically.
+    /// Roll back a previously committed snapshot transition using
+    /// `CF_REVERSE_DIFF` and restore the previous snapshot metadata
+    /// pointers atomically.
     ///
     /// Returns `(kv_deletes, kv_sets, pre_rollback_vals)` describing how
     /// `CF_FLAT_STATE` changed on disk so callers can rebase the in-memory tip
     /// overlay without dropping `tip_epoch` or `epoch_diffs`.
     #[allow(clippy::type_complexity)]
     pub fn rollback_snapshot_transition(
-        &self,
-        snapshot_epoch_id: &EpochId,
-        prev_snapshot_epoch: &EpochId,
-        prev_snapshot_root: &MerkleHash,
-        encoded_reverse_diff_epochs: &[u8],
+        &self, snapshot_epoch_id: &EpochId, prev_snapshot_epoch: &EpochId,
+        prev_snapshot_root: &MerkleHash, encoded_reverse_diff_epochs: &[u8],
         encode_rebased_flat: impl FnOnce(
             &[(Vec<u8>, ())],
             &[(Vec<u8>, Box<[u8]>)],
@@ -621,7 +620,7 @@ impl V2RocksDb {
         let cf_flat = self.cf(CF_FLAT_STATE);
         let cf_rev = self.cf(CF_REVERSE_DIFF);
         let cf_meta = self.cf(CF_META);
-        let batch = WriteBatch::default();
+        let mut batch = WriteBatch::default();
 
         let mut kv_deletes: Vec<(Vec<u8>, ())> = Vec::new();
         let mut kv_sets: Vec<(Vec<u8>, Box<[u8]>)> = Vec::new();
@@ -645,7 +644,7 @@ impl V2RocksDb {
             }
             match encoded_val[0] {
                 0 => {
-                    batch.delete_cf(target_cf, orig_key).map_err(map_rdb_err)?;
+                    batch.delete_cf(target_cf, orig_key);
                     if kind == b'k' {
                         kv_deletes.push((orig_key.to_vec(), ()));
                     }
@@ -653,8 +652,7 @@ impl V2RocksDb {
                 1 => {
                     let restored_bytes = &encoded_val[1..];
                     batch
-                        .put_cf(target_cf, orig_key, restored_bytes)
-                        .map_err(map_rdb_err)?;
+                        .put_cf(target_cf, orig_key, restored_bytes);
                     if kind == b'k' {
                         kv_sets.push((
                             orig_key.to_vec(),
@@ -664,98 +662,95 @@ impl V2RocksDb {
                 }
                 _ => {}
             }
-            batch.delete_cf(cf_rev, &full_key).map_err(map_rdb_err)?;
+            batch.delete_cf(cf_rev, &full_key);
         }
 
         let (encoded_overlay, encoded_diffs, flat_tip_epoch) =
             encode_rebased_flat(&kv_deletes, &kv_sets, &pre_rollback_vals);
         batch
-            .put_cf(cf_meta, META_CURRENT_SNAPSHOT_EPOCH, prev_snapshot_epoch.as_bytes())
-            .map_err(map_rdb_err)?;
+            .put_cf(cf_meta, META_CURRENT_SNAPSHOT_EPOCH, prev_snapshot_epoch.as_bytes());
         batch
-            .put_cf(cf_meta, META_CURRENT_SNAPSHOT_ROOT, prev_snapshot_root.as_bytes())
-            .map_err(map_rdb_err)?;
+            .put_cf(cf_meta, META_CURRENT_SNAPSHOT_ROOT, prev_snapshot_root.as_bytes());
         batch
-            .put_cf(cf_meta, META_FLAT_TIP_EPOCH, flat_tip_epoch.as_bytes())
-            .map_err(map_rdb_err)?;
+            .put_cf(cf_meta, META_FLAT_TIP_EPOCH, flat_tip_epoch.as_bytes());
         batch
-            .put_cf(cf_meta, META_REVERSE_DIFF_EPOCHS, encoded_reverse_diff_epochs)
-            .map_err(map_rdb_err)?;
+            .put_cf(cf_meta, META_REVERSE_DIFF_EPOCHS, encoded_reverse_diff_epochs);
         batch
-            .delete_cf(cf_meta, &Self::snapshot_root_meta_key(snapshot_epoch_id))
-            .map_err(map_rdb_err)?;
+            .delete_cf(cf_meta, &Self::snapshot_root_meta_key(snapshot_epoch_id));
         batch
-            .put_cf(cf_meta, META_FLAT_OVERLAY, &encoded_overlay)
-            .map_err(map_rdb_err)?;
+            .put_cf(cf_meta, META_FLAT_OVERLAY, &encoded_overlay);
         batch
-            .put_cf(cf_meta, META_FLAT_EPOCH_DIFFS, &encoded_diffs)
-            .map_err(map_rdb_err)?;
+            .put_cf(cf_meta, META_FLAT_EPOCH_DIFFS, &encoded_diffs);
 
         self.inner
-            .write_opt(&batch, &default_write_opts())
+            .write_opt(batch, &default_write_opts())
             .map_err(map_rdb_err)?;
 
         Ok((kv_deletes, kv_sets, pre_rollback_vals))
     }
 
     pub fn flush_all(&self, sync: bool) -> Result<()> {
+        let mut flush_opts = FlushOptions::default();
+        flush_opts.set_wait(sync);
         for cf_name in ALL_CFS {
             self.inner
-                .flush_cf(self.cf(cf_name), sync)
+                .flush_cf_opt(self.cf(cf_name), &flush_opts)
                 .map_err(map_rdb_err)?;
         }
         Ok(())
     }
 
     pub fn compact_cf(&self, cf_name: &str) -> Result<()> {
-        self.inner.compact_range_cf(self.cf(cf_name), None, None);
+        self.inner.compact_range_cf(
+            self.cf(cf_name),
+            None::<&[u8]>,
+            None::<&[u8]>,
+        );
         Ok(())
     }
 
-    /// Persist the in-memory `flat_state` tip overlay, epoch diffs, and tip epoch
-    /// in `CF_META` without mutating the canonical snapshot stored in `CF_FLAT_STATE`.
+    /// Persist the in-memory `flat_state` tip overlay, epoch diffs, and tip
+    /// epoch in `CF_META` without mutating the canonical snapshot stored in
+    /// `CF_FLAT_STATE`.
     pub fn save_flat_overlay(
         &self, encoded_overlay: &[u8], encoded_diffs: &[u8],
         flat_tip_epoch: &EpochId,
     ) -> Result<()> {
         let cf_meta = self.cf(CF_META);
-        let batch = WriteBatch::default();
+        let mut batch = WriteBatch::default();
         batch
-            .put_cf(cf_meta, META_FLAT_OVERLAY, encoded_overlay)
-            .map_err(map_rdb_err)?;
+            .put_cf(cf_meta, META_FLAT_OVERLAY, encoded_overlay);
         batch
-            .put_cf(cf_meta, META_FLAT_EPOCH_DIFFS, encoded_diffs)
-            .map_err(map_rdb_err)?;
+            .put_cf(cf_meta, META_FLAT_EPOCH_DIFFS, encoded_diffs);
         batch
-            .put_cf(cf_meta, META_FLAT_TIP_EPOCH, flat_tip_epoch.as_bytes())
-            .map_err(map_rdb_err)?;
+            .put_cf(cf_meta, META_FLAT_TIP_EPOCH, flat_tip_epoch.as_bytes());
         self.inner
-            .write_opt(&batch, &default_write_opts())
+            .write_opt(batch, &default_write_opts())
             .map_err(map_rdb_err)
     }
 
-    /// Seek to the first key `>= start_key` in `cf_name` that starts with `prefix`
-    /// and has exact byte length `expected_len` (when `Some`).
+    /// Seek to the first key `>= start_key` in `cf_name` that starts with
+    /// `prefix` and has exact byte length `expected_len` (when `Some`).
     pub fn seek_first_with_prefix_cf(
         &self, cf_name: &str, start_key: &[u8], prefix: &[u8],
         expected_len: Option<usize>,
     ) -> Result<Option<(Vec<u8>, Box<[u8]>)>> {
         let cf = self.cf(cf_name);
-        let mut iter = self.inner.iter_cf_opt(cf, default_read_opts());
-        iter.seek(SeekKey::Key(start_key)).map_err(map_rdb_err)?;
-        while iter.valid().map_err(map_rdb_err)? {
-            let k = iter.key();
+        let mut iter = self.inner.raw_iterator_cf_opt(cf, default_read_opts());
+        iter.seek(start_key);
+        while let Some((k, v)) = iter.item() {
             if !k.starts_with(prefix) {
                 return Ok(None);
             }
             if let Some(len) = expected_len {
                 if k.len() != len {
-                    iter.next().map_err(map_rdb_err)?;
+                    iter.next();
                     continue;
                 }
             }
-            return Ok(Some((k.to_vec(), iter.value().to_vec().into_boxed_slice())));
+            return Ok(Some((k.to_vec(), v.to_vec().into_boxed_slice())));
         }
+        iter.status().map_err(map_rdb_err)?;
         Ok(None)
     }
 
@@ -769,8 +764,7 @@ impl V2RocksDb {
     /// Atomically apply a batch across `CF_CHANGE_SETS`, `CF_HISTORY_INDEX`,
     /// and `CF_META`.
     pub fn write_archive_batch(
-        &self,
-        changeset_ops: &[(Vec<u8>, Option<Vec<u8>>)],
+        &self, changeset_ops: &[(Vec<u8>, Option<Vec<u8>>)],
         index_ops: &[(Vec<u8>, Option<Vec<u8>>)],
         meta_ops: &[(Vec<u8>, Option<Vec<u8>>)],
     ) -> Result<()> {
@@ -780,29 +774,29 @@ impl V2RocksDb {
         let cf_cs = self.cf(CF_CHANGE_SETS);
         let cf_idx = self.cf(CF_HISTORY_INDEX);
         let cf_meta = self.cf(CF_META);
-        let batch = WriteBatch::default();
+        let mut batch = WriteBatch::default();
 
         for (k, v) in changeset_ops {
             match v {
-                Some(bytes) => batch.put_cf(cf_cs, k, bytes).map_err(map_rdb_err)?,
-                None => batch.delete_cf(cf_cs, k).map_err(map_rdb_err)?,
+                Some(bytes) => batch.put_cf(cf_cs, k, bytes),
+                None => batch.delete_cf(cf_cs, k),
             }
         }
         for (k, v) in index_ops {
             match v {
-                Some(bytes) => batch.put_cf(cf_idx, k, bytes).map_err(map_rdb_err)?,
-                None => batch.delete_cf(cf_idx, k).map_err(map_rdb_err)?,
+                Some(bytes) => batch.put_cf(cf_idx, k, bytes),
+                None => batch.delete_cf(cf_idx, k),
             }
         }
         for (k, v) in meta_ops {
             match v {
-                Some(bytes) => batch.put_cf(cf_meta, k, bytes).map_err(map_rdb_err)?,
-                None => batch.delete_cf(cf_meta, k).map_err(map_rdb_err)?,
+                Some(bytes) => batch.put_cf(cf_meta, k, bytes),
+                None => batch.delete_cf(cf_meta, k),
             }
         }
 
         self.inner
-            .write_opt(&batch, &default_write_opts())
+            .write_opt(batch, &default_write_opts())
             .map_err(map_rdb_err)
     }
 
@@ -810,24 +804,26 @@ impl V2RocksDb {
         const CLEAR_BATCH_OPS: usize = 8192;
         let cf = self.cf(cf_name);
         let mut batch = WriteBatch::default();
-        let mut iter = self.inner.iter_cf_opt(cf, ReadOptions::default());
-        iter.seek(SeekKey::Start).map_err(map_rdb_err)?;
+        let mut iter =
+            self.inner.raw_iterator_cf_opt(cf, ReadOptions::default());
+        iter.seek_to_first();
         let mut pending = 0usize;
-        while iter.valid().map_err(map_rdb_err)? {
-            batch.delete_cf(cf, iter.key()).map_err(map_rdb_err)?;
+        while let Some((k, _)) = iter.item() {
+            batch.delete_cf(cf, k);
             pending += 1;
             if pending >= CLEAR_BATCH_OPS {
                 self.inner
-                    .write_opt(&batch, &default_write_opts())
+                    .write_opt(batch, &default_write_opts())
                     .map_err(map_rdb_err)?;
                 batch = WriteBatch::default();
                 pending = 0;
             }
-            iter.next().map_err(map_rdb_err)?;
+            iter.next();
         }
+        iter.status().map_err(map_rdb_err)?;
         if pending > 0 {
             self.inner
-                .write_opt(&batch, &default_write_opts())
+                .write_opt(batch, &default_write_opts())
                 .map_err(map_rdb_err)?;
         }
         Ok(())
@@ -840,69 +836,70 @@ impl V2RocksDb {
         let cf_meta = self.cf(CF_META);
         let mut batch = WriteBatch::default();
         batch
-            .delete_cf(cf_meta, META_ARCHIVE_MAX_HEIGHT)
-            .map_err(map_rdb_err)?;
+            .delete_cf(cf_meta, META_ARCHIVE_MAX_HEIGHT);
         batch
-            .delete_cf(cf_meta, META_ARCHIVE_MIN_HEIGHT)
-            .map_err(map_rdb_err)?;
+            .delete_cf(cf_meta, META_ARCHIVE_MIN_HEIGHT);
         let mut pending = 2usize;
 
-        let mut iter = self.inner.iter_cf_opt(cf_meta, ReadOptions::default());
-        iter.seek(SeekKey::Key(META_ARCHIVE_EP_HEIGHT_PREFIX))
-            .map_err(map_rdb_err)?;
-        while iter.valid().map_err(map_rdb_err)? {
-            let k = iter.key();
+        let mut iter = self
+            .inner
+            .raw_iterator_cf_opt(cf_meta, ReadOptions::default());
+        iter.seek(META_ARCHIVE_EP_HEIGHT_PREFIX);
+        while let Some((k, _)) = iter.item() {
             if !k.starts_with(META_ARCHIVE_EP_HEIGHT_PREFIX) {
                 break;
             }
-            batch.delete_cf(cf_meta, k).map_err(map_rdb_err)?;
+            batch.delete_cf(cf_meta, k);
             pending += 1;
             if pending >= CLEAR_BATCH_OPS {
                 self.inner
-                    .write_opt(&batch, &default_write_opts())
+                    .write_opt(batch, &default_write_opts())
                     .map_err(map_rdb_err)?;
                 batch = WriteBatch::default();
                 pending = 0;
             }
-            iter.next().map_err(map_rdb_err)?;
+            iter.next();
         }
+        iter.status().map_err(map_rdb_err)?;
         if pending > 0 {
             self.inner
-                .write_opt(&batch, &default_write_opts())
+                .write_opt(batch, &default_write_opts())
                 .map_err(map_rdb_err)?;
         }
         Ok(())
     }
 
-    /// Delete all persisted `snapshot_root_*` metadata entries in bounded batches.
+    /// Delete all persisted `snapshot_root_*` metadata entries in bounded
+    /// batches.
     pub fn clear_snapshot_roots_meta(&self) -> Result<()> {
         const CLEAR_BATCH_OPS: usize = 8192;
         let cf_meta = self.cf(CF_META);
         let mut batch = WriteBatch::default();
         let mut pending = 0usize;
 
-        let mut iter = self.inner.iter_cf_opt(cf_meta, ReadOptions::default());
-        iter.seek(SeekKey::Key(META_SNAPSHOT_ROOT_PREFIX))
-            .map_err(map_rdb_err)?;
-        while iter.valid().map_err(map_rdb_err)? {
-            let k = iter.key();
+        let mut iter = self
+            .inner
+            .raw_iterator_cf_opt(cf_meta, ReadOptions::default());
+        iter.seek(META_SNAPSHOT_ROOT_PREFIX);
+        while let Some((k, _)) = iter.item() {
             if !k.starts_with(META_SNAPSHOT_ROOT_PREFIX) {
                 break;
             }
-            batch.delete_cf(cf_meta, k).map_err(map_rdb_err)?;
+            batch.delete_cf(cf_meta, k);
             pending += 1;
             if pending >= CLEAR_BATCH_OPS {
                 self.inner
-                    .write_opt(&batch, &default_write_opts())
+                    .write_opt(batch, &default_write_opts())
                     .map_err(map_rdb_err)?;
                 batch = WriteBatch::default();
                 pending = 0;
             }
-            iter.next().map_err(map_rdb_err)?;
+            iter.next();
         }
+        iter.status().map_err(map_rdb_err)?;
         if pending > 0 {
             self.inner
-                .write_opt(&batch, &default_write_opts())
+                .write_opt(batch, &default_write_opts())
                 .map_err(map_rdb_err)?;
         }
         Ok(())
@@ -924,133 +921,110 @@ impl V2RocksDb {
             return Ok(());
         }
         let cf_flat = self.cf(CF_FLAT_STATE);
-        let batch = WriteBatch::default();
+        let mut batch = WriteBatch::default();
         for (k, v) in keys.iter().zip(values.iter()) {
-            batch.put_cf(cf_flat, k, v).map_err(map_rdb_err)?;
+            batch.put_cf(cf_flat, k, v);
         }
         self.inner
-            .write_opt(&batch, &default_write_opts())
+            .write_opt(batch, &default_write_opts())
             .map_err(map_rdb_err)
     }
 
     /// Atomically finalize metadata after copying a verified staging restore
     /// into the live database, clearing `META_RESTORE_IN_PROGRESS`.
     pub fn commit_restored_snapshot_meta(
-        &self,
-        snapshot_epoch_id: &EpochId,
-        snapshot_root: &MerkleHash,
-        snapshot_height: u64,
-        parent_snapshot: Option<(&EpochId, &MerkleHash)>,
+        &self, snapshot_epoch_id: &EpochId, snapshot_root: &MerkleHash,
+        snapshot_height: u64, parent_snapshot: Option<(&EpochId, &MerkleHash)>,
         intermediate_trie_root_merkle: &MerkleHash,
     ) -> Result<()> {
         let cf_meta = self.cf(CF_META);
-        let batch = WriteBatch::default();
+        let mut batch = WriteBatch::default();
 
         batch
-            .put_cf(cf_meta, META_CURRENT_SNAPSHOT_EPOCH, snapshot_epoch_id.as_bytes())
-            .map_err(map_rdb_err)?;
+            .put_cf(cf_meta, META_CURRENT_SNAPSHOT_EPOCH, snapshot_epoch_id.as_bytes());
         batch
-            .put_cf(cf_meta, META_CURRENT_SNAPSHOT_ROOT, snapshot_root.as_bytes())
-            .map_err(map_rdb_err)?;
+            .put_cf(cf_meta, META_CURRENT_SNAPSHOT_ROOT, snapshot_root.as_bytes());
         batch
-            .put_cf(cf_meta, META_FLAT_TIP_EPOCH, snapshot_epoch_id.as_bytes())
-            .map_err(map_rdb_err)?;
+            .put_cf(cf_meta, META_FLAT_TIP_EPOCH, snapshot_epoch_id.as_bytes());
         let mut restored_inter = [0u8; 72];
         restored_inter[..32].copy_from_slice(snapshot_epoch_id.as_bytes());
         restored_inter[32..64].copy_from_slice(intermediate_trie_root_merkle.as_bytes());
         restored_inter[64..72].copy_from_slice(&snapshot_height.to_be_bytes());
         batch
-            .put_cf(cf_meta, META_RESTORED_INTERMEDIATE_ROOT, &restored_inter)
-            .map_err(map_rdb_err)?;
+            .put_cf(cf_meta, META_RESTORED_INTERMEDIATE_ROOT, &restored_inter);
         batch
             .put_cf(
                 cf_meta,
                 &Self::snapshot_root_meta_key(snapshot_epoch_id),
                 snapshot_root.as_bytes(),
-            )
-            .map_err(map_rdb_err)?;
+            );
         if let Some((parent_ep, parent_root)) = parent_snapshot {
             batch
                 .put_cf(
                     cf_meta,
                     &Self::snapshot_root_meta_key(parent_ep),
                     parent_root.as_bytes(),
-                )
-                .map_err(map_rdb_err)?;
+                );
         }
         batch
-            .put_cf(cf_meta, META_STAGE_PROGRESS, b"snapshot_restored")
-            .map_err(map_rdb_err)?;
+            .put_cf(cf_meta, META_STAGE_PROGRESS, b"snapshot_restored");
         batch
-            .delete_cf(cf_meta, META_RESTORE_IN_PROGRESS)
-            .map_err(map_rdb_err)?;
+            .delete_cf(cf_meta, META_RESTORE_IN_PROGRESS);
         batch
-            .delete_cf(cf_meta, META_FLAT_OVERLAY)
-            .map_err(map_rdb_err)?;
+            .delete_cf(cf_meta, META_FLAT_OVERLAY);
         batch
-            .delete_cf(cf_meta, META_FLAT_EPOCH_DIFFS)
-            .map_err(map_rdb_err)?;
+            .delete_cf(cf_meta, META_FLAT_EPOCH_DIFFS);
         batch
-            .delete_cf(cf_meta, META_WINDOW_CHECKPOINT)
-            .map_err(map_rdb_err)?;
+            .delete_cf(cf_meta, META_WINDOW_CHECKPOINT);
         batch
-            .delete_cf(cf_meta, META_REVERSE_DIFF_EPOCHS)
-            .map_err(map_rdb_err)?;
+            .delete_cf(cf_meta, META_REVERSE_DIFF_EPOCHS);
         batch
             .put_cf(
                 cf_meta,
                 META_REVERSE_DIFF_BASE_EPOCH,
                 snapshot_epoch_id.as_bytes(),
-            )
-            .map_err(map_rdb_err)?;
+            );
 
         self.inner
-            .write_opt(&batch, &default_write_opts())
+            .write_opt(batch, &default_write_opts())
             .map_err(map_rdb_err)
     }
 
-    /// Atomically commit a streaming-restored `CF_SNAPSHOT_MPT` and its metadata.
+    /// Atomically commit a streaming-restored `CF_SNAPSHOT_MPT` and its
+    /// metadata.
     pub fn commit_streaming_snapshot_mpt(
-        &self,
-        snapshot_epoch_id: &EpochId,
-        snapshot_root: &MerkleHash,
+        &self, snapshot_epoch_id: &EpochId, snapshot_root: &MerkleHash,
         mpt_overlay: BTreeMap<Vec<u8>, Option<Box<[u8]>>>,
     ) -> Result<()> {
         let cf_mpt = self.cf(CF_SNAPSHOT_MPT);
         let cf_meta = self.cf(CF_META);
-        let batch = WriteBatch::default();
+        let mut batch = WriteBatch::default();
 
         for (k, v) in mpt_overlay {
             match v {
-                Some(bytes) => batch.put_cf(cf_mpt, &k, &bytes).map_err(map_rdb_err)?,
-                None => batch.delete_cf(cf_mpt, &k).map_err(map_rdb_err)?,
+                Some(bytes) => batch.put_cf(cf_mpt, &k, &bytes),
+                None => batch.delete_cf(cf_mpt, &k),
             }
         }
         batch
-            .put_cf(cf_meta, META_CURRENT_SNAPSHOT_EPOCH, snapshot_epoch_id.as_bytes())
-            .map_err(map_rdb_err)?;
+            .put_cf(cf_meta, META_CURRENT_SNAPSHOT_EPOCH, snapshot_epoch_id.as_bytes());
         batch
-            .put_cf(cf_meta, META_CURRENT_SNAPSHOT_ROOT, snapshot_root.as_bytes())
-            .map_err(map_rdb_err)?;
+            .put_cf(cf_meta, META_CURRENT_SNAPSHOT_ROOT, snapshot_root.as_bytes());
         batch
-            .put_cf(cf_meta, META_FLAT_TIP_EPOCH, snapshot_epoch_id.as_bytes())
-            .map_err(map_rdb_err)?;
+            .put_cf(cf_meta, META_FLAT_TIP_EPOCH, snapshot_epoch_id.as_bytes());
         batch
-            .put_cf(cf_meta, META_FLAT_OVERLAY, &0u32.to_be_bytes())
-            .map_err(map_rdb_err)?;
+            .put_cf(cf_meta, META_FLAT_OVERLAY, &0u32.to_be_bytes());
         batch
             .put_cf(
                 cf_meta,
                 &Self::snapshot_root_meta_key(snapshot_epoch_id),
                 snapshot_root.as_bytes(),
-            )
-            .map_err(map_rdb_err)?;
+            );
         batch
-            .put_cf(cf_meta, META_STAGE_PROGRESS, b"snapshot_restored")
-            .map_err(map_rdb_err)?;
+            .put_cf(cf_meta, META_STAGE_PROGRESS, b"snapshot_restored");
 
         self.inner
-            .write_opt(&batch, &default_write_opts())
+            .write_opt(batch, &default_write_opts())
             .map_err(map_rdb_err)
     }
 }
@@ -1138,7 +1112,7 @@ impl<'a> RocksDbSnapshotMpt<'a> {
 }
 
 pub struct RocksDbKvIter<'a> {
-    iter: rocksdb::DBIterator<&'a DB>,
+    iter: DBRawIterator<'a>,
 }
 
 impl<'a> FallibleIterator for RocksDbKvIter<'a> {
@@ -1146,14 +1120,12 @@ impl<'a> FallibleIterator for RocksDbKvIter<'a> {
     type Item = (Vec<u8>, Box<[u8]>);
 
     fn next(&mut self) -> Result<Option<Self::Item>> {
-        if !self.iter.valid().map_err(map_rdb_err)? {
+        let Some((k, v)) = self.iter.item() else {
+            self.iter.status().map_err(map_rdb_err)?;
             return Ok(None);
-        }
-        let item = (
-            self.iter.key().to_vec(),
-            self.iter.value().to_vec().into_boxed_slice(),
-        );
-        self.iter.next().map_err(map_rdb_err)?;
+        };
+        let item = (k.to_vec(), v.to_vec().into_boxed_slice());
+        self.iter.next();
         Ok(Some(item))
     }
 }
