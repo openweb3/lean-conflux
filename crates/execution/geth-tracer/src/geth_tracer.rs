@@ -72,6 +72,7 @@ impl GethTracer {
                         TracingInspectorConfig::from_geth_prestate_config(&c)
                     }
                     Erc7562Tracer => TracingInspectorConfig::none(),
+                    StateGasTracer => TracingInspectorConfig::none(),
                 }
             }
             Some(GethDebugTracerType::JsTracer(_)) => {
@@ -146,7 +147,8 @@ impl GethTracer {
                         .unwrap();
                     GethTrace::PreStateTracer(frame)
                 }
-                NoopTracer | MuxTracer | FlatCallTracer | Erc7562Tracer => {
+                NoopTracer | MuxTracer | FlatCallTracer | Erc7562Tracer
+                | StateGasTracer => {
                     GethTrace::NoopTracer(NoopFrame::default())
                 }
             },
