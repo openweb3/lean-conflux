@@ -178,6 +178,7 @@ mod macros;
 mod metadata;
 pub mod sample;
 
+mod rolling_file;
 mod security;
 mod struct_log;
 

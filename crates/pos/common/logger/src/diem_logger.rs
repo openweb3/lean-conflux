@@ -15,6 +15,7 @@ use crate::{
         STRUCT_LOG_QUEUE_ERROR_COUNT, STRUCT_LOG_SEND_ERROR_COUNT,
     },
     logger::Logger,
+    rolling_file::RollingFile,
     struct_log::TcpWriter,
     Event, Filter, Level, LevelFilter, Metadata,
 };
@@ -22,7 +23,6 @@ use backtrace::Backtrace;
 use chrono::{SecondsFormat, Utc};
 use once_cell::sync::Lazy;
 use parking_lot::{Mutex, RwLock};
-use pipe_logger_lib::{PipeLogger, PipeLoggerBuilder, RotateMethod};
 use serde::Serialize;
 use std::{
     collections::BTreeMap,
@@ -522,22 +522,19 @@ impl Writer for FileWriter {
     }
 }
 
+/// A struct for writing logs to a file that is rotated by size
 pub struct RollingFileWriter {
-    log_file: Mutex<PipeLogger>,
+    log_file: Mutex<RollingFile>,
 }
 
 impl RollingFileWriter {
+    /// Keeps `count` files, including the one being written.
     pub fn new(
         log_path: std::path::PathBuf, count: usize, size_mb: usize,
     ) -> Self {
-        let mut builder = PipeLoggerBuilder::new(log_path);
-        builder
-            .set_compress(true)
-            .set_rotate(Some(RotateMethod::FileSize(
-                size_mb as u64 * 1_000_000,
-            )))
-            .set_count(Some(count));
-        let log_file = builder.build().unwrap();
+        let log_file =
+            RollingFile::open(log_path, count, size_mb as u64 * 1_000_000)
+                .expect("Unable to open log file");
         Self {
             log_file: Mutex::new(log_file),
         }
@@ -545,9 +542,10 @@ impl RollingFileWriter {
 }
 
 impl Writer for RollingFileWriter {
-    fn write(&self, log: String) {
-        if let Err(e) = self.log_file.lock().write_line(&log) {
-            eprintln!("Unable to write to log file: {}", e.to_string());
+    fn write(&self, mut log: String) {
+        log.push('\n');
+        if let Err(e) = self.log_file.lock().write(log.as_bytes()) {
+            eprintln!("Unable to write to log file: {}", e);
         }
     }
 }

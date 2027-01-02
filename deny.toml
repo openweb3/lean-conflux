@@ -294,9 +294,6 @@ allow-git = [
 
     # librocksdb_sys -> snappy-sys
     "https://github.com/busyjay/rust-snappy.git?branch=static-link",
-
-    # diem-logger -> pipe-logger-lib
-    "https://github.com/aleksuss/pipe-logger-lib.git",
 ]
 
 [sources.allow-org]
