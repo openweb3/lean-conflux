@@ -24,7 +24,9 @@ pub mod schema;
 use crate::schema::{KeyCodec, Schema, SeekKeyCodec, ValueCodec};
 use anyhow::{ensure, format_err, Result};
 use diem_logger::prelude::*;
-use rocksdb::Writable;
+use rocksdb::{
+    ColumnFamily, ColumnFamilyDescriptor, DBRawIterator, FlushOptions,
+};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     iter::Iterator,
@@ -32,11 +34,11 @@ use std::{
     path::Path,
 };
 
-/// Type alias to `rocksdb::ReadOptions`. See [`rocksdb doc`](https://github.com/pingcap/rust-rocksdb/blob/master/src/rocksdb_options.rs)
+/// Type alias to `rocksdb::ReadOptions`.
 pub type ReadOptions = rocksdb::ReadOptions;
 
 /// Type alias to `rocksdb::Options`.
-pub type Options = rocksdb::DBOptions;
+pub type Options = rocksdb::Options;
 
 /// Type alias to improve readability.
 pub type ColumnFamilyName = &'static str;
@@ -97,7 +99,7 @@ pub enum ScanDirection {
 /// DB Iterator parameterized on [`Schema`] that seeks with [`Schema::Key`] and
 /// yields [`Schema::Key`] and [`Schema::Value`]
 pub struct SchemaIterator<'a, S> {
-    db_iter: rocksdb::DBIterator<&'a rocksdb::DB>,
+    db_iter: DBRawIterator<'a>,
     direction: ScanDirection,
     phantom: PhantomData<S>,
 }
@@ -105,9 +107,7 @@ pub struct SchemaIterator<'a, S> {
 impl<'a, S> SchemaIterator<'a, S>
 where S: Schema
 {
-    fn new(
-        db_iter: rocksdb::DBIterator<&'a rocksdb::DB>, direction: ScanDirection,
-    ) -> Self {
+    fn new(db_iter: DBRawIterator<'a>, direction: ScanDirection) -> Self {
         SchemaIterator {
             db_iter,
             direction,
@@ -116,21 +116,17 @@ where S: Schema
     }
 
     /// Seeks to the first key.
-    pub fn seek_to_first(&mut self) {
-        self.db_iter.seek(rocksdb::SeekKey::Start).unwrap();
-    }
+    pub fn seek_to_first(&mut self) { self.db_iter.seek_to_first(); }
 
     /// Seeks to the last key.
-    pub fn seek_to_last(&mut self) {
-        self.db_iter.seek(rocksdb::SeekKey::End).unwrap();
-    }
+    pub fn seek_to_last(&mut self) { self.db_iter.seek_to_last(); }
 
     /// Seeks to the first key whose binary representation is equal to or
     /// greater than that of the `seek_key`.
     pub fn seek<SK>(&mut self, seek_key: &SK) -> Result<()>
     where SK: SeekKeyCodec<S> {
         let key = <SK as SeekKeyCodec<S>>::encode_seek_key(seek_key)?;
-        self.db_iter.seek(rocksdb::SeekKey::Key(&key)).unwrap();
+        self.db_iter.seek(&key);
         Ok(())
     }
 
@@ -141,26 +137,22 @@ where S: Schema
     pub fn seek_for_prev<SK>(&mut self, seek_key: &SK) -> Result<()>
     where SK: SeekKeyCodec<S> {
         let key = <SK as SeekKeyCodec<S>>::encode_seek_key(seek_key)?;
-        self.db_iter
-            .seek_for_prev(rocksdb::SeekKey::Key(&key))
-            .unwrap();
+        self.db_iter.seek_for_prev(&key);
         Ok(())
     }
 
     fn next_impl(&mut self) -> Result<Option<(S::Key, S::Value)>> {
-        if !self.db_iter.valid().unwrap() {
+        let Some((raw_key, raw_value)) = self.db_iter.item() else {
+            self.db_iter.status().unwrap();
             return Ok(None);
-        }
-
-        let raw_key = self.db_iter.key();
-        let raw_value = self.db_iter.value();
+        };
 
         let key = <S::Key as KeyCodec<S>>::decode_key(raw_key)?;
         let value = <S::Value as ValueCodec<S>>::decode_value(raw_value)?;
 
         match self.direction {
-            ScanDirection::Forward => self.db_iter.next().unwrap(),
-            ScanDirection::Backward => self.db_iter.prev().unwrap(),
+            ScanDirection::Forward => self.db_iter.next(),
+            ScanDirection::Backward => self.db_iter.prev(),
         };
 
         Ok(Some((key, value)))
@@ -175,10 +167,9 @@ where S: Schema
     fn next(&mut self) -> Option<Self::Item> { self.next_impl().transpose() }
 }
 
-/// All the RocksDB methods return `std::result::Result<T, String>`. Since our
-/// methods return `anyhow::Result<T>`, manual conversion is needed.
-fn convert_rocksdb_err(msg: String) -> anyhow::Error {
-    format_err!("RocksDB internal error: {}.", msg)
+/// Adds to the error that it comes from RocksDB.
+fn convert_rocksdb_err(err: rocksdb::Error) -> anyhow::Error {
+    format_err!("RocksDB internal error: {}.", err)
 }
 
 /// This DB is a schematized RocksDB wrapper where all data passed in and out
@@ -186,6 +177,7 @@ fn convert_rocksdb_err(msg: String) -> anyhow::Error {
 #[derive(Debug)]
 pub struct DB {
     inner: rocksdb::DB,
+    column_families: Vec<ColumnFamilyName>,
 }
 
 impl DB {
@@ -225,26 +217,13 @@ impl DB {
         db_opts: Options, path: impl AsRef<Path>, name: &'static str,
         column_families: Vec<ColumnFamilyName>,
     ) -> Result<DB> {
-        let inner = rocksdb::DB::open_cf(
-            db_opts,
-            path.as_ref().to_str().ok_or_else(|| {
-                format_err!(
-                    "Path {:?} can not be converted to string.",
-                    path.as_ref()
-                )
-            })?,
-            column_families
-                .iter()
-                .map(|cf_name| {
-                    let cf_opts = rocksdb::ColumnFamilyOptions::default();
-                    rocksdb::rocksdb_options::ColumnFamilyDescriptor::new(
-                        *cf_name, cf_opts,
-                    )
-                })
-                .collect(),
+        let inner = rocksdb::DB::open_cf_descriptors(
+            &db_opts,
+            path,
+            cf_descriptors(&column_families),
         )
         .map_err(convert_rocksdb_err)?;
-        Ok(Self::log_construct(name, inner))
+        Ok(Self::log_construct(name, inner, column_families))
     }
 
     fn open_cf_readonly(
@@ -252,33 +231,26 @@ impl DB {
         column_families: Vec<ColumnFamilyName>,
     ) -> Result<DB> {
         let error_if_log_file_exists = false;
-        let inner = rocksdb::DB::open_cf_for_read_only(
-            opts,
-            path.as_ref().to_str().ok_or_else(|| {
-                format_err!(
-                    "Path {:?} can not be converted to string.",
-                    path.as_ref()
-                )
-            })?,
-            column_families
-                .iter()
-                .map(|cf_name| {
-                    let cf_opts = rocksdb::ColumnFamilyOptions::default();
-                    rocksdb::rocksdb_options::ColumnFamilyDescriptor::new(
-                        *cf_name, cf_opts,
-                    )
-                })
-                .collect(),
+        let inner = rocksdb::DB::open_cf_descriptors_read_only(
+            &opts,
+            path,
+            cf_descriptors(&column_families),
             error_if_log_file_exists,
         )
         .map_err(convert_rocksdb_err)?;
 
-        Ok(Self::log_construct(name, inner))
+        Ok(Self::log_construct(name, inner, column_families))
     }
 
-    fn log_construct(name: &'static str, inner: rocksdb::DB) -> DB {
+    fn log_construct(
+        name: &'static str, inner: rocksdb::DB,
+        column_families: Vec<ColumnFamilyName>,
+    ) -> DB {
         diem_info!(rocksdb_name = name, "Opened RocksDB.");
-        DB { inner }
+        DB {
+            inner,
+            column_families,
+        }
     }
 
     /// Reads single record by key.
@@ -323,7 +295,7 @@ impl DB {
         let cf_handle = self.get_cf_handle(S::COLUMN_FAMILY_NAME)?;
 
         self.inner
-            .delete_range_cf(&cf_handle, &raw_begin, &raw_end)
+            .delete_range_cf(cf_handle, &raw_begin, &raw_end)
             .map_err(convert_rocksdb_err)
     }
 
@@ -332,7 +304,7 @@ impl DB {
     ) -> Result<SchemaIterator<'_, S>> {
         let cf_handle = self.get_cf_handle(S::COLUMN_FAMILY_NAME)?;
         Ok(SchemaIterator::new(
-            self.inner.iter_cf_opt(cf_handle, opts),
+            self.inner.raw_iterator_cf_opt(cf_handle, opts),
             direction,
         ))
     }
@@ -355,17 +327,15 @@ impl DB {
     pub fn write_schemas(
         &self, batch: SchemaBatch, fast_write: bool,
     ) -> Result<()> {
-        let db_batch = rocksdb::WriteBatch::default();
+        let mut db_batch = rocksdb::WriteBatch::default();
         for (cf_name, rows) in &batch.rows {
             let cf_handle = self.get_cf_handle(cf_name)?;
             for (key, write_op) in rows {
                 match write_op {
                     WriteOp::Value(value) => {
-                        db_batch.put_cf(cf_handle, key, value).unwrap()
+                        db_batch.put_cf(cf_handle, key, value)
                     }
-                    WriteOp::Deletion => {
-                        db_batch.delete_cf(cf_handle, key).unwrap()
-                    }
+                    WriteOp::Deletion => db_batch.delete_cf(cf_handle, key),
                 }
             }
         }
@@ -376,13 +346,13 @@ impl DB {
             default_write_options()
         };
         self.inner
-            .write_opt(&db_batch, &write_options)
+            .write_opt(db_batch, &write_options)
             .map_err(convert_rocksdb_err)?;
 
         Ok(())
     }
 
-    fn get_cf_handle(&self, cf_name: &str) -> Result<&rocksdb::CFHandle> {
+    fn get_cf_handle(&self, cf_name: &str) -> Result<&ColumnFamily> {
         self.inner.cf_handle(cf_name).ok_or_else(|| {
             format_err!(
                 "DB::cf_handle not found for column family name: {}",
@@ -394,10 +364,12 @@ impl DB {
     /// Flushes all memtable data. This is only used for testing
     /// `get_approximate_sizes_cf` in unit tests.
     pub fn flush_all(&self, sync: bool) -> Result<()> {
-        for cf_name in &self.inner.cf_names() {
+        let mut flush_opts = FlushOptions::default();
+        flush_opts.set_wait(sync);
+        for cf_name in &self.column_families {
             let cf_handle = self.get_cf_handle(cf_name)?;
             self.inner
-                .flush_cf(cf_handle, sync)
+                .flush_cf_opt(cf_handle, &flush_opts)
                 .map_err(convert_rocksdb_err)?;
         }
         Ok(())
@@ -407,7 +379,11 @@ impl DB {
         &self, cf_name: &str, property_name: &str,
     ) -> Result<u64> {
         self.inner
-            .get_property_int_cf(self.get_cf_handle(&cf_name)?, property_name)
+            .property_int_value_cf(
+                self.get_cf_handle(&cf_name)?,
+                property_name,
+            )
+            .map_err(convert_rocksdb_err)?
             .ok_or_else(|| {
                 format_err!(
                     "Unable to get property \"{}\" of  column family \"{}\".",
@@ -416,6 +392,19 @@ impl DB {
                 )
             })
     }
+}
+
+fn cf_descriptors(
+    column_families: &[ColumnFamilyName],
+) -> impl Iterator<Item = ColumnFamilyDescriptor> + '_ {
+    column_families.iter().map(|name| {
+        let mut cf_opts = Options::default();
+        cf_opts.set_block_based_table_factory(&kvdb_rocksdb::table_options());
+        // The default of RocksDB 6.4, which existing databases were written
+        // with.
+        cf_opts.set_level_compaction_dynamic_level_bytes(false);
+        ColumnFamilyDescriptor::new(*name, cf_opts)
+    })
 }
 
 /// For now we always use synchronous writes. This makes sure that once the

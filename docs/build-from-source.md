@@ -2,7 +2,7 @@
 
 ## Install Build Dependencies
 
-Conflux requires **Rust 1.101**, ```clang```, and ```sqlite``` to build.
+Conflux requires **Rust 1.101**, ```clang```, and ```sqlite``` to build. RocksDB needs a compiler and a standard library with C++20 support, for example GCC 11, Clang 14, or Visual Studio 2022. The default packages of Ubuntu 18.04, Ubuntu 20.04 and CentOS 7 are too old.
 
 We recommend installing Rust through [rustup](https://rustup.rs/). If you don't already have ```rustup``` or ```clang```, you can install them like this:
 
@@ -80,7 +80,7 @@ brew install openssl pkg-config cmake bzip2
 
 ### Windows
 
-Make sure you have Visual Studio 2015 with C++ support installed. Next, download and run the ```rustup``` installer from [this link](https://static.rust-lang.org/rustup/dist/x86_64-pc-windows-msvc/rustup-init.exe), start ```VS2015 x64 Native Tools Command Prompt```, and use the following command to install and set up the ```msvc``` toolchain:
+Make sure you have Visual Studio 2022 with C++ support installed. Next, download and run the ```rustup``` installer from [this link](https://static.rust-lang.org/rustup/dist/x86_64-pc-windows-msvc/rustup-init.exe), start ```VS2022 x64 Native Tools Command Prompt```, and use the following command to install and set up the ```msvc``` toolchain:
 
 ```shell
 rustup default stable-x86_64-pc-windows-msvc
@@ -106,6 +106,12 @@ cd conflux-rust
 
 # build in release mode
 cargo build --release
+```
+
+On x86-64, RocksDB computes checksums much faster if it can use the newer instructions of your CPU:
+
+```bash
+RUSTFLAGS="-C target-cpu=native" cargo build --release
 ```
 
 If you are building on MacOS and get the error: `could not find native static library bz2` you can try the following command:

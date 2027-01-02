@@ -1561,3 +1561,21 @@ fn test_v2_restore_first_snapshot_opens_next_epoch() {
         Some(b"first-snap-val".as_slice())
     );
 }
+
+/// See `kvdb_rocksdb::table_options`.
+#[test]
+fn test_all_column_families_keep_old_file_format() {
+    let dir = TempDir::new();
+    drop(super::rocksdb_store::V2RocksDb::open(dir.path()).unwrap());
+    let options = fs::read_dir(dir.path())
+        .unwrap()
+        .map(|file| file.unwrap().path())
+        .filter(|path| path.to_str().unwrap().contains("OPTIONS-"))
+        .max()
+        .unwrap();
+    let options = fs::read_to_string(options).unwrap();
+    let count = |text| options.matches(text).count();
+    assert!(count("[CFOptions ") > 1);
+    assert_eq!(count(" format_version=4\n"), count("[CFOptions "));
+    assert_eq!(count(" checksum=kCRC32c\n"), count("[CFOptions "));
+}

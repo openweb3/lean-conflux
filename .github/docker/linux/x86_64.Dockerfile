@@ -48,10 +48,12 @@ ENV CC=clang-18
 ENV CXX=clang++-18
 
 ENV CFLAGS="-march=${CPU_MARCH}"
-ENV CXXFLAGS="-march=${CPU_MARCH} -std=c++11 -stdlib=libc++"
+ENV CXXFLAGS="-march=${CPU_MARCH} -stdlib=libc++"
+# Link libc++ statically, because most systems do not have it.
+ENV CXXSTDLIB="static=c++"
 ENV LDFLAGS="-stdlib=libc++"
 
-ENV RUSTFLAGS="-C target-cpu=${RUST_TARGET_CPU}"
+ENV RUSTFLAGS="-C target-cpu=${RUST_TARGET_CPU} -L native=/usr/lib/llvm-18/lib"
 
 ENV OPENSSL_STATIC=yes
 ENV OPENSSL_DIR=/opt/openssl

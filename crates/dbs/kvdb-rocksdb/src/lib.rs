@@ -29,8 +29,10 @@ use std::{
 
 use parking_lot::{Mutex, MutexGuard, RwLock};
 use rocksdb::{
-    BlockBasedOptions, CFHandle, ColumnFamilyOptions, CompactOptions,
-    DBCompressionType, DBOptions, ReadOptions, Writable, WriteBatch, WriteOptions, DB,
+    BlockBasedOptions, Cache, ChecksumType, ColumnFamily,
+    ColumnFamilyDescriptor, CompactOptions, DBCompressionType,
+    DataBlockIndexType, Options, ReadOptions, WriteBatch, WriteOptions, DB,
+    DEFAULT_COLUMN_FAMILY_NAME,
 };
 
 use kvdb::{DBKey, DBOp, DBTransaction, DBValue, KeyValueDB};
@@ -47,7 +49,26 @@ use std::path::PathBuf;
 #[cfg(target_os = "linux")]
 use std::process::Command;
 
-type DBError = String;
+type DBError = rocksdb::Error;
+
+/// The table options that every column family must start from.
+///
+/// They select a file format that RocksDB 6.4 can read, which Conflux used
+/// before. With the default format a node cannot go back to an older release.
+/// That would already happen when a database is opened, because RocksDB then
+/// writes the contents of the log to new files.
+///
+/// Note that `Options::optimize_for_point_lookup` replaces the table options,
+/// so it must not be used.
+pub fn table_options() -> BlockBasedOptions {
+    let mut opts = BlockBasedOptions::default();
+    opts.set_format_version(4);
+    opts.set_checksum_type(ChecksumType::CRC32c);
+    // The default of RocksDB 6.4. Now it is 32 MB for each column family.
+    opts.set_block_cache(&Cache::new_lru_cache(8 * MB));
+    opts
+}
+
 fn other_io_err<E>(e: E) -> io::Error
 where E: Into<Box<dyn error::Error + Send + Sync>> {
     io::Error::new(io::ErrorKind::Other, e)
@@ -213,16 +234,16 @@ struct DBAndColumns {
 }
 
 impl DBAndColumns {
-    fn get_cf(&self, i: usize) -> &CFHandle {
+    fn get_cf(&self, i: usize) -> &ColumnFamily {
         self.db
             .cf_handle(&self.column_names[i])
             .expect("the specified column name is correct; qed")
     }
 
     fn static_property_or_warn(&self, col: usize, prop: &str) -> Option<usize> {
-        match self.db.get_property_int_cf(self.get_cf(col), prop) {
-            Some(v) => Some(v as usize),
-            None => {
+        match self.db.property_int_value_cf(self.get_cf(col), prop) {
+            Ok(Some(v)) => Some(v as usize),
+            _ => {
                 warn!("Cannot read expected static property of RocksDb database: {}", prop);
                 None
             }
@@ -253,33 +274,39 @@ impl MallocSizeOf for DBAndColumns {
 }
 
 // get column family configuration from database config.
-fn col_config(
-    config: &DatabaseConfig, block_opts: &BlockBasedOptions,
-) -> io::Result<ColumnFamilyOptions> {
-    let mut opts = ColumnFamilyOptions::default();
+fn col_config(config: &DatabaseConfig) -> Options {
+    // The profile's `block_size` is not used. It never was in effect, because
+    // the old code replaced the table options after setting it.
+    let cache_size = config.memory_budget_mb() / 3 * MB;
+    let mut table_opts = table_options();
+    table_opts.set_block_cache(&Cache::new_lru_cache(cache_size));
+    table_opts.set_bloom_filter(10.0, false);
+    table_opts.set_data_block_index_type(DataBlockIndexType::BinaryAndHash);
+    table_opts.set_data_block_hash_ratio(0.75);
+
+    let mut opts = Options::default();
 
     opts.set_level_compaction_dynamic_level_bytes(true);
-    opts.compression_per_level(&[
-        DBCompressionType::No,
-        DBCompressionType::No,
+    opts.set_compression_per_level(&[
+        DBCompressionType::None,
+        DBCompressionType::None,
         DBCompressionType::Lz4,
         DBCompressionType::Lz4,
         DBCompressionType::Lz4,
         DBCompressionType::Zstd,
         DBCompressionType::Zstd,
     ]);
-    opts.bottommost_compression(DBCompressionType::Zstd);
-    opts.set_block_based_table_factory(block_opts);
-    opts.optimize_level_style_compaction(config.memory_budget_per_col() as i32);
+    opts.set_bottommost_compression_type(DBCompressionType::Zstd);
+    opts.set_block_based_table_factory(&table_opts);
+    opts.set_memtable_prefix_bloom_ratio(0.02);
+    opts.set_memtable_whole_key_filtering(true);
+    opts.optimize_level_style_compaction(config.memory_budget_per_col());
     opts.set_target_file_size_base(config.compaction.initial_file_size);
-    opts.set_write_buffer_size(config.memory_budget_per_col() as u64 / 2);
-    opts.set_block_cache_size_mb(config.memory_budget_mb() as u64 / 3);
+    opts.set_write_buffer_size(config.memory_budget_per_col() / 2);
 
-    Ok(opts)
+    opts
 }
 
-unsafe impl Send for Database {}
-unsafe impl Sync for Database {}
 /// Key-Value database.
 #[derive(MallocSizeOfDerive)]
 pub struct Database {
@@ -291,8 +318,6 @@ pub struct Database {
     write_opts: WriteOptions,
     #[ignore_malloc_size_of = "insignificant"]
     read_opts: ReadOptions,
-    #[ignore_malloc_size_of = "insignificant"]
-    block_opts: BlockBasedOptions,
     // Dirty values added with `write_buffered`. Cleaned on `flush`.
     overlay: RwLock<Vec<HashMap<DBKey, KeyState>>>,
     // Values currently being flushed. Cleared when `flush` completes.
@@ -324,15 +349,17 @@ fn check_for_corruption<T, P: AsRef<Path>>(
 }
 
 fn is_corrupted(err: &DBError) -> bool {
+    let err = err.as_ref();
     err.starts_with("Corruption:")
-        || err.starts_with(
-            "Invalid argument: You have to open all column families",
-        )
+        || err.starts_with("Invalid argument: Column families not opened")
 }
 
 /// Generate the options for RocksDB, based on the given `DatabaseConfig`.
-fn generate_options(config: &DatabaseConfig) -> DBOptions {
-    let mut opts = DBOptions::default();
+fn generate_options(config: &DatabaseConfig) -> Options {
+    let mut opts = Options::default();
+
+    // For the default column family, and for files written by a repair.
+    opts.set_block_based_table_factory(&table_options());
 
     //TODO: rate_limiter_bytes_per_sec={} was removed
 
@@ -350,7 +377,7 @@ fn generate_options(config: &DatabaseConfig) -> DBOptions {
     );
     opts.set_max_total_wal_size(max_total_wal_size);
     opts.increase_parallelism(cmp::max(1, num_cpus::get() as i32 / 2));
-    opts.enable_statistics(true);
+    opts.enable_statistics();
     opts.create_missing_column_families(true);
 
     opts
@@ -366,14 +393,6 @@ impl Database {
 
     /// Open database file. Creates if it does not exist.
     pub fn open(config: &DatabaseConfig, path: &str) -> io::Result<Database> {
-        let mut block_opts = BlockBasedOptions::default();
-        block_opts.set_block_size(config.compaction.block_size);
-        // Set cache size as recommended by
-        // https://github.com/facebook/rocksdb/wiki/Setup-Options-and-Basic-Tuning#block-cache-size
-        block_opts.set_cache_index_and_filter_blocks(true);
-        block_opts.set_pin_l0_filter_and_index_blocks_in_cache(true);
-        block_opts.set_bloom_filter(10, true);
-
         let opts = generate_options(config);
 
         // attempt database repair if it has been previously marked as corrupted
@@ -382,7 +401,7 @@ impl Database {
             warn!(
                 "DB has been previously marked as corrupted, attempting repair"
             );
-            DB::repair(opts.clone(), path).map_err(other_io_err)?;
+            DB::repair(&opts, path).map_err(other_io_err)?;
             fs::remove_file(db_corrupted)?;
         }
 
@@ -391,63 +410,40 @@ impl Database {
             return Err(other_io_err("columns number cannot be 0"));
         }
 
-        let mut cf_options = Vec::with_capacity(columns);
         let column_names: Vec<_> =
             (0..columns).map(|c| format!("col{}", c)).collect();
-        let cfnames: Vec<&str> =
-            column_names.iter().map(|n| n as &str).collect();
+        let cf_descriptors = || {
+            let default = (DEFAULT_COLUMN_FAMILY_NAME, opts.clone());
+            column_names
+                .iter()
+                .map(|name| (name.as_str(), col_config(config)))
+                .chain([default])
+                .map(|(name, opts)| ColumnFamilyDescriptor::new(name, opts))
+        };
 
-        for i in 0..config.columns {
-            cf_options
-                .push((cfnames[i as usize], col_config(&config, &block_opts)?));
-        }
-
-        let mut write_opts = WriteOptions::new();
+        let mut write_opts = WriteOptions::default();
         write_opts.disable_wal(config.disable_wal);
         let mut read_opts = ReadOptions::default();
         read_opts.set_prefix_same_as_start(true);
         read_opts.set_verify_checksums(false);
 
-        let db = match DB::open_cf(opts.clone(), path, cf_options.clone()) {
-            Ok(db) => {
-                for name in &cfnames {
-                    let _ = db.cf_handle(name).expect(
-                        "rocksdb opens a cf_handle for each cfname; qed",
-                    );
+        let db = DB::open_cf_descriptors(&opts, path, cf_descriptors())
+            .or_else(|_| {
+                // retry and create CFs
+                let mut db = DB::open(&opts, path)?;
+                for name in &column_names {
+                    db.create_cf(name, &col_config(config))?;
                 }
                 Ok(db)
-            }
-            Err(_) => {
-                // retry and create CFs
-                match DB::open_cf(
-                    opts.clone(),
-                    path,
-                    Vec::<(&str, ColumnFamilyOptions)>::new(),
-                ) {
-                    Ok(mut db) => {
-                        for cfd in &cf_options {
-                            db.create_cf(cfd.clone()).map_err(other_io_err)?;
-                        }
-                        Ok(db)
-                    }
-                    err => err,
-                }
-            }
-        };
+            });
 
         let db = match db {
             Ok(db) => db,
             Err(ref s) if is_corrupted(s) => {
                 warn!("DB corrupted: {}, attempting repair", s);
-                DB::repair(opts.clone(), path).map_err(other_io_err)?;
-                let db = DB::open_cf(opts, path, cf_options)
-                    .map_err(other_io_err)?;
-                for name in cfnames {
-                    let _ = db.cf_handle(name).expect(
-                        "rocksdb opens a cf_handle for each cfname; qed",
-                    );
-                }
-                db
+                DB::repair(&opts, path).map_err(other_io_err)?;
+                DB::open_cf_descriptors(&opts, path, cf_descriptors())
+                    .map_err(other_io_err)?
             }
             Err(s) => return Err(other_io_err(s)),
         };
@@ -466,7 +462,6 @@ impl Database {
             path: path.to_owned(),
             read_opts,
             write_opts,
-            block_opts,
         })
     }
 
@@ -502,7 +497,7 @@ impl Database {
     ) -> io::Result<()> {
         match *self.db.read() {
             Some(ref cfs) => {
-                let batch = WriteBatch::default();
+                let mut batch = WriteBatch::default();
                 {
                     let mut overlay = self.overlay.write();
                     let mut flushing = self.flushing.write();
@@ -529,15 +524,11 @@ impl Database {
                             match *state {
                                 KeyState::Delete => {
                                     let cf = cfs.get_cf(c);
-                                    batch
-                                        .delete_cf(cf, key)
-                                        .map_err(other_io_err)?;
+                                    batch.delete_cf(cf, key);
                                 }
                                 KeyState::Insert(ref value) => {
                                     let cf = cfs.get_cf(c);
-                                    batch
-                                        .put_cf(cf, key, value)
-                                        .map_err(other_io_err)?;
+                                    batch.put_cf(cf, key, value);
                                 }
                             }
                         }
@@ -546,7 +537,7 @@ impl Database {
 
                 check_for_corruption(
                     &self.path,
-                    cfs.db.write_opt(&batch, &self.write_opts),
+                    cfs.db.write_opt(batch, &self.write_opts),
                 )?;
 
                 {
@@ -576,9 +567,14 @@ impl Database {
         match *self.db.read() {
             Some(ref cfs) => {
                 let cf = cfs.get_cf(col as usize);
-                let mut options = CompactOptions::new();
+                let mut options = CompactOptions::default();
                 options.set_exclusive_manual_compaction(false);
-                cfs.db.compact_range_cf_opt(cf, &options, None, None);
+                cfs.db.compact_range_cf_opt(
+                    cf,
+                    None::<&[u8]>,
+                    None::<&[u8]>,
+                    &options,
+                );
                 Ok(())
             }
             None => Err(other_io_err("Database is closed")),
@@ -660,15 +656,15 @@ impl Database {
 
     /// Write `ops` to RocksDB as one atomic batch, bypassing the buffers.
     fn write_ops(&self, cfs: &DBAndColumns, ops: &[DBOp]) -> io::Result<()> {
-        let batch = WriteBatch::default();
+        let mut batch = WriteBatch::default();
         for op in ops {
             match op {
-                DBOp::Insert { col, key, value } => batch
-                    .put_cf(cfs.get_cf(*col as usize), key, value)
-                    .map_err(other_io_err)?,
-                DBOp::Delete { col, key } => batch
-                    .delete_cf(cfs.get_cf(*col as usize), key)
-                    .map_err(other_io_err)?,
+                DBOp::Insert { col, key, value } => {
+                    batch.put_cf(cfs.get_cf(*col as usize), key, value)
+                }
+                DBOp::Delete { col, key } => {
+                    batch.delete_cf(cfs.get_cf(*col as usize), key)
+                }
                 DBOp::DeletePrefix { .. } => {
                     unimplemented!("DeletePrefix is not supported")
                 }
@@ -676,7 +672,7 @@ impl Database {
         }
         check_for_corruption(
             &self.path,
-            cfs.db.write_opt(&batch, &self.write_opts),
+            cfs.db.write_opt(batch, &self.write_opts),
         )
     }
 
@@ -711,7 +707,6 @@ impl Database {
                             key,
                             &self.read_opts,
                         )
-                        .map(|r| r.map(|v| v.to_vec()))
                         .map_err(other_io_err),
                 }
             }
@@ -760,11 +755,8 @@ impl Database {
             }) => {
                 let col = column_names.len() as u32;
                 let name = format!("col{}", col);
-                db.create_cf((
-                    name.as_str(),
-                    col_config(&self.config, &self.block_opts)?,
-                ))
-                .map_err(other_io_err)?;
+                db.create_cf(&name, &col_config(&self.config))
+                    .map_err(other_io_err)?;
                 column_names.push(name);
                 Ok(())
             }
@@ -816,6 +808,92 @@ mod tests {
     use cfx_types::H256;
     use std::str::FromStr;
     use tempfile::tempdir;
+
+    /// The format version and the checksum type of each table file in `dir`.
+    fn table_formats(dir: &Path) -> Vec<(u8, u8)> {
+        let files = fs::read_dir(dir).unwrap().map(|f| f.unwrap().path());
+        files
+            .filter(|path| path.extension().map_or(false, |e| e == "sst"))
+            .map(|path| {
+                // The footer: the checksum type, 40 bytes of block handles,
+                // the format version, and 8 bytes of magic number.
+                let file = fs::read(path).unwrap();
+                let footer = &file[file.len() - 53..];
+                (footer[41], footer[0])
+            })
+            .collect()
+    }
+
+    const CRC32C: u8 = 1;
+
+    fn sample(col: u32, i: u32) -> (Vec<u8>, Vec<u8>) {
+        let value = format!("value-{}", i * 7).repeat((i % 5) as usize);
+        (format!("key-{col}-{i:04}").into(), value.into())
+    }
+
+    /// The files in `test_data` were written by the last version of this crate
+    /// that used RocksDB 6.4: 300 compacted entries, and a log with 100 more
+    /// entries and the deletion of every tenth one.
+    #[test]
+    fn opens_database_of_rocksdb_6_4() {
+        let dir = tempdir().unwrap();
+        let old = concat!(env!("CARGO_MANIFEST_DIR"), "/test_data/rocksdb-6.4");
+        for file in fs::read_dir(old).unwrap() {
+            let file = file.unwrap();
+            fs::copy(file.path(), dir.path().join(file.file_name())).unwrap();
+        }
+
+        let config = DatabaseConfig::with_columns(2);
+        let db = Database::open(&config, dir.path().to_str().unwrap()).unwrap();
+        for col in 0..2 {
+            for i in 0..400 {
+                let (key, value) = sample(col, i);
+                let expected = (i % 10 != 0).then_some(value);
+                assert_eq!(db.get(col, &key).unwrap(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn writes_files_that_rocksdb_6_4_can_read() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let config = DatabaseConfig::with_columns(2);
+        let write = |db: &Database| {
+            let mut tx = db.transaction();
+            for col in 0..2 {
+                for i in 0..400 {
+                    let (key, value) = sample(col, i);
+                    tx.put(col, &key, &value);
+                }
+            }
+            db.write(tx).unwrap();
+        };
+
+        // A compaction
+        let db = Database::open(&config, path).unwrap();
+        write(&db);
+        db.compact_column(0).unwrap();
+        db.compact_column(1).unwrap();
+        assert_eq!(table_formats(dir.path()), [(4, CRC32C); 2]);
+
+        // The default column family is not used, but it must be safe too.
+        {
+            let lock = db.db.read();
+            let rocksdb = &lock.as_ref().unwrap().db;
+            rocksdb.put(b"key", b"value").unwrap();
+            rocksdb.flush().unwrap();
+        }
+        assert_eq!(table_formats(dir.path()), [(4, CRC32C); 3]);
+
+        // A repair, which writes the log to new files
+        write(&db);
+        drop(db);
+        DB::repair(&generate_options(&config), path).unwrap();
+        let formats = table_formats(dir.path());
+        assert!(formats.len() > 3);
+        assert!(formats.iter().all(|format| *format == (4, CRC32C)));
+    }
 
     fn test_db(config: &DatabaseConfig) {
         let tempdir = tempdir().unwrap();

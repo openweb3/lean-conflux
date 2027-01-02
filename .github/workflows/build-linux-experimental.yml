@@ -123,10 +123,13 @@ jobs:
         run: |
           set -euo pipefail
 
-          # Disable RocksDB adding -march=native
-          FEATURES="rocksdb/portable"
+          FEATURES=""
+          # Older versions use a RocksDB fork that adds -march=native by default
+          if grep -q "Conflux-Chain/rust-rocksdb" Cargo.lock; then
+            FEATURES="rocksdb/portable"
+          fi
           if [[ "${{ matrix.compatibility_mode }}" == "true" ]]; then
-            FEATURES="rocksdb/portable,blst-portable"
+            FEATURES="${FEATURES},blst-portable"
           fi
 
           FULL_COMMAND="rustup show && rustup target add '${{ matrix.target }}' && cargo build --release --target '${{ matrix.target }}' --features \"${FEATURES}\""

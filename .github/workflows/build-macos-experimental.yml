@@ -86,7 +86,11 @@ jobs:
         run: |
           set -euo pipefail
 
-          FEATURES="rocksdb/portable"
+          FEATURES=""
+          # Older versions use a RocksDB fork that adds -march=native by default
+          if grep -q "Conflux-Chain/rust-rocksdb" Cargo.lock; then
+            FEATURES="rocksdb/portable"
+          fi
 
           RUSTFLAGS="-L $(brew --prefix bzip2)/lib -l bz2" \
             cargo build --release --target aarch64-apple-darwin --features "${FEATURES}"
