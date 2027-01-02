@@ -815,10 +815,11 @@ mod tests {
         let files = fs::read_dir(dir).unwrap().map(|f| f.unwrap().path());
         let formats: Vec<(u8, u8)> = files
             .filter(|path| path.extension().map_or(false, |e| e == "sst"))
-            .map(|path| {
+            // RocksDB may have deleted the file in the meantime.
+            .filter_map(|path| fs::read(path).ok())
+            .map(|file| {
                 // The footer: the checksum type, 40 bytes of block handles,
                 // the format version, and 8 bytes of magic number.
-                let file = fs::read(path).unwrap();
                 let footer = &file[file.len() - 53..];
                 (footer[41], footer[0])
             })
@@ -1130,7 +1131,9 @@ mod tests {
             .filter(|entry| {
                 entry.path().extension().and_then(|e| e.to_str()) == Some("log")
             })
-            .map(|entry| entry.metadata().unwrap().len())
+            // RocksDB may have deleted the file in the meantime.
+            .filter_map(|entry| entry.metadata().ok())
+            .map(|metadata| metadata.len())
             .sum();
 
         assert!(
