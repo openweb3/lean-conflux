@@ -37,7 +37,7 @@ cfx-executor = { workspace = true }
 cfx-execute-helper = { workspace = true }
 cfx-mallocator-utils = { workspace = true }
 malloc_size_of = { workspace = true }
-bls-signatures = { workspace = true }
+cfx-bls = { workspace = true }
 libc = { workspace = true }
 
 # [target.'cfg(not(target_env = "msvc"))'.dependencies]
@@ -50,7 +50,7 @@ u64-mpt-db-key = ["client/u64_mpt_db_key"]
 # According to Rust's feature unification, when a feature is enabled for a dependency in the root package,
 # it will be enabled across all paths depending on that package. 
 # (https://doc.rust-lang.org/cargo/reference/features.html#feature-unification)
-blst-portable = ["bls-signatures/blst-portable"]
+blst-portable = ["cfx-bls/portable"]
 align_evm = ["cfx-executor/align_evm", "cfx-execute-helper/align_evm"]
 # Slow consensus self-checks, for replays only.
 consensus_invariant_checks = ["cfxcore/consensus_invariant_checks"]
@@ -69,4 +69,4 @@ tokio = { workspace = true, features = ["full"] }
 mockito = { workspace = true }
 
 [package.metadata.cargo-machete]
-ignored = ["cfx-executor", "cfx-execute-helper", "malloc_size_of", "bls-signatures", "executor"]
+ignored = ["cfx-executor", "cfx-execute-helper", "malloc_size_of", "cfx-bls", "executor"]

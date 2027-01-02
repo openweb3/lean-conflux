@@ -9,9 +9,8 @@ use crate::{
     ValidCryptoMaterial, ValidCryptoMaterialStringExt, VerifyingKey,
 };
 use anyhow::{anyhow, Result};
-use bls_signatures::{
-    DeserializeUnchecked, PrivateKey as RawPrivateKey,
-    PublicKey as RawPublicKey, Serialize as BLSSerialize,
+use cfx_bls::{
+    PrivateKey as RawPrivateKey, PublicKey as RawPublicKey,
     Signature as RawSignature,
 };
 use diem_crypto_derive::{
@@ -82,7 +81,7 @@ impl SigningKey for BLSPrivateKey {
         bcs::serialize_into(&mut bytes, &message)
             .map_err(|_| CryptoMaterialError::SerializationError)
             .expect("Serialization of signable material should not fail.");
-        BLSSignature(self.0.sign(bytes))
+        BLSSignature(self.0.sign(&bytes))
     }
 
     #[cfg(any(test, feature = "fuzzing"))]
@@ -140,11 +139,7 @@ impl Signature for BLSSignature {
         &self, message: &[u8], public_key: &Self::VerifyingKeyMaterial,
     ) -> Result<()> {
         precondition!(has_tag!(public_key, ValidatedPublicKeyTag));
-        match bls_signatures::verify_messages(
-            &self.0,
-            std::slice::from_ref(&message),
-            std::slice::from_ref(&public_key.0),
-        ) {
+        match self.0.verify(message, &public_key.0) {
             true => Ok(()),
             false => Err(anyhow!("Invalid BLS signature!")),
         }
@@ -267,7 +262,7 @@ impl Eq for BLSPublicKey {}
 impl Eq for BLSSignature {}
 
 impl ValidCryptoMaterial for BLSPrivateKey {
-    fn to_bytes(&self) -> Vec<u8> { self.0.as_bytes() }
+    fn to_bytes(&self) -> Vec<u8> { self.0.to_bytes() }
 }
 
 impl Genesis for BLSPrivateKey {
@@ -279,11 +274,11 @@ impl Genesis for BLSPrivateKey {
 }
 
 impl ValidCryptoMaterial for BLSPublicKey {
-    fn to_bytes(&self) -> Vec<u8> { self.0.as_bytes() }
+    fn to_bytes(&self) -> Vec<u8> { self.0.to_bytes() }
 }
 
 impl ValidCryptoMaterial for BLSSignature {
-    fn to_bytes(&self) -> Vec<u8> { self.0.as_bytes() }
+    fn to_bytes(&self) -> Vec<u8> { self.0.to_bytes() }
 }
 
 impl fmt::Display for BLSPublicKey {
@@ -295,7 +290,9 @@ impl fmt::Display for BLSPublicKey {
 impl Uniform for BLSPrivateKey {
     fn generate<R>(rng: &mut R) -> Self
     where R: ::rand::RngCore + ::rand::CryptoRng {
-        BLSPrivateKey(RawPrivateKey::generate(rng))
+        let mut key_material = [0u8; BLS_PRIVATE_KEY_LENGTH];
+        rng.fill_bytes(&mut key_material);
+        BLSPrivateKey(RawPrivateKey::new(&key_material))
     }
 }
 
@@ -365,11 +362,11 @@ impl TryFrom<&[u8]> for BLSSignatureUnchecked {
 }
 
 impl ValidCryptoMaterial for BLSPublicKeyUnchecked {
-    fn to_bytes(&self) -> Vec<u8> { self.0.as_bytes() }
+    fn to_bytes(&self) -> Vec<u8> { self.0.to_bytes() }
 }
 
 impl ValidCryptoMaterial for BLSSignatureUnchecked {
-    fn to_bytes(&self) -> Vec<u8> { self.0.as_bytes() }
+    fn to_bytes(&self) -> Vec<u8> { self.0.to_bytes() }
 }
 
 impl From<BLSPublicKeyUnchecked> for BLSPublicKey {

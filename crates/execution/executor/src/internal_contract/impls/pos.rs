@@ -1,7 +1,4 @@
-use bls_signatures::{
-    sigma_protocol::{decode_answer, decode_commit, verify},
-    Error as CryptoError, PublicKey, Serialize,
-};
+use cfx_bls::{Error as CryptoError, PossessionProof, PublicKey};
 use tiny_keccak::{Hasher, Keccak};
 
 use cfx_parameters::{
@@ -81,18 +78,8 @@ fn verify_bls_pubkey(
     bls_pubkey: Bytes, bls_proof: [Bytes; 2], legacy: bool,
 ) -> Result<Option<Bytes>, CryptoError> {
     let pubkey = decode_bls_pubkey(bls_pubkey)?;
-    let commit = decode_commit(bls_proof[0].as_slice())?;
-    let answer = decode_answer(bls_proof[1].as_slice())?;
-    let verified_pubkey = if verify(pubkey.clone(), commit, answer, legacy) {
-        let mut serialized_pubkey: Vec<u8> = Vec::new();
-        pubkey
-            .write_bytes(&mut serialized_pubkey)
-            .expect("Write to `Vec<u8>` should never fail");
-        Some(serialized_pubkey)
-    } else {
-        None
-    };
-    Ok(verified_pubkey)
+    let proof = PossessionProof::from_bytes(&bls_proof[0], &bls_proof[1])?;
+    Ok(proof.verify(&pubkey, legacy).then(|| pubkey.to_bytes()))
 }
 
 fn update_vote_power(

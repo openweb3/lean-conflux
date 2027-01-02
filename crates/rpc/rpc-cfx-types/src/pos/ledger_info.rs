@@ -1,5 +1,5 @@
 use crate::pos::{Decision, EpochState};
-use bls_signatures::{self, Serialize as BlsSerialize};
+use cfx_bls::Signature;
 use cfx_rpc_primitives::Bytes;
 use cfx_types::{H256, U64};
 use diem_crypto::ValidCryptoMaterial;
@@ -38,7 +38,7 @@ impl From<&PrimitiveLedgerInfoWithSignatures> for LedgerInfoWithSignatures {
             .values()
             .map(|v| v.clone().raw())
             .collect();
-        let multi_sig = bls_signatures::aggregate(&signature_list)
+        let multi_sig = Signature::aggregate(&signature_list)
             .expect("only valid signatures");
         Self {
             ledger_info: value.ledger_info().into(),
@@ -59,16 +59,14 @@ impl From<&PrimitiveLedgerInfoWithSignatures> for LedgerInfoWithSignatures {
                                 v.public_key()
                                     .clone()
                                     .raw()
-                                    .as_affine()
                                     .to_uncompressed()
-                                    .to_vec()
                                     .into(),
                             )
                         })
                         .collect()
                 },
             ),
-            aggregated_signature: multi_sig.as_bytes().into(),
+            aggregated_signature: multi_sig.to_bytes().into(),
         }
     }
 }

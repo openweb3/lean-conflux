@@ -78,7 +78,7 @@ jemalloc-prof
 └── cfx-mallocator-utils/jemalloc-prof
 
 blst-portable
-└── bls-signatures/blst-portable
+└── cfx-bls/portable
 
 align_evm
 ├── cfx-executor/align_evm

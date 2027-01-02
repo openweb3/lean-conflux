@@ -71,7 +71,7 @@ unexpected = { workspace = true }
 strum = { workspace = true }
 strum_macros = { workspace = true }
 smart-default = { workspace = true }
-bls-signatures = { workspace = true }
+cfx-bls = { workspace = true }
 tiny-keccak = { workspace = true, features = ["keccak"] }
 bcs = { workspace = true }
 async-trait = { workspace = true }
