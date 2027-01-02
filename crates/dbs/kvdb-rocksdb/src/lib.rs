@@ -29,8 +29,8 @@ use std::{
 
 use parking_lot::{Mutex, MutexGuard, RwLock};
 use rocksdb::{
-    BlockBasedOptions, CFHandle, ColumnFamilyOptions, DBCompressionType,
-    DBOptions, ReadOptions, Writable, WriteBatch, WriteOptions, DB,
+    BlockBasedOptions, CFHandle, ColumnFamilyOptions, CompactOptions,
+    DBCompressionType, DBOptions, ReadOptions, Writable, WriteBatch, WriteOptions, DB,
 };
 
 use kvdb::{DBKey, DBOp, DBTransaction, DBValue, KeyValueDB};
@@ -568,11 +568,17 @@ impl Database {
 
     /// Trigger full range compaction on a single column family to reclaim
     /// tombstones after bulk deletions/freezing.
+    ///
+    /// RocksDB makes manual compactions exclusive by default, which holds back
+    /// automatic compactions of the whole DB until they finish and can stall
+    /// writes meanwhile, so that is turned off here.
     pub fn compact_column(&self, col: u32) -> io::Result<()> {
         match *self.db.read() {
             Some(ref cfs) => {
                 let cf = cfs.get_cf(col as usize);
-                cfs.db.compact_range_cf(cf, None, None);
+                let mut options = CompactOptions::new();
+                options.set_exclusive_manual_compaction(false);
+                cfs.db.compact_range_cf_opt(cf, &options, None, None);
                 Ok(())
             }
             None => Err(other_io_err("Database is closed")),
@@ -1059,6 +1065,53 @@ mod tests {
             db.get(0, b"cold_key").unwrap().as_deref(),
             Some(&b"cold_val"[..])
         );
+    }
+
+    #[test]
+    fn compact_column_drops_deleted_data_and_keeps_the_rest() {
+        let tempdir = tempdir().unwrap();
+        let db = Database::open(
+            &DatabaseConfig::with_columns(1),
+            tempdir.path().to_str().unwrap(),
+        )
+        .unwrap();
+        let mut value = vec![0u8; 4 * KB];
+        let mut puts = db.transaction();
+        let mut deletes = db.transaction();
+        for i in 0u32..500 {
+            // Incompressible enough to show up in the SST size.
+            let mut x = i.wrapping_mul(2_654_435_761) | 1;
+            for byte in value.iter_mut() {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                *byte = x as u8;
+            }
+            puts.put(0, &i.to_be_bytes(), &value);
+            if i != 0 {
+                deletes.delete(0, &i.to_be_bytes());
+            }
+        }
+        let sst_bytes = || {
+            db.db
+                .read()
+                .as_ref()
+                .unwrap()
+                .static_property_or_warn(0, "rocksdb.total-sst-files-size")
+                .unwrap()
+        };
+
+        db.write(puts).unwrap();
+        db.compact_column(0).unwrap();
+        let before = sst_bytes();
+        db.write(deletes).unwrap();
+        db.compact_column(0).unwrap();
+        let after = sst_bytes();
+
+        assert!(before > MB, "expected data on disk, got {} bytes", before);
+        assert!(after < before / 10, "{} -> {} bytes", before, after);
+        assert!(db.get(0, &0u32.to_be_bytes()).unwrap().is_some());
+        assert!(db.get(0, &1u32.to_be_bytes()).unwrap().is_none());
     }
 
     #[test]
