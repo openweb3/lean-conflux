@@ -601,7 +601,24 @@ impl Database {
     /// Commit transaction to database, borrowing its operations so callers can
     /// retry the same transaction if writing fails.
     pub fn write_ref(&self, tr: &DBTransaction) -> io::Result<()> {
-        // Follow flush()'s exact lock order:
+        // Fast path: nothing is buffered, so there are no entries to
+        // invalidate. The shared `overlay` lock lets `get` and other direct
+        // writes proceed during the RocksDB write, and still keeps
+        // `write_buffered` from inserting until this write is done, so a newer
+        // buffered entry is never overtaken. `has_buffered` only becomes true
+        // under `overlay.write()`, so it cannot be set while we hold the lock.
+        {
+            let db = self.db.read();
+            let Some(cfs) = db.as_ref() else {
+                return Err(other_io_err("Database is closed"));
+            };
+            let _overlay = self.overlay.read();
+            if !self.has_buffered.load(Ordering::Acquire) {
+                return self.write_ops(cfs, &tr.ops);
+            }
+        }
+
+        // Slow path. Follow flush()'s exact lock order:
         // `flushing_lock` -> `db.read()` -> `overlay.write()` -> `flushing.write()`.
         // Holding `overlay.write()` and `flushing.write()` across the direct
         // RocksDB write prevents concurrent `write_buffered` from racing with
@@ -614,27 +631,9 @@ impl Database {
         }
         match *self.db.read() {
             Some(ref cfs) => {
-                let batch = WriteBatch::default();
-                for op in &tr.ops {
-                    match op {
-                        DBOp::Insert { col, key, value } => batch
-                            .put_cf(cfs.get_cf(*col as usize), key, value)
-                            .map_err(other_io_err)?,
-                        DBOp::Delete { col, key } => batch
-                            .delete_cf(cfs.get_cf(*col as usize), key)
-                            .map_err(other_io_err)?,
-                        DBOp::DeletePrefix { .. } => {
-                            unimplemented!("DeletePrefix is not supported")
-                        }
-                    }
-                }
-
                 let mut overlay = self.overlay.write();
                 let mut flushing = self.flushing.write();
-                check_for_corruption(
-                    &self.path,
-                    cfs.db.write_opt(&batch, &self.write_opts),
-                )?;
+                self.write_ops(cfs, &tr.ops)?;
 
                 if self.has_buffered.load(Ordering::Relaxed) {
                     for op in &tr.ops {
@@ -651,6 +650,28 @@ impl Database {
             }
             None => Err(other_io_err("Database is closed")),
         }
+    }
+
+    /// Write `ops` to RocksDB as one atomic batch, bypassing the buffers.
+    fn write_ops(&self, cfs: &DBAndColumns, ops: &[DBOp]) -> io::Result<()> {
+        let batch = WriteBatch::default();
+        for op in ops {
+            match op {
+                DBOp::Insert { col, key, value } => batch
+                    .put_cf(cfs.get_cf(*col as usize), key, value)
+                    .map_err(other_io_err)?,
+                DBOp::Delete { col, key } => batch
+                    .delete_cf(cfs.get_cf(*col as usize), key)
+                    .map_err(other_io_err)?,
+                DBOp::DeletePrefix { .. } => {
+                    unimplemented!("DeletePrefix is not supported")
+                }
+            }
+        }
+        check_for_corruption(
+            &self.path,
+            cfs.db.write_opt(&batch, &self.write_opts),
+        )
     }
 
     /// Commit transaction to database.
@@ -1129,6 +1150,103 @@ mod tests {
                 .unwrap()
                 .expect("key must exist after flush");
             assert_eq!(after, expected);
+        }
+    }
+
+    #[test]
+    fn write_ref_does_not_need_exclusive_locks_when_nothing_is_buffered() {
+        use std::{
+            sync::{mpsc, Arc},
+            time::Duration,
+        };
+        let tempdir = tempdir().unwrap();
+        let db = Arc::new(
+            Database::open(
+                &DatabaseConfig::default(),
+                tempdir.path().to_str().unwrap(),
+            )
+            .unwrap(),
+        );
+
+        // Stand in for a reader that is in the middle of `get`.
+        let overlay = db.overlay.read();
+        let flushing = db.flushing.read();
+        let (done_tx, done_rx) = mpsc::channel();
+        let writer = {
+            let db = db.clone();
+            std::thread::spawn(move || {
+                let mut tx = db.transaction();
+                tx.put(0, b"k", b"v");
+                db.write_ref(&tx).unwrap();
+                done_tx.send(()).unwrap();
+            })
+        };
+        let finished = done_rx.recv_timeout(Duration::from_secs(10));
+        drop(flushing);
+        drop(overlay);
+        writer.join().unwrap();
+        finished.expect("direct write must not wait for readers");
+        assert_eq!(db.get(0, b"k").unwrap().as_deref(), Some(&b"v"[..]));
+    }
+
+    #[test]
+    fn interleaved_direct_buffered_and_flush_keep_last_write() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        let tempdir = tempdir().unwrap();
+        let db = Arc::new(
+            Database::open(
+                &DatabaseConfig::default(),
+                tempdir.path().to_str().unwrap(),
+            )
+            .unwrap(),
+        );
+        let stop = Arc::new(AtomicBool::new(false));
+        let flusher = {
+            let (db, stop) = (db.clone(), stop.clone());
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    db.flush().unwrap();
+                }
+            })
+        };
+        // Each writer owns one key, so it must always read back its own last
+        // write, whichever path that write took and wherever the flush is.
+        let writers: Vec<_> = (0..3u8)
+            .map(|id| {
+                let db = db.clone();
+                std::thread::spawn(move || {
+                    for version in 0..3_000u32 {
+                        let value = version.to_be_bytes();
+                        let mut tx = db.transaction();
+                        tx.put(0, &[id], &value);
+                        if (version + id as u32) % 3 == 0 {
+                            db.write_buffered(tx);
+                        } else {
+                            db.write_ref(&tx).unwrap();
+                        }
+                        assert_eq!(
+                            db.get(0, &[id]).unwrap().as_deref(),
+                            Some(&value[..])
+                        );
+                    }
+                })
+            })
+            .collect();
+        let results: Vec<_> = writers.into_iter().map(|w| w.join()).collect();
+        stop.store(true, Ordering::Relaxed);
+        flusher.join().unwrap();
+        for result in results {
+            result.unwrap();
+        }
+        db.flush().unwrap();
+        for id in 0..3u8 {
+            assert_eq!(
+                db.get(0, &[id]).unwrap().as_deref(),
+                Some(&2_999u32.to_be_bytes()[..])
+            );
         }
     }
 }
