@@ -21,5 +21,8 @@ once_cell = { workspace = true }
 serde = { workspace = true, features = ["derive", "std"] }
 serde_json = { workspace = true, features = ["std"] }
 prometheus = { version = "0.14", default-features = false }
-pipe-logger-lib = {git = "https://github.com/aleksuss/pipe-logger-lib.git", rev = "3ff3550fc7e46d6e530daf1a47471c6628baa43d", default-features = false, features = ["gzip"]}
+flate2 = { workspace = true }
 parking_lot = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
