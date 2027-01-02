@@ -8,7 +8,14 @@
 //! simulated by copying the files of a running manager: this is what a killed
 //! process leaves behind.
 
-use std::{collections::BTreeMap, fs, path::Path, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    fs, io,
+    path::{Path, PathBuf},
+    sync::Arc,
+    thread,
+    time::Duration,
+};
 
 use cfx_internal_common::StateRootWithAuxInfo;
 use primitives::{EpochId, StorageKey, StorageKeyWithSpace};
@@ -249,23 +256,42 @@ fn open(dir: &TempDir, archive: bool) -> Arc<StateManager> {
     }
 }
 
-/// The files that a kill at this moment leaves behind.
+/// The files that a kill at this moment leaves behind. RocksDB compacts in the
+/// background, so the copy is repeated until no file changed during it.
 fn killed(running: &TempDir) -> TempDir {
-    fn copy(from: &Path, to: &Path) {
-        fs::create_dir_all(to).unwrap();
-        for entry in fs::read_dir(from).unwrap() {
-            let entry = entry.unwrap();
-            let target = to.join(entry.file_name());
-            if entry.file_type().unwrap().is_dir() {
-                copy(&entry.path(), &target);
+    fn list(dir: &Path, files: &mut Vec<(PathBuf, u64)>) -> io::Result<()> {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let metadata = entry.metadata()?;
+            if metadata.is_dir() {
+                list(&entry.path(), files)?;
             } else {
-                fs::copy(entry.path(), target).unwrap();
+                files.push((entry.path(), metadata.len()));
             }
         }
+        Ok(())
     }
-    let image = TempDir::new();
-    copy(running.path(), image.path());
-    image
+    fn try_copy(running: &Path, image: &Path) -> io::Result<bool> {
+        let (mut before, mut after) = (Vec::new(), Vec::new());
+        list(running, &mut before)?;
+        for (file, _) in &before {
+            let target = image.join(file.strip_prefix(running).unwrap());
+            fs::create_dir_all(target.parent().unwrap())?;
+            fs::copy(file, target)?;
+        }
+        list(running, &mut after)?;
+        before.sort();
+        after.sort();
+        Ok(before == after)
+    }
+    for _ in 0..100 {
+        let image = TempDir::new();
+        if matches!(try_copy(running.path(), image.path()), Ok(true)) {
+            return image;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    panic!("the database files keep changing");
 }
 
 fn check_kill_at_every_height(archive: bool) {
