@@ -5465,9 +5465,7 @@ dependencies = [
 [[package]]
 name = "parity-wordlist"
 version = "1.4.0"
-source = "git+https://github.com/Conflux-Chain/conflux-parity-deps.git?rev=08d6a6df3caa0a169177e22a7d082ce97b2830ae#08d6a6df3caa0a169177e22a7d082ce97b2830ae"
 dependencies = [
- "lazy_static",
  "rand 0.9.3",
 ]
 
