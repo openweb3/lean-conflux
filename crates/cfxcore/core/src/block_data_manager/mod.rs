@@ -2377,7 +2377,7 @@ impl BlockDataManager {
                         match state.pending_target_era.take() {
                             Some(target) => target,
                             None => {
-                                if froze_any {
+                                if froze_any && dm.config.gc_manual_compaction {
                                     drop(state);
                                     dm.db_manager.compact_pruned_tables();
                                     let mut state = lock.lock();
@@ -2743,7 +2743,9 @@ impl BlockDataManager {
                     .fetch_or(mask, Ordering::Relaxed);
             }
 
-            if !self.config.enable_static_files
+            // When disabled, the dirty columns simply stay pending.
+            if self.config.gc_manual_compaction
+                && !self.config.enable_static_files
                 && should_trigger_manual_compaction(
                     start,
                     effective_end,
@@ -3101,6 +3103,9 @@ pub struct DataManagerConfiguration {
     pub static_files_era_epoch_count: u64,
     pub prune_old_era_metadata: bool,
     pub prune_old_era_headers: bool,
+    /// Compact the pruned columns manually after GC or freezing. When `false`,
+    /// space is only reclaimed by RocksDB's automatic compactions.
+    pub gc_manual_compaction: bool,
 }
 
 impl MallocSizeOf for DataManagerConfiguration {
@@ -3129,6 +3134,7 @@ impl DataManagerConfiguration {
             static_files_era_epoch_count: 20_000,
             prune_old_era_metadata: false,
             prune_old_era_headers: false,
+            gc_manual_compaction: true,
         }
     }
 }
@@ -3927,7 +3933,7 @@ mod tests {
         config.static_files_era_epoch_count = 4;
         config.prune_old_era_metadata = true;
         config.prune_old_era_headers = true;
-        let dm = BlockDataManager::new(
+        let mut dm = BlockDataManager::new(
             CacheConfig::default(),
             genesis,
             ledger_db,
@@ -3989,10 +3995,19 @@ mod tests {
         assert!(dm.db_manager.local_block_info_from_db(&protected).is_some());
         assert!(dm.pending_compaction_cols.load(Ordering::Acquire) != 0);
 
-        // Crossing the 10-era boundary (40) drains pending_compaction_cols.
+        // With manual compaction disabled, crossing a 10-era boundary (40)
+        // still prunes but leaves the dirty columns pending.
+        dm.config.gc_manual_compaction = false;
         dm.gc_progress.lock().gc_end = 40;
         dm.database_gc(40);
         assert_eq!(dm.db_manager.gc_progress_from_db(), Some(40));
+        assert!(dm.pending_compaction_cols.load(Ordering::Acquire) != 0);
+
+        // Once enabled, the next boundary (80) drains them.
+        dm.config.gc_manual_compaction = true;
+        dm.gc_progress.lock().gc_end = 80;
+        dm.database_gc(80);
+        assert_eq!(dm.db_manager.gc_progress_from_db(), Some(80));
         assert_eq!(dm.pending_compaction_cols.load(Ordering::Acquire), 0);
 
         // Verify mid-epoch capacity flushing (including pending watermark put)
