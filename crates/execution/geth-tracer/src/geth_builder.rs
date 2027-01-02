@@ -153,6 +153,9 @@ impl GethTraceBuilder {
             // If the top-level trace succeeded, then it was a success
             failed: !main_trace.success,
             gas: receipt_gas_used,
+            execution_gas_used: None,
+            state_gas_used: None,
+            gas_refund: None,
             return_value,
             struct_logs,
         }

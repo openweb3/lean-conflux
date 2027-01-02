@@ -235,6 +235,11 @@ impl CallTraceNode {
             value: Some(self.trace.value),
             gas: U256::from(self.trace.gas_limit),
             gas_used: U256::from(self.trace.gas_used),
+            execution_gas_used: None,
+            state_gas_used: None,
+            gas_refund: None,
+            state_gas_refund: None,
+            state_gas_reservoir: None,
             input: self.trace.data.clone(),
             output: (!self.trace.output.is_empty())
                 .then(|| self.trace.output.clone()),
@@ -448,6 +453,8 @@ impl CallTraceStep {
             error: self.as_error(),
             gas: self.gas_remaining,
             gas_cost: self.gas_cost,
+            state_gas_cost: None,
+            state_gas_reservoir: None,
             op: self.op.as_str().into(),
             pc: self.pc as u64,
             refund_counter: (self.gas_refund_counter > 0)
