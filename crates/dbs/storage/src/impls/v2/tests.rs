@@ -13,10 +13,10 @@ use crate::{
     StorageConfiguration, StorageEngine,
 };
 
-struct TempDir(PathBuf);
+pub(super) struct TempDir(PathBuf);
 
 impl TempDir {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let path = std::env::temp_dir().join(format!(
             "cfx_v2_test_{}_{}",
             std::process::id(),
@@ -26,20 +26,20 @@ impl TempDir {
         Self(path)
     }
 
-    fn path(&self) -> &std::path::Path { &self.0 }
+    pub(super) fn path(&self) -> &std::path::Path { &self.0 }
 }
 
 impl Drop for TempDir {
     fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
 }
 
-fn epoch_id_from_u64(n: u64) -> EpochId {
+pub(super) fn epoch_id_from_u64(n: u64) -> EpochId {
     let mut h = EpochId::zero();
     h.as_bytes_mut()[24..32].copy_from_slice(&n.to_be_bytes());
     h
 }
 
-fn addr_bytes(i: u64) -> [u8; 20] {
+pub(super) fn addr_bytes(i: u64) -> [u8; 20] {
     let mut b = [0u8; 20];
     b[0] = (i & 0x0f) as u8;
     b[1] = ((i >> 4) & 0xff) as u8;
@@ -47,13 +47,13 @@ fn addr_bytes(i: u64) -> [u8; 20] {
     b
 }
 
-fn slot_bytes(i: u64) -> [u8; 32] {
+pub(super) fn slot_bytes(i: u64) -> [u8; 32] {
     let mut b = [0u8; 32];
     b[24..32].copy_from_slice(&i.to_be_bytes());
     b
 }
 
-fn make_manager(dir: &str, engine: StorageEngine, snapshot_epoch_count: u32, staged: bool) -> Arc<StateManager> {
+pub(super) fn make_manager(dir: &str, engine: StorageEngine, snapshot_epoch_count: u32, staged: bool) -> Arc<StateManager> {
     let mut conf = StorageConfiguration::new_default(dir, snapshot_epoch_count, snapshot_epoch_count as u64 * 10);
     conf.storage_engine = engine;
     conf.v2_staged_sync_window = staged;
@@ -379,7 +379,7 @@ fn test_v2_persistence_and_restart_recovery() {
     assert_eq!(sr19.state_root, sr.state_root);
 }
 
-fn make_archive_manager(dir: &str, snapshot_epoch_count: u32) -> Arc<StateManager> {
+pub(super) fn make_archive_manager(dir: &str, snapshot_epoch_count: u32) -> Arc<StateManager> {
     let mut conf = StorageConfiguration::new_default(
         dir,
         snapshot_epoch_count,
@@ -621,7 +621,7 @@ fn test_v2_archive_reorg_rewinds_changesets() {
     s4a.commit(e4a).unwrap();
 
     // Force flush of fork A into CF_CHANGE_SETS / CF_HISTORY_INDEX.
-    v2.archive.as_ref().unwrap().write().flush().unwrap();
+    v2.persist_flat_tip_and_archive().unwrap();
 
     // Reorg to Fork B: 1 -> 2B -> 3B.
     let e3b = epoch_id_from_u64(302);
@@ -649,7 +649,7 @@ fn test_v2_archive_reorg_rewinds_changesets() {
     assert_eq!(v2.archive_get_at_height(3, &raw_ka).unwrap().as_deref(), Some(b"v4B".as_slice()));
 
     // Flush fork B and re-verify persisted view.
-    v2.archive.as_ref().unwrap().write().flush().unwrap();
+    v2.persist_flat_tip_and_archive().unwrap();
     assert_eq!(v2.archive_get_at_height(0, &raw_ka).unwrap().as_deref(), Some(b"v1".as_slice()));
     assert_eq!(v2.archive_get_at_height(1, &raw_ka).unwrap().as_deref(), Some(b"v2".as_slice()));
     assert_eq!(v2.archive_get_at_height(2, &raw_ka).unwrap().as_deref(), Some(b"v3B".as_slice()));
@@ -693,22 +693,23 @@ fn test_v2_archive_history_index_shard_split() {
     // 2. Verify shard splitting across > HISTORY_SHARD_SIZE heights.
     let dir = TempDir::new();
     let db = Arc::new(V2RocksDb::open(dir.path()).unwrap());
-    let mut store = V2ArchiveStore::open(db).unwrap();
+    let mut store = V2ArchiveStore::open(db.clone()).unwrap();
     let key = b"hot-account-key".to_vec();
 
     let total = (HISTORY_SHARD_SIZE as u64) + 452; // 2500
     for h in 1..=total {
         let rec = FlatCommitRecord {
-            rewound_epochs: Vec::new(),
             applied: vec![(
                 epoch_id_from_u64(h),
                 h,
                 vec![(key.clone(), Some(format!("old-{}", h).into_bytes().into_boxed_slice()))],
             )],
         };
-        store.apply_commit_record(rec).unwrap();
+        store.apply_commit_record(rec);
     }
-    store.flush().unwrap();
+    db.save_flat_overlay(&[], &[], &epoch_id_from_u64(total), store.prepare_flush().unwrap())
+        .unwrap();
+    store.finish_flush();
 
     assert_eq!(store.find_first_change_after(&key, 0).unwrap(), Some(1));
     assert_eq!(store.find_first_change_after(&key, 1).unwrap(), Some(2));

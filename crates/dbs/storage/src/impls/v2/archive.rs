@@ -16,7 +16,7 @@ use primitives::{
 use super::{
     flat_state::FlatCommitRecord,
     rocksdb_store::{
-        V2RocksDb, CF_CHANGE_SETS, CF_HISTORY_INDEX, CF_META,
+        V2RocksDb, WriteOp, CF_CHANGE_SETS, CF_HISTORY_INDEX, CF_META,
         META_ARCHIVE_EP_HEIGHT_PREFIX, META_ARCHIVE_MAX_HEIGHT,
         META_ARCHIVE_MIN_HEIGHT,
     },
@@ -35,9 +35,6 @@ use crate::StorageRootProof;
 
 /// Maximum number of epoch heights stored in one `CF_HISTORY_INDEX` shard.
 pub const HISTORY_SHARD_SIZE: usize = 2048;
-
-/// Flush staging buffers automatically once this many changeset entries queue up.
-const AUTO_FLUSH_THRESHOLD: usize = 64_000;
 
 /// Sentinel upper height used for the active tail shard of a key.
 const TAIL_SHARD_UPPER: u64 = u64::MAX;
@@ -197,12 +194,16 @@ fn epoch_height_meta_key(epoch_id: &EpochId) -> Vec<u8> {
 
 /// Reth-style archive historical state store built on `CF_CHANGE_SETS` and
 /// sharded delta-varint `CF_HISTORY_INDEX` lists.
+///
+/// A historical read combines this history with the flat tip, so the history
+/// on disk must always end at the flat tip on disk. This store therefore never
+/// writes to RocksDB itself. It returns the writes, and `V2StateManager` adds
+/// them to the batch that saves the flat tip.
 pub struct V2ArchiveStore {
     db: Arc<V2RocksDb>,
     pending_changesets: BTreeMap<(u64, Vec<u8>), Option<Box<[u8]>>>,
     pending_index: HashMap<Vec<u8>, Vec<u64>>,
     pending_epoch_heights: HashMap<EpochId, u64>,
-    rewound_epoch_ids: HashSet<EpochId>,
     max_height: u64,
     min_height: Option<u64>,
 }
@@ -223,7 +224,6 @@ impl V2ArchiveStore {
             pending_changesets: BTreeMap::new(),
             pending_index: HashMap::new(),
             pending_epoch_heights: HashMap::new(),
-            rewound_epoch_ids: HashSet::new(),
             max_height,
             min_height,
         })
@@ -237,24 +237,14 @@ impl V2ArchiveStore {
         self.pending_changesets.clear();
         self.pending_index.clear();
         self.pending_epoch_heights.clear();
-        self.rewound_epoch_ids.clear();
         self.max_height = 0;
         self.min_height = None;
     }
 
     /// Record pre-modification values from a `FlatStateManager::commit_epoch`
-    /// result, automatically rolling back rewound fork epochs (in RAM and DB).
-    pub fn apply_commit_record(&mut self, record: FlatCommitRecord) -> Result<()> {
-        if self.pending_changesets.len() >= AUTO_FLUSH_THRESHOLD {
-            self.flush()?;
-        }
-
-        if !record.rewound_epochs.is_empty() {
-            self.rewind_epochs_batch(&record.rewound_epochs)?;
-        }
-
+    /// result.
+    pub fn apply_commit_record(&mut self, record: FlatCommitRecord) {
         for (ep, h, pre_values) in record.applied {
-            self.rewound_epoch_ids.remove(&ep);
             self.pending_epoch_heights.insert(ep, h);
             if h > self.max_height {
                 self.max_height = h;
@@ -268,18 +258,16 @@ impl V2ArchiveStore {
                 }
             }
         }
-
-        if self.pending_changesets.len() >= AUTO_FLUSH_THRESHOLD {
-            self.flush()?;
-        }
-        Ok(())
     }
 
-    /// Persist all RocksDB deletions/index updates across `rewound_epochs` in a
-    /// single atomic batch before mutating any in-memory archive maps.
-    fn rewind_epochs_batch(&mut self, rewound_epochs: &[(EpochId, u64)]) -> Result<()> {
-        let mut cs_ops = Vec::new();
-        let mut meta_ops = Vec::new();
+    /// The writes that remove `rewound_epochs` from RocksDB. Empty if none of
+    /// them was persisted. If there are any, the epochs that stay are exactly
+    /// the persisted ones that stay, because what is pending is newer than what
+    /// is persisted.
+    pub fn prepare_rewind(
+        &self, rewound_epochs: &[(EpochId, u64)],
+    ) -> Result<Vec<WriteOp>> {
+        let mut ops: Vec<WriteOp> = Vec::new();
         // Map orig_shard_key -> (storage_key, prefix_len, updated_heights)
         let mut shard_edits: HashMap<Vec<u8>, (Vec<u8>, usize, Vec<u64>)> =
             HashMap::new();
@@ -288,7 +276,11 @@ impl V2ArchiveStore {
             HashMap::new();
 
         for &(epoch_id, height) in rewound_epochs {
-            meta_ops.push((epoch_height_meta_key(&epoch_id), None));
+            let meta_key = epoch_height_meta_key(&epoch_id);
+            if self.db.get_cf(CF_META, &meta_key)?.is_none() {
+                continue;
+            }
+            ops.push((CF_META, meta_key, None));
             let h_prefix = height.to_be_bytes();
             let persisted = self.db.scan_prefix_cf(CF_CHANGE_SETS, &h_prefix)?;
             for (full_key, _) in persisted {
@@ -296,7 +288,7 @@ impl V2ArchiveStore {
                     continue;
                 }
                 let storage_key = full_key[8..].to_vec();
-                cs_ops.push((full_key, None));
+                ops.push((CF_CHANGE_SETS, full_key, None));
 
                 // First check any shard already loaded for this storage_key.
                 let mut found_in_cache = false;
@@ -347,35 +339,37 @@ impl V2ArchiveStore {
             }
         }
 
-        let mut idx_ops = Vec::new();
         for (shard_key, (storage_key, prefix_len, heights)) in shard_edits {
             let upper = u64::from_be_bytes(
                 shard_key[prefix_len..prefix_len + 8].try_into().unwrap(),
             );
             if heights.is_empty() {
-                idx_ops.push((shard_key, None));
+                ops.push((CF_HISTORY_INDEX, shard_key, None));
             } else if upper == TAIL_SHARD_UPPER {
-                idx_ops.push((shard_key, Some(encode_height_list(&heights))));
+                ops.push((CF_HISTORY_INDEX, shard_key, Some(encode_height_list(&heights))));
             } else {
                 let new_upper = *heights.last().unwrap();
                 if new_upper != upper {
-                    idx_ops.push((shard_key, None));
-                    idx_ops.push((
+                    ops.push((CF_HISTORY_INDEX, shard_key, None));
+                    ops.push((
+                        CF_HISTORY_INDEX,
                         history_index_key(&storage_key, new_upper),
                         Some(encode_height_list(&heights)),
                     ));
                 } else {
-                    idx_ops.push((shard_key, Some(encode_height_list(&heights))));
+                    ops.push((CF_HISTORY_INDEX, shard_key, Some(encode_height_list(&heights))));
                 }
             }
         }
 
-        self.db.write_archive_batch(&cs_ops, &idx_ops, &meta_ops)?;
+        Ok(ops)
+    }
 
-        // Commit the rewind in memory only after the single DB batch succeeded.
+    /// Remove `rewound_epochs` from memory, after the writes of
+    /// `prepare_rewind` succeeded.
+    pub fn finish_rewind(&mut self, rewound_epochs: &[(EpochId, u64)]) {
         for &(epoch_id, height) in rewound_epochs {
             self.pending_epoch_heights.remove(&epoch_id);
-            self.rewound_epoch_ids.insert(epoch_id);
 
             let lower = (height, Vec::new());
             let upper = (height.saturating_add(1), Vec::new());
@@ -404,65 +398,64 @@ impl V2ArchiveStore {
                 }
             }
         }
-        Ok(())
     }
 
-    /// Atomically flush staged changesets, sharded history index updates, and
-    /// epoch-to-height mappings into RocksDB.
-    pub fn flush(&mut self) -> Result<()> {
+    /// The writes that persist everything recorded since the last flush.
+    pub fn prepare_flush(&self) -> Result<Vec<WriteOp>> {
         if self.pending_changesets.is_empty()
             && self.pending_index.is_empty()
             && self.pending_epoch_heights.is_empty()
-            && self.rewound_epoch_ids.is_empty()
         {
-            return Ok(());
+            return Ok(Vec::new());
         }
 
-        let mut cs_ops = Vec::with_capacity(self.pending_changesets.len());
+        let mut ops: Vec<WriteOp> =
+            Vec::with_capacity(self.pending_changesets.len());
         for ((h, key), old_val) in &self.pending_changesets {
-            cs_ops.push((changeset_key(*h, key), Some(encode_changeset_val(old_val))));
+            ops.push((
+                CF_CHANGE_SETS,
+                changeset_key(*h, key),
+                Some(encode_changeset_val(old_val)),
+            ));
         }
-
-        let mut idx_ops = Vec::new();
         for (storage_key, new_heights) in &self.pending_index {
             if new_heights.is_empty() {
                 continue;
             }
-            self.prepare_index_flush_ops(storage_key, new_heights, &mut idx_ops)?;
-        }
-
-        let mut meta_ops = Vec::with_capacity(
-            self.pending_epoch_heights.len() + self.rewound_epoch_ids.len() + 1,
-        );
-        for ep in &self.rewound_epoch_ids {
-            meta_ops.push((epoch_height_meta_key(ep), None));
+            self.prepare_index_flush_ops(storage_key, new_heights, &mut ops)?;
         }
         for (ep, h) in &self.pending_epoch_heights {
-            meta_ops.push((epoch_height_meta_key(ep), Some(h.to_be_bytes().to_vec())));
+            ops.push((
+                CF_META,
+                epoch_height_meta_key(ep),
+                Some(h.to_be_bytes().to_vec()),
+            ));
         }
-        meta_ops.push((
+        ops.push((
+            CF_META,
             META_ARCHIVE_MAX_HEIGHT.to_vec(),
             Some(self.max_height.to_be_bytes().to_vec()),
         ));
         if let Some(min_h) = self.min_height {
-            meta_ops.push((
+            ops.push((
+                CF_META,
                 META_ARCHIVE_MIN_HEIGHT.to_vec(),
                 Some(min_h.to_be_bytes().to_vec()),
             ));
         }
+        Ok(ops)
+    }
 
-        self.db.write_archive_batch(&cs_ops, &idx_ops, &meta_ops)?;
-
+    /// Forget what is pending, after the writes of `prepare_flush` succeeded.
+    pub fn finish_flush(&mut self) {
         self.pending_changesets.clear();
         self.pending_index.clear();
         self.pending_epoch_heights.clear();
-        self.rewound_epoch_ids.clear();
-        Ok(())
     }
 
     fn prepare_index_flush_ops(
         &self, storage_key: &[u8], new_heights: &[u64],
-        idx_ops: &mut Vec<(Vec<u8>, Option<Vec<u8>>)>,
+        ops: &mut Vec<WriteOp>,
     ) -> Result<()> {
         let min_new = new_heights[0];
         let tail_key = history_index_key(storage_key, TAIL_SHARD_UPPER);
@@ -510,7 +503,7 @@ impl V2ArchiveStore {
             let mut m = Vec::new();
             for (shard_key, shard_bytes) in all_existing {
                 m.extend(decode_height_list(&shard_bytes)?);
-                idx_ops.push((shard_key, None));
+                ops.push((CF_HISTORY_INDEX, shard_key, None));
             }
             m.extend_from_slice(new_heights);
             m.sort_unstable();
@@ -525,22 +518,24 @@ impl V2ArchiveStore {
         while merged.len() > HISTORY_SHARD_SIZE {
             let remainder = merged.split_off(HISTORY_SHARD_SIZE);
             let sealed_upper = *merged.last().unwrap();
-            idx_ops.push((
+            ops.push((
+                CF_HISTORY_INDEX,
                 history_index_key(storage_key, sealed_upper),
                 Some(encode_height_list(&merged)),
             ));
             merged = remainder;
         }
-        idx_ops.push((tail_key, Some(encode_height_list(&merged))));
+        ops.push((
+            CF_HISTORY_INDEX,
+            tail_key,
+            Some(encode_height_list(&merged)),
+        ));
         Ok(())
     }
 
     pub fn get_height_by_epoch(&self, epoch_id: &EpochId) -> Result<Option<u64>> {
         if let Some(&h) = self.pending_epoch_heights.get(epoch_id) {
             return Ok(Some(h));
-        }
-        if self.rewound_epoch_ids.contains(epoch_id) {
-            return Ok(None);
         }
         let val = self.db.get_cf(CF_META, &epoch_height_meta_key(epoch_id))?;
         Ok(val

@@ -20,12 +20,14 @@ pub enum FlatLookup {
     Miss,
 }
 
-/// Pre-modification records produced when `FlatStateManager::commit_epoch`
-/// advances the tip (including any fork rewind/replay transitions).
+/// An epoch applied to the tip: its id, height and the values it replaced.
+pub type AppliedEpoch = (EpochId, u64, Vec<(Vec<u8>, Option<Box<[u8]>>)>);
+
+/// Epochs that `FlatStateManager::commit_epoch` applied to the tip, including
+/// the ones it replayed to reach the parent.
 #[derive(Debug, Default)]
 pub struct FlatCommitRecord {
-    pub rewound_epochs: Vec<(EpochId, u64)>,
-    pub applied: Vec<(EpochId, u64, Vec<(Vec<u8>, Option<Box<[u8]>>)>)>,
+    pub applied: Vec<AppliedEpoch>,
 }
 
 /// Outcome of attempting to apply an epoch's writes to `FlatStateManager`.
@@ -148,25 +150,14 @@ impl FlatStateManager {
         Ok(FlatLookup::Miss)
     }
 
-    /// Rewind/replay tip to `target_epoch` if both are connected in `epoch_diffs`.
-    /// Returns `(aligned, rewound_epochs, replayed_epochs)`.
-    #[allow(clippy::type_complexity)]
-    fn align_tip_to(
-        &mut self, target_epoch: &EpochId,
-    ) -> Result<(
-        bool,
-        Vec<(EpochId, u64)>,
-        Vec<(EpochId, u64, Vec<(Vec<u8>, Option<Box<[u8]>>)>)>,
-    )> {
-        if target_epoch == &self.tip_epoch {
-            return Ok((true, Vec::new(), Vec::new()));
+    /// The epochs to rewind (tip first) and then to replay (oldest first) to
+    /// move the tip to `target`. `None` if `epoch_diffs` does not connect them.
+    fn path_from_tip(
+        &self, target: &EpochId,
+    ) -> Option<(Vec<EpochId>, Vec<EpochId>)> {
+        if target == &self.tip_epoch {
+            return Some((Vec::new(), Vec::new()));
         }
-        if self.tip_epoch == NULL_EPOCH && !self.epoch_diffs.contains_key(target_epoch) {
-            self.tip_epoch = *target_epoch;
-            return Ok((true, Vec::new(), Vec::new()));
-        }
-
-        // Collect ancestors of current tip.
         let mut tip_chain = Vec::new();
         let mut tip_set = HashSet::new();
         let mut cur = self.tip_epoch;
@@ -177,69 +168,92 @@ impl FlatStateManager {
             tip_set.insert(cur);
         }
 
-        // Walk back from target_epoch until hitting tip_set (LCA).
-        let mut replay_chain = Vec::new();
-        let mut tcur = *target_epoch;
-        while !tip_set.contains(&tcur) {
-            let Some(diff) = self.epoch_diffs.get(&tcur) else {
-                return Ok((false, Vec::new(), Vec::new()));
-            };
-            replay_chain.push(tcur);
-            tcur = diff.parent;
+        // Walk back from the target to the common ancestor.
+        let mut replay = Vec::new();
+        let mut ancestor = *target;
+        while !tip_set.contains(&ancestor) {
+            replay.push(ancestor);
+            ancestor = self.epoch_diffs.get(&ancestor)?.parent;
         }
-        let lca = tcur;
+        replay.reverse();
+        tip_chain.truncate(
+            tip_chain
+                .iter()
+                .position(|ep| *ep == ancestor)
+                .unwrap_or(tip_chain.len()),
+        );
+        Some((tip_chain, replay))
+    }
 
-        let mut rewound = Vec::new();
-        // Rewind tip_epoch -> lca.
-        for ep in tip_chain {
-            if ep == lca {
-                break;
-            }
-            let (parent, height, reverses): (
-                EpochId,
-                u64,
-                Vec<(Vec<u8>, Option<Box<[u8]>>)>,
-            ) = {
-                let d = self.epoch_diffs.get(&ep).unwrap();
-                (
-                    d.parent,
-                    d.height,
-                    d.reverse.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-                )
-            };
-            for (k, old_v) in reverses {
+    /// Whether a child of `epoch_id` can be committed on top of the tip.
+    pub fn can_align_to(&self, epoch_id: &EpochId) -> bool {
+        self.path_from_tip(epoch_id).is_some()
+    }
+
+    fn rewind(&mut self, epochs: Vec<EpochId>) -> Vec<(EpochId, u64)> {
+        let mut rewound = Vec::with_capacity(epochs.len());
+        for ep in epochs {
+            let diff = &self.epoch_diffs[&ep];
+            for (k, old_v) in &diff.reverse {
                 self.dirty_keys.insert(k.clone(), old_v.clone());
-                self.hot_cache.insert(k, old_v);
+                self.hot_cache.insert(k.clone(), old_v.clone());
             }
-            rewound.push((ep, height));
-            self.tip_epoch = parent;
+            rewound.push((ep, diff.height));
+            self.tip_epoch = diff.parent;
         }
+        rewound
+    }
 
-        let mut replayed = Vec::new();
-        // Replay lca -> target_epoch.
-        replay_chain.reverse();
-        for ep in replay_chain {
-            let (height, forwards, pre_values): (
-                u64,
-                Vec<(Vec<u8>, Option<Box<[u8]>>)>,
-                Vec<(Vec<u8>, Option<Box<[u8]>>)>,
-            ) = {
-                let d = self.epoch_diffs.get(&ep).unwrap();
-                (
-                    d.height,
-                    d.forward.clone(),
-                    d.reverse.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-                )
-            };
-            for (k, new_v) in forwards {
+    fn replay(&mut self, epochs: Vec<EpochId>) -> Vec<AppliedEpoch> {
+        let mut replayed = Vec::with_capacity(epochs.len() + 1);
+        for ep in epochs {
+            let diff = &self.epoch_diffs[&ep];
+            for (k, new_v) in &diff.forward {
                 self.dirty_keys.insert(k.clone(), new_v.clone());
-                self.hot_cache.insert(k, new_v);
+                self.hot_cache.insert(k.clone(), new_v.clone());
             }
-            replayed.push((ep, height, pre_values));
+            let pre_values = diff
+                .reverse
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            replayed.push((ep, diff.height, pre_values));
             self.tip_epoch = ep;
         }
+        replayed
+    }
 
-        Ok((self.tip_epoch == *target_epoch, rewound, replayed))
+    /// The epochs to rewind and to replay before `epoch_id` is committed on
+    /// top of `parent_epoch_id`. If `epoch_id` itself is known already, it is
+    /// the last one to replay, or nothing is to be done if the tip descends
+    /// from it. The latter is normal when a restarted node executes epochs
+    /// again. The former happens when it does so on another fork.
+    fn path_for_commit(
+        &self, epoch_id: &EpochId, parent_epoch_id: &EpochId,
+    ) -> Option<(Vec<EpochId>, Vec<EpochId>)> {
+        if epoch_id == &self.tip_epoch {
+            return Some((Vec::new(), Vec::new()));
+        }
+        if !self.epoch_diffs.contains_key(epoch_id) {
+            return self.path_from_tip(parent_epoch_id);
+        }
+        let (rewind, replay) = self.path_from_tip(epoch_id)?;
+        if replay.is_empty() {
+            return Some((Vec::new(), Vec::new()));
+        }
+        Some((rewind, replay))
+    }
+
+    /// Rewind the epochs that are not ancestors of `epoch_id`, as
+    /// `commit_epoch` with the same arguments would do first. Returns them, tip
+    /// first. The archive removes their history before the new epoch is added.
+    pub fn rewind_for_commit(
+        &mut self, epoch_id: &EpochId, parent_epoch_id: &EpochId,
+    ) -> Vec<(EpochId, u64)> {
+        match self.path_for_commit(epoch_id, parent_epoch_id) {
+            Some((rewind, _)) => self.rewind(rewind),
+            None => Vec::new(),
+        }
     }
 
     /// Commit an epoch's raw KV mutations into `flat_state` (pure RAM; flushed at
@@ -253,17 +267,35 @@ impl FlatStateManager {
         height: u64,
         writes: Vec<(Vec<u8>, Option<Box<[u8]>>)>,
     ) -> Result<FlatCommitOutcome> {
-        if epoch_id == self.tip_epoch || self.epoch_diffs.contains_key(&epoch_id) {
-            return Ok(FlatCommitOutcome::Noop);
+        let is_known = epoch_id == self.tip_epoch
+            || self.epoch_diffs.contains_key(&epoch_id);
+        let path = self.path_for_commit(&epoch_id, &parent_epoch_id);
+        if is_known {
+            let Some((rewind, replay)) = path else {
+                return Ok(FlatCommitOutcome::Noop);
+            };
+            if replay.is_empty() {
+                return Ok(FlatCommitOutcome::Noop);
+            }
+            self.rewind(rewind);
+            let applied = self.replay(replay);
+            return Ok(FlatCommitOutcome::Aligned(FlatCommitRecord { applied }));
         }
 
-        let (aligned, rewound_epochs, mut applied) = self.align_tip_to(&parent_epoch_id)?;
-        if !aligned {
-            return Ok(FlatCommitOutcome::AlignmentFailed {
-                expected_parent: parent_epoch_id,
-                current_tip: self.tip_epoch,
-            });
-        }
+        let mut applied = match path {
+            Some((rewind, replay)) => {
+                self.rewind(rewind);
+                self.replay(replay)
+            }
+            // The first commit into an empty state.
+            None if self.tip_epoch == NULL_EPOCH => Vec::new(),
+            None => {
+                return Ok(FlatCommitOutcome::AlignmentFailed {
+                    expected_parent: parent_epoch_id,
+                    current_tip: self.tip_epoch,
+                })
+            }
+        };
 
         let mut reverse = HashMap::with_capacity(writes.len());
         for (k, new_v) in &writes {
@@ -295,10 +327,7 @@ impl FlatStateManager {
             self.hot_cache.retain(|k, _| dirty.contains_key(k));
         }
 
-        Ok(FlatCommitOutcome::Aligned(FlatCommitRecord {
-            rewound_epochs,
-            applied,
-        }))
+        Ok(FlatCommitOutcome::Aligned(FlatCommitRecord { applied }))
     }
 
     /// Adjust the in-memory tip overlay after `CF_FLAT_STATE` on disk advances
@@ -453,21 +482,6 @@ impl FlatStateManager {
         self.tip_epoch = tip_epoch;
         self.epoch_diffs.clear();
         self.restore_tip_overlay(ops);
-    }
-
-    /// Revert an uncommitted-to-archive epoch commit so retrying `commit_epoch`
-    /// does not treat it as `Noop`.
-    pub fn revert_epoch_commit(&mut self, epoch_id: &EpochId, prev_tip: &EpochId) {
-        if let Some(diff) = self.epoch_diffs.remove(epoch_id) {
-            if self.tip_epoch == *epoch_id {
-                for (k, old_v) in diff.reverse {
-                    self.dirty_keys.insert(k.clone(), old_v.clone());
-                    self.hot_cache.insert(k, old_v);
-                }
-                self.tip_epoch = diff.parent;
-            }
-        }
-        let _ = self.align_tip_to(prev_tip);
     }
 
     pub fn prune_diffs_below_height(&mut self, min_height: u64) {

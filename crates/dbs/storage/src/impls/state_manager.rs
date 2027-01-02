@@ -932,6 +932,24 @@ impl StateManager {
             .is_some())
     }
 
+    /// Whether the v2 engine saved a snapshot window boundary at `epoch_id`
+    /// from which the next epoch can be executed, although the epochs around it
+    /// are not live.
+    pub fn can_resume_after(&self, epoch_id: &EpochId) -> bool {
+        self.v2_manager
+            .as_ref()
+            .is_some_and(|v2| v2.can_resume_after(epoch_id))
+    }
+
+    /// Check that the next epoch can be executed after `epoch_id`, the oldest
+    /// epoch from which the node can start. The v1 engine always keeps it.
+    pub fn check_can_execute_after(&self, epoch_id: &EpochId) -> Result<()> {
+        match &self.v2_manager {
+            Some(v2) => v2.check_can_execute_after(epoch_id),
+            None => Ok(()),
+        }
+    }
+
     pub fn config(&self) -> &StorageConfiguration {
         &self.storage_manager.storage_conf
     }
