@@ -31,8 +31,8 @@ use parking_lot::{Mutex, MutexGuard, RwLock};
 use rocksdb::{
     BlockBasedOptions, Cache, ChecksumType, ColumnFamily,
     ColumnFamilyDescriptor, CompactOptions, DBCompressionType,
-    DataBlockIndexType, Options, ReadOptions, WriteBatch, WriteOptions, DB,
-    DEFAULT_COLUMN_FAMILY_NAME,
+    DataBlockIndexType, ErrorKind, Options, ReadOptions, WriteBatch,
+    WriteOptions, DB, DEFAULT_COLUMN_FAMILY_NAME,
 };
 
 use kvdb::{DBKey, DBOp, DBTransaction, DBValue, KeyValueDB};
@@ -348,11 +348,7 @@ fn check_for_corruption<T, P: AsRef<Path>>(
     res.map_err(other_io_err)
 }
 
-fn is_corrupted(err: &DBError) -> bool {
-    let err = err.as_ref();
-    err.starts_with("Corruption:")
-        || err.starts_with("Invalid argument: Column families not opened")
-}
+fn is_corrupted(err: &DBError) -> bool { err.kind() == ErrorKind::Corruption }
 
 /// Generate the options for RocksDB, based on the given `DatabaseConfig`.
 fn generate_options(config: &DatabaseConfig) -> Options {
@@ -427,17 +423,10 @@ impl Database {
         read_opts.set_prefix_same_as_start(true);
         read_opts.set_verify_checksums(false);
 
-        let db = DB::open_cf_descriptors(&opts, path, cf_descriptors())
-            .or_else(|_| {
-                // retry and create CFs
-                let mut db = DB::open(&opts, path)?;
-                for name in &column_names {
-                    db.create_cf(name, &col_config(config))?;
-                }
-                Ok(db)
-            });
-
-        let db = match db {
+        // This also creates the columns that do not exist yet. It fails if the
+        // database has more columns than `config`. Do not repair it then: that
+        // does not help, and it loses the data that is only in the WAL.
+        let db = match DB::open_cf_descriptors(&opts, path, cf_descriptors()) {
             Ok(db) => db,
             Err(ref s) if is_corrupted(s) => {
                 warn!("DB corrupted: {}, attempting repair", s);
@@ -1018,6 +1007,62 @@ mod tests {
                     .unwrap();
             assert_eq!(db.num_columns(), 5);
         }
+    }
+
+    /// Creates a database with `columns` columns and one key in each of them.
+    fn create_filled(path: &str, columns: u32) -> DatabaseConfig {
+        let config = DatabaseConfig::with_columns(columns);
+        let db = Database::open(&config, path).unwrap();
+        let mut batch = db.transaction();
+        for col in 0..columns {
+            batch.put(col, b"key", &[col as u8]);
+        }
+        db.write(batch).unwrap();
+        config
+    }
+
+    #[test]
+    fn does_not_repair_when_columns_are_omitted() {
+        let tempdir = tempdir().unwrap();
+        let path = tempdir.path().to_str().unwrap();
+        let config_5 = create_filled(path, 5);
+
+        // A repair moves the old manifest into the directory `lost`.
+        for columns in [1, 4] {
+            let config = DatabaseConfig::with_columns(columns);
+            let err = Database::open(&config, path).err().unwrap();
+            assert!(err.to_string().contains("Column families not opened"));
+            assert!(!tempdir.path().join("lost").exists());
+        }
+
+        let db = Database::open(&config_5, path).unwrap();
+        for col in 0..5 {
+            let value = db.get(col, b"key").unwrap().unwrap();
+            assert_eq!(&*value, &[col as u8]);
+        }
+    }
+
+    #[test]
+    fn repairs_a_corrupted_database() {
+        let tempdir = tempdir().unwrap();
+        let path = tempdir.path().to_str().unwrap();
+        let config = create_filled(path, 2);
+
+        // Write the data of both columns to files, then lose one of them.
+        drop(Database::open(&config, path).unwrap());
+        let sst = fs::read_dir(path)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "sst"))
+            .max()
+            .unwrap();
+        fs::remove_file(sst).unwrap();
+
+        let db = Database::open(&config, path).unwrap();
+        assert!(tempdir.path().join("lost").exists());
+        let found =
+            (0..2).filter(|col| db.get(*col, b"key").unwrap().is_some());
+        assert_eq!(found.count(), 1);
     }
 
     #[test]
