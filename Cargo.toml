@@ -301,14 +301,14 @@ snmalloc-rs = { version = "0.3.7", features = ["build_cc"] }
 #fixed-hash = "0.5"
 keccak-hash = "0.12"
 tiny-keccak = "2.0"
-bls-signatures = { version = "0.15", default-features = false, features = [
+bls-signatures = { version = "0.16", default-features = false, features = [
     "multicore",
     "blst",
 ] }
 # Keep these in step with the versions that bls-signatures uses.
-blstrs = "0.7"
-group = "0.13"
-pairing = "0.23"
+blstrs = "0.8"
+group = "0.14"
+pairing = "0.24"
 blst = "0.3"
 secp256k1 = { version = "0.31", features = ["recovery", "global-context", "rand"] }
 #rustls = "0.21"
