@@ -724,6 +724,7 @@ use fallible_iterator::FallibleIterator;
 use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
 use parking_lot::{Mutex, MutexGuard};
 use sqlite::{Bindable, Connection, OpenFlags, Readable, State, Statement};
+use sqlite3_src as _;
 use sqlite3_sys as sqlite_ffi;
 use std::{
     borrow::Borrow,
@@ -732,3 +733,13 @@ use std::{
     path::{Path, PathBuf},
     pin::Pin,
 };
+
+#[cfg(test)]
+mod tests {
+    /// The node must use the SQLite it was built with, not whatever version the
+    /// system provides.
+    #[test]
+    fn uses_bundled_sqlite() {
+        assert_eq!(sqlite::version(), 3_032_002);
+    }
+}

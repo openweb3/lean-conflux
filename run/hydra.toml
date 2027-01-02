@@ -508,6 +508,12 @@ jsonrpc_local_http_port=12539
 #
 # strict_tx_index_gc = true
 
+# Configure if the node compacts the pruned block database columns in full after garbage collection (every 10 eras)
+# or after moving old eras to static files. This frees the disk space of deleted data sooner, at the cost of a burst
+# of disk IO. If the value is `false`, the space is reclaimed gradually by RocksDB's automatic compactions.
+#
+# gc_manual_compaction = true
+
 # The epoch number where we want to download the state and start re-executing transactions.
 # For full nodes, if the value is not set, the parameter will not take effects.
 # For archive node, the default value is 0.

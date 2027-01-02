@@ -52,6 +52,8 @@ u64-mpt-db-key = ["client/u64_mpt_db_key"]
 # (https://doc.rust-lang.org/cargo/reference/features.html#feature-unification)
 blst-portable = ["bls-signatures/blst-portable"]
 align_evm = ["cfx-executor/align_evm", "cfx-execute-helper/align_evm"]
+# Slow consensus self-checks, for replays only.
+consensus_invariant_checks = ["cfxcore/consensus_invariant_checks"]
 # mallocator related features
 jemalloc-global = ["malloc_size_of/jemalloc", "cfx-mallocator-utils/jemalloc"]
 jemalloc-prof = ["cfx-mallocator-utils/jemalloc", "cfx-mallocator-utils/jemalloc-prof"]

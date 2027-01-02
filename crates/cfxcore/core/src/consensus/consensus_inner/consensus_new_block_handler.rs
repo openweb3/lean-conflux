@@ -423,7 +423,9 @@ impl ConsensusNewBlockHandler {
             }
         }
 
-        #[cfg(debug_assertions)]
+        // Rescans the whole arena, which defeats the index above. Not gated on
+        // `debug_assertions` because the release profile enables those.
+        #[cfg(any(test, feature = "consensus_invariant_checks"))]
         {
             let mut expected_anticone = BitSet::new();
             for (i, node) in inner.arena.iter() {
@@ -436,7 +438,7 @@ impl ConsensusNewBlockHandler {
                     expected_anticone.add(i as u32);
                 }
             }
-            debug_assert_eq!(
+            assert_eq!(
                 anticone, expected_anticone,
                 "indexed anticone mismatch for block {}",
                 me
@@ -604,9 +606,11 @@ impl ConsensusNewBlockHandler {
             }
         };
 
-        #[cfg(debug_assertions)]
+        // Recomputes the full barrier for every block, see
+        // `compute_anticone_bruteforce` for why this is a feature.
+        #[cfg(any(test, feature = "consensus_invariant_checks"))]
         {
-            debug_assert!(
+            assert!(
                 (&anticone)
                     .iter()
                     .all(|index| inner.arena[index as usize].era_block != NULL),
@@ -618,7 +622,7 @@ impl ConsensusNewBlockHandler {
             // `BitSetXor::is_empty()` only inspects `layer3`, which is always
             // non-zero for non-empty inputs because `BitSetNot::layer3()` is
             // `!0`.
-            debug_assert!(
+            assert!(
                 anticone_barrier.len() == expected_barrier.len()
                     && (&anticone_barrier ^ &expected_barrier)
                         .iter()
@@ -3106,8 +3110,8 @@ fn indexed_anticone_and_adaptive_weight_match_bruteforce_across_forks_and_checkp
     assert_unepoched_invariant(&inner);
 
     // 5. Advance to a checkpoint at idx_c2 and confirm invariants stay intact.
-    //    `debug_assert_eq!` in `compute_anticone_bruteforce` cross-checks
-    //    every call against the full arena scan.
+    //    The test-only check in `compute_anticone_bruteforce` compares every
+    //    call against the full arena scan.
     inner.cur_era_stable_height = inner.arena[idx_c4].height;
     ConsensusNewBlockHandler::make_checkpoint_at(&mut inner, idx_c2);
     assert_eq!(inner.cur_era_genesis_block_arena_index, idx_c2);

@@ -37,6 +37,7 @@ members = [
     "crates/util/cfx_math",
     "crates/execution/cfx-vm-tracer-derive",
     "crates/util/dag",
+    "crates/util/dir",
     "crates/util/heap-map",
     "crates/util/hibitset",
     "crates/util/link-cut-tree",
@@ -44,6 +45,8 @@ members = [
     "crates/util/malloc_size_of",
     "crates/util/malloc_size_of_derive",
     "crates/util/metrics",
+    "crates/util/parity-wordlist",
+    "crates/util/panic_hook",
     "crates/util/priority-send-queue",
     "crates/util/random_crash",
     "crates/util/rlp_compat",
@@ -52,6 +55,7 @@ members = [
     "crates/execution/solidity-abi-derive",
     "crates/util/throttling",
     "crates/util/treap-map",
+    "crates/util/unexpected",
     "crates/util/version",
     "crates/util/serde_utils",
     "crates/execution/geth-tracer",
@@ -402,11 +406,11 @@ duration-str = "0.21"
 rlp = "0.6"
 rlp_derive = { package = "rlp-derive", version = "0.2.0" }
 rlp-compat = { path = "./crates/util/rlp_compat" }
-panic_hook = { git = "https://github.com/Conflux-Chain/conflux-parity-deps.git", rev = "08d6a6df3caa0a169177e22a7d082ce97b2830ae" }
-dir = { git = "https://github.com/Conflux-Chain/conflux-parity-deps.git", rev = "08d6a6df3caa0a169177e22a7d082ce97b2830ae" }
-unexpected = { git = "https://github.com/Conflux-Chain/conflux-parity-deps.git", rev = "08d6a6df3caa0a169177e22a7d082ce97b2830ae" }
+panic_hook = { path = "./crates/util/panic_hook" }
+dir = { path = "./crates/util/dir" }
+unexpected = { path = "./crates/util/unexpected" }
 ethereum-types = "0.16.0"
-parity-wordlist = { git = "https://github.com/Conflux-Chain/conflux-parity-deps.git", rev = "08d6a6df3caa0a169177e22a7d082ce97b2830ae" }
+parity-wordlist = { path = "./crates/util/parity-wordlist" }
 parity-path = "0.1"
 ethcore-bytes = "0.1.1"
 
@@ -419,10 +423,9 @@ proptest-derive = "0.9"
 # dbs
 sqlite = "0.25"
 sqlite3-sys = "0.12"
+# Only here to build the bundled SQLite instead of linking the system library.
+sqlite3-src = { version = "0.2", features = ["bundled"] }
 kvdb = "0.13"
 influx_db_client = { version = "0.7", default-features = false, features = ["native-tls-no-alpn"] }
 # conflux forked crates
 rocksdb = { git = "https://github.com/Conflux-Chain/rust-rocksdb.git", rev = "4e6110aff206c97c9c8fb706feb3790476e8b03c" }
-
-[patch.crates-io]
-sqlite3-sys = { git = "https://github.com/Conflux-Chain/sqlite3-sys.git", rev = "1de8e5998f7c2d919336660b8ef4e8f52ac43844" }

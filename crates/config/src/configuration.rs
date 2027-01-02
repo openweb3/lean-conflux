@@ -367,6 +367,7 @@ build_config! {
         (storage_profile, (Option<String>), None)
         (prune_old_era_metadata, (bool), false)
         (prune_old_era_headers, (bool), false)
+        (gc_manual_compaction, (bool), true)
         (v2_staged_sync_window, (bool), false)
         (v2_archive_history, (bool), false)
         (enable_static_files, (bool), false)
@@ -1313,6 +1314,7 @@ impl Configuration {
             static_files_era_epoch_count: self.raw_conf.era_epoch_count,
             prune_old_era_metadata: self.raw_conf.prune_old_era_metadata,
             prune_old_era_headers: self.raw_conf.prune_old_era_headers,
+            gc_manual_compaction: self.raw_conf.gc_manual_compaction,
         };
 
         match profile {
@@ -2041,6 +2043,15 @@ mod tests {
         let default_dm = default_conf.data_mananger_config();
         assert!(!default_dm.prune_old_era_metadata);
         assert!(!default_dm.prune_old_era_headers);
+        assert!(default_dm.gc_manual_compaction);
+
+        let mut no_compaction_conf = super::Configuration::default();
+        no_compaction_conf.raw_conf.gc_manual_compaction = false;
+        assert!(
+            !no_compaction_conf
+                .data_mananger_config()
+                .gc_manual_compaction
+        );
 
         // minimal
         let mut minimal_conf = super::Configuration::default();
