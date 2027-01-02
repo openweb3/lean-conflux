@@ -64,8 +64,8 @@ impl PersistedSnapshotInfoMap {
             &[],
             None,
             |row: &Statement<'_>| {
-                let key = row.read::<Vec<u8>>(0)?;
-                let value = row.read::<Vec<u8>>(1)?;
+                let key = row.read::<Vec<u8>, _>(0)?;
+                let value = row.read::<Vec<u8>, _>(1)?;
 
                 if key.len() != EpochId::len_bytes() {
                     Err(DecoderError::RlpInvalidLength.into())

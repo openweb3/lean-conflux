@@ -41,7 +41,7 @@ impl Drop for SqliteConnection {
         unsafe {
             if let Ok(new_connection) = Connection::open_with_flags(
                 self.info.path.clone(),
-                Self::default_open_flags().set_read_write(),
+                Self::default_open_flags().with_read_write(),
             ) {
                 self.connection.get_mut().remove_busy_handler().ok();
                 if self.close().is_err() {
@@ -109,7 +109,7 @@ impl SqliteConnection {
     ) -> Result<()> {
         let conn = Connection::open_with_flags(
             &path,
-            Self::default_open_flags().set_read_write().set_create(),
+            Self::default_open_flags().with_read_write().with_create(),
         )?;
         if unsafe_mode {
             conn.execute("PRAGMA journal_mode=OFF")?;
@@ -135,9 +135,9 @@ impl SqliteConnection {
         path: P, readonly: bool, open_flags: OpenFlags,
     ) -> Result<Self> {
         let conn_open_flags = if readonly {
-            open_flags.set_read_only()
+            open_flags.with_read_only()
         } else {
-            open_flags.set_read_write()
+            open_flags.with_read_write()
         };
 
         Ok(Self {
@@ -235,13 +235,13 @@ pub trait SqlBindable {
 /// To implement SqlBindable for String, Vec<[u8]>, etc, whichever is Deref to a
 /// Bindable.
 pub trait SqlDerefBindable<'a> {
-    type Type: Bindable;
+    type Type: BindableWithIndex;
 
     fn as_bindable(&'a self) -> Self::Type;
 }
 
 impl<'a, T: ?Sized + 'a + Deref> SqlDerefBindable<'a> for T
-where &'a T::Target: Bindable
+where &'a T::Target: BindableWithIndex
 {
     type Type = &'a T::Target;
 
@@ -250,15 +250,15 @@ where &'a T::Target: Bindable
 
 impl SqlBindable for i64 {
     fn bind(&self, statement: &mut Statement, i: usize) -> sqlite::Result<()> {
-        Bindable::bind(*self as i64, statement, i)
+        BindableWithIndex::bind(*self as i64, statement, i)
     }
 }
 
 impl<'a, T: 'a + Deref> SqlBindable for Pin<T>
-where for<'x> &'x T::Target: Bindable
+where for<'x> &'x T::Target: BindableWithIndex
 {
     fn bind(&self, statement: &mut Statement, i: usize) -> sqlite::Result<()> {
-        Bindable::bind(&**self, statement, i)
+        BindableWithIndex::bind(&**self, statement, i)
     }
 }
 
@@ -266,7 +266,7 @@ impl<'a, T: 'a + ?Sized> SqlBindable for &'a T
 where T: SqlDerefBindable<'a>
 {
     fn bind(&self, statement: &mut Statement, i: usize) -> sqlite::Result<()> {
-        Bindable::bind(self.as_bindable(), statement, i)
+        BindableWithIndex::bind(self.as_bindable(), statement, i)
     }
 }
 
@@ -304,12 +304,6 @@ impl<T: SqlReadable> SqlReadableIntoSelf for T {
         &mut self, row: &Statement<'_>, column: usize,
     ) -> Result<()> {
         Ok(*self = Self::from_column(row, column)?)
-    }
-}
-
-impl<'a> Bindable for &'a dyn SqlBindable {
-    fn bind(self, statement: &mut Statement, i: usize) -> sqlite::Result<()> {
-        self.bind(statement, i)
     }
 }
 
@@ -456,7 +450,7 @@ impl ScopedStatement {
         self.stmt.reset().ok();
         for i in 0..params.len() {
             // Sqlite index starts at 1.
-            self.stmt.bind(i + 1, params[i].borrow())?
+            params[i].borrow().bind(&mut self.stmt, i + 1)?
         }
         Ok(())
     }
@@ -723,8 +717,10 @@ use super::super::{
 use fallible_iterator::FallibleIterator;
 use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
 use parking_lot::{Mutex, MutexGuard};
-use sqlite::{Bindable, Connection, OpenFlags, Readable, State, Statement};
-use sqlite3_src as _;
+use sqlite::{
+    BindableWithIndex, Connection, OpenFlags, ReadableWithIndex, State,
+    Statement,
+};
 use sqlite3_sys as sqlite_ffi;
 use std::{
     borrow::Borrow,
@@ -740,6 +736,6 @@ mod tests {
     /// system provides.
     #[test]
     fn uses_bundled_sqlite() {
-        assert_eq!(sqlite::version(), 3_032_002);
+        assert_eq!(sqlite::version(), 3_054_001);
     }
 }
