@@ -128,6 +128,9 @@ default = []
 # https://users.rust-lang.org/t/cfg-test-doesnt-propagate-to-external-crates/13046
 testonly_code = []
 consensus_bench = []
+# Cross-check the indexed/incremental anticone results against a full recompute
+# for every block. Very slow on a large consensus graph: for tests and replays.
+consensus_invariant_checks = []
 fuzzing = ["proptest", "proptest-derive"]
 portable = ["db/portable"]
 
