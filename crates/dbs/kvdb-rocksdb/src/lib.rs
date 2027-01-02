@@ -33,7 +33,6 @@ use rocksdb::{
     DBOptions, ReadOptions, Writable, WriteBatch, WriteOptions, DB,
 };
 
-use fs_swap::{swap, swap_nonatomic};
 use kvdb::{DBKey, DBOp, DBTransaction, DBValue, KeyValueDB};
 use log::warn;
 
@@ -691,52 +690,6 @@ impl Database {
             }
             None => Ok(None),
         }
-    }
-
-    /// Close the database
-    fn close(&self) {
-        *self.db.write() = None;
-        self.overlay.write().clear();
-        self.flushing.write().clear();
-        self.has_buffered.store(false, Ordering::Release);
-    }
-
-    /// Restore the database from a copy at given path.
-    pub fn restore(&self, new_db: &str) -> io::Result<()> {
-        self.close();
-
-        // swap is guaranteed to be atomic
-        match swap(new_db, &self.path) {
-            Ok(_) => {
-                // ignore errors
-                let _ = fs::remove_dir_all(new_db);
-            }
-            Err(err) => {
-                warn!("DB atomic swap failed: {}", err);
-                match swap_nonatomic(new_db, &self.path) {
-                    Ok(_) => {
-                        // ignore errors
-                        let _ = fs::remove_dir_all(new_db);
-                    }
-                    Err(err) => {
-                        warn!("Failed to swap DB directories: {:?}", err);
-                        return Err(io::Error::new(
-                            io::ErrorKind::Other,
-                            "DB restoration failed: could not swap DB directories",
-                        ));
-                    }
-                }
-            }
-        }
-
-        // reopen the database and steal handles into self
-        let db = Self::open(&self.config, &self.path)?;
-        *self.db.write() = mem::replace(&mut *db.db.write(), None);
-        *self.overlay.write() =
-            mem::replace(&mut *db.overlay.write(), Vec::new());
-        *self.flushing.write() =
-            mem::replace(&mut *db.flushing.write(), Vec::new());
-        Ok(())
     }
 
     /// The number of non-default column families.
