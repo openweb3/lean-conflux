@@ -19,7 +19,7 @@
 
 ### v2 Storage Engine & Footprint Reduction
 - **Unified `V2RocksDb` backend**: Serves state reads in O(1) from `CF_FLAT_STATE` (eliminating 3-layer fallback walks and SQLite snapshot copies).
-- **In-memory DAG-deduped `V2DeltaMpt` & staged sync window**: Defers intermediate delta root hashing during catch-up with `v2_staged_sync_window` while maintaining exact `(snapshot_root, intermediate_delta_root, delta_root)` parity.
+- **In-memory DAG-deduped `V2DeltaMpt`**: Computes the real delta root for every epoch, including during catch-up, and maintains exact `(snapshot_root, intermediate_delta_root, delta_root)` parity.
 - **In-place Path-MPT & bounded diff storage**: Updates `CF_SNAPSHOT_MPT` directly without 2,000-epoch SQLite directory copies, avoids duplicating snapshot KV state, and bounds `CF_REVERSE_DIFF` growth.
 - **Compression & WAL safety**: Tiered `Lz4`/`Zstd` RocksDB compression, `CFXSF002` 64 KiB framed-deflate `StaticFiles` (backward-compatible with v1 static files), and capped `max_total_wal_size` across RocksDB stores so cold column families cannot pin obsolete `.log` WAL files.
 - **v2 Archive history**: Stores historical state via `ChangeSets` and a history index instead of an unbounded multi-version `SingleMptState`.
@@ -37,7 +37,6 @@ Setting `storage_profile` automatically selects the `v2` storage engine (when `s
 | Transaction index (`persist_tx_index`) | Disabled unless extended | Default (`false`) | Default |
 | Extra maintained snapshots (`additional_maintained_snapshot_count`) | `0` (if default `1`) | Default (`1`) | Default (`1`) |
 | Era genesis / pre-checkpoint snapshots | Disabled | Default (`true`) | Default (`true`) |
-| `v2_staged_sync_window` | Forced `true` | Configurable | Configurable |
 | `v2_archive_history` & `enable_static_files` | Disabled | Disabled | Enabled |
 | **Recommended for** | Smallest-disk validating nodes, tx submission & latest-state RPC | Full nodes serving historical header sync & header lookups | Full historical block body, receipt, trace & state queries |
 
@@ -106,8 +105,8 @@ cargo test -p cfx-executor --lib
 # Verify v1 vs v2 StateRoot/receipt parity (0 diffs expected)
 cargo run --release --bin sync_bench -- --workload mixed --epochs 600 --verify-parity
 
-# Benchmark v2 staged-sync window mode
-cargo run --release --bin sync_bench -- --workload mixed --epochs 600 --storage-engine v2 --staged-sync
+# Benchmark the v2 storage engine
+cargo run --release --bin sync_bench -- --workload mixed --epochs 600 --storage-engine v2
 ```
 
 ### Integration Tests

@@ -162,21 +162,24 @@ pub fn initialize_data_manager(
         }),
     ));
 
-    let data_man = Arc::new(BlockDataManager::new(
-        CacheConfig::default(),
-        genesis_block.clone(),
-        ledger_db.clone(),
-        storage_manager,
-        worker_thread_pool,
-        DataManagerConfiguration::new(
-            false,                          /* do not persist transaction
-                                             * address */
-            false, /* do not persist block number index */
-            Duration::from_millis(300_000), /* max cached tx count */
-            dbtype,
-        ),
-        pow,
-    ));
+    let data_man = Arc::new(
+        BlockDataManager::new(
+            CacheConfig::default(),
+            genesis_block.clone(),
+            ledger_db.clone(),
+            storage_manager,
+            worker_thread_pool,
+            DataManagerConfiguration::new(
+                false,                          /* do not persist transaction
+                                                 * address */
+                false, /* do not persist block number index */
+                Duration::from_millis(300_000), /* max cached tx count */
+                dbtype,
+            ),
+            pow,
+        )
+        .expect("Failed to initialize block data manager"),
+    );
     (data_man, genesis_block)
 }
 

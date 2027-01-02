@@ -356,7 +356,7 @@ pub fn initialize_common_modules(
         worker_thread_pool,
         conf.data_mananger_config(),
         pow.clone(),
-    ));
+    )?);
 
     let tokio_runtime =
         Arc::new(TokioRuntime::new().map_err(|e| e.to_string())?);
