@@ -286,6 +286,26 @@ impl BlockDataManager {
                     sf_dir, e
                 )
             })?;
+            // A missing directory opens as an empty store, so compare its
+            // progress with the one recorded in the block database.
+            let store_next_era = store.next_era_to_freeze();
+            let recorded_next_era =
+                db_manager.static_files_next_era_from_db().unwrap_or(0);
+            if store_next_era < recorded_next_era {
+                return Err(format!(
+                    "Static files store at {:?} is missing archived data: it \
+                     has {} archived eras, but the block database records {}. \
+                     Archived eras are deleted from the database, so restore \
+                     the original directory, or resync from an empty data \
+                     directory.",
+                    sf_dir, store_next_era, recorded_next_era
+                ));
+            }
+            if store_next_era > recorded_next_era {
+                // First start with this check, or a crash right after an era
+                // was frozen.
+                db_manager.insert_static_files_next_era_to_db(store_next_era);
+            }
             db_manager.set_static_files(Arc::new(store));
         }
         let previous_db_progress =
@@ -2580,6 +2600,11 @@ impl BlockDataManager {
         )?;
 
         store.mark_era_frozen(era_id)?;
+        // Record the progress after the store has persisted it and before
+        // pruning. A crash in between leaves the store ahead of the record,
+        // which startup accepts, and never the other way round.
+        self.db_manager
+            .insert_static_files_next_era_to_db(store.next_era_to_freeze());
 
         if prune_hot_db {
             // Remove tx indices before block bodies, matching `gc_base_epoch`.
@@ -4109,9 +4134,11 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_new_fails_when_static_files_cannot_be_opened() {
-        let dir = TempDir::new("cfx_static_files_open_failure");
+    /// Returns a function that opens a `BlockDataManager` on the databases in
+    /// `dir`, with static files in `dir/static_files` enabled or disabled.
+    fn static_files_opener(
+        dir: &TempDir,
+    ) -> impl Fn(bool) -> Result<BlockDataManager, String> {
         let db_dir = dir.0.join("block_db");
         let storage_dir = dir.0.join("storage");
         let static_files_dir = dir.0.join("static_files");
@@ -4160,7 +4187,7 @@ mod tests {
             "test-static-files-open".into(),
             1,
         )));
-        let open = |enable_static_files| {
+        move |enable_static_files| {
             let mut config = DataManagerConfiguration::new(
                 false,
                 false,
@@ -4169,6 +4196,7 @@ mod tests {
             );
             config.enable_static_files = enable_static_files;
             config.static_files_dir = Some(static_files_dir.clone());
+            config.static_files_era_epoch_count = 4;
             BlockDataManager::new(
                 CacheConfig::default(),
                 genesis.clone(),
@@ -4178,9 +4206,15 @@ mod tests {
                 config,
                 Arc::new(PowComputer::new(true)),
             )
-        };
+        }
+    }
 
-        let meta = static_files_dir.join("frozen_era.meta");
+    #[test]
+    fn test_new_fails_when_static_files_cannot_be_opened() {
+        let dir = TempDir::new("cfx_static_files_open_failure");
+        let open = static_files_opener(&dir);
+
+        let meta = dir.0.join("static_files").join("frozen_era.meta");
         std::fs::write(&meta, b"bad").unwrap();
         let err = open(true).err().expect("corrupt store must be rejected");
         assert!(
@@ -4193,5 +4227,61 @@ mod tests {
 
         std::fs::write(&meta, 0u64.to_be_bytes()).unwrap();
         assert!(open(true).unwrap().db_manager.static_files().is_some());
+    }
+
+    #[test]
+    fn test_new_fails_when_static_files_are_behind_the_database() {
+        let dir = TempDir::new("cfx_static_files_behind");
+        let open = static_files_opener(&dir);
+        let static_files_dir = dir.0.join("static_files");
+        let backup_dir = dir.0.join("backup");
+
+        // Archive era 0, which removes its block from the database.
+        let dm = open(true).unwrap();
+        assert_eq!(dm.db_manager.static_files_next_era_from_db(), None);
+        let header = BlockHeaderBuilder::new().with_height(1).build();
+        let hash = header.hash();
+        dm.insert_block_header(hash, Arc::new(header), true);
+        dm.db_manager
+            .insert_executed_epoch_set_hashes_to_db(1, &vec![hash]);
+        dm.db_manager
+            .insert_skipped_epoch_set_hashes_to_db(1, &vec![]);
+        let stats = dm.freeze_epoch_range(0, 0, 4, true).unwrap();
+        assert_eq!(stats.headers, 2); // genesis and the block above
+        assert_eq!(dm.db_manager.static_files_next_era_from_db(), Some(1));
+        drop(dm);
+        let header_found = |dm: BlockDataManager| {
+            dm.db_manager.block_header_from_db(&hash).is_some()
+        };
+        assert!(header_found(open(true).unwrap()));
+        assert!(!header_found(open(false).unwrap()));
+
+        // The directory is lost. Retrying must not get past the check.
+        std::fs::rename(&static_files_dir, &backup_dir).unwrap();
+        for _ in 0..2 {
+            let err = open(true).err().expect("lost store must be rejected");
+            assert!(err.contains("missing archived data"), "{}", err);
+        }
+
+        // Restoring it is enough to start again.
+        std::fs::remove_dir(&static_files_dir).unwrap();
+        std::fs::rename(&backup_dir, &static_files_dir).unwrap();
+        assert!(header_found(open(true).unwrap()));
+    }
+
+    #[test]
+    fn test_new_records_progress_of_existing_static_files() {
+        let dir = TempDir::new("cfx_static_files_backfill");
+        let open = static_files_opener(&dir);
+        let meta = dir.0.join("static_files").join("frozen_era.meta");
+
+        // Archived before the progress was recorded in the database.
+        std::fs::write(&meta, 3u64.to_be_bytes()).unwrap();
+        let dm = open(true).unwrap();
+        assert_eq!(dm.db_manager.static_files_next_era_from_db(), Some(3));
+        drop(dm);
+
+        std::fs::write(&meta, 2u64.to_be_bytes()).unwrap();
+        assert!(open(true).is_err());
     }
 }
