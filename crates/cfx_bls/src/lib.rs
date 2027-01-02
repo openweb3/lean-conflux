@@ -23,7 +23,7 @@ pub use possession::PossessionProof;
 
 use bls_signatures::Serialize;
 use blstrs::{Bls12, G1Affine, G1Projective, G2Affine, Gt};
-use group::{prime::PrimeCurveAffine, Curve, Group};
+use group::{Curve, CurveAffine, Group};
 use pairing::{MillerLoopResult, MultiMillerLoop};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
