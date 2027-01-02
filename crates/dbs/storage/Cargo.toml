@@ -39,7 +39,6 @@ rustc-hex = { workspace = true }
 serde = { workspace = true, features = ["rc"] }
 sqlite = { workspace = true }
 sqlite3-sys = { workspace = true }
-sqlite3-src = { workspace = true }
 strfmt = { workspace = true }
 
 tokio = { workspace = true, features = ["sync"] }
