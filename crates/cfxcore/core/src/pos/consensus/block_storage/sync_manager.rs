@@ -10,7 +10,7 @@ use crate::pos::consensus::{
     logging::{LogEvent, LogSchema},
     network::{ConsensusMsg, ConsensusNetworkSender},
 };
-use anyhow::{bail, format_err};
+use anyhow::bail;
 use consensus_types::{
     block::Block,
     block_retrieval::{
@@ -77,6 +77,7 @@ pub struct PeerInFlightTracker {
 }
 
 impl PeerInFlightTracker {
+    #[cfg(test)]
     pub fn new() -> Self { Self::default() }
 
     pub fn with_preferred_peer(
@@ -1239,6 +1240,7 @@ mod tests {
         state_replication::StateComputer,
         util::mock_time_service::SimulatedTimeService,
     };
+    use anyhow::format_err;
     use cached_pos_ledger_db::CachedPosLedgerDB;
     use consensus_types::{
         executed_block::ExecutedBlock, timeout_certificate::TimeoutCertificate,
