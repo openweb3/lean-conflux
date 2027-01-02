@@ -8,7 +8,7 @@ use chrono::Utc;
 use flate2::{write::GzEncoder, Compression};
 use std::{
     collections::BTreeSet,
-    fs::{self, File, OpenOptions},
+    fs::{self, File, OpenOptions, Permissions},
     io::{self, Write},
     path::{Path, PathBuf},
     thread::{self, JoinHandle},
@@ -17,21 +17,25 @@ use std::{
 
 /// The shape of the time in a rotated name, where `0` stands for any digit.
 const TIME_SHAPE: &[u8] = b"-0000-00-00-00-00-00-000";
+/// The suffix of a compressed file.
+const GZ: &str = ".gz";
+/// The suffix of a file that is being compressed.
+const TMP: &str = ".gz.tmp";
 
-/// Writes lines to `<stem><ext>`. A full file is renamed to
+/// Writes to `<stem><ext>`. A full file is renamed to
 /// `<stem>-<UTC time><ext>` and then compressed to `<stem>-<UTC time><ext>.gz`
-/// in the background.
+/// in the background. New files get the permissions of the full one.
 pub(crate) struct RollingFile {
     path: PathBuf,
     /// `None` if the file could not be reopened after a rotation. The next
     /// write tries again.
     file: Option<File>,
+    /// The permissions of the last full file.
+    permissions: Option<Permissions>,
     size: u64,
     max_size: u64,
     /// The number of files to keep, including the one being written.
     max_files: usize,
-    /// Names of the rotated files without `.gz`. They sort by time.
-    rotated: BTreeSet<String>,
     compression: Option<JoinHandle<()>>,
 }
 
@@ -48,26 +52,24 @@ impl RollingFile {
         let mut this = Self {
             path,
             file: None,
+            permissions: None,
             size: 0,
             max_size,
             max_files,
-            rotated: BTreeSet::new(),
             compression: None,
         };
         this.reopen()?;
-        this.rotated = this.find_rotated()?;
+        this.remove_old_files();
         Ok(this)
     }
 
-    pub(crate) fn write_line(&mut self, line: &str) -> io::Result<()> {
+    /// Writes one or more whole lines.
+    pub(crate) fn write(&mut self, lines: &[u8]) -> io::Result<()> {
         if self.file.is_none() {
             self.reopen()?;
         }
-        let mut buf = Vec::with_capacity(line.len() + 1);
-        buf.extend_from_slice(line.as_bytes());
-        buf.push(b'\n');
-        self.file.as_mut().expect("opened above").write_all(&buf)?;
-        self.size += buf.len() as u64;
+        self.file.as_mut().expect("opened above").write_all(lines)?;
+        self.size += lines.len() as u64;
 
         if self.size >= self.max_size {
             self.rotate()?;
@@ -76,10 +78,13 @@ impl RollingFile {
     }
 
     fn reopen(&mut self) -> io::Result<()> {
-        let file = OpenOptions::new()
-            .append(true)
-            .create(true)
-            .open(&self.path)?;
+        let existing = OpenOptions::new().append(true).open(&self.path);
+        let file = match existing {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                create(&self.path, self.permissions.as_ref())?
+            }
+            existing => existing?,
+        };
         self.size = file.metadata()?.len();
         self.file = Some(file);
         Ok(())
@@ -90,16 +95,18 @@ impl RollingFile {
         // removed below.
         self.wait_for_compression();
 
-        // Windows cannot rename an open file.
-        self.file = None;
-        let name = self.unused_rotated_name();
-        let rotated_path = self.path.with_file_name(&name);
+        // Windows cannot rename an open file, so close it first.
+        if let Some(file) = self.file.take() {
+            self.permissions = Some(file.metadata()?.permissions());
+        }
+        let rotated_path = self.unused_rotated_path();
         fs::rename(&self.path, &rotated_path)?;
-        self.rotated.insert(name);
         self.remove_old_files();
         if rotated_path.exists() {
-            self.compression =
-                Some(thread::spawn(move || compress(&rotated_path)));
+            self.compression = thread::Builder::new()
+                .spawn(move || compress(&rotated_path))
+                .inspect_err(|e| eprintln!("Unable to compress old log: {e}"))
+                .ok();
         }
         self.reopen()
     }
@@ -110,13 +117,21 @@ impl RollingFile {
         }
     }
 
-    fn remove_old_files(&mut self) {
-        while self.rotated.len() >= self.max_files {
-            let Some(name) = self.rotated.pop_first() else {
-                break;
-            };
+    /// Removes the oldest files above the limit. What cannot be removed now is
+    /// found again after the next rotation.
+    fn remove_old_files(&self) {
+        let rotated = match self.find_rotated() {
+            Ok(rotated) => rotated,
+            Err(e) => {
+                eprintln!("Unable to list old logs of {:?}: {e}", self.path);
+                return;
+            }
+        };
+        let excess = (rotated.len() + 1).saturating_sub(self.max_files);
+        for name in rotated.iter().take(excess) {
             let path = self.path.with_file_name(name);
-            for path in [gz_path(&path), path] {
+            for path in [with_suffix(&path, TMP), with_suffix(&path, GZ), path]
+            {
                 match fs::remove_file(&path) {
                     Err(e) if e.kind() != io::ErrorKind::NotFound => {
                         eprintln!("Unable to remove old log {path:?}: {e}")
@@ -127,20 +142,20 @@ impl RollingFile {
         }
     }
 
-    fn unused_rotated_name(&self) -> String {
+    fn unused_rotated_path(&self) -> PathBuf {
         let (stem, ext) = self.stem_and_ext();
         loop {
             let time = Utc::now().format("%Y-%m-%d-%H-%M-%S-%3f");
-            let name = format!("{stem}-{time}{ext}");
-            let path = self.path.with_file_name(&name);
-            if !path.exists() && !gz_path(&path).exists() {
-                return name;
+            let path = self.path.with_file_name(format!("{stem}-{time}{ext}"));
+            if !path.exists() && !with_suffix(&path, GZ).exists() {
+                return path;
             }
             thread::sleep(Duration::from_millis(1));
         }
     }
 
-    /// Finds the files that were rotated before a restart.
+    /// The names of all rotated files without the suffix of the compressed
+    /// form. They sort by time.
     fn find_rotated(&self) -> io::Result<BTreeSet<String>> {
         let (stem, ext) = self.stem_and_ext();
         let dir = match self.path.parent() {
@@ -153,7 +168,10 @@ impl RollingFile {
             let Ok(name) = entry.file_name().into_string() else {
                 continue;
             };
-            let name = name.strip_suffix(".gz").unwrap_or(&name);
+            let name = name
+                .strip_suffix(GZ)
+                .or_else(|| name.strip_suffix(TMP))
+                .unwrap_or(&name);
             let is_rotated = name
                 .strip_prefix(&stem)
                 .and_then(|rest| rest.strip_suffix(&ext))
@@ -188,26 +206,48 @@ fn is_time(text: &str) -> bool {
         })
 }
 
-fn gz_path(path: &Path) -> PathBuf {
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut path = path.as_os_str().to_owned();
-    path.push(".gz");
+    path.push(suffix);
     path.into()
+}
+
+/// Creates a file with the given permissions, or the default ones.
+fn create(path: &Path, permissions: Option<&Permissions>) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.append(true).create(true);
+    let Some(permissions) = permissions else {
+        return options.open(path);
+    };
+    // The file must not be readable by others even for a moment.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        options.mode(permissions.mode() & 0o777);
+    }
+    let file = options.open(path)?;
+    // The mode above is limited by the umask.
+    file.set_permissions(permissions.clone())?;
+    Ok(file)
 }
 
 /// Replaces `path` with a compressed copy, or keeps it if that fails.
 fn compress(path: &Path) {
-    let gz_path = gz_path(path);
+    let tmp_path = with_suffix(path, TMP);
     let result = (|| {
         let mut source = File::open(path)?;
-        let mut encoder =
-            GzEncoder::new(File::create(&gz_path)?, Compression::default());
+        let permissions = source.metadata()?.permissions();
+        let target = create(&tmp_path, Some(&permissions))?;
+        let mut encoder = GzEncoder::new(target, Compression::default());
         io::copy(&mut source, &mut encoder)?;
-        encoder.finish()?.sync_all()
+        encoder.finish()?.sync_all()?;
+        // Only a complete file may get the final name.
+        fs::rename(&tmp_path, with_suffix(path, GZ))
     })();
     let result = match result {
         Ok(()) => fs::remove_file(path),
         Err(e) => {
-            let _ = fs::remove_file(&gz_path);
+            let _ = fs::remove_file(&tmp_path);
             Err(e)
         }
     };
@@ -249,7 +289,7 @@ mod tests {
         let mut log =
             RollingFile::open(path.to_owned(), max_files, 100).unwrap();
         for i in lines {
-            log.write_line(&format!("line {i:04}")).unwrap();
+            log.write(format!("line {i:04}\n").as_bytes()).unwrap();
         }
     }
 
@@ -336,11 +376,62 @@ mod tests {
 
         // The open file is still writable, but it cannot be renamed.
         fs::rename(&logs, dir.path().join("moved")).unwrap();
-        assert!(log.write_line("line 0000").is_err());
-        assert!(log.write_line("line 0001").is_err());
+        assert!(log.write(b"line 0000\n").is_err());
+        assert!(log.write(b"line 0001\n").is_err());
 
         fs::create_dir(&logs).unwrap();
-        log.write_line("short").unwrap();
+        log.write(b"short\n").unwrap();
         assert_eq!(contents(&logs), "short\n");
+    }
+
+    #[test]
+    fn applies_a_lower_limit_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pos.log");
+        write(&path, 5, 0..45);
+        // Left behind by a process that stopped while compressing.
+        let tmp = format!("{}.tmp", names(dir.path())[0]);
+        fs::write(dir.path().join(tmp), "").unwrap();
+
+        write(&path, 2, 0..0);
+        assert_eq!(names(dir.path()).len(), 2);
+        assert_eq!(contents(dir.path()), lines(30..45));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn keeps_the_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        for mode in [0o600, 0o664] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("pos.log");
+            fs::write(&path, "").unwrap();
+            fs::set_permissions(&path, Permissions::from_mode(mode)).unwrap();
+
+            write(&path, 3, 0..25);
+            let names = names(dir.path());
+            assert_eq!(names.len(), 3);
+            for name in names {
+                let metadata = fs::metadata(dir.path().join(name)).unwrap();
+                assert_eq!(metadata.permissions().mode() & 0o777, mode);
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn works_without_permission_to_list_the_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let set_mode = |mode| {
+            fs::set_permissions(dir.path(), Permissions::from_mode(mode))
+                .unwrap()
+        };
+        set_mode(0o300);
+        write(&dir.path().join("pos.log"), 2, 0..25);
+        set_mode(0o700);
+        assert_eq!(contents(dir.path()), lines(0..25));
     }
 }

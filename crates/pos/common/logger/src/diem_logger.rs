@@ -542,8 +542,9 @@ impl RollingFileWriter {
 }
 
 impl Writer for RollingFileWriter {
-    fn write(&self, log: String) {
-        if let Err(e) = self.log_file.lock().write_line(&log) {
+    fn write(&self, mut log: String) {
+        log.push('\n');
+        if let Err(e) = self.log_file.lock().write(log.as_bytes()) {
             eprintln!("Unable to write to log file: {}", e);
         }
     }
