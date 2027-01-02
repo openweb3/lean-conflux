@@ -1189,6 +1189,14 @@ fn test_v2_restore_finalize_clears_archive_and_persists_intermediate_root() {
         *v2_reopen.restored_intermediate_trie_root_merkle.read(),
         Some((snap_epoch, inter_root, Some(8)))
     );
+
+    // The genesis commit of the next start is accepted although this archive
+    // begins after genesis, and leaves the restored tip alone.
+    let mut gs = m_reopen.get_state_for_genesis_write();
+    gs.set(k, b"old-arch".to_vec().into_boxed_slice()).unwrap();
+    gs.compute_state_root().unwrap();
+    gs.commit(epoch_id_from_u64(0x500)).unwrap();
+    assert_eq!(v2_reopen.flat_state.read().tip_epoch(), snap_epoch);
 }
 
 #[test]
@@ -1559,6 +1567,106 @@ fn test_v2_restore_first_snapshot_opens_next_epoch() {
     assert_eq!(
         next_reopen.get(k).unwrap().as_deref(),
         Some(b"first-snap-val".as_slice())
+    );
+}
+
+/// The node commits the genesis state again on every start. That must keep
+/// working, and must not disturb the recovered tip, once the chain has moved
+/// far beyond genesis.
+fn check_genesis_recommit_after_restart(
+    open: impl Fn() -> Arc<StateManager>, snap: u32,
+) {
+    let key_addr = addr_bytes(7);
+    let key = StorageKey::AccountKey(&key_addr).with_native_space();
+    let later_addr = addr_bytes(8);
+    let later_key = StorageKey::AccountKey(&later_addr).with_native_space();
+    let value = |h: u64| format!("v{}", h).into_bytes().into_boxed_slice();
+    let genesis = epoch_id_from_u64(1);
+    let commit_genesis = |m: &Arc<StateManager>, epoch: EpochId| {
+        let mut s = m.get_state_for_genesis_write();
+        s.set(key, value(0)).unwrap();
+        let root = s.compute_state_root().unwrap();
+        s.commit(epoch).map(|_| root)
+    };
+    let advance = |m: &Arc<StateManager>, parent: &mut EpochId, root: &mut _, h: u64| {
+        let mut s = m
+            .get_state_for_next_epoch(
+                StateIndex::new_for_next_epoch(parent, root, h - 1, snap),
+                false,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(s.get(key).unwrap(), Some(value(h - 1)));
+        s.set(key, value(h)).unwrap();
+        s.set(later_key, value(h)).unwrap();
+        *root = s.compute_state_root().unwrap();
+        *parent = epoch_id_from_u64(h + 1);
+        s.commit(*parent).unwrap();
+    };
+
+    let m = open();
+    let genesis_root = commit_genesis(&m, genesis).unwrap();
+    let (mut parent, mut root) = (genesis, genesis_root.clone());
+    let mut height = 0;
+    for _ in 0..6 * snap as u64 {
+        height += 1;
+        advance(&m, &mut parent, &mut root, height);
+    }
+    drop(m);
+
+    for _ in 0..2 {
+        let m = open();
+        let v2 = m.get_v2_manager().unwrap().clone();
+        let tip = v2.flat_state.read().tip_epoch();
+        assert_ne!(tip, primitives::NULL_EPOCH);
+
+        let root_again = commit_genesis(&m, genesis).unwrap();
+        assert_eq!(root_again.state_root, genesis_root.state_root);
+        assert_eq!(v2.flat_state.read().tip_epoch(), tip);
+
+        // Genesis and tip still read their own values.
+        let read = |epoch, root| {
+            m.get_state_no_commit(
+                StateIndex::new_for_readonly(epoch, root),
+                false,
+                None,
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let at_genesis = read(&genesis, &genesis_root);
+        assert_eq!(at_genesis.get(key).unwrap(), Some(value(0)));
+        assert_eq!(at_genesis.get(later_key).unwrap(), None);
+        drop(at_genesis);
+        assert_eq!(read(&parent, &root).get(key).unwrap(), Some(value(height)));
+
+        // The chain goes on, across a snapshot boundary.
+        for _ in 0..snap as u64 + 1 {
+            height += 1;
+            advance(&m, &mut parent, &mut root, height);
+        }
+
+        // Another genesis does not belong to this archive.
+        if v2.archive.is_some() {
+            assert!(commit_genesis(&m, epoch_id_from_u64(999_999)).is_err());
+        }
+    }
+}
+
+#[test]
+fn test_v2_archive_genesis_recommit_after_restart() {
+    let dir = TempDir::new();
+    let path = dir.path().to_str().unwrap();
+    check_genesis_recommit_after_restart(|| make_archive_manager(path, 4), 4);
+}
+
+#[test]
+fn test_v2_full_genesis_recommit_after_restart() {
+    let dir = TempDir::new();
+    let path = dir.path().to_str().unwrap();
+    check_genesis_recommit_after_restart(
+        || make_manager(path, StorageEngine::V2, 4, false),
+        4,
     );
 }
 

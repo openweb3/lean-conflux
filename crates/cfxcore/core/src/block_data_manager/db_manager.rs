@@ -45,6 +45,7 @@ const PROTECTED_POS_PIVOT_KEY: &[u8] = b"protected_pos_pivot_decision";
 const POS_GENESIS_PIVOT_KEY: &[u8] = b"pos_genesis_pivot_decision";
 const PRUNED_OLD_ERA_METADATA_EPOCH_END_KEY: &[u8] =
     b"pruned_old_era_metadata_epoch_end";
+const STATIC_FILES_NEXT_ERA_KEY: &[u8] = b"static_files_next_era";
 
 #[derive(Clone, Copy, Hash, Ord, PartialOrd, Eq, PartialEq, EnumIter)]
 enum DBTable {
@@ -819,6 +820,19 @@ impl DBManager {
 
     pub fn gc_progress_from_db(&self) -> Option<u64> {
         self.load_decodable_val(DBTable::Misc, GC_PROGRESS_KEY)
+    }
+
+    /// Record that all eras below `next_era` live in the static files.
+    pub fn insert_static_files_next_era_to_db(&self, next_era: u64) {
+        self.insert_encodable_val(
+            DBTable::Misc,
+            STATIC_FILES_NEXT_ERA_KEY,
+            &next_era,
+        );
+    }
+
+    pub fn static_files_next_era_from_db(&self) -> Option<u64> {
+        self.load_decodable_val(DBTable::Misc, STATIC_FILES_NEXT_ERA_KEY)
     }
 
     pub fn insert_pruned_old_era_metadata_epoch_end_to_db(

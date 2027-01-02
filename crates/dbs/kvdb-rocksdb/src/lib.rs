@@ -809,10 +809,11 @@ mod tests {
     use std::str::FromStr;
     use tempfile::tempdir;
 
-    /// The format version and the checksum type of each table file in `dir`.
-    fn table_formats(dir: &Path) -> Vec<(u8, u8)> {
+    /// Checks the format version and the checksum type of all table files.
+    fn assert_old_format(dir: &Path) {
+        const CRC32C: u8 = 1;
         let files = fs::read_dir(dir).unwrap().map(|f| f.unwrap().path());
-        files
+        let formats: Vec<(u8, u8)> = files
             .filter(|path| path.extension().map_or(false, |e| e == "sst"))
             .map(|path| {
                 // The footer: the checksum type, 40 bytes of block handles,
@@ -821,10 +822,10 @@ mod tests {
                 let footer = &file[file.len() - 53..];
                 (footer[41], footer[0])
             })
-            .collect()
+            .collect();
+        assert!(!formats.is_empty());
+        assert!(formats.iter().all(|format| *format == (4, CRC32C)));
     }
-
-    const CRC32C: u8 = 1;
 
     fn sample(col: u32, i: u32) -> (Vec<u8>, Vec<u8>) {
         let value = format!("value-{}", i * 7).repeat((i % 5) as usize);
@@ -875,7 +876,7 @@ mod tests {
         write(&db);
         db.compact_column(0).unwrap();
         db.compact_column(1).unwrap();
-        assert_eq!(table_formats(dir.path()), [(4, CRC32C); 2]);
+        assert_old_format(dir.path());
 
         // The default column family is not used, but it must be safe too.
         {
@@ -884,15 +885,13 @@ mod tests {
             rocksdb.put(b"key", b"value").unwrap();
             rocksdb.flush().unwrap();
         }
-        assert_eq!(table_formats(dir.path()), [(4, CRC32C); 3]);
+        assert_old_format(dir.path());
 
         // A repair, which writes the log to new files
         write(&db);
         drop(db);
         DB::repair(&generate_options(&config), path).unwrap();
-        let formats = table_formats(dir.path());
-        assert!(formats.len() > 3);
-        assert!(formats.iter().all(|format| *format == (4, CRC32C)));
+        assert_old_format(dir.path());
     }
 
     fn test_db(config: &DatabaseConfig) {

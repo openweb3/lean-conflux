@@ -934,6 +934,23 @@ impl V2StateManager {
         ops_map.into_iter().collect()
     }
 
+    /// The node builds and commits the genesis state on every start. Once the
+    /// flat tip has moved on and the genesis diff is pruned, that commit no
+    /// longer connects to the tip. It is a repetition, not a reorg, unless the
+    /// archive starts with a different genesis.
+    fn is_repeated_genesis_commit(
+        meta: &V2EpochMeta, archive: &V2ArchiveStore,
+    ) -> Result<bool> {
+        if meta.parent_epoch_id != NULL_EPOCH {
+            return Ok(false);
+        }
+        let archive_covers_genesis =
+            archive.min_height().is_some_and(|min| min <= meta.height);
+        Ok(!archive_covers_genesis
+            || archive.get_height_by_epoch(&meta.epoch_id)?
+                == Some(meta.height))
+    }
+
     pub fn commit_epoch(
         &self,
         meta: V2EpochMeta,
@@ -964,6 +981,11 @@ impl V2StateManager {
                     }
                 }
                 FlatCommitOutcome::Noop => {}
+                FlatCommitOutcome::AlignmentFailed { .. }
+                    if Self::is_repeated_genesis_commit(
+                        &meta,
+                        &archive_guard,
+                    )? => {}
                 FlatCommitOutcome::AlignmentFailed {
                     expected_parent,
                     current_tip,
@@ -981,7 +1003,10 @@ impl V2StateManager {
                 height,
                 flat_writes,
             )?;
-            if matches!(outcome, FlatCommitOutcome::AlignmentFailed { .. }) {
+            // A repeated genesis commit must not replace the recovered tip.
+            if matches!(outcome, FlatCommitOutcome::AlignmentFailed { .. })
+                && parent_epoch_id != NULL_EPOCH
+            {
                 let ops = self.reconstruct_flat_overlay_for_meta(&meta);
                 self.flat_state
                     .write()
