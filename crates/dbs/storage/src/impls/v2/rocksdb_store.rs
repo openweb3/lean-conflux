@@ -100,6 +100,9 @@ pub struct V2RocksDb {
     inner: DB,
 }
 
+/// A put (`Some`) or a delete (`None`) of a key in a column family.
+pub type WriteOp = (&'static str, Vec<u8>, Option<Vec<u8>>);
+
 #[inline]
 fn default_read_opts() -> ReadOptions {
     let mut read_opts = ReadOptions::default();
@@ -395,13 +398,16 @@ impl V2RocksDb {
         let cf_meta = self.cf(CF_META);
         let mut batch = WriteBatch::default();
 
-        // Remove previous window delta entries first.
+        // Remove previous window delta entries first. Longer keys belong to
+        // the saved window boundaries.
         let mut iter = self
             .inner
             .raw_iterator_cf_opt(cf_delta, ReadOptions::default());
         iter.seek_to_first();
         while let Some((k, _)) = iter.item() {
-            batch.delete_cf(cf_delta, k);
+            if k.len() == 8 {
+                batch.delete_cf(cf_delta, k);
+            }
             iter.next();
         }
         iter.status().map_err(map_rdb_err)?;
@@ -494,6 +500,7 @@ impl V2RocksDb {
         encode_rebased_flat: impl FnOnce(
             &HashMap<Vec<u8>, Option<Box<[u8]>>>,
         ) -> (Vec<u8>, Vec<u8>, EpochId),
+        extra_ops: Vec<WriteOp>,
     ) -> Result<HashMap<Vec<u8>, Option<Box<[u8]>>>> {
         let cf_mpt = self.cf(CF_SNAPSHOT_MPT);
         let cf_flat = self.cf(CF_FLAT_STATE);
@@ -584,6 +591,10 @@ impl V2RocksDb {
             batch
                 .delete_cf(cf_meta, META_RESTORED_INTERMEDIATE_ROOT);
         }
+        // The checkpoint of the last clean shutdown belongs to the old snapshot.
+        batch
+            .delete_cf(cf_meta, META_WINDOW_CHECKPOINT);
+        self.add_ops(&mut batch, extra_ops);
 
         self.inner
             .write_opt(batch, &default_write_opts())
@@ -608,6 +619,7 @@ impl V2RocksDb {
             &[(Vec<u8>, Box<[u8]>)],
             &HashMap<Vec<u8>, Option<Box<[u8]>>>,
         ) -> (Vec<u8>, Vec<u8>, EpochId),
+        extra_ops: Vec<WriteOp>,
     ) -> Result<(
         Vec<(Vec<u8>, ())>,
         Vec<(Vec<u8>, Box<[u8]>)>,
@@ -681,6 +693,7 @@ impl V2RocksDb {
             .put_cf(cf_meta, META_FLAT_OVERLAY, &encoded_overlay);
         batch
             .put_cf(cf_meta, META_FLAT_EPOCH_DIFFS, &encoded_diffs);
+        self.add_ops(&mut batch, extra_ops);
 
         self.inner
             .write_opt(batch, &default_write_opts())
@@ -709,12 +722,21 @@ impl V2RocksDb {
         Ok(())
     }
 
+    fn add_ops(&self, batch: &mut WriteBatch, ops: Vec<WriteOp>) {
+        for (cf_name, key, value) in ops {
+            match value {
+                Some(value) => batch.put_cf(self.cf(cf_name), key, value),
+                None => batch.delete_cf(self.cf(cf_name), key),
+            }
+        }
+    }
+
     /// Persist the in-memory `flat_state` tip overlay, epoch diffs, and tip
     /// epoch in `CF_META` without mutating the canonical snapshot stored in
-    /// `CF_FLAT_STATE`.
+    /// `CF_FLAT_STATE`. `archive_ops` is the archive history up to that tip.
     pub fn save_flat_overlay(
         &self, encoded_overlay: &[u8], encoded_diffs: &[u8],
-        flat_tip_epoch: &EpochId,
+        flat_tip_epoch: &EpochId, archive_ops: Vec<WriteOp>,
     ) -> Result<()> {
         let cf_meta = self.cf(CF_META);
         let mut batch = WriteBatch::default();
@@ -724,6 +746,7 @@ impl V2RocksDb {
             .put_cf(cf_meta, META_FLAT_EPOCH_DIFFS, encoded_diffs);
         batch
             .put_cf(cf_meta, META_FLAT_TIP_EPOCH, flat_tip_epoch.as_bytes());
+        self.add_ops(&mut batch, archive_ops);
         self.inner
             .write_opt(batch, &default_write_opts())
             .map_err(map_rdb_err)
@@ -759,45 +782,6 @@ impl V2RocksDb {
         &self, cf_name: &str, lower_incl: &[u8],
     ) -> Result<Vec<(Vec<u8>, Box<[u8]>)>> {
         self.scan_range_cf(cf_name, lower_incl, None)
-    }
-
-    /// Atomically apply a batch across `CF_CHANGE_SETS`, `CF_HISTORY_INDEX`,
-    /// and `CF_META`.
-    pub fn write_archive_batch(
-        &self, changeset_ops: &[(Vec<u8>, Option<Vec<u8>>)],
-        index_ops: &[(Vec<u8>, Option<Vec<u8>>)],
-        meta_ops: &[(Vec<u8>, Option<Vec<u8>>)],
-    ) -> Result<()> {
-        if changeset_ops.is_empty() && index_ops.is_empty() && meta_ops.is_empty() {
-            return Ok(());
-        }
-        let cf_cs = self.cf(CF_CHANGE_SETS);
-        let cf_idx = self.cf(CF_HISTORY_INDEX);
-        let cf_meta = self.cf(CF_META);
-        let mut batch = WriteBatch::default();
-
-        for (k, v) in changeset_ops {
-            match v {
-                Some(bytes) => batch.put_cf(cf_cs, k, bytes),
-                None => batch.delete_cf(cf_cs, k),
-            }
-        }
-        for (k, v) in index_ops {
-            match v {
-                Some(bytes) => batch.put_cf(cf_idx, k, bytes),
-                None => batch.delete_cf(cf_idx, k),
-            }
-        }
-        for (k, v) in meta_ops {
-            match v {
-                Some(bytes) => batch.put_cf(cf_meta, k, bytes),
-                None => batch.delete_cf(cf_meta, k),
-            }
-        }
-
-        self.inner
-            .write_opt(batch, &default_write_opts())
-            .map_err(map_rdb_err)
     }
 
     pub fn clear_cf(&self, cf_name: &str) -> Result<()> {

@@ -2371,9 +2371,8 @@ impl ConsensusNewBlockHandler {
             let maybe_epoch_execution_commitment =
                 self.data_man.get_epoch_execution_commitment(&pivot_hash);
             if let Some(commitment) = *maybe_epoch_execution_commitment {
-                if self
-                    .data_man
-                    .storage_manager
+                let storage_manager = &self.data_man.storage_manager;
+                if storage_manager
                     .has_live_state(StateIndex::new_for_readonly(
                         &pivot_hash,
                         &commitment.state_root_with_aux_info,
@@ -2381,42 +2380,62 @@ impl ConsensusNewBlockHandler {
                     .expect("DB Error")
                 {
                     epoch_count += 1;
-
-                    // force to recompute last 5 epochs in case state database
-                    // is not ready in last shutdown
-                    if epoch_count > DEFERRED_STATE_EPOCH_COUNT {
-                        let reward_execution_info =
-                            self.executor.get_reward_execution_info(
-                                inner,
-                                pivot_arena_index,
-                            );
-
-                        let pivot_block_height = self
-                            .data_man
-                            .block_header_by_hash(&pivot_hash)
-                            .expect("must exists")
-                            .height();
-
-                        // ensure current epoch is new executed whether there
-                        // is a fork or not
-                        if self.executor.epoch_executed_and_recovered(
-                            &pivot_hash,
-                            &inner.get_epoch_block_hashes(pivot_arena_index),
-                            true,
-                            &reward_execution_info,
-                            pivot_block_height,
-                        ) {
-                            force_compute_index = pivot_index + 1;
-                            debug!(
-                                "Force compute start index {}",
-                                force_compute_index
-                            );
-                            break;
-                        }
-                    }
                 } else {
                     epoch_count = 0;
                 }
+
+                // force to recompute last 5 epochs in case state database
+                // is not ready in last shutdown. The v2 storage engine writes
+                // the last epoch of a snapshot window atomically, so a single
+                // one is enough.
+                if epoch_count > DEFERRED_STATE_EPOCH_COUNT
+                    || storage_manager.can_resume_after(&pivot_hash)
+                {
+                    let reward_execution_info =
+                        self.executor.get_reward_execution_info(
+                            inner,
+                            pivot_arena_index,
+                        );
+
+                    let pivot_block_height = self
+                        .data_man
+                        .block_header_by_hash(&pivot_hash)
+                        .expect("must exists")
+                        .height();
+
+                    // ensure current epoch is new executed whether there
+                    // is a fork or not
+                    if self.executor.epoch_executed_and_recovered(
+                        &pivot_hash,
+                        &inner.get_epoch_block_hashes(pivot_arena_index),
+                        true,
+                        &reward_execution_info,
+                        pivot_block_height,
+                    ) {
+                        force_compute_index = pivot_index + 1;
+                        debug!(
+                            "Force compute start index {}",
+                            force_compute_index
+                        );
+                        break;
+                    }
+                }
+            }
+        }
+
+        // No usable state was found, so the execution starts after the oldest
+        // epoch that the node keeps.
+        if force_compute_index == start_pivot_index + 1
+            && force_compute_index < end_index
+        {
+            let start_hash =
+                inner.arena[inner.pivot_chain[start_pivot_index]].hash;
+            if let Err(e) = self
+                .data_man
+                .storage_manager
+                .check_can_execute_after(&start_hash)
+            {
+                panic!("Cannot recover the state: {}", e);
             }
         }
 

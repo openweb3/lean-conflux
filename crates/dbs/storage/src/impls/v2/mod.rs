@@ -8,7 +8,10 @@ pub mod flat_state;
 pub mod rocksdb_store;
 pub mod state;
 pub mod state_manager;
+mod window_boundary;
 
+#[cfg(test)]
+mod crash_tests;
 #[cfg(test)]
 mod tests;
 
