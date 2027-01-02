@@ -21,7 +21,10 @@ mod tests;
 
 pub use possession::PossessionProof;
 
-use bls_signatures::{DeserializeUnchecked, Serialize};
+use bls_signatures::Serialize;
+use blstrs::{Bls12, G1Affine, G1Projective, G2Affine, Gt};
+use group::{prime::PrimeCurveAffine, Curve, Group};
+use pairing::{MillerLoopResult, MultiMillerLoop};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
@@ -94,15 +97,27 @@ impl PublicKey {
     /// Reads the compressed or uncompressed form and checks that it is a point
     /// of the group.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
-        Ok(Self(bls_signatures::PublicKey::from_bytes(bytes)?))
+        let point = if let Ok(short) = bytes.try_into() {
+            G1Affine::from_compressed(short)
+        } else if let Ok(long) = bytes.try_into() {
+            G1Affine::from_uncompressed(long)
+        } else {
+            return Err(Error::SizeMismatch);
+        };
+        Self::from_point(point.into())
     }
 
     /// Like [`Self::from_bytes`], but does not check that the point is in the
     /// group. Only for data that was checked before.
     pub fn from_bytes_unchecked(bytes: &[u8]) -> Result<Self, Error> {
-        Ok(Self(bls_signatures::PublicKey::from_bytes_unchecked(
-            bytes,
-        )?))
+        let point = if let Ok(short) = bytes.try_into() {
+            G1Affine::from_compressed_unchecked(short)
+        } else if let Ok(long) = bytes.try_into() {
+            G1Affine::from_uncompressed_unchecked(long)
+        } else {
+            return Err(Error::SizeMismatch);
+        };
+        Self::from_point(point.into())
     }
 
     /// The compressed form, 48 bytes.
@@ -111,6 +126,11 @@ impl PublicKey {
     /// The uncompressed form, 96 bytes.
     pub fn to_uncompressed(&self) -> Vec<u8> {
         self.0.as_affine().to_uncompressed().to_vec()
+    }
+
+    fn from_point(point: Option<G1Affine>) -> Result<Self, Error> {
+        let point = point.ok_or(Error::GroupDecode)?;
+        Ok(Self(G1Projective::from(point).into()))
     }
 }
 
@@ -121,19 +141,37 @@ impl Signature {
     /// Reads the compressed or uncompressed form and checks that it is a point
     /// of the group.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
-        Ok(Self(bls_signatures::Signature::from_bytes(bytes)?))
+        let point = if let Ok(short) = bytes.try_into() {
+            G2Affine::from_compressed(short)
+        } else if let Ok(long) = bytes.try_into() {
+            G2Affine::from_uncompressed(long)
+        } else {
+            return Err(Error::SizeMismatch);
+        };
+        Self::from_point(point.into())
     }
 
     /// Like [`Self::from_bytes`], but does not check that the point is in the
     /// group. Only for data that was checked before.
     pub fn from_bytes_unchecked(bytes: &[u8]) -> Result<Self, Error> {
-        Ok(Self(bls_signatures::Signature::from_bytes_unchecked(
-            bytes,
-        )?))
+        let point = if let Ok(short) = bytes.try_into() {
+            G2Affine::from_compressed_unchecked(short)
+        } else if let Ok(long) = bytes.try_into() {
+            G2Affine::from_uncompressed_unchecked(long)
+        } else {
+            return Err(Error::SizeMismatch);
+        };
+        Self::from_point(point.into())
     }
 
     /// The uncompressed form, 192 bytes.
-    pub fn to_bytes(&self) -> Vec<u8> { self.0.as_bytes() }
+    pub fn to_bytes(&self) -> Vec<u8> {
+        G2Affine::from(self.0).to_uncompressed().to_vec()
+    }
+
+    fn from_point(point: Option<G2Affine>) -> Result<Self, Error> {
+        Ok(Self(point.ok_or(Error::GroupDecode)?.into()))
+    }
 
     /// Combines signatures into one.
     pub fn aggregate(signatures: &[Self]) -> Result<Self, Error> {
@@ -155,7 +193,27 @@ impl Signature {
     pub fn verify_same_message(
         &self, message: &[u8], public_keys: &[PublicKey],
     ) -> bool {
-        let public_keys: Vec<_> = public_keys.iter().map(|k| k.0).collect();
-        bls_signatures::verify_same_message(&self.0, message, &public_keys)
+        if public_keys.is_empty() {
+            return false;
+        }
+        let mut sum = G1Projective::identity();
+        for key in public_keys {
+            let key = G1Projective::from(key.0);
+            // Such a key would add nothing to the sum.
+            if key.is_identity().into() {
+                return false;
+            }
+            sum += key;
+        }
+
+        // e(sum, hash) == e(generator, signature)
+        let hash = bls_signatures::hash(message).to_affine();
+        let signature = G2Affine::from(self.0);
+        Bls12::multi_miller_loop(&[
+            (&sum.to_affine(), &hash.into()),
+            (&-G1Affine::generator(), &signature.into()),
+        ])
+        .final_exponentiation()
+            == Gt::identity()
     }
 }
