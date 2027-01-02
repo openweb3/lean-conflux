@@ -53,6 +53,7 @@ members = [
     "crates/execution/solidity-abi-derive",
     "crates/util/throttling",
     "crates/util/treap-map",
+    "crates/util/unexpected",
     "crates/util/version",
     "crates/util/serde_utils",
     "crates/execution/geth-tracer",
@@ -405,7 +406,7 @@ rlp_derive = { package = "rlp-derive", version = "0.2.0" }
 rlp-compat = { path = "./crates/util/rlp_compat" }
 panic_hook = { path = "./crates/util/panic_hook" }
 dir = { git = "https://github.com/Conflux-Chain/conflux-parity-deps.git", rev = "08d6a6df3caa0a169177e22a7d082ce97b2830ae" }
-unexpected = { git = "https://github.com/Conflux-Chain/conflux-parity-deps.git", rev = "08d6a6df3caa0a169177e22a7d082ce97b2830ae" }
+unexpected = { path = "./crates/util/unexpected" }
 ethereum-types = "0.16.0"
 parity-wordlist = { git = "https://github.com/Conflux-Chain/conflux-parity-deps.git", rev = "08d6a6df3caa0a169177e22a7d082ce97b2830ae" }
 parity-path = "0.1"
