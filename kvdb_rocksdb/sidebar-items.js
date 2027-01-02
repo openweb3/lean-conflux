@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"fn":["rotational_from_df_output"],"struct":["CompactionProfile","Database","DatabaseConfig"]};
+window.SIDEBAR_ITEMS = {"fn":["rotational_from_df_output","table_options"],"struct":["CompactionProfile","Database","DatabaseConfig"]};
