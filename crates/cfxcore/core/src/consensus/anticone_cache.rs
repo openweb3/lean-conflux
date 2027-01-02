@@ -207,12 +207,17 @@ impl AnticoneCache {
             }
         }
 
-        debug_assert_eq!(
-            self.total_elements,
-            self.data.values().map(|(s, _)| s.len()).sum::<usize>()
-        );
-        debug_assert!(self.large_data.len() <= MAX_LARGE_ENTRIES);
-        debug_assert!(self.large_data.keys().all(|k| !self.data.contains_key(k)));
+        // Walks every cached entry on each update. Not gated on
+        // `debug_assertions` because the release profile enables those.
+        #[cfg(any(test, feature = "consensus_invariant_checks"))]
+        {
+            assert_eq!(
+                self.total_elements,
+                self.data.values().map(|(s, _)| s.len()).sum::<usize>()
+            );
+            assert!(self.large_data.len() <= MAX_LARGE_ENTRIES);
+            assert!(self.large_data.keys().all(|k| !self.data.contains_key(k)));
+        }
     }
 
     pub fn get(&self, me: usize) -> Option<AnticoneCacheEntry<'_>> {
